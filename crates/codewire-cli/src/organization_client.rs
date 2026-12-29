@@ -277,6 +277,129 @@ impl OrganizationClient {
             .map_err(display_client_error)?;
         Ok(())
     }
+
+    pub async fn get_nested_kvm_access_status(
+        &self,
+        org_id: &str,
+    ) -> anyhow::Result<NestedKvmAccessStatus> {
+        let response = self
+            .inner
+            .get_nested_kvm_access_status(rpc::GetNestedKvmAccessStatusRequest {
+                org_id: org_id.to_string(),
+                ..Default::default()
+            })
+            .await
+            .map_err(display_client_error)?;
+        Ok(NestedKvmAccessStatus {
+            nested_kvm_enabled: response.nested_kvm_enabled,
+            latest_request: response
+                .latest_request
+                .into_option()
+                .map(nested_kvm_request_from_proto),
+            requests: response
+                .requests
+                .into_iter()
+                .map(nested_kvm_request_from_proto)
+                .collect(),
+        })
+    }
+
+    pub async fn request_nested_kvm_access(
+        &self,
+        org_id: &str,
+        reason: &str,
+    ) -> anyhow::Result<NestedKvmAccessRequestInfo> {
+        let response = self
+            .inner
+            .request_nested_kvm_access(rpc::RequestNestedKvmAccessRequest {
+                org_id: org_id.to_string(),
+                reason: reason.to_string(),
+                ..Default::default()
+            })
+            .await
+            .map_err(display_client_error)?;
+        response
+            .request
+            .into_option()
+            .map(nested_kvm_request_from_proto)
+            .ok_or_else(|| anyhow::anyhow!("RequestNestedKvmAccess returned no request"))
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NestedKvmAccessRequestInfo {
+    pub id: String,
+    pub org_id: String,
+    pub org_name: String,
+    pub org_slug: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requester_user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requester_email: Option<String>,
+    pub reason: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewer_user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_note: Option<String>,
+    pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewed_at: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NestedKvmAccessStatus {
+    pub nested_kvm_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_request: Option<NestedKvmAccessRequestInfo>,
+    pub requests: Vec<NestedKvmAccessRequestInfo>,
+}
+
+fn nested_kvm_request_status_str(
+    status: buffa::EnumValue<rpc::NestedKvmAccessRequestStatus>,
+) -> String {
+    match status.as_known() {
+        Some(rpc::NestedKvmAccessRequestStatus::NESTED_KVM_ACCESS_REQUEST_STATUS_PENDING) => {
+            "pending".to_owned()
+        }
+        Some(rpc::NestedKvmAccessRequestStatus::NESTED_KVM_ACCESS_REQUEST_STATUS_APPROVED) => {
+            "approved".to_owned()
+        }
+        Some(rpc::NestedKvmAccessRequestStatus::NESTED_KVM_ACCESS_REQUEST_STATUS_DENIED) => {
+            "denied".to_owned()
+        }
+        Some(rpc::NestedKvmAccessRequestStatus::NESTED_KVM_ACCESS_REQUEST_STATUS_REVOKED) => {
+            "revoked".to_owned()
+        }
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn nested_kvm_request_from_proto(value: rpc::NestedKvmAccessRequest) -> NestedKvmAccessRequestInfo {
+    NestedKvmAccessRequestInfo {
+        id: value.id,
+        org_id: value.org_id,
+        org_name: value.org_name,
+        org_slug: value.org_slug,
+        requester_user_id: value.requester_user_id,
+        requester_email: value.requester_email,
+        reason: value.reason,
+        status: nested_kvm_request_status_str(value.status),
+        reviewer_user_id: value.reviewer_user_id,
+        review_note: value.review_note,
+        created_at: value
+            .created_at
+            .into_option()
+            .map(timestamp_to_rfc3339)
+            .unwrap_or_default(),
+        reviewed_at: value.reviewed_at.into_option().map(timestamp_to_rfc3339),
+        updated_at: value
+            .updated_at
+            .into_option()
+            .map(timestamp_to_rfc3339)
+            .unwrap_or_default(),
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

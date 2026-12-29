@@ -915,6 +915,20 @@ pub(crate) enum EnvRuntimeCommand {
     Observe(EnvRuntimeOperationArgs),
     #[command(about = "Cancel the same request or report its already committed effect")]
     Cancel(EnvRuntimeOperationArgs),
+    #[command(about = "Show organization cloud runtime capabilities (including nested KVM access)")]
+    Capabilities(EnvRuntimeCapabilitiesArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct EnvRuntimeCapabilitiesArgs {
+    #[arg(
+        long,
+        value_name = "ID_OR_SLUG",
+        help = "Organization ID or slug (default: the current organization)"
+    )]
+    pub(crate) org: Option<String>,
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text)]
+    pub(crate) output: OutputFormat,
 }
 #[derive(Debug, Args)]
 pub(crate) struct EnvRuntimeQueryArgs {

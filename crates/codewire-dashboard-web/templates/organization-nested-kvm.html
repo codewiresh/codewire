@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="{{ view.i18n.lang() }}">
+  <head>
+    <meta charset="utf-8">
+    <script src="/assets/codewire/theme-v1.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true},{"code":"...","swap":true}]}' >
+    <title>Nested KVM · {{ organization.name }} · Codewire</title>
+    <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/codewire/design-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/organizations-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/settings-v1.css">
+    <script src="/assets/codewire/htmx-2.0.10.min.js" integrity="sha384-H5SrcfygHmAuTDZphMHqBJLc3FhssKjG7w/CeCpFReSfwBWDTKpkzPP8c+cLsK+V" defer></script>
+    <script src="/assets/codewire/dashboard-v1.js" defer></script>
+    <script src="/assets/codewire/live-v2.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="organization">
+    {% include "billing-banner-slot.html" %}
+    <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="{{ view.sidebar_collapsed }}">
+      <aside class="cw-sidebar-slot">{% include "sidebar.html" %}</aside>
+      <header class="cw-mobile-bar"><button class="cw-mobile-toggle" type="button" data-sidebar-toggle aria-label="Toggle sidebar"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-menu"/></svg></button><a class="cw-brand" href="/dashboard/"><img src="/assets/codewire/console-logo-v1.svg" alt=""><span class="cw-sr-only">Codewire</span></a></header>
+      <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
+      <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
+      <main class="cw-main">{% let crumb_scope = organization.slug.as_str() %}{% let crumb_page = "nested-kvm" %}{% include "console-header.html" %}<div class="cw-page cw-context-page">
+        <div class="cw-context-layout"><aside class="cw-context-nav">{% include "organization-settings-nav.html" %}</aside><div class="cw-context-main cw-settings-content">
+          <header class="cw-page-header cw-page-header--stacked">
+            <div class="cw-page-header-row">
+              <h1 class="cw-page-title">Nested KVM</h1>
+              {% if !page.unavailable %}
+                {% if page.status.nested_kvm_enabled %}
+                <span class="cw-badge" data-tone="success" data-nested-kvm-status>Enabled</span>
+                {% else if page.status.has_pending_request %}
+                <span class="cw-badge" data-tone="warning" data-nested-kvm-status>Pending review</span>
+                {% else %}
+                <span class="cw-badge" data-nested-kvm-status>Not enabled</span>
+                {% endif %}
+              {% endif %}
+            </div>
+            <p class="cw-page-description">Opt-in hardware virtualization (<code>/dev/kvm</code>) for hosted Metal V2 Sandboxes in {{ organization.name }}. Approved organizations opt in per sandbox with <code>cw create --cloud --nested-kvm</code>.</p>
+          </header>
+
+          {% if !page.message.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ page.message }}</p>{% endif %}
+          {% if !page.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.error }}</p>{% endif %}
+
+          {% if page.unavailable %}
+          <p class="cw-alert cw-alert--error" role="alert">Nested KVM access status cannot be loaded right now.</p>
+          <p><a class="cw-text-action" href="/{{ organization.slug }}/nested-kvm/">Try again</a></p>
+          {% else %}
+          <section class="cw-section" aria-labelledby="nested-kvm-access-heading" data-org-nested-kvm-access>
+            <header class="cw-section-header">
+              <div>
+                <h2 id="nested-kvm-access-heading" class="cw-section-title">Organization access</h2>
+                <p class="cw-section-description">Nested KVM widens host attack surface and disables live migration and UFFD wake, so it is enabled only after review.</p>
+              </div>
+            </header>
+            {% if page.status.nested_kvm_enabled %}
+            <p class="cw-alert cw-alert--success" role="status">Nested KVM is enabled for this organization. Opt into nested KVM per sandbox with <code>cw create --cloud --nested-kvm</code>.</p>
+            {% else if page.status.has_pending_request %}
+            <p class="cw-alert cw-alert--warning" role="status">Your nested KVM access request is pending administrator review.</p>
+            {% else if organization.can_admin %}
+            <form class="cw-form" method="post" action="/{{ organization.slug }}/nested-kvm/_actions/request" aria-label="Request nested KVM access" data-nested-kvm-request-form>
+              <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+              <div class="cw-field">
+                <label class="cw-label" for="nested-kvm-reason">Use-case justification</label>
+                <textarea class="cw-textarea" id="nested-kvm-reason" name="reason" rows="3" maxlength="2000" required placeholder="Describe why your workloads need /dev/kvm inside hosted Metal V2 Sandboxes"></textarea>
+              </div>
+              <p class="cw-muted">You can also submit from the CLI: <code>cw org request-access nested-kvm --reason "..."</code></p>
+              <div class="cw-form-action"><button class="cw-button" type="submit">Request nested KVM access</button></div>
+            </form>
+            {% else %}
+            <p class="cw-muted">Only organization owners and admins can request nested KVM access. Ask an organization admin to submit a request.</p>
+            {% endif %}
+          </section>
+
+          <section class="cw-section" aria-labelledby="nested-kvm-history-heading">
+            <header class="cw-section-header">
+              <div>
+                <h2 id="nested-kvm-history-heading" class="cw-section-title">Request history</h2>
+                <p class="cw-section-description">Submitted nested KVM access requests and administrator decisions for {{ organization.name }}.</p>
+              </div>
+            </header>
+            {% if page.status.requests.is_empty() %}
+            <p class="cw-muted">No nested KVM access requests submitted yet.</p>
+            {% else %}
+            <div class="cw-table-wrap cw-table-shell--plain">
+              <table class="cw-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Status</th>
+                    <th scope="col">Requested by</th>
+                    <th scope="col">Justification</th>
+                    <th scope="col">Review note</th>
+                    <th scope="col">Submitted</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {% for req in page.status.requests %}
+                  <tr>
+                    <td><span class="cw-badge"{% if !req.status_tone().is_empty() %} data-tone="{{ req.status_tone() }}"{% endif %}>{{ req.status }}</span></td>
+                    <td>{{ req.requester_email }}</td>
+                    <td>{{ req.reason }}</td>
+                    <td>{% if req.review_note.is_empty() %}<span class="cw-muted">—</span>{% else %}{{ req.review_note }}{% endif %}</td>
+                    <td>{{ req.created_at }}</td>
+                  </tr>
+                  {% endfor %}
+                </tbody>
+              </table>
+            </div>
+            {% endif %}
+          </section>
+          {% endif %}
+        </div></div>
+      </div></main>
+    </div>
+  </body>
+</html>

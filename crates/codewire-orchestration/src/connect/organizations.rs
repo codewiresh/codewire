@@ -14,13 +14,15 @@ use codewire_proto::codewire::v1::{
     CreateInvitationResponse, CreateOrganizationRequest, CreateOrganizationResponse,
     DeleteOrganizationRequest, DeleteOrganizationResponse, GetInvitationByTokenRequest,
     GetInvitationByTokenResponse, GetMemberAssignmentsRequest, GetMemberAssignmentsResponse,
-    GetOrganizationRequest, GetOrganizationResponse, InvitationEmailStatus, InvitationStatus,
-    ListInvitationsRequest, ListInvitationsResponse, ListMembersRequest, ListMembersResponse,
-    ListMyInvitationsRequest, ListMyInvitationsResponse, ListOrganizationsRequest,
-    ListOrganizationsResponse, OrgInvitation as ProtoOrgInvitation, OrgMember as ProtoOrgMember,
-    OrgRole, Organization as ProtoOrganization,
-    OrganizationDeletionState as ProtoOrganizationDeletionState, OrganizationMembership,
-    OrganizationService, RemoveMemberRequest, RemoveMemberResponse, RevokeInvitationRequest,
+    GetNestedKvmAccessStatusRequest, GetNestedKvmAccessStatusResponse, GetOrganizationRequest,
+    GetOrganizationResponse, InvitationEmailStatus, InvitationStatus, ListInvitationsRequest,
+    ListInvitationsResponse, ListMembersRequest, ListMembersResponse, ListMyInvitationsRequest,
+    ListMyInvitationsResponse, ListOrganizationsRequest, ListOrganizationsResponse,
+    NestedKvmAccessRequest as ProtoNestedKvmAccessRequest, NestedKvmAccessRequestStatus,
+    OrgInvitation as ProtoOrgInvitation, OrgMember as ProtoOrgMember, OrgRole,
+    Organization as ProtoOrganization, OrganizationDeletionState as ProtoOrganizationDeletionState,
+    OrganizationMembership, OrganizationService, RemoveMemberRequest, RemoveMemberResponse,
+    RequestNestedKvmAccessRequest, RequestNestedKvmAccessResponse, RevokeInvitationRequest,
     RevokeInvitationResponse, UpdateMemberAssignmentsRequest, UpdateMemberAssignmentsResponse,
     UpdateMemberRoleRequest, UpdateMemberRoleResponse,
 };
@@ -36,9 +38,10 @@ use crate::api::organizations::{
     AcceptInvitationBy, CreateOrgBody, InvitationEmailState, InviteMemberBody, OrgInvitation,
     OrgMember, OrgWithMembers, OrgWithRole, Organization, OrganizationDeletionState,
     UpdateRoleBody, accept_invitation_core, create_invitation_core, create_organization_core,
-    delete_organization_core, get_invitation_by_token_core, get_organization_core,
-    list_invitations_core, list_members_core, list_my_invitations_core, list_organizations_core,
-    remove_member_core, revoke_invitation_core, update_member_role_core,
+    delete_organization_core, get_invitation_by_token_core, get_nested_kvm_access_status_core,
+    get_organization_core, list_invitations_core, list_members_core, list_my_invitations_core,
+    list_organizations_core, remove_member_core, request_nested_kvm_access_core,
+    revoke_invitation_core, update_member_role_core,
 };
 
 /// Registers all fifteen OrganizationService RPCs on their generated routes.
@@ -367,6 +370,105 @@ impl OrganizationService for OrganizationConnectService {
             ..Default::default()
         })
     }
+
+    async fn get_nested_kvm_access_status(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, GetNestedKvmAccessStatusRequest>,
+    ) -> ServiceResult<GetNestedKvmAccessStatusResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.to_owned_message();
+        let status = get_nested_kvm_access_status_core(self.state.clone(), user, request.org_id)
+            .await
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let latest_request = status
+            .latest_request
+            .map(proto_nested_kvm_request)
+            .transpose()
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let requests = status
+            .requests
+            .into_iter()
+            .map(proto_nested_kvm_request)
+            .collect::<AppResult<Vec<_>>>()
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(GetNestedKvmAccessStatusResponse {
+            nested_kvm_enabled: status.nested_kvm_enabled,
+            latest_request: latest_request.into(),
+            requests,
+            ..Default::default()
+        })
+    }
+
+    async fn request_nested_kvm_access(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, RequestNestedKvmAccessRequest>,
+    ) -> ServiceResult<RequestNestedKvmAccessResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.to_owned_message();
+        let created = request_nested_kvm_access_core(
+            self.state.clone(),
+            user,
+            request.org_id,
+            request.reason,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(RequestNestedKvmAccessResponse {
+            request: Some(
+                proto_nested_kvm_request(created).map_err(|error| rpc_app_error(&error, &ctx))?,
+            )
+            .into(),
+            ..Default::default()
+        })
+    }
+}
+
+fn proto_nested_kvm_request_status(status: &str) -> EnumValue<NestedKvmAccessRequestStatus> {
+    match status {
+        "pending" => {
+            EnumValue::Known(NestedKvmAccessRequestStatus::NESTED_KVM_ACCESS_REQUEST_STATUS_PENDING)
+        }
+        "approved" => EnumValue::Known(
+            NestedKvmAccessRequestStatus::NESTED_KVM_ACCESS_REQUEST_STATUS_APPROVED,
+        ),
+        "denied" => {
+            EnumValue::Known(NestedKvmAccessRequestStatus::NESTED_KVM_ACCESS_REQUEST_STATUS_DENIED)
+        }
+        "revoked" => {
+            EnumValue::Known(NestedKvmAccessRequestStatus::NESTED_KVM_ACCESS_REQUEST_STATUS_REVOKED)
+        }
+        _ => EnumValue::Known(
+            NestedKvmAccessRequestStatus::NESTED_KVM_ACCESS_REQUEST_STATUS_UNSPECIFIED,
+        ),
+    }
+}
+
+fn proto_nested_kvm_request(
+    record: crate::api::admin::NestedKvmAccessRequestRecord,
+) -> AppResult<ProtoNestedKvmAccessRequest> {
+    Ok(ProtoNestedKvmAccessRequest {
+        id: record.id,
+        org_id: record.organization_id,
+        org_name: record.organization_name,
+        org_slug: record.organization_slug,
+        requester_user_id: record.requester_user_id,
+        requester_email: record.requester_email,
+        reason: record.reason,
+        status: proto_nested_kvm_request_status(&record.status),
+        reviewer_user_id: record.reviewer_user_id,
+        review_note: record.review_note,
+        created_at: Some(proto_timestamp(&record.created_at)?).into(),
+        reviewed_at: record
+            .reviewed_at
+            .as_deref()
+            .map(proto_timestamp)
+            .transpose()?
+            .into(),
+        updated_at: Some(proto_timestamp(&record.updated_at)?).into(),
+        ..Default::default()
+    })
 }
 
 fn validate_pagination(page_token: &str) -> AppResult<()> {
@@ -494,6 +596,7 @@ fn proto_membership(membership: OrgWithRole) -> AppResult<OrganizationMembership
         rex_hub: membership.rex_hub,
         mesh_inbox: membership.mesh_inbox,
         otel_export: membership.otel_export,
+        nested_kvm: membership.nested_kvm,
         ..Default::default()
     };
     let trial_ends_at = membership
@@ -549,6 +652,7 @@ fn proto_organization_with_members(
         rex_hub: organization.rex_hub,
         mesh_inbox: organization.mesh_inbox,
         otel_export: organization.otel_export,
+        nested_kvm: organization.nested_kvm,
         ..Default::default()
     };
     Ok(GetOrganizationResponse {
@@ -699,6 +803,7 @@ mod tests {
             rex_hub: false,
             mesh_inbox: false,
             otel_export: false,
+            nested_kvm: false,
         })
         .unwrap();
         let json = serde_json::to_value(response).unwrap();

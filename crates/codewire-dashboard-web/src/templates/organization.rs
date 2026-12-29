@@ -161,3 +161,12 @@ pub(crate) struct OrganizationPresetsContentTemplate<'a> {
     pub(crate) organization: &'a OrganizationContext,
     pub(crate) page: &'a PresetsPageView,
 }
+
+#[derive(Template)]
+#[template(path = "organization-nested-kvm.html")]
+pub(crate) struct OrganizationNestedKvmTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a crate::routes::org_nested_kvm::OrgNestedKvmPageView,
+    pub(crate) active_tab: &'static str,
+}

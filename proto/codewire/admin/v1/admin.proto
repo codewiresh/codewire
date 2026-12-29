@@ -190,6 +190,34 @@ service AdminService {
   rpc SetOrganizationOtelExport(SetOrganizationOtelExportRequest)
       returns (SetOrganizationOtelExportResponse);
 
+  // SetOrganizationNestedKvm enables or disables hosted Metal V2 nested KVM
+  // approval for one organization and writes an audit entry when that value
+  // changes.
+  rpc SetOrganizationNestedKvm(SetOrganizationNestedKvmRequest)
+      returns (SetOrganizationNestedKvmResponse);
+
+  // ListNestedKvmAccessRequests lists organization nested KVM access requests
+  // newest first, optionally filtered by status or organization.
+  rpc ListNestedKvmAccessRequests(ListNestedKvmAccessRequestsRequest)
+      returns (ListNestedKvmAccessRequestsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // ApproveNestedKvmAccessRequest approves a pending nested KVM access request
+  // and atomically enables organizations.nested_kvm_enabled with audit logging.
+  rpc ApproveNestedKvmAccessRequest(ApproveNestedKvmAccessRequestRequest)
+      returns (ApproveNestedKvmAccessRequestResponse);
+
+  // DenyNestedKvmAccessRequest denies a pending nested KVM access request with
+  // an optional review note and audit logging.
+  rpc DenyNestedKvmAccessRequest(DenyNestedKvmAccessRequestRequest)
+      returns (DenyNestedKvmAccessRequestResponse);
+
+  // RevokeOrganizationNestedKvmAccess disables organizations.nested_kvm_enabled,
+  // records revocation in nested_kvm_access_requests, and writes an audit entry.
+  rpc RevokeOrganizationNestedKvmAccess(RevokeOrganizationNestedKvmAccessRequest)
+      returns (RevokeOrganizationNestedKvmAccessResponse);
+
   // ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
   // standard runtime gating has been retired and `standard` is controlled by
   // the deployment's default runtime profile for all organizations. Returns all
@@ -393,6 +421,8 @@ message Organization {
   int32 abuse_score = 23;
   // Abuse risk tier: "low", "elevated", "high", or "critical".
   string abuse_level = 24;
+  // Whether this organization is approved for hosted Metal V2 nested KVM.
+  bool nested_kvm = 25;
 }
 
 message ListOrganizationsRequest {}
@@ -981,6 +1011,76 @@ message SetOrganizationOtelExportResponse {
   string organization_id = 1;
   bool otel_export = 2;
   bool previous_otel_export = 3;
+}
+
+message SetOrganizationNestedKvmRequest {
+  string organization_id = 1;
+  bool nested_kvm = 2;
+}
+
+message SetOrganizationNestedKvmResponse {
+  string organization_id = 1;
+  bool nested_kvm = 2;
+  bool previous_nested_kvm = 3;
+}
+
+message AdminNestedKvmAccessRequest {
+  string id = 1;
+  string organization_id = 2;
+  string organization_name = 3;
+  string organization_slug = 4;
+  optional string requester_user_id = 5;
+  optional string requester_email = 6;
+  string reason = 7;
+  // pending, approved, denied, or revoked.
+  string status = 8;
+  optional string reviewer_user_id = 9;
+  optional string review_note = 10;
+  google.protobuf.Timestamp created_at = 11;
+  optional google.protobuf.Timestamp reviewed_at = 12;
+  google.protobuf.Timestamp updated_at = 13;
+  bool organization_nested_kvm_enabled = 14;
+}
+
+message ListNestedKvmAccessRequestsRequest {
+  // Optional filter: pending, approved, denied, or revoked. Empty returns all.
+  string status = 1;
+  // Optional organization ID filter.
+  string organization_id = 2;
+  // Zero selects the server default of 100; maximum is 500.
+  int32 limit = 3;
+}
+
+message ListNestedKvmAccessRequestsResponse {
+  repeated AdminNestedKvmAccessRequest requests = 1;
+}
+
+message ApproveNestedKvmAccessRequestRequest {
+  string request_id = 1;
+  string review_note = 2;
+}
+
+message ApproveNestedKvmAccessRequestResponse {
+  AdminNestedKvmAccessRequest request = 1;
+}
+
+message DenyNestedKvmAccessRequestRequest {
+  string request_id = 1;
+  string review_note = 2;
+}
+
+message DenyNestedKvmAccessRequestResponse {
+  AdminNestedKvmAccessRequest request = 1;
+}
+
+message RevokeOrganizationNestedKvmAccessRequest {
+  string organization_id = 1;
+  string review_note = 2;
+}
+
+message RevokeOrganizationNestedKvmAccessResponse {
+  string organization_id = 1;
+  bool previous_nested_kvm = 2;
 }
 
 message ListStandardRuntimeOrganizationsRequest {}

@@ -78,6 +78,12 @@ const (
 	// OrganizationServiceGetInvitationByTokenProcedure is the fully-qualified name of the
 	// OrganizationService's GetInvitationByToken RPC.
 	OrganizationServiceGetInvitationByTokenProcedure = "/codewire.v1.OrganizationService/GetInvitationByToken"
+	// OrganizationServiceGetNestedKvmAccessStatusProcedure is the fully-qualified name of the
+	// OrganizationService's GetNestedKvmAccessStatus RPC.
+	OrganizationServiceGetNestedKvmAccessStatusProcedure = "/codewire.v1.OrganizationService/GetNestedKvmAccessStatus"
+	// OrganizationServiceRequestNestedKvmAccessProcedure is the fully-qualified name of the
+	// OrganizationService's RequestNestedKvmAccess RPC.
+	OrganizationServiceRequestNestedKvmAccessProcedure = "/codewire.v1.OrganizationService/RequestNestedKvmAccess"
 )
 
 // OrganizationServiceClient is a client for the codewire.v1.OrganizationService service.
@@ -107,6 +113,12 @@ type OrganizationServiceClient interface {
 	// GetInvitationByToken resolves an opaque invitation token without a
 	// credential. Unknown and incorrect tokens both return not_found.
 	GetInvitationByToken(context.Context, *connect.Request[v1.GetInvitationByTokenRequest]) (*connect.Response[v1.GetInvitationByTokenResponse], error)
+	// GetNestedKvmAccessStatus returns whether the organization has nested KVM
+	// approval and its access request history.
+	GetNestedKvmAccessStatus(context.Context, *connect.Request[v1.GetNestedKvmAccessStatusRequest]) (*connect.Response[v1.GetNestedKvmAccessStatusResponse], error)
+	// RequestNestedKvmAccess submits a pending nested KVM access request for an
+	// organization. Restricted to organization owners and admins.
+	RequestNestedKvmAccess(context.Context, *connect.Request[v1.RequestNestedKvmAccessRequest]) (*connect.Response[v1.RequestNestedKvmAccessResponse], error)
 }
 
 // NewOrganizationServiceClient constructs a client for the codewire.v1.OrganizationService service.
@@ -217,26 +229,41 @@ func NewOrganizationServiceClient(httpClient connect.HTTPClient, baseURL string,
 			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
 			connect.WithClientOptions(opts...),
 		),
+		getNestedKvmAccessStatus: connect.NewClient[v1.GetNestedKvmAccessStatusRequest, v1.GetNestedKvmAccessStatusResponse](
+			httpClient,
+			baseURL+OrganizationServiceGetNestedKvmAccessStatusProcedure,
+			connect.WithSchema(organizationServiceMethods.ByName("GetNestedKvmAccessStatus")),
+			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+			connect.WithClientOptions(opts...),
+		),
+		requestNestedKvmAccess: connect.NewClient[v1.RequestNestedKvmAccessRequest, v1.RequestNestedKvmAccessResponse](
+			httpClient,
+			baseURL+OrganizationServiceRequestNestedKvmAccessProcedure,
+			connect.WithSchema(organizationServiceMethods.ByName("RequestNestedKvmAccess")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // organizationServiceClient implements OrganizationServiceClient.
 type organizationServiceClient struct {
-	listOrganizations       *connect.Client[v1.ListOrganizationsRequest, v1.ListOrganizationsResponse]
-	createOrganization      *connect.Client[v1.CreateOrganizationRequest, v1.CreateOrganizationResponse]
-	getOrganization         *connect.Client[v1.GetOrganizationRequest, v1.GetOrganizationResponse]
-	deleteOrganization      *connect.Client[v1.DeleteOrganizationRequest, v1.DeleteOrganizationResponse]
-	listMembers             *connect.Client[v1.ListMembersRequest, v1.ListMembersResponse]
-	updateMemberRole        *connect.Client[v1.UpdateMemberRoleRequest, v1.UpdateMemberRoleResponse]
-	removeMember            *connect.Client[v1.RemoveMemberRequest, v1.RemoveMemberResponse]
-	getMemberAssignments    *connect.Client[v1.GetMemberAssignmentsRequest, v1.GetMemberAssignmentsResponse]
-	updateMemberAssignments *connect.Client[v1.UpdateMemberAssignmentsRequest, v1.UpdateMemberAssignmentsResponse]
-	listInvitations         *connect.Client[v1.ListInvitationsRequest, v1.ListInvitationsResponse]
-	createInvitation        *connect.Client[v1.CreateInvitationRequest, v1.CreateInvitationResponse]
-	revokeInvitation        *connect.Client[v1.RevokeInvitationRequest, v1.RevokeInvitationResponse]
-	listMyInvitations       *connect.Client[v1.ListMyInvitationsRequest, v1.ListMyInvitationsResponse]
-	acceptInvitation        *connect.Client[v1.AcceptInvitationRequest, v1.AcceptInvitationResponse]
-	getInvitationByToken    *connect.Client[v1.GetInvitationByTokenRequest, v1.GetInvitationByTokenResponse]
+	listOrganizations        *connect.Client[v1.ListOrganizationsRequest, v1.ListOrganizationsResponse]
+	createOrganization       *connect.Client[v1.CreateOrganizationRequest, v1.CreateOrganizationResponse]
+	getOrganization          *connect.Client[v1.GetOrganizationRequest, v1.GetOrganizationResponse]
+	deleteOrganization       *connect.Client[v1.DeleteOrganizationRequest, v1.DeleteOrganizationResponse]
+	listMembers              *connect.Client[v1.ListMembersRequest, v1.ListMembersResponse]
+	updateMemberRole         *connect.Client[v1.UpdateMemberRoleRequest, v1.UpdateMemberRoleResponse]
+	removeMember             *connect.Client[v1.RemoveMemberRequest, v1.RemoveMemberResponse]
+	getMemberAssignments     *connect.Client[v1.GetMemberAssignmentsRequest, v1.GetMemberAssignmentsResponse]
+	updateMemberAssignments  *connect.Client[v1.UpdateMemberAssignmentsRequest, v1.UpdateMemberAssignmentsResponse]
+	listInvitations          *connect.Client[v1.ListInvitationsRequest, v1.ListInvitationsResponse]
+	createInvitation         *connect.Client[v1.CreateInvitationRequest, v1.CreateInvitationResponse]
+	revokeInvitation         *connect.Client[v1.RevokeInvitationRequest, v1.RevokeInvitationResponse]
+	listMyInvitations        *connect.Client[v1.ListMyInvitationsRequest, v1.ListMyInvitationsResponse]
+	acceptInvitation         *connect.Client[v1.AcceptInvitationRequest, v1.AcceptInvitationResponse]
+	getInvitationByToken     *connect.Client[v1.GetInvitationByTokenRequest, v1.GetInvitationByTokenResponse]
+	getNestedKvmAccessStatus *connect.Client[v1.GetNestedKvmAccessStatusRequest, v1.GetNestedKvmAccessStatusResponse]
+	requestNestedKvmAccess   *connect.Client[v1.RequestNestedKvmAccessRequest, v1.RequestNestedKvmAccessResponse]
 }
 
 // ListOrganizations calls codewire.v1.OrganizationService.ListOrganizations.
@@ -314,6 +341,16 @@ func (c *organizationServiceClient) GetInvitationByToken(ctx context.Context, re
 	return c.getInvitationByToken.CallUnary(ctx, req)
 }
 
+// GetNestedKvmAccessStatus calls codewire.v1.OrganizationService.GetNestedKvmAccessStatus.
+func (c *organizationServiceClient) GetNestedKvmAccessStatus(ctx context.Context, req *connect.Request[v1.GetNestedKvmAccessStatusRequest]) (*connect.Response[v1.GetNestedKvmAccessStatusResponse], error) {
+	return c.getNestedKvmAccessStatus.CallUnary(ctx, req)
+}
+
+// RequestNestedKvmAccess calls codewire.v1.OrganizationService.RequestNestedKvmAccess.
+func (c *organizationServiceClient) RequestNestedKvmAccess(ctx context.Context, req *connect.Request[v1.RequestNestedKvmAccessRequest]) (*connect.Response[v1.RequestNestedKvmAccessResponse], error) {
+	return c.requestNestedKvmAccess.CallUnary(ctx, req)
+}
+
 // OrganizationServiceHandler is an implementation of the codewire.v1.OrganizationService service.
 type OrganizationServiceHandler interface {
 	ListOrganizations(context.Context, *connect.Request[v1.ListOrganizationsRequest]) (*connect.Response[v1.ListOrganizationsResponse], error)
@@ -341,6 +378,12 @@ type OrganizationServiceHandler interface {
 	// GetInvitationByToken resolves an opaque invitation token without a
 	// credential. Unknown and incorrect tokens both return not_found.
 	GetInvitationByToken(context.Context, *connect.Request[v1.GetInvitationByTokenRequest]) (*connect.Response[v1.GetInvitationByTokenResponse], error)
+	// GetNestedKvmAccessStatus returns whether the organization has nested KVM
+	// approval and its access request history.
+	GetNestedKvmAccessStatus(context.Context, *connect.Request[v1.GetNestedKvmAccessStatusRequest]) (*connect.Response[v1.GetNestedKvmAccessStatusResponse], error)
+	// RequestNestedKvmAccess submits a pending nested KVM access request for an
+	// organization. Restricted to organization owners and admins.
+	RequestNestedKvmAccess(context.Context, *connect.Request[v1.RequestNestedKvmAccessRequest]) (*connect.Response[v1.RequestNestedKvmAccessResponse], error)
 }
 
 // NewOrganizationServiceHandler builds an HTTP handler from the service implementation. It returns
@@ -447,6 +490,19 @@ func NewOrganizationServiceHandler(svc OrganizationServiceHandler, opts ...conne
 		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
 		connect.WithHandlerOptions(opts...),
 	)
+	organizationServiceGetNestedKvmAccessStatusHandler := connect.NewUnaryHandler(
+		OrganizationServiceGetNestedKvmAccessStatusProcedure,
+		svc.GetNestedKvmAccessStatus,
+		connect.WithSchema(organizationServiceMethods.ByName("GetNestedKvmAccessStatus")),
+		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+		connect.WithHandlerOptions(opts...),
+	)
+	organizationServiceRequestNestedKvmAccessHandler := connect.NewUnaryHandler(
+		OrganizationServiceRequestNestedKvmAccessProcedure,
+		svc.RequestNestedKvmAccess,
+		connect.WithSchema(organizationServiceMethods.ByName("RequestNestedKvmAccess")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.v1.OrganizationService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case OrganizationServiceListOrganizationsProcedure:
@@ -479,6 +535,10 @@ func NewOrganizationServiceHandler(svc OrganizationServiceHandler, opts ...conne
 			organizationServiceAcceptInvitationHandler.ServeHTTP(w, r)
 		case OrganizationServiceGetInvitationByTokenProcedure:
 			organizationServiceGetInvitationByTokenHandler.ServeHTTP(w, r)
+		case OrganizationServiceGetNestedKvmAccessStatusProcedure:
+			organizationServiceGetNestedKvmAccessStatusHandler.ServeHTTP(w, r)
+		case OrganizationServiceRequestNestedKvmAccessProcedure:
+			organizationServiceRequestNestedKvmAccessHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -546,4 +606,12 @@ func (UnimplementedOrganizationServiceHandler) AcceptInvitation(context.Context,
 
 func (UnimplementedOrganizationServiceHandler) GetInvitationByToken(context.Context, *connect.Request[v1.GetInvitationByTokenRequest]) (*connect.Response[v1.GetInvitationByTokenResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.OrganizationService.GetInvitationByToken is not implemented"))
+}
+
+func (UnimplementedOrganizationServiceHandler) GetNestedKvmAccessStatus(context.Context, *connect.Request[v1.GetNestedKvmAccessStatusRequest]) (*connect.Response[v1.GetNestedKvmAccessStatusResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.OrganizationService.GetNestedKvmAccessStatus is not implemented"))
+}
+
+func (UnimplementedOrganizationServiceHandler) RequestNestedKvmAccess(context.Context, *connect.Request[v1.RequestNestedKvmAccessRequest]) (*connect.Response[v1.RequestNestedKvmAccessResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.OrganizationService.RequestNestedKvmAccess is not implemented"))
 }

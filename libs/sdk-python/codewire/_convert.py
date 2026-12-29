@@ -47,6 +47,7 @@ _ENVIRONMENT_DESCRIPTOR_FIELDS = {
     66: "volumes",
     67: "wait_stage",
     68: "wait_reason",
+    69: "nested_kvm",
 }
 
 _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
@@ -79,6 +80,7 @@ _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
     49: "desktop_wallpaper",
     50: "cache_scope",
     51: "volumes",
+    52: "nested_kvm",
 }
 
 _SOURCE_DESCRIPTOR_FIELDS = {

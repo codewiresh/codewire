@@ -3,10 +3,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::http::HeaderValue;
 use codewire_proto::codewire::v1::{
     ApiKeyPermissionList, ApiKeyServiceClient, CreateApiKeyRequest, CreateInvitationRequest,
-    DeleteApiKeyRequest, InvitationStatus, ListApiKeysRequest, ListInvitationsRequest,
-    ListMembersRequest, OrgInvitation, OrgRole, OrganizationServiceClient, RemoveMemberRequest,
-    RevokeInvitationRequest, UpdateApiKeyRequest, UpdateMemberAssignmentsRequest,
-    UpdateMemberRoleRequest,
+    DeleteApiKeyRequest, GetNestedKvmAccessStatusRequest, InvitationStatus, ListApiKeysRequest,
+    ListInvitationsRequest, ListMembersRequest, NestedKvmAccessRequest,
+    NestedKvmAccessRequestStatus, OrgInvitation, OrgRole, OrganizationServiceClient,
+    RemoveMemberRequest, RequestNestedKvmAccessRequest, RevokeInvitationRequest,
+    UpdateApiKeyRequest, UpdateMemberAssignmentsRequest, UpdateMemberRoleRequest,
 };
 use codewire_server_core::auth::ApiKeyPermission;
 use connectrpc::{ConnectError, client::ClientConfig};
@@ -422,6 +423,125 @@ pub fn future_time(seconds: i64) -> String {
     } else {
         format!("in {} days", (remaining + 86_399) / 86_400)
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct OrgNestedKvmAccessRequestRow {
+    pub id: String,
+    pub requester_email: String,
+    pub reason: String,
+    pub status: String,
+    pub review_note: String,
+    pub created_at: String,
+    pub reviewed_at: String,
+}
+
+impl OrgNestedKvmAccessRequestRow {
+    pub fn status_tone(&self) -> &'static str {
+        match self.status.as_str() {
+            "approved" => "success",
+            "pending" => "warning",
+            "denied" | "revoked" => "danger",
+            _ => "",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OrgNestedKvmAccessStatusView {
+    pub nested_kvm_enabled: bool,
+    pub has_pending_request: bool,
+    pub latest_request: Option<OrgNestedKvmAccessRequestRow>,
+    pub requests: Vec<OrgNestedKvmAccessRequestRow>,
+}
+
+fn nested_kvm_status_label(status: buffa::EnumValue<NestedKvmAccessRequestStatus>) -> String {
+    match status.as_known() {
+        Some(NestedKvmAccessRequestStatus::NESTED_KVM_ACCESS_REQUEST_STATUS_PENDING) => {
+            "pending".to_owned()
+        }
+        Some(NestedKvmAccessRequestStatus::NESTED_KVM_ACCESS_REQUEST_STATUS_APPROVED) => {
+            "approved".to_owned()
+        }
+        Some(NestedKvmAccessRequestStatus::NESTED_KVM_ACCESS_REQUEST_STATUS_DENIED) => {
+            "denied".to_owned()
+        }
+        Some(NestedKvmAccessRequestStatus::NESTED_KVM_ACCESS_REQUEST_STATUS_REVOKED) => {
+            "revoked".to_owned()
+        }
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn map_nested_kvm_request(req: NestedKvmAccessRequest) -> OrgNestedKvmAccessRequestRow {
+    OrgNestedKvmAccessRequestRow {
+        id: req.id,
+        requester_email: req
+            .requester_email
+            .or(req.requester_user_id)
+            .unwrap_or_else(|| "Organization admin".to_owned()),
+        reason: req.reason,
+        status: nested_kvm_status_label(req.status),
+        review_note: req.review_note.unwrap_or_default(),
+        created_at: req
+            .created_at
+            .into_option()
+            .map(|t| calendar_datetime(t.seconds))
+            .unwrap_or_else(|| "—".to_owned()),
+        reviewed_at: req
+            .reviewed_at
+            .into_option()
+            .map(|t| calendar_datetime(t.seconds))
+            .unwrap_or_else(|| "—".to_owned()),
+    }
+}
+
+pub async fn get_nested_kvm_access_status(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+) -> Result<OrgNestedKvmAccessStatusView, ConnectError> {
+    let client = OrganizationServiceClient::new(transport(state, cookie), client_config(state));
+    let response = client
+        .get_nested_kvm_access_status(GetNestedKvmAccessStatusRequest {
+            org_id: org_id.to_owned(),
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    let requests: Vec<OrgNestedKvmAccessRequestRow> = response
+        .requests
+        .into_iter()
+        .map(map_nested_kvm_request)
+        .collect();
+    let has_pending_request = requests.iter().any(|row| row.status == "pending");
+    let latest_request = response
+        .latest_request
+        .into_option()
+        .map(map_nested_kvm_request);
+    Ok(OrgNestedKvmAccessStatusView {
+        nested_kvm_enabled: response.nested_kvm_enabled,
+        has_pending_request,
+        latest_request,
+        requests,
+    })
+}
+
+pub async fn request_nested_kvm_access(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    reason: &str,
+) -> Result<(), ConnectError> {
+    let client = OrganizationServiceClient::new(transport(state, cookie), client_config(state));
+    client
+        .request_nested_kvm_access(RequestNestedKvmAccessRequest {
+            org_id: org_id.to_owned(),
+            reason: reason.to_owned(),
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]

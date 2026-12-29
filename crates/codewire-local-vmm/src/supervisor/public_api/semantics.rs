@@ -142,6 +142,8 @@ const ENVIRONMENT_FIELDS: &[FieldSemantics] = &[
     // Live cluster provisioning wait stage/reason are hosted-only; local VMs report none.
     field(67, "wait_stage", ZERO),
     field(68, "wait_reason", ZERO),
+    // Hosted Metal V2 per-sandbox nested KVM opt-in; local VMs carry nested_kvm in local metadata.
+    field(69, "nested_kvm", ZERO),
 ];
 
 pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[

@@ -28,6 +28,7 @@ pub(super) fn environment_from_proto(value: rpc::Environment) -> anyhow::Result<
         org_id: value.org_id,
         created_by: value.created_by,
         preset_id: value.preset_id,
+        nested_kvm: value.nested_kvm,
         environment_type: value.r#type,
         isolation_tier: match value.isolation_tier.as_known() {
             Some(rpc::IsolationTier::Confidential) => "confidential".into(),

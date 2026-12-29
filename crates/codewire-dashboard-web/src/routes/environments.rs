@@ -2952,6 +2952,9 @@ fn create_error_message(error: &ConnectError) -> Cow<'static, str> {
             RefusalReason::GvisorRequiresHostedEgress => {
                 Cow::Borrowed(page_error("gvisor-hosted-egress"))
             }
+            RefusalReason::NestedKvmAccessRequired => {
+                Cow::Borrowed(page_error("nested-kvm-access-required"))
+            }
             RefusalReason::SnapshotNotFound => Cow::Borrowed(page_error("snapshot-not-found")),
             RefusalReason::SnapshotNotReady => Cow::Borrowed(page_error("snapshot-not-ready")),
             RefusalReason::SnapshotsUnavailable => {
@@ -3077,6 +3080,7 @@ pub(super) fn mutation_error(error: &ConnectError) -> &'static str {
             RefusalReason::SystemdWorkspaceNotEnabled => "systemd-not-enabled",
             RefusalReason::GvisorNotEnabled => "gvisor-not-enabled",
             RefusalReason::GvisorRequiresHostedEgress => "gvisor-hosted-egress",
+            RefusalReason::NestedKvmAccessRequired => "nested-kvm-access-required",
             RefusalReason::SnapshotNotFound => "snapshot-not-found",
             RefusalReason::SnapshotNotReady => "snapshot-not-ready",
             RefusalReason::SnapshotsUnavailable => "snapshot-unavailable",
@@ -3241,6 +3245,9 @@ pub(super) fn page_error(value: &str) -> &'static str {
         }
         "systemd-not-enabled" => "Systemd workspaces are not enabled for this organization.",
         "gvisor-not-enabled" => "gVisor Sandboxes are not enabled for this organization.",
+        "nested-kvm-access-required" => {
+            "Nested KVM access is not enabled for this organization. Request access in Organization Settings or run `cw org request-access nested-kvm --reason \"...\"`."
+        }
         "gvisor-hosted-egress" => "gVisor Sandboxes require hosted egress on this deployment.",
         "snapshot-source-confidential" => "Confidential Sandboxes cannot start from a snapshot.",
         "snapshot-source-repository" => {

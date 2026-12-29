@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .organization_pb2 import AcceptInvitationRequest, AcceptInvitationResponse, CreateInvitationRequest, CreateInvitationResponse, CreateOrganizationRequest, CreateOrganizationResponse, DeleteOrganizationRequest, DeleteOrganizationResponse, GetInvitationByTokenRequest, GetInvitationByTokenResponse, GetMemberAssignmentsRequest, GetMemberAssignmentsResponse, GetOrganizationRequest, GetOrganizationResponse, ListInvitationsRequest, ListInvitationsResponse, ListMembersRequest, ListMembersResponse, ListMyInvitationsRequest, ListMyInvitationsResponse, ListOrganizationsRequest, ListOrganizationsResponse, RemoveMemberRequest, RemoveMemberResponse, RevokeInvitationRequest, RevokeInvitationResponse, UpdateMemberAssignmentsRequest, UpdateMemberAssignmentsResponse, UpdateMemberRoleRequest, UpdateMemberRoleResponse
+from .organization_pb2 import AcceptInvitationRequest, AcceptInvitationResponse, CreateInvitationRequest, CreateInvitationResponse, CreateOrganizationRequest, CreateOrganizationResponse, DeleteOrganizationRequest, DeleteOrganizationResponse, GetInvitationByTokenRequest, GetInvitationByTokenResponse, GetMemberAssignmentsRequest, GetMemberAssignmentsResponse, GetNestedKvmAccessStatusRequest, GetNestedKvmAccessStatusResponse, GetOrganizationRequest, GetOrganizationResponse, ListInvitationsRequest, ListInvitationsResponse, ListMembersRequest, ListMembersResponse, ListMyInvitationsRequest, ListMyInvitationsResponse, ListOrganizationsRequest, ListOrganizationsResponse, RemoveMemberRequest, RemoveMemberResponse, RequestNestedKvmAccessRequest, RequestNestedKvmAccessResponse, RevokeInvitationRequest, RevokeInvitationResponse, UpdateMemberAssignmentsRequest, UpdateMemberAssignmentsResponse, UpdateMemberRoleRequest, UpdateMemberRoleResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -78,6 +78,12 @@ class OrganizationService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def get_invitation_by_token(self, request: GetInvitationByTokenRequest, ctx: RequestContext[GetInvitationByTokenRequest, GetInvitationByTokenResponse]) -> GetInvitationByTokenResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def get_nested_kvm_access_status(self, request: GetNestedKvmAccessStatusRequest, ctx: RequestContext[GetNestedKvmAccessStatusRequest, GetNestedKvmAccessStatusResponse]) -> GetNestedKvmAccessStatusResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def request_nested_kvm_access(self, request: RequestNestedKvmAccessRequest, ctx: RequestContext[RequestNestedKvmAccessRequest, RequestNestedKvmAccessResponse]) -> RequestNestedKvmAccessResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -243,6 +249,26 @@ class OrganizationServiceASGIApplication(ConnectASGIApplication[OrganizationServ
                         idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
                     ),
                     function=svc.get_invitation_by_token,
+                ),
+                "/codewire.v1.OrganizationService/GetNestedKvmAccessStatus": Endpoint.unary(
+                    method=MethodInfo(
+                        name="GetNestedKvmAccessStatus",
+                        service_name="codewire.v1.OrganizationService",
+                        input=GetNestedKvmAccessStatusRequest,
+                        output=GetNestedKvmAccessStatusResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=svc.get_nested_kvm_access_status,
+                ),
+                "/codewire.v1.OrganizationService/RequestNestedKvmAccess": Endpoint.unary(
+                    method=MethodInfo(
+                        name="RequestNestedKvmAccess",
+                        service_name="codewire.v1.OrganizationService",
+                        input=RequestNestedKvmAccessRequest,
+                        output=RequestNestedKvmAccessResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.request_nested_kvm_access,
                 ),
             },
             interceptors=interceptors,
@@ -596,6 +622,48 @@ class OrganizationServiceClient(ConnectClient):
             use_get=use_get,
         )
 
+    async def get_nested_kvm_access_status(
+        self,
+        request: GetNestedKvmAccessStatusRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> GetNestedKvmAccessStatusResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="GetNestedKvmAccessStatus",
+                service_name="codewire.v1.OrganizationService",
+                input=GetNestedKvmAccessStatusRequest,
+                output=GetNestedKvmAccessStatusResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+
+    async def request_nested_kvm_access(
+        self,
+        request: RequestNestedKvmAccessRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RequestNestedKvmAccessResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="RequestNestedKvmAccess",
+                service_name="codewire.v1.OrganizationService",
+                input=RequestNestedKvmAccessRequest,
+                output=RequestNestedKvmAccessResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class OrganizationServiceSync(Protocol):
     def list_organizations(self, request: ListOrganizationsRequest, ctx: RequestContext[ListOrganizationsRequest, ListOrganizationsResponse]) -> ListOrganizationsResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
@@ -640,6 +708,12 @@ class OrganizationServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def get_invitation_by_token(self, request: GetInvitationByTokenRequest, ctx: RequestContext[GetInvitationByTokenRequest, GetInvitationByTokenResponse]) -> GetInvitationByTokenResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def get_nested_kvm_access_status(self, request: GetNestedKvmAccessStatusRequest, ctx: RequestContext[GetNestedKvmAccessStatusRequest, GetNestedKvmAccessStatusResponse]) -> GetNestedKvmAccessStatusResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def request_nested_kvm_access(self, request: RequestNestedKvmAccessRequest, ctx: RequestContext[RequestNestedKvmAccessRequest, RequestNestedKvmAccessResponse]) -> RequestNestedKvmAccessResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -803,6 +877,26 @@ class OrganizationServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
                     ),
                     function=service.get_invitation_by_token,
+                ),
+                "/codewire.v1.OrganizationService/GetNestedKvmAccessStatus": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="GetNestedKvmAccessStatus",
+                        service_name="codewire.v1.OrganizationService",
+                        input=GetNestedKvmAccessStatusRequest,
+                        output=GetNestedKvmAccessStatusResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=service.get_nested_kvm_access_status,
+                ),
+                "/codewire.v1.OrganizationService/RequestNestedKvmAccess": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="RequestNestedKvmAccess",
+                        service_name="codewire.v1.OrganizationService",
+                        input=RequestNestedKvmAccessRequest,
+                        output=RequestNestedKvmAccessResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.request_nested_kvm_access,
                 ),
             },
             interceptors=interceptors,
@@ -1140,4 +1234,44 @@ class OrganizationServiceClientSync(ConnectClientSync):
             headers=headers,
             timeout_ms=timeout_ms,
             use_get=use_get,
+        )
+    def get_nested_kvm_access_status(
+        self,
+        request: GetNestedKvmAccessStatusRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> GetNestedKvmAccessStatusResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="GetNestedKvmAccessStatus",
+                service_name="codewire.v1.OrganizationService",
+                input=GetNestedKvmAccessStatusRequest,
+                output=GetNestedKvmAccessStatusResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+    def request_nested_kvm_access(
+        self,
+        request: RequestNestedKvmAccessRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RequestNestedKvmAccessResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="RequestNestedKvmAccess",
+                service_name="codewire.v1.OrganizationService",
+                input=RequestNestedKvmAccessRequest,
+                output=RequestNestedKvmAccessResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
         )

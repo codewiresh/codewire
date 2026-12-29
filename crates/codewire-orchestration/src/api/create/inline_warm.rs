@@ -322,6 +322,7 @@ pub(super) fn build_plain_inline_row_for_insert(
     disk_gb: i32,
     isolation_tier: &str,
     dedicated_cpu: bool,
+    nested_kvm: bool,
     ttl_seconds: Option<i32>,
     org_state: &OrgQuotaState,
     runtime: &RecordedRuntime,
@@ -344,7 +345,7 @@ pub(super) fn build_plain_inline_row_for_insert(
         runtime_profile: runtime.profile.clone(),
         storage_layout: runtime.storage_layout,
         systemd_environments_enabled: org_state.systemd_environments_enabled(),
-        nested_kvm_enabled: org_state.nested_kvm_enabled(),
+        nested_kvm_enabled: nested_kvm && org_state.nested_kvm_enabled(),
         ttl_seconds,
         project_spec: project_spec.clone(),
     })
@@ -391,7 +392,7 @@ pub(super) fn build_plain_inline_row(
         runtime_profile: runtime.profile.clone(),
         storage_layout: runtime.storage_layout,
         systemd_environments_enabled: org_state.systemd_environments_enabled(),
-        nested_kvm_enabled: org_state.nested_kvm_enabled(),
+        nested_kvm_enabled: env.nested_kvm && org_state.nested_kvm_enabled(),
         ttl_seconds: env.ttl_seconds,
         project_spec: project_spec.clone(),
     })
@@ -1122,6 +1123,7 @@ mod tests {
             disk_gb: 120,
             isolation_tier: "standard".to_owned(),
             dedicated_cpu: false,
+            nested_kvm: false,
             total_running_seconds: 0,
             created_at: "2026-12-08T08:00:00Z".to_owned(),
             started_at: None,

@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .admin_pb2 import AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, AdminSuspendOrganizationRequest, AdminSuspendOrganizationResponse, AdminUnsuspendOrganizationRequest, AdminUnsuspendOrganizationResponse, ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse, ClearOrgRateLimitOverrideRequest, ClearOrgRateLimitOverrideResponse, ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse, ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse, CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse, GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest, GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest, GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest, GetEnvironmentStartupTimingsResponse, GetMetalVmTelemetryRequest, GetMetalVmTelemetryResponse, GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest, GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest, GetOrganizationOverviewResponse, GetRateLimitsRequest, GetRateLimitsResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse, ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse, MigrateEnvironmentRequest, MigrateEnvironmentResponse, PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse, QuarantineMetalVmRequest, QuarantineMetalVmResponse, SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse, SetGlobalRateLimitRequest, SetGlobalRateLimitResponse, SetOrgRateLimitOverrideRequest, SetOrgRateLimitOverrideResponse, SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse, SetOrganizationArtifactsRequest, SetOrganizationArtifactsResponse, SetOrganizationAssistantChannelsRequest, SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse, SetOrganizationBillingPlanRequest, SetOrganizationBillingPlanResponse, SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse, SetOrganizationMeshInboxRequest, SetOrganizationMeshInboxResponse, SetOrganizationOtelExportRequest, SetOrganizationOtelExportResponse, SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationRexHubRequest, SetOrganizationRexHubResponse, SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse, SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse, SetOrganizationUsageDiscountRequest, SetOrganizationUsageDiscountResponse, SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse, SuspendAccountRequest, SuspendAccountResponse, ThrottleMetalVmRequest, ThrottleMetalVmResponse, UnquarantineMetalVmRequest, UnquarantineMetalVmResponse, UnsuspendAccountRequest, UnsuspendAccountResponse
+from .admin_pb2 import AdjustOrganizationCreditRequest, AdjustOrganizationCreditResponse, AdminSuspendOrganizationRequest, AdminSuspendOrganizationResponse, AdminUnsuspendOrganizationRequest, AdminUnsuspendOrganizationResponse, ApproveNestedKvmAccessRequestRequest, ApproveNestedKvmAccessRequestResponse, ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse, ClearOrgRateLimitOverrideRequest, ClearOrgRateLimitOverrideResponse, ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse, ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse, CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse, DenyNestedKvmAccessRequestRequest, DenyNestedKvmAccessRequestResponse, GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest, GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest, GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest, GetEnvironmentStartupTimingsResponse, GetMetalVmTelemetryRequest, GetMetalVmTelemetryResponse, GetNodeMaintenanceStatusRequest, GetNodeMaintenanceStatusResponse, GetOrganizationEnvironmentQuotaRequest, GetOrganizationEnvironmentQuotaResponse, GetOrganizationOverviewRequest, GetOrganizationOverviewResponse, GetRateLimitsRequest, GetRateLimitsResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest, ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest, ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse, ListNestedKvmAccessRequestsRequest, ListNestedKvmAccessRequestsResponse, ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse, ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse, MigrateEnvironmentRequest, MigrateEnvironmentResponse, PrepareNodeMaintenanceRequest, PrepareNodeMaintenanceResponse, QuarantineMetalVmRequest, QuarantineMetalVmResponse, RevokeOrganizationNestedKvmAccessRequest, RevokeOrganizationNestedKvmAccessResponse, SetDefaultEnvironmentQuotaRequest, SetDefaultEnvironmentQuotaResponse, SetGlobalRateLimitRequest, SetGlobalRateLimitResponse, SetOrgRateLimitOverrideRequest, SetOrgRateLimitOverrideResponse, SetOrganizationAgentChatRequest, SetOrganizationAgentChatResponse, SetOrganizationArtifactsRequest, SetOrganizationArtifactsResponse, SetOrganizationAssistantChannelsRequest, SetOrganizationAssistantChannelsResponse, SetOrganizationAutomationsRequest, SetOrganizationAutomationsResponse, SetOrganizationBillingPlanRequest, SetOrganizationBillingPlanResponse, SetOrganizationDedicatedCpuRequest, SetOrganizationDedicatedCpuResponse, SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse, SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse, SetOrganizationMeshInboxRequest, SetOrganizationMeshInboxResponse, SetOrganizationNestedKvmRequest, SetOrganizationNestedKvmResponse, SetOrganizationOtelExportRequest, SetOrganizationOtelExportResponse, SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationRexHubRequest, SetOrganizationRexHubResponse, SetOrganizationStandardRuntimeRequest, SetOrganizationStandardRuntimeResponse, SetOrganizationTailscaleRequest, SetOrganizationTailscaleResponse, SetOrganizationUsageDiscountRequest, SetOrganizationUsageDiscountResponse, SetUserRateLimitOverrideRequest, SetUserRateLimitOverrideResponse, SuspendAccountRequest, SuspendAccountResponse, ThrottleMetalVmRequest, ThrottleMetalVmResponse, UnquarantineMetalVmRequest, UnquarantineMetalVmResponse, UnsuspendAccountRequest, UnsuspendAccountResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -117,6 +117,21 @@ class AdminService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def set_organization_otel_export(self, request: SetOrganizationOtelExportRequest, ctx: RequestContext[SetOrganizationOtelExportRequest, SetOrganizationOtelExportResponse]) -> SetOrganizationOtelExportResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def set_organization_nested_kvm(self, request: SetOrganizationNestedKvmRequest, ctx: RequestContext[SetOrganizationNestedKvmRequest, SetOrganizationNestedKvmResponse]) -> SetOrganizationNestedKvmResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def list_nested_kvm_access_requests(self, request: ListNestedKvmAccessRequestsRequest, ctx: RequestContext[ListNestedKvmAccessRequestsRequest, ListNestedKvmAccessRequestsResponse]) -> ListNestedKvmAccessRequestsResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def approve_nested_kvm_access_request(self, request: ApproveNestedKvmAccessRequestRequest, ctx: RequestContext[ApproveNestedKvmAccessRequestRequest, ApproveNestedKvmAccessRequestResponse]) -> ApproveNestedKvmAccessRequestResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def deny_nested_kvm_access_request(self, request: DenyNestedKvmAccessRequestRequest, ctx: RequestContext[DenyNestedKvmAccessRequestRequest, DenyNestedKvmAccessRequestResponse]) -> DenyNestedKvmAccessRequestResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def revoke_organization_nested_kvm_access(self, request: RevokeOrganizationNestedKvmAccessRequest, ctx: RequestContext[RevokeOrganizationNestedKvmAccessRequest, RevokeOrganizationNestedKvmAccessResponse]) -> RevokeOrganizationNestedKvmAccessResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def list_standard_runtime_organizations(self, request: ListStandardRuntimeOrganizationsRequest, ctx: RequestContext[ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse]) -> ListStandardRuntimeOrganizationsResponse:
@@ -478,6 +493,56 @@ class AdminServiceASGIApplication(ConnectASGIApplication[AdminService]):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.set_organization_otel_export,
+                ),
+                "/codewire.admin.v1.AdminService/SetOrganizationNestedKvm": Endpoint.unary(
+                    method=MethodInfo(
+                        name="SetOrganizationNestedKvm",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=SetOrganizationNestedKvmRequest,
+                        output=SetOrganizationNestedKvmResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.set_organization_nested_kvm,
+                ),
+                "/codewire.admin.v1.AdminService/ListNestedKvmAccessRequests": Endpoint.unary(
+                    method=MethodInfo(
+                        name="ListNestedKvmAccessRequests",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=ListNestedKvmAccessRequestsRequest,
+                        output=ListNestedKvmAccessRequestsResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=svc.list_nested_kvm_access_requests,
+                ),
+                "/codewire.admin.v1.AdminService/ApproveNestedKvmAccessRequest": Endpoint.unary(
+                    method=MethodInfo(
+                        name="ApproveNestedKvmAccessRequest",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=ApproveNestedKvmAccessRequestRequest,
+                        output=ApproveNestedKvmAccessRequestResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.approve_nested_kvm_access_request,
+                ),
+                "/codewire.admin.v1.AdminService/DenyNestedKvmAccessRequest": Endpoint.unary(
+                    method=MethodInfo(
+                        name="DenyNestedKvmAccessRequest",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=DenyNestedKvmAccessRequestRequest,
+                        output=DenyNestedKvmAccessRequestResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.deny_nested_kvm_access_request,
+                ),
+                "/codewire.admin.v1.AdminService/RevokeOrganizationNestedKvmAccess": Endpoint.unary(
+                    method=MethodInfo(
+                        name="RevokeOrganizationNestedKvmAccess",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=RevokeOrganizationNestedKvmAccessRequest,
+                        output=RevokeOrganizationNestedKvmAccessResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.revoke_organization_nested_kvm_access,
                 ),
                 "/codewire.admin.v1.AdminService/ListStandardRuntimeOrganizations": Endpoint.unary(
                     method=MethodInfo(
@@ -1321,6 +1386,108 @@ class AdminServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def set_organization_nested_kvm(
+        self,
+        request: SetOrganizationNestedKvmRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> SetOrganizationNestedKvmResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="SetOrganizationNestedKvm",
+                service_name="codewire.admin.v1.AdminService",
+                input=SetOrganizationNestedKvmRequest,
+                output=SetOrganizationNestedKvmResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def list_nested_kvm_access_requests(
+        self,
+        request: ListNestedKvmAccessRequestsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> ListNestedKvmAccessRequestsResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ListNestedKvmAccessRequests",
+                service_name="codewire.admin.v1.AdminService",
+                input=ListNestedKvmAccessRequestsRequest,
+                output=ListNestedKvmAccessRequestsResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+
+    async def approve_nested_kvm_access_request(
+        self,
+        request: ApproveNestedKvmAccessRequestRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ApproveNestedKvmAccessRequestResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ApproveNestedKvmAccessRequest",
+                service_name="codewire.admin.v1.AdminService",
+                input=ApproveNestedKvmAccessRequestRequest,
+                output=ApproveNestedKvmAccessRequestResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def deny_nested_kvm_access_request(
+        self,
+        request: DenyNestedKvmAccessRequestRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> DenyNestedKvmAccessRequestResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="DenyNestedKvmAccessRequest",
+                service_name="codewire.admin.v1.AdminService",
+                input=DenyNestedKvmAccessRequestRequest,
+                output=DenyNestedKvmAccessRequestResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def revoke_organization_nested_kvm_access(
+        self,
+        request: RevokeOrganizationNestedKvmAccessRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RevokeOrganizationNestedKvmAccessResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="RevokeOrganizationNestedKvmAccess",
+                service_name="codewire.admin.v1.AdminService",
+                input=RevokeOrganizationNestedKvmAccessRequest,
+                output=RevokeOrganizationNestedKvmAccessResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
     async def list_standard_runtime_organizations(
         self,
         request: ListStandardRuntimeOrganizationsRequest,
@@ -1852,6 +2019,21 @@ class AdminServiceSync(Protocol):
     def set_organization_otel_export(self, request: SetOrganizationOtelExportRequest, ctx: RequestContext[SetOrganizationOtelExportRequest, SetOrganizationOtelExportResponse]) -> SetOrganizationOtelExportResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    def set_organization_nested_kvm(self, request: SetOrganizationNestedKvmRequest, ctx: RequestContext[SetOrganizationNestedKvmRequest, SetOrganizationNestedKvmResponse]) -> SetOrganizationNestedKvmResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def list_nested_kvm_access_requests(self, request: ListNestedKvmAccessRequestsRequest, ctx: RequestContext[ListNestedKvmAccessRequestsRequest, ListNestedKvmAccessRequestsResponse]) -> ListNestedKvmAccessRequestsResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def approve_nested_kvm_access_request(self, request: ApproveNestedKvmAccessRequestRequest, ctx: RequestContext[ApproveNestedKvmAccessRequestRequest, ApproveNestedKvmAccessRequestResponse]) -> ApproveNestedKvmAccessRequestResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def deny_nested_kvm_access_request(self, request: DenyNestedKvmAccessRequestRequest, ctx: RequestContext[DenyNestedKvmAccessRequestRequest, DenyNestedKvmAccessRequestResponse]) -> DenyNestedKvmAccessRequestResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def revoke_organization_nested_kvm_access(self, request: RevokeOrganizationNestedKvmAccessRequest, ctx: RequestContext[RevokeOrganizationNestedKvmAccessRequest, RevokeOrganizationNestedKvmAccessResponse]) -> RevokeOrganizationNestedKvmAccessResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     def list_standard_runtime_organizations(self, request: ListStandardRuntimeOrganizationsRequest, ctx: RequestContext[ListStandardRuntimeOrganizationsRequest, ListStandardRuntimeOrganizationsResponse]) -> ListStandardRuntimeOrganizationsResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -2209,6 +2391,56 @@ class AdminServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.set_organization_otel_export,
+                ),
+                "/codewire.admin.v1.AdminService/SetOrganizationNestedKvm": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="SetOrganizationNestedKvm",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=SetOrganizationNestedKvmRequest,
+                        output=SetOrganizationNestedKvmResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.set_organization_nested_kvm,
+                ),
+                "/codewire.admin.v1.AdminService/ListNestedKvmAccessRequests": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="ListNestedKvmAccessRequests",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=ListNestedKvmAccessRequestsRequest,
+                        output=ListNestedKvmAccessRequestsResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=service.list_nested_kvm_access_requests,
+                ),
+                "/codewire.admin.v1.AdminService/ApproveNestedKvmAccessRequest": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="ApproveNestedKvmAccessRequest",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=ApproveNestedKvmAccessRequestRequest,
+                        output=ApproveNestedKvmAccessRequestResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.approve_nested_kvm_access_request,
+                ),
+                "/codewire.admin.v1.AdminService/DenyNestedKvmAccessRequest": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="DenyNestedKvmAccessRequest",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=DenyNestedKvmAccessRequestRequest,
+                        output=DenyNestedKvmAccessRequestResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.deny_nested_kvm_access_request,
+                ),
+                "/codewire.admin.v1.AdminService/RevokeOrganizationNestedKvmAccess": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="RevokeOrganizationNestedKvmAccess",
+                        service_name="codewire.admin.v1.AdminService",
+                        input=RevokeOrganizationNestedKvmAccessRequest,
+                        output=RevokeOrganizationNestedKvmAccessResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.revoke_organization_nested_kvm_access,
                 ),
                 "/codewire.admin.v1.AdminService/ListStandardRuntimeOrganizations": EndpointSync.unary(
                     method=MethodInfo(
@@ -3019,6 +3251,103 @@ class AdminServiceClientSync(ConnectClientSync):
                 service_name="codewire.admin.v1.AdminService",
                 input=SetOrganizationOtelExportRequest,
                 output=SetOrganizationOtelExportResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def set_organization_nested_kvm(
+        self,
+        request: SetOrganizationNestedKvmRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> SetOrganizationNestedKvmResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="SetOrganizationNestedKvm",
+                service_name="codewire.admin.v1.AdminService",
+                input=SetOrganizationNestedKvmRequest,
+                output=SetOrganizationNestedKvmResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def list_nested_kvm_access_requests(
+        self,
+        request: ListNestedKvmAccessRequestsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> ListNestedKvmAccessRequestsResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ListNestedKvmAccessRequests",
+                service_name="codewire.admin.v1.AdminService",
+                input=ListNestedKvmAccessRequestsRequest,
+                output=ListNestedKvmAccessRequestsResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+    def approve_nested_kvm_access_request(
+        self,
+        request: ApproveNestedKvmAccessRequestRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> ApproveNestedKvmAccessRequestResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ApproveNestedKvmAccessRequest",
+                service_name="codewire.admin.v1.AdminService",
+                input=ApproveNestedKvmAccessRequestRequest,
+                output=ApproveNestedKvmAccessRequestResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def deny_nested_kvm_access_request(
+        self,
+        request: DenyNestedKvmAccessRequestRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> DenyNestedKvmAccessRequestResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="DenyNestedKvmAccessRequest",
+                service_name="codewire.admin.v1.AdminService",
+                input=DenyNestedKvmAccessRequestRequest,
+                output=DenyNestedKvmAccessRequestResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def revoke_organization_nested_kvm_access(
+        self,
+        request: RevokeOrganizationNestedKvmAccessRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RevokeOrganizationNestedKvmAccessResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="RevokeOrganizationNestedKvmAccess",
+                service_name="codewire.admin.v1.AdminService",
+                input=RevokeOrganizationNestedKvmAccessRequest,
+                output=RevokeOrganizationNestedKvmAccessResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

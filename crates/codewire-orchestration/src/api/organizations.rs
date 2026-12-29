@@ -19,6 +19,7 @@ mod accept;
 mod address_proof;
 mod create;
 mod invitation_limits;
+mod nested_kvm_access;
 
 pub use accept::AcceptInvitationResult;
 #[cfg(test)]
@@ -30,6 +31,9 @@ use address_proof::AddressProof;
 #[cfg(test)]
 pub(crate) use create::create_organization;
 pub(crate) use create::create_organization_core;
+pub(crate) use nested_kvm_access::{
+    get_nested_kvm_access_status_core, request_nested_kvm_access_core,
+};
 
 #[derive(Debug)]
 pub struct OrgMember {
@@ -151,6 +155,7 @@ pub struct OrgWithMembers {
     pub rex_hub: bool,
     pub mesh_inbox: bool,
     pub otel_export: bool,
+    pub nested_kvm: bool,
 }
 
 pub(crate) async fn get_organization_core(
@@ -167,7 +172,7 @@ pub(crate) async fn get_organization_core(
                   deletion_state, deletion_operation_id, deletion_failure_code,
                   agent_chat, automations_enabled, gvisor_environments_enabled,
                   assistant_channels_enabled, artifacts_enabled,
-                  rex_hub_enabled, mesh_inbox_enabled, otel_export_enabled,
+                  rex_hub_enabled, mesh_inbox_enabled, otel_export_enabled, nested_kvm_enabled,
                   cloud_activated_at IS NULL AS cloud_activation_pending
            FROM organizations WHERE id = $1"#,
     )
@@ -259,6 +264,9 @@ pub(crate) async fn get_organization_core(
             .map_err(AppError::from)?,
         otel_export: org_row
             .try_get("otel_export_enabled")
+            .map_err(AppError::from)?,
+        nested_kvm: org_row
+            .try_get("nested_kvm_enabled")
             .map_err(AppError::from)?,
     })
 }
@@ -1283,6 +1291,7 @@ pub struct OrgWithRole {
     pub rex_hub: bool,
     pub mesh_inbox: bool,
     pub otel_export: bool,
+    pub nested_kvm: bool,
 }
 
 #[derive(Debug)]
@@ -1369,7 +1378,7 @@ async fn list_memberships(pool: &sqlx::PgPool, user: &AuthUser) -> AppResult<Vec
                          o.cloud_activated_at IS NULL AS cloud_activation_pending,
                          o.assistant_channels_enabled,
                          o.artifacts_enabled, o.rex_hub_enabled, o.mesh_inbox_enabled,
-                         o.otel_export_enabled,
+                         o.otel_export_enabled, o.nested_kvm_enabled,
                          ARRAY(SELECT a.assignment FROM org_member_assignments a
                                 WHERE a.org_member_id = m.id) AS assignments
                   FROM organizations o
@@ -1429,6 +1438,7 @@ async fn list_memberships(pool: &sqlx::PgPool, user: &AuthUser) -> AppResult<Vec
             rex_hub: r.try_get("rex_hub_enabled").map_err(AppError::from)?,
             mesh_inbox: r.try_get("mesh_inbox_enabled").map_err(AppError::from)?,
             otel_export: r.try_get("otel_export_enabled").map_err(AppError::from)?,
+            nested_kvm: r.try_get("nested_kvm_enabled").map_err(AppError::from)?,
         });
     }
     Ok(result)
@@ -1523,6 +1533,7 @@ mod tests {
             rex_hub: false,
             mesh_inbox: false,
             otel_export: false,
+            nested_kvm: false,
         }
     }
 

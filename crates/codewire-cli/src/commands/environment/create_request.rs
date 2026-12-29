@@ -163,6 +163,7 @@ pub(crate) fn env_create_request_from_source(
             idle_hibernate_seconds,
             isolation_tier: args.isolation.clone().unwrap_or_default(),
             dedicated_cpu: args.reserved_cpu || file_reserved_cpu.unwrap_or(false),
+            nested_kvm: args.nested_kvm,
             cache_scope,
             region: trimmed_optional(args.region.clone()),
             network_access: args.network_access.map(|a| a.as_str().to_owned()),

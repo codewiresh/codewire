@@ -366,6 +366,7 @@ class TransportTestCase(unittest.TestCase):
                 "error_reason": "none",
                 "isolation_tier": "confidential",
                 "dedicated_cpu": False,
+                "nested_kvm": False,
                 "visibility": "organization",
                 "recoverable": True,
                 "state_changed_at": "2026-01-01T00:00:00Z",

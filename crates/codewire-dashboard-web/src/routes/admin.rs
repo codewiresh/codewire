@@ -42,6 +42,7 @@ pub(super) mod account_list;
 mod billing_tests;
 pub(super) mod feedback;
 pub(super) mod fleet;
+pub(super) mod nested_kvm;
 pub(crate) mod notices;
 pub(super) mod organization_delete;
 pub(super) mod organization_features;

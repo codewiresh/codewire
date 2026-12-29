@@ -135,12 +135,48 @@ fn env_placement_parser_accepts_explicit_local_and_platform_lifecycle_forms() {
     };
     assert!(local);
     assert!(nested_args.nested_kvm);
-    assert!(
-        reject_local_create_options(&nested_args)
-            .unwrap_err()
-            .to_string()
-            .contains("--nested-kvm")
-    );
+    // Cloud creates now accept --nested-kvm (gated server-side per organization).
+    assert!(reject_local_create_options(&nested_args).is_ok());
+
+    let cloud_nested_cli = Cli::try_parse_from([
+        "cw",
+        "--cloud",
+        "create",
+        "--name",
+        "nested-cloud",
+        "--nested-kvm",
+    ])
+    .unwrap();
+    let (cloud_local, cloud_platform, EnvCommand::Create(cloud_nested_args)) =
+        env_operation(cloud_nested_cli)
+    else {
+        panic!("expected cloud env create command");
+    };
+    assert!(!cloud_local);
+    assert!(cloud_platform);
+    assert!(cloud_nested_args.nested_kvm);
+    assert!(reject_local_create_options(&cloud_nested_args).is_ok());
+
+    let request_cli = Cli::try_parse_from([
+        "cw",
+        "org",
+        "request-access",
+        "nested-kvm",
+        "--reason",
+        "Run nested microVM CI tests",
+        "-o",
+        "json",
+    ])
+    .unwrap();
+    assert!(matches!(
+        request_cli.command,
+        Command::Org {
+            command: Some(OrgCommand::RequestAccess(_))
+        }
+    ));
+
+    let caps_cli = Cli::try_parse_from(["cw", "runtime", "capabilities", "-o", "json"]).unwrap();
+    assert!(matches!(caps_cli.command, Command::Runtime(_)));
 
     for backend in ["docker", "lima"] {
         assert!(

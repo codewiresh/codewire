@@ -8,6 +8,9 @@ pub(super) async fn handle(
     placement: Option<EnvironmentPlacement>,
     command: EnvRuntimeCommand,
 ) -> anyhow::Result<()> {
+    if let EnvRuntimeCommand::Capabilities(args) = command {
+        return handle_capabilities(globals, args).await;
+    }
     validate_placement(placement, &command)?;
     if placement == Some(EnvironmentPlacement::Platform) {
         return platform::handle(globals, command).await;
@@ -23,6 +26,64 @@ pub(super) async fn handle(
             "live cw runtime updates require native Linux protocol9; this host is unsupported"
         )
     }
+}
+
+async fn handle_capabilities(
+    globals: &Globals,
+    args: EnvRuntimeCapabilitiesArgs,
+) -> anyhow::Result<()> {
+    let env = OsEnv;
+    let paths = ResolvePaths::from_env(&env)?;
+    let platform = resolve_platform(globals, &paths, &env)?;
+    let client = organization_client(&platform)?;
+    let orgs = client.list_orgs().await.context("list orgs")?;
+    let org_id = resolve_org_id(&platform, &orgs, args.org.as_deref())?;
+    let org = orgs
+        .iter()
+        .find(|entry| entry.id == org_id)
+        .ok_or_else(|| anyhow::anyhow!("organization {org_id:?} not found"))?;
+    let status = client
+        .get_nested_kvm_access_status(&org_id)
+        .await
+        .context("get nested KVM access status")?;
+    match args.output {
+        OutputFormat::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "organization_id": org.id,
+                    "organization_slug": org.slug,
+                    "organization_name": org.name,
+                    "nested_kvm_enabled": status.nested_kvm_enabled,
+                    "nested_kvm_request": status.latest_request,
+                    "nested_kvm_requests": status.requests,
+                }))?
+            );
+        }
+        OutputFormat::Text => {
+            println!("Organization: {} ({})", org.name, org.slug);
+            println!(
+                "Nested KVM:   {}",
+                if status.nested_kvm_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            );
+            if let Some(latest) = &status.latest_request {
+                println!("Latest request: {} ({})", latest.status, latest.id);
+                if let Some(note) = &latest.review_note {
+                    println!("Review note:    {note}");
+                }
+            }
+            if !status.nested_kvm_enabled {
+                println!(
+                    "To request access, run: cw org request-access nested-kvm --reason \"<use case>\""
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_placement(
@@ -136,6 +197,7 @@ async fn handle_linux(command: EnvRuntimeCommand) -> anyhow::Result<()> {
         EnvRuntimeCommand::Update(args) => &args.environment,
         EnvRuntimeCommand::Rollback(args) => &args.environment,
         EnvRuntimeCommand::Observe(args) | EnvRuntimeCommand::Cancel(args) => &args.environment,
+        EnvRuntimeCommand::Capabilities(_) => unreachable!("handled before native dispatch"),
     };
     let environment = trimmed_required(environment, "explicit native environment")?;
     let client = native_runtime_control_client().await?;
@@ -159,6 +221,7 @@ async fn handle_linux(command: EnvRuntimeCommand) -> anyhow::Result<()> {
                 .await?,
             args.output,
         ),
+        EnvRuntimeCommand::Capabilities(_) => unreachable!("handled before native dispatch"),
         EnvRuntimeCommand::Update(args) => {
             let current = client.runtime_info(&id).await?;
             let selected = selection(&current)?;

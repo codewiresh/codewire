@@ -116,6 +116,21 @@ const (
 	// AdminServiceSetOrganizationOtelExportProcedure is the fully-qualified name of the AdminService's
 	// SetOrganizationOtelExport RPC.
 	AdminServiceSetOrganizationOtelExportProcedure = "/codewire.admin.v1.AdminService/SetOrganizationOtelExport"
+	// AdminServiceSetOrganizationNestedKvmProcedure is the fully-qualified name of the AdminService's
+	// SetOrganizationNestedKvm RPC.
+	AdminServiceSetOrganizationNestedKvmProcedure = "/codewire.admin.v1.AdminService/SetOrganizationNestedKvm"
+	// AdminServiceListNestedKvmAccessRequestsProcedure is the fully-qualified name of the
+	// AdminService's ListNestedKvmAccessRequests RPC.
+	AdminServiceListNestedKvmAccessRequestsProcedure = "/codewire.admin.v1.AdminService/ListNestedKvmAccessRequests"
+	// AdminServiceApproveNestedKvmAccessRequestProcedure is the fully-qualified name of the
+	// AdminService's ApproveNestedKvmAccessRequest RPC.
+	AdminServiceApproveNestedKvmAccessRequestProcedure = "/codewire.admin.v1.AdminService/ApproveNestedKvmAccessRequest"
+	// AdminServiceDenyNestedKvmAccessRequestProcedure is the fully-qualified name of the AdminService's
+	// DenyNestedKvmAccessRequest RPC.
+	AdminServiceDenyNestedKvmAccessRequestProcedure = "/codewire.admin.v1.AdminService/DenyNestedKvmAccessRequest"
+	// AdminServiceRevokeOrganizationNestedKvmAccessProcedure is the fully-qualified name of the
+	// AdminService's RevokeOrganizationNestedKvmAccess RPC.
+	AdminServiceRevokeOrganizationNestedKvmAccessProcedure = "/codewire.admin.v1.AdminService/RevokeOrganizationNestedKvmAccess"
 	// AdminServiceListStandardRuntimeOrganizationsProcedure is the fully-qualified name of the
 	// AdminService's ListStandardRuntimeOrganizations RPC.
 	AdminServiceListStandardRuntimeOrganizationsProcedure = "/codewire.admin.v1.AdminService/ListStandardRuntimeOrganizations"
@@ -290,6 +305,22 @@ type AdminServiceClient interface {
 	// export (`/{slug}/opentelemetry/` and `OrgOtelService` RPCs) for one
 	// organization and writes an audit entry when that value changes.
 	SetOrganizationOtelExport(context.Context, *connect.Request[v1.SetOrganizationOtelExportRequest]) (*connect.Response[v1.SetOrganizationOtelExportResponse], error)
+	// SetOrganizationNestedKvm enables or disables hosted Metal V2 nested KVM
+	// approval for one organization and writes an audit entry when that value
+	// changes.
+	SetOrganizationNestedKvm(context.Context, *connect.Request[v1.SetOrganizationNestedKvmRequest]) (*connect.Response[v1.SetOrganizationNestedKvmResponse], error)
+	// ListNestedKvmAccessRequests lists organization nested KVM access requests
+	// newest first, optionally filtered by status or organization.
+	ListNestedKvmAccessRequests(context.Context, *connect.Request[v1.ListNestedKvmAccessRequestsRequest]) (*connect.Response[v1.ListNestedKvmAccessRequestsResponse], error)
+	// ApproveNestedKvmAccessRequest approves a pending nested KVM access request
+	// and atomically enables organizations.nested_kvm_enabled with audit logging.
+	ApproveNestedKvmAccessRequest(context.Context, *connect.Request[v1.ApproveNestedKvmAccessRequestRequest]) (*connect.Response[v1.ApproveNestedKvmAccessRequestResponse], error)
+	// DenyNestedKvmAccessRequest denies a pending nested KVM access request with
+	// an optional review note and audit logging.
+	DenyNestedKvmAccessRequest(context.Context, *connect.Request[v1.DenyNestedKvmAccessRequestRequest]) (*connect.Response[v1.DenyNestedKvmAccessRequestResponse], error)
+	// RevokeOrganizationNestedKvmAccess disables organizations.nested_kvm_enabled,
+	// records revocation in nested_kvm_access_requests, and writes an audit entry.
+	RevokeOrganizationNestedKvmAccess(context.Context, *connect.Request[v1.RevokeOrganizationNestedKvmAccessRequest]) (*connect.Response[v1.RevokeOrganizationNestedKvmAccessResponse], error)
 	// ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
 	// standard runtime gating has been retired and `standard` is controlled by
 	// the deployment's default runtime profile for all organizations. Returns all
@@ -588,6 +619,37 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("SetOrganizationOtelExport")),
 			connect.WithClientOptions(opts...),
 		),
+		setOrganizationNestedKvm: connect.NewClient[v1.SetOrganizationNestedKvmRequest, v1.SetOrganizationNestedKvmResponse](
+			httpClient,
+			baseURL+AdminServiceSetOrganizationNestedKvmProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("SetOrganizationNestedKvm")),
+			connect.WithClientOptions(opts...),
+		),
+		listNestedKvmAccessRequests: connect.NewClient[v1.ListNestedKvmAccessRequestsRequest, v1.ListNestedKvmAccessRequestsResponse](
+			httpClient,
+			baseURL+AdminServiceListNestedKvmAccessRequestsProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("ListNestedKvmAccessRequests")),
+			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+			connect.WithClientOptions(opts...),
+		),
+		approveNestedKvmAccessRequest: connect.NewClient[v1.ApproveNestedKvmAccessRequestRequest, v1.ApproveNestedKvmAccessRequestResponse](
+			httpClient,
+			baseURL+AdminServiceApproveNestedKvmAccessRequestProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("ApproveNestedKvmAccessRequest")),
+			connect.WithClientOptions(opts...),
+		),
+		denyNestedKvmAccessRequest: connect.NewClient[v1.DenyNestedKvmAccessRequestRequest, v1.DenyNestedKvmAccessRequestResponse](
+			httpClient,
+			baseURL+AdminServiceDenyNestedKvmAccessRequestProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("DenyNestedKvmAccessRequest")),
+			connect.WithClientOptions(opts...),
+		),
+		revokeOrganizationNestedKvmAccess: connect.NewClient[v1.RevokeOrganizationNestedKvmAccessRequest, v1.RevokeOrganizationNestedKvmAccessResponse](
+			httpClient,
+			baseURL+AdminServiceRevokeOrganizationNestedKvmAccessProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("RevokeOrganizationNestedKvmAccess")),
+			connect.WithClientOptions(opts...),
+		),
 		listStandardRuntimeOrganizations: connect.NewClient[v1.ListStandardRuntimeOrganizationsRequest, v1.ListStandardRuntimeOrganizationsResponse](
 			httpClient,
 			baseURL+AdminServiceListStandardRuntimeOrganizationsProcedure,
@@ -756,6 +818,11 @@ type adminServiceClient struct {
 	setOrganizationRexHub             *connect.Client[v1.SetOrganizationRexHubRequest, v1.SetOrganizationRexHubResponse]
 	setOrganizationMeshInbox          *connect.Client[v1.SetOrganizationMeshInboxRequest, v1.SetOrganizationMeshInboxResponse]
 	setOrganizationOtelExport         *connect.Client[v1.SetOrganizationOtelExportRequest, v1.SetOrganizationOtelExportResponse]
+	setOrganizationNestedKvm          *connect.Client[v1.SetOrganizationNestedKvmRequest, v1.SetOrganizationNestedKvmResponse]
+	listNestedKvmAccessRequests       *connect.Client[v1.ListNestedKvmAccessRequestsRequest, v1.ListNestedKvmAccessRequestsResponse]
+	approveNestedKvmAccessRequest     *connect.Client[v1.ApproveNestedKvmAccessRequestRequest, v1.ApproveNestedKvmAccessRequestResponse]
+	denyNestedKvmAccessRequest        *connect.Client[v1.DenyNestedKvmAccessRequestRequest, v1.DenyNestedKvmAccessRequestResponse]
+	revokeOrganizationNestedKvmAccess *connect.Client[v1.RevokeOrganizationNestedKvmAccessRequest, v1.RevokeOrganizationNestedKvmAccessResponse]
 	listStandardRuntimeOrganizations  *connect.Client[v1.ListStandardRuntimeOrganizationsRequest, v1.ListStandardRuntimeOrganizationsResponse]
 	setOrganizationStandardRuntime    *connect.Client[v1.SetOrganizationStandardRuntimeRequest, v1.SetOrganizationStandardRuntimeResponse]
 	adjustOrganizationCredit          *connect.Client[v1.AdjustOrganizationCreditRequest, v1.AdjustOrganizationCreditResponse]
@@ -924,6 +991,32 @@ func (c *adminServiceClient) SetOrganizationMeshInbox(ctx context.Context, req *
 // SetOrganizationOtelExport calls codewire.admin.v1.AdminService.SetOrganizationOtelExport.
 func (c *adminServiceClient) SetOrganizationOtelExport(ctx context.Context, req *connect.Request[v1.SetOrganizationOtelExportRequest]) (*connect.Response[v1.SetOrganizationOtelExportResponse], error) {
 	return c.setOrganizationOtelExport.CallUnary(ctx, req)
+}
+
+// SetOrganizationNestedKvm calls codewire.admin.v1.AdminService.SetOrganizationNestedKvm.
+func (c *adminServiceClient) SetOrganizationNestedKvm(ctx context.Context, req *connect.Request[v1.SetOrganizationNestedKvmRequest]) (*connect.Response[v1.SetOrganizationNestedKvmResponse], error) {
+	return c.setOrganizationNestedKvm.CallUnary(ctx, req)
+}
+
+// ListNestedKvmAccessRequests calls codewire.admin.v1.AdminService.ListNestedKvmAccessRequests.
+func (c *adminServiceClient) ListNestedKvmAccessRequests(ctx context.Context, req *connect.Request[v1.ListNestedKvmAccessRequestsRequest]) (*connect.Response[v1.ListNestedKvmAccessRequestsResponse], error) {
+	return c.listNestedKvmAccessRequests.CallUnary(ctx, req)
+}
+
+// ApproveNestedKvmAccessRequest calls codewire.admin.v1.AdminService.ApproveNestedKvmAccessRequest.
+func (c *adminServiceClient) ApproveNestedKvmAccessRequest(ctx context.Context, req *connect.Request[v1.ApproveNestedKvmAccessRequestRequest]) (*connect.Response[v1.ApproveNestedKvmAccessRequestResponse], error) {
+	return c.approveNestedKvmAccessRequest.CallUnary(ctx, req)
+}
+
+// DenyNestedKvmAccessRequest calls codewire.admin.v1.AdminService.DenyNestedKvmAccessRequest.
+func (c *adminServiceClient) DenyNestedKvmAccessRequest(ctx context.Context, req *connect.Request[v1.DenyNestedKvmAccessRequestRequest]) (*connect.Response[v1.DenyNestedKvmAccessRequestResponse], error) {
+	return c.denyNestedKvmAccessRequest.CallUnary(ctx, req)
+}
+
+// RevokeOrganizationNestedKvmAccess calls
+// codewire.admin.v1.AdminService.RevokeOrganizationNestedKvmAccess.
+func (c *adminServiceClient) RevokeOrganizationNestedKvmAccess(ctx context.Context, req *connect.Request[v1.RevokeOrganizationNestedKvmAccessRequest]) (*connect.Response[v1.RevokeOrganizationNestedKvmAccessResponse], error) {
+	return c.revokeOrganizationNestedKvmAccess.CallUnary(ctx, req)
 }
 
 // ListStandardRuntimeOrganizations calls
@@ -1148,6 +1241,22 @@ type AdminServiceHandler interface {
 	// export (`/{slug}/opentelemetry/` and `OrgOtelService` RPCs) for one
 	// organization and writes an audit entry when that value changes.
 	SetOrganizationOtelExport(context.Context, *connect.Request[v1.SetOrganizationOtelExportRequest]) (*connect.Response[v1.SetOrganizationOtelExportResponse], error)
+	// SetOrganizationNestedKvm enables or disables hosted Metal V2 nested KVM
+	// approval for one organization and writes an audit entry when that value
+	// changes.
+	SetOrganizationNestedKvm(context.Context, *connect.Request[v1.SetOrganizationNestedKvmRequest]) (*connect.Response[v1.SetOrganizationNestedKvmResponse], error)
+	// ListNestedKvmAccessRequests lists organization nested KVM access requests
+	// newest first, optionally filtered by status or organization.
+	ListNestedKvmAccessRequests(context.Context, *connect.Request[v1.ListNestedKvmAccessRequestsRequest]) (*connect.Response[v1.ListNestedKvmAccessRequestsResponse], error)
+	// ApproveNestedKvmAccessRequest approves a pending nested KVM access request
+	// and atomically enables organizations.nested_kvm_enabled with audit logging.
+	ApproveNestedKvmAccessRequest(context.Context, *connect.Request[v1.ApproveNestedKvmAccessRequestRequest]) (*connect.Response[v1.ApproveNestedKvmAccessRequestResponse], error)
+	// DenyNestedKvmAccessRequest denies a pending nested KVM access request with
+	// an optional review note and audit logging.
+	DenyNestedKvmAccessRequest(context.Context, *connect.Request[v1.DenyNestedKvmAccessRequestRequest]) (*connect.Response[v1.DenyNestedKvmAccessRequestResponse], error)
+	// RevokeOrganizationNestedKvmAccess disables organizations.nested_kvm_enabled,
+	// records revocation in nested_kvm_access_requests, and writes an audit entry.
+	RevokeOrganizationNestedKvmAccess(context.Context, *connect.Request[v1.RevokeOrganizationNestedKvmAccessRequest]) (*connect.Response[v1.RevokeOrganizationNestedKvmAccessResponse], error)
 	// ListStandardRuntimeOrganizations is deprecated (#6817): per-organization
 	// standard runtime gating has been retired and `standard` is controlled by
 	// the deployment's default runtime profile for all organizations. Returns all
@@ -1442,6 +1551,37 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("SetOrganizationOtelExport")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceSetOrganizationNestedKvmHandler := connect.NewUnaryHandler(
+		AdminServiceSetOrganizationNestedKvmProcedure,
+		svc.SetOrganizationNestedKvm,
+		connect.WithSchema(adminServiceMethods.ByName("SetOrganizationNestedKvm")),
+		connect.WithHandlerOptions(opts...),
+	)
+	adminServiceListNestedKvmAccessRequestsHandler := connect.NewUnaryHandler(
+		AdminServiceListNestedKvmAccessRequestsProcedure,
+		svc.ListNestedKvmAccessRequests,
+		connect.WithSchema(adminServiceMethods.ByName("ListNestedKvmAccessRequests")),
+		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+		connect.WithHandlerOptions(opts...),
+	)
+	adminServiceApproveNestedKvmAccessRequestHandler := connect.NewUnaryHandler(
+		AdminServiceApproveNestedKvmAccessRequestProcedure,
+		svc.ApproveNestedKvmAccessRequest,
+		connect.WithSchema(adminServiceMethods.ByName("ApproveNestedKvmAccessRequest")),
+		connect.WithHandlerOptions(opts...),
+	)
+	adminServiceDenyNestedKvmAccessRequestHandler := connect.NewUnaryHandler(
+		AdminServiceDenyNestedKvmAccessRequestProcedure,
+		svc.DenyNestedKvmAccessRequest,
+		connect.WithSchema(adminServiceMethods.ByName("DenyNestedKvmAccessRequest")),
+		connect.WithHandlerOptions(opts...),
+	)
+	adminServiceRevokeOrganizationNestedKvmAccessHandler := connect.NewUnaryHandler(
+		AdminServiceRevokeOrganizationNestedKvmAccessProcedure,
+		svc.RevokeOrganizationNestedKvmAccess,
+		connect.WithSchema(adminServiceMethods.ByName("RevokeOrganizationNestedKvmAccess")),
+		connect.WithHandlerOptions(opts...),
+	)
 	adminServiceListStandardRuntimeOrganizationsHandler := connect.NewUnaryHandler(
 		AdminServiceListStandardRuntimeOrganizationsProcedure,
 		svc.ListStandardRuntimeOrganizations,
@@ -1635,6 +1775,16 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceSetOrganizationMeshInboxHandler.ServeHTTP(w, r)
 		case AdminServiceSetOrganizationOtelExportProcedure:
 			adminServiceSetOrganizationOtelExportHandler.ServeHTTP(w, r)
+		case AdminServiceSetOrganizationNestedKvmProcedure:
+			adminServiceSetOrganizationNestedKvmHandler.ServeHTTP(w, r)
+		case AdminServiceListNestedKvmAccessRequestsProcedure:
+			adminServiceListNestedKvmAccessRequestsHandler.ServeHTTP(w, r)
+		case AdminServiceApproveNestedKvmAccessRequestProcedure:
+			adminServiceApproveNestedKvmAccessRequestHandler.ServeHTTP(w, r)
+		case AdminServiceDenyNestedKvmAccessRequestProcedure:
+			adminServiceDenyNestedKvmAccessRequestHandler.ServeHTTP(w, r)
+		case AdminServiceRevokeOrganizationNestedKvmAccessProcedure:
+			adminServiceRevokeOrganizationNestedKvmAccessHandler.ServeHTTP(w, r)
 		case AdminServiceListStandardRuntimeOrganizationsProcedure:
 			adminServiceListStandardRuntimeOrganizationsHandler.ServeHTTP(w, r)
 		case AdminServiceSetOrganizationStandardRuntimeProcedure:
@@ -1798,6 +1948,26 @@ func (UnimplementedAdminServiceHandler) SetOrganizationMeshInbox(context.Context
 
 func (UnimplementedAdminServiceHandler) SetOrganizationOtelExport(context.Context, *connect.Request[v1.SetOrganizationOtelExportRequest]) (*connect.Response[v1.SetOrganizationOtelExportResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetOrganizationOtelExport is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) SetOrganizationNestedKvm(context.Context, *connect.Request[v1.SetOrganizationNestedKvmRequest]) (*connect.Response[v1.SetOrganizationNestedKvmResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.SetOrganizationNestedKvm is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) ListNestedKvmAccessRequests(context.Context, *connect.Request[v1.ListNestedKvmAccessRequestsRequest]) (*connect.Response[v1.ListNestedKvmAccessRequestsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.ListNestedKvmAccessRequests is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) ApproveNestedKvmAccessRequest(context.Context, *connect.Request[v1.ApproveNestedKvmAccessRequestRequest]) (*connect.Response[v1.ApproveNestedKvmAccessRequestResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.ApproveNestedKvmAccessRequest is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) DenyNestedKvmAccessRequest(context.Context, *connect.Request[v1.DenyNestedKvmAccessRequestRequest]) (*connect.Response[v1.DenyNestedKvmAccessRequestResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.DenyNestedKvmAccessRequest is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) RevokeOrganizationNestedKvmAccess(context.Context, *connect.Request[v1.RevokeOrganizationNestedKvmAccessRequest]) (*connect.Response[v1.RevokeOrganizationNestedKvmAccessResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.AdminService.RevokeOrganizationNestedKvmAccess is not implemented"))
 }
 
 func (UnimplementedAdminServiceHandler) ListStandardRuntimeOrganizations(context.Context, *connect.Request[v1.ListStandardRuntimeOrganizationsRequest]) (*connect.Response[v1.ListStandardRuntimeOrganizationsResponse], error) {

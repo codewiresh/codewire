@@ -92,6 +92,8 @@ pub struct CreateEnvironmentBody {
     pub isolation_tier: String,
     /// Per-VM Reserved (1:1) CPU reservation opt-in (#7982).
     pub dedicated_cpu: bool,
+    /// Per-sandbox hosted Metal V2 nested KVM opt-in (#9010).
+    pub nested_kvm: bool,
     pub project_spec: codewire_project::ProjectSpec,
     pub expected_profile_revision: Option<u64>,
     pub confirm_personal_credentials: bool,
@@ -591,6 +593,46 @@ fn validate_dedicated_cpu(
             codewire_server_core::connect_error::RefusalReason::ReservedCpuPlanRequired
                 .as_coded_str(),
             "Reserved CPU requires a Pro, Max, or Ultra plan",
+        ));
+    }
+    Ok(())
+}
+
+/// Authoritative per-sandbox hosted nested KVM gate (#9010).
+///
+/// Checked before billing so unapproved organizations fail closed with
+/// `nested_kvm_access_required` and an actionable hint pointing to the
+/// Dashboard and CLI request flow.
+fn validate_nested_kvm(
+    nested_kvm: bool,
+    has_placement_host: bool,
+    isolation_tier: &str,
+    org_active: bool,
+    org_nested_kvm_enabled: bool,
+) -> AppResult<()> {
+    if !nested_kvm {
+        return Ok(());
+    }
+    if has_placement_host {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_nested_kvm",
+            "nested KVM is only supported on hosted cloud VMs, not enrolled hosts",
+        ));
+    }
+    if isolation_tier != "standard" {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_nested_kvm",
+            "nested KVM is only supported with standard isolation",
+        ));
+    }
+    if !(org_active && org_nested_kvm_enabled) {
+        return Err(coded(
+            StatusCode::PRECONDITION_FAILED,
+            codewire_server_core::connect_error::RefusalReason::NestedKvmAccessRequired
+                .as_coded_str(),
+            "Nested KVM access is not enabled for this organization",
         ));
     }
     Ok(())
@@ -1338,6 +1380,7 @@ async fn insert_environment_attempt(
                     p.disk_gb,
                     p.isolation_tier,
                     p.body.dedicated_cpu,
+                    p.body.nested_kvm,
                     p.ttl_seconds,
                     &org_state,
                     &p.runtime,
@@ -1382,6 +1425,7 @@ async fn insert_environment_attempt(
                     p.disk_gb,
                     p.isolation_tier,
                     p.body.dedicated_cpu,
+                    p.body.nested_kvm,
                     p.ttl_seconds,
                     &org_state,
                     &p.runtime,
@@ -1445,6 +1489,7 @@ async fn insert_environment_attempt(
                     p.disk_gb,
                     p.isolation_tier,
                     p.body.dedicated_cpu,
+                    p.body.nested_kvm,
                     p.ttl_seconds,
                     &org_state,
                     &p.runtime,
@@ -1500,11 +1545,11 @@ async fn insert_environment_attempt(
                             labels, visibility,
                             parent_environment_id, root_environment_id,
                             spawn_depth, spawn_max_depth, spawn_max_children,
-                            region, cell_id, dedicated_cpu, storage_layout, id, desktop_wallpaper, cache_scope)
+                            region, cell_id, dedicated_cpu, nested_kvm, storage_layout, id, desktop_wallpaper, cache_scope)
                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                             CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                             $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                            $24, $25, $26, $27, $28, $32, $33, $34, $35, $36, $37, $38)
+                            $24, $25, $26, $27, $28, $32, $33, $34, $39, $35, $36, $37, $38)
                         RETURNING id, state, desired_state, recoverable, state_changed_at,
                                   retry_count, environment_operation_generation, shutdown_at,
                                   total_running_seconds, created_at, protected
@@ -1564,6 +1609,7 @@ async fn insert_environment_attempt(
                         .bind(&pregenerated_env_id)
                         .bind(p.body.desktop_wallpaper.as_str())
                         .bind(p.body.cache_scope.as_deref())
+                        .bind(p.body.nested_kvm)
                         .fetch_one(&mut *transaction)
                         .await
                         .map_err(insert_refused)?;
@@ -1589,11 +1635,11 @@ async fn insert_environment_attempt(
                                 labels, visibility,
                                 parent_environment_id, root_environment_id,
                                 spawn_depth, spawn_max_depth, spawn_max_children,
-                                region, cell_id, dedicated_cpu, storage_layout, id, desktop_wallpaper, cache_scope)
+                                region, cell_id, dedicated_cpu, nested_kvm, storage_layout, id, desktop_wallpaper, cache_scope)
                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                                 CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                                 $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                                $24, $25, $26, $27, $28, $32, $33, $34, $35, $36, $37, $38)
+                                $24, $25, $26, $27, $28, $32, $33, $34, $39, $35, $36, $37, $38)
                             RETURNING *
                        ),
                        access_ins AS (
@@ -1649,6 +1695,7 @@ async fn insert_environment_attempt(
                         .bind(&pregenerated_env_id)
                         .bind(p.body.desktop_wallpaper.as_str())
                         .bind(p.body.cache_scope.as_deref())
+                        .bind(p.body.nested_kvm)
                         .fetch_one(&mut *transaction)
                         .await
                         .map_err(insert_refused)?;
@@ -1742,11 +1789,11 @@ async fn insert_environment_attempt(
                      labels, visibility,
                      parent_environment_id, root_environment_id,
                      spawn_depth, spawn_max_depth, spawn_max_children,
-                     region, cell_id, dedicated_cpu, storage_layout, id, desktop_wallpaper, cache_scope)
+                     region, cell_id, dedicated_cpu, nested_kvm, storage_layout, id, desktop_wallpaper, cache_scope)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                      CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
                      $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                     $24, $25, $26, $27, $28, $32, $33, $34, $35, $36, $37, $38)
+                     $24, $25, $26, $27, $28, $32, $33, $34, $43, $35, $36, $37, $38)
                  RETURNING id, state, desired_state, recoverable, state_changed_at,
                            retry_count, environment_operation_generation, shutdown_at,
                            total_running_seconds, created_at, protected
@@ -1818,6 +1865,7 @@ async fn insert_environment_attempt(
                 .bind(profile_binding.map(|b| b.profile_revision))
                 .bind(profile_binding.and_then(|b| b.confirmed_by.as_deref()))
                 .bind(profile_binding.and_then(|b| b.confirmed_by_user_token.as_deref()))
+                .bind(p.body.nested_kvm)
                 .fetch_one(&mut *transaction)
                 .await
                 .map_err(insert_refused)?;
@@ -2042,6 +2090,7 @@ fn build_plain_inserted_environment_with_selection(
         disk_gb: p.disk_gb,
         isolation_tier: p.isolation_tier.to_owned(),
         dedicated_cpu,
+        nested_kvm: p.body.nested_kvm,
         desktop_wallpaper: p.body.desktop_wallpaper,
         cache_scope: p.body.cache_scope.clone(),
         volumes: Vec::new(),
@@ -2397,6 +2446,13 @@ pub(crate) async fn create_environment_with_withheld_core(
         body.placement_host.is_some(),
         isolation_tier,
         org_admission.dedicated_cpu_allowed,
+    )?;
+    validate_nested_kvm(
+        body.nested_kvm,
+        body.placement_host.is_some(),
+        isolation_tier,
+        org_admission.org_active,
+        org_admission.nested_kvm_enabled,
     )?;
     if let Some(ref scope) = body.cache_scope {
         codewire_project::validate_opt_in_cache_scope(scope).map_err(|error| {
@@ -6210,6 +6266,32 @@ credentials: {profile: user/work}
         share_tx.rollback().await.unwrap();
         assert_eq!(fixture.environment_count().await, 1);
         fixture.cleanup().await;
+    }
+
+    #[test]
+    fn nested_kvm_gate_refuses_unapproved_orgs_hosts_and_non_standard_tiers() {
+        assert!(validate_nested_kvm(false, false, "standard", false, false).is_ok());
+        assert!(validate_nested_kvm(false, true, "confidential", false, false).is_ok());
+        assert!(validate_nested_kvm(true, false, "standard", true, true).is_ok());
+
+        // Host placement and non-standard tiers are refused even if org is approved.
+        assert!(validate_nested_kvm(true, true, "standard", true, true).is_err());
+        assert!(validate_nested_kvm(true, false, "confidential", true, true).is_err());
+        assert!(validate_nested_kvm(true, false, "gvisor", true, true).is_err());
+
+        // Unapproved or inactive org fails closed with nested_kvm_access_required + hint.
+        let err = validate_nested_kvm(true, false, "standard", true, false)
+            .expect_err("unapproved org must be refused nested_kvm");
+        match err {
+            AppError::Coded { status, code, .. } => {
+                assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+                assert_eq!(code, "nested_kvm_access_required");
+                let hint = codewire_server_core::error::hint_for_code(code)
+                    .expect("actionable hint required");
+                assert!(hint.contains("cw org request-access nested-kvm"));
+            }
+            other => panic!("expected AppError::Coded, got {other:?}"),
+        }
     }
 
     #[test]

@@ -40,6 +40,7 @@ mod native_sign_ins_tests;
 pub(crate) mod network_policies;
 pub(crate) mod onboarding;
 pub(crate) mod org_cache;
+pub(crate) mod org_nested_kvm;
 pub(crate) mod org_otel;
 mod organization_context;
 mod organization_governance;
@@ -388,6 +389,20 @@ fn admin_routes() -> Router<AppState> {
         .route("/admin/audit/", get(admin::audit))
         .route("/admin/feedback", get(slash_redirect))
         .route("/admin/feedback/", get(admin::feedback::list))
+        .route("/admin/nested-kvm", get(slash_redirect))
+        .route("/admin/nested-kvm/", get(admin::nested_kvm::page))
+        .route(
+            "/admin/nested-kvm/_actions/approve",
+            post(admin::nested_kvm::approve).layer(DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            "/admin/nested-kvm/_actions/deny",
+            post(admin::nested_kvm::deny).layer(DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            "/admin/nested-kvm/_actions/revoke",
+            post(admin::nested_kvm::revoke).layer(DefaultBodyLimit::max(8192)),
+        )
         .route("/admin/notices", get(slash_redirect))
         .route("/admin/notices/", get(admin::notices::page))
         .route(
@@ -1002,6 +1017,12 @@ fn organization_resource_routes() -> Router<AppState> {
         )
         .route("/{slug}/cache", get(slash_redirect))
         .route("/{slug}/cache/", get(org_cache::page))
+        .route("/{slug}/nested-kvm", get(slash_redirect))
+        .route("/{slug}/nested-kvm/", get(org_nested_kvm::page))
+        .route(
+            "/{slug}/nested-kvm/_actions/request",
+            post(org_nested_kvm::request_access).layer(DefaultBodyLimit::max(8192)),
+        )
         .route(
             "/{slug}/cache/_actions/save",
             post(org_cache::save).layer(DefaultBodyLimit::max(4096)),

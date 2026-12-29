@@ -18,6 +18,7 @@
     <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/hosts/"{% if settings_scope == "organization" && settings_section == "hosts" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.hosts") }}</a></li>
     <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/network-policies/"{% if settings_scope == "organization" && settings_section == "network-policies" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.network_policies") }}</a></li>
     <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/tailscale/"{% if settings_scope == "organization" && settings_section == "tailscale" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.tailscale") }}</a></li>
+    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/nested-kvm/"{% if settings_scope == "organization" && settings_section == "nested-kvm" %} aria-current="page"{% endif %}>Nested KVM</a></li>
     {% if view.selected_organization_can_admin %}
     <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/cache/"{% if settings_scope == "organization" && settings_section == "cache" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.cache") }}</a></li>
     {% if view.selected_organization_otel_export %}
@@ -36,6 +37,7 @@
     <li><a class="cw-nav-link" href="/admin/fleet/"{% if settings_scope == "admin" && settings_section == "fleet" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.fleet") }}</a></li>
     <li><a class="cw-nav-link" href="/admin/accounts/"{% if settings_scope == "admin" && settings_section == "accounts" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.accounts") }}</a></li>
     <li><a class="cw-nav-link" href="/admin/organizations/"{% if settings_scope == "admin" && settings_section == "organizations" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.organizations") }}</a></li>
+    <li><a class="cw-nav-link" href="/admin/nested-kvm/"{% if settings_scope == "admin" && settings_section == "nested-kvm" %} aria-current="page"{% endif %}>Nested KVM</a></li>
     <li><a class="cw-nav-link" href="/admin/rate-limits/"{% if settings_scope == "admin" && settings_section == "rate-limits" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.rate_limits") }}</a></li>
     <li><a class="cw-nav-link" href="/admin/billing/"{% if settings_scope == "admin" && settings_section == "billing" %} aria-current="page"{% endif %}>{{ view.i18n.t("common.billing_catalog") }}</a></li>
     <li><a class="cw-nav-link" href="/admin/pricing/"{% if settings_scope == "admin" && settings_section == "pricing" %} aria-current="page"{% endif %}>{{ view.i18n.t("nav.pricing") }}</a></li>

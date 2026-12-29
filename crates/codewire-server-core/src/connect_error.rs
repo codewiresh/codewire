@@ -237,6 +237,7 @@ pub enum RefusalReason {
     SystemdWorkspaceNotEnabled,
     GvisorNotEnabled,
     GvisorRequiresHostedEgress,
+    NestedKvmAccessRequired,
     SnapshotNotFound,
     SnapshotNotReady,
     SnapshotsUnavailable,
@@ -263,6 +264,7 @@ impl RefusalReason {
         Self::SystemdWorkspaceNotEnabled,
         Self::GvisorNotEnabled,
         Self::GvisorRequiresHostedEgress,
+        Self::NestedKvmAccessRequired,
         Self::SnapshotNotFound,
         Self::SnapshotNotReady,
         Self::SnapshotsUnavailable,
@@ -289,6 +291,7 @@ impl RefusalReason {
             Self::SystemdWorkspaceNotEnabled => "systemd_workspace_not_enabled",
             Self::GvisorNotEnabled => "gvisor_not_enabled",
             Self::GvisorRequiresHostedEgress => "gvisor_requires_hosted_egress",
+            Self::NestedKvmAccessRequired => "nested_kvm_access_required",
             Self::SnapshotNotFound => "snapshot_not_found",
             Self::SnapshotNotReady => "snapshot_not_ready",
             Self::SnapshotsUnavailable => "snapshots_unavailable",
@@ -316,6 +319,7 @@ impl RefusalReason {
             Self::SystemdWorkspaceNotEnabled => "SYSTEMD_WORKSPACE_NOT_ENABLED",
             Self::GvisorNotEnabled => "GVISOR_NOT_ENABLED",
             Self::GvisorRequiresHostedEgress => "GVISOR_REQUIRES_HOSTED_EGRESS",
+            Self::NestedKvmAccessRequired => "NESTED_KVM_ACCESS_REQUIRED",
             Self::SnapshotNotFound => "SNAPSHOT_NOT_FOUND",
             Self::SnapshotNotReady => "SNAPSHOT_NOT_READY",
             Self::SnapshotsUnavailable => "SNAPSHOTS_UNAVAILABLE",
@@ -343,6 +347,7 @@ impl RefusalReason {
             "SYSTEMD_WORKSPACE_NOT_ENABLED" => Some(Self::SystemdWorkspaceNotEnabled),
             "GVISOR_NOT_ENABLED" => Some(Self::GvisorNotEnabled),
             "GVISOR_REQUIRES_HOSTED_EGRESS" => Some(Self::GvisorRequiresHostedEgress),
+            "NESTED_KVM_ACCESS_REQUIRED" => Some(Self::NestedKvmAccessRequired),
             "SNAPSHOT_NOT_FOUND" => Some(Self::SnapshotNotFound),
             "SNAPSHOT_NOT_READY" => Some(Self::SnapshotNotReady),
             "SNAPSHOTS_UNAVAILABLE" => Some(Self::SnapshotsUnavailable),
@@ -368,6 +373,7 @@ impl RefusalReason {
             Self::CreditExhausted
             | Self::PlanRequired
             | Self::ReservedCpuPlanRequired
+            | Self::NestedKvmAccessRequired
             | Self::OrgNotActivated => Some(ConnectCode::FailedPrecondition),
             Self::PlanVmSizeExceeded
             | Self::PlanSandboxLimitReached

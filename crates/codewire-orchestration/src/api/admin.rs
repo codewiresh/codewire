@@ -53,7 +53,11 @@ mod otel_export;
 mod otel_export_database_tests;
 #[cfg(test)]
 mod quota_database_tests;
-pub use nested_kvm::set_organization_nested_kvm_core;
+pub use nested_kvm::{
+    NestedKvmAccessRequestRecord, approve_nested_kvm_access_request_core,
+    deny_nested_kvm_access_request_core, list_nested_kvm_access_requests_core,
+    revoke_organization_nested_kvm_access_core, set_organization_nested_kvm_core,
+};
 pub(crate) use otel_export::set_organization_otel_export_core;
 pub mod rate_limits;
 #[cfg(test)]

@@ -3,21 +3,23 @@ use std::{collections::HashSet, time::Duration};
 use axum::http::HeaderValue;
 use codewire_admin_proto::codewire::admin::v1::{
     AdjustOrganizationCreditRequest, AdminServiceClient, AdminSuspendOrganizationRequest,
-    AdminUnsuspendOrganizationRequest, BillingCatalogServiceClient,
-    ClearOrganizationEnvironmentQuotaRequest, CreatePlanRequest, CreatePriceRequest,
-    EnvironmentQuota, FeedbackEntry, FeedbackSender, GetCatalogRequest,
-    GetDefaultEnvironmentQuotaRequest, GetOrganizationDefaultCardRequest,
-    GetOrganizationOverviewRequest, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest,
-    ListConfidentialOrganizationsRequest, ListFeedbackRequest,
-    ListOrganizationSandboxCountsRequest, ListOrganizationsRequest,
-    ListSubscriptionMigrationsRequest, PlanSpec, PreviewSubscriptionMigrationRequest,
+    AdminUnsuspendOrganizationRequest, ApproveNestedKvmAccessRequestRequest,
+    BillingCatalogServiceClient, ClearOrganizationEnvironmentQuotaRequest, CreatePlanRequest,
+    CreatePriceRequest, DenyNestedKvmAccessRequestRequest, EnvironmentQuota, FeedbackEntry,
+    FeedbackSender, GetCatalogRequest, GetDefaultEnvironmentQuotaRequest,
+    GetOrganizationDefaultCardRequest, GetOrganizationOverviewRequest, GetStatsRequest,
+    GetStatsResponse, ListAuditLogsRequest, ListConfidentialOrganizationsRequest,
+    ListFeedbackRequest, ListNestedKvmAccessRequestsRequest, ListOrganizationSandboxCountsRequest,
+    ListOrganizationsRequest, ListSubscriptionMigrationsRequest, PlanSpec,
+    PreviewSubscriptionMigrationRequest, RevokeOrganizationNestedKvmAccessRequest,
     RunSubscriptionMigrationRequest, SetDefaultEnvironmentQuotaRequest,
     SetOrganizationAgentChatRequest, SetOrganizationArtifactsRequest,
     SetOrganizationAssistantChannelsRequest, SetOrganizationAutomationsRequest,
     SetOrganizationBillingPlanRequest, SetOrganizationConfidentialEnvironmentsRequest,
     SetOrganizationDedicatedCpuRequest, SetOrganizationEnvironmentQuotaRequest,
     SetOrganizationGvisorEnvironmentsRequest, SetOrganizationMeshInboxRequest,
-    SetOrganizationOtelExportRequest, SetOrganizationRateCardRequest, SetOrganizationRexHubRequest,
+    SetOrganizationNestedKvmRequest, SetOrganizationOtelExportRequest,
+    SetOrganizationRateCardRequest, SetOrganizationRexHubRequest,
     SetOrganizationUsageDiscountRequest, SetPlanArchivedRequest, SetPriceArchivedRequest,
     SuspendAccountRequest, UnsuspendAccountRequest, UpdatePlanRequest, UpdatePriceRequest,
     UpdateSettingRequest,
@@ -604,6 +606,7 @@ pub struct AdminOrganizationView {
     pub rex_hub: bool,
     pub mesh_inbox: bool,
     pub otel_export: bool,
+    pub nested_kvm: bool,
     /// The card's name, as the page shows it.
     pub rate_card: String,
     pub rate_cards: Vec<RateCardOption>,
@@ -1341,6 +1344,7 @@ pub async fn organization(
         rex_hub: organization.rex_hub,
         mesh_inbox: organization.mesh_inbox,
         otel_export: organization.otel_export,
+        nested_kvm: organization.nested_kvm,
         confidential_environments: confidential
             .as_ref()
             .map(|ids| ids.contains(&organization.id)),
@@ -1678,6 +1682,133 @@ pub async fn set_organization_otel_export(
         .set_organization_otel_export(SetOrganizationOtelExportRequest {
             organization_id: organization_id.to_owned(),
             otel_export,
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+pub async fn set_organization_nested_kvm(
+    state: &AppState,
+    cookie: HeaderValue,
+    organization_id: &str,
+    nested_kvm: bool,
+) -> Result<(), ConnectError> {
+    admin_client(state, cookie)
+        .set_organization_nested_kvm(SetOrganizationNestedKvmRequest {
+            organization_id: organization_id.to_owned(),
+            nested_kvm,
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct AdminNestedKvmAccessRequestRow {
+    pub id: String,
+    pub organization_id: String,
+    pub organization_name: String,
+    pub organization_slug: String,
+    pub requester_email: String,
+    pub reason: String,
+    pub status: String,
+    pub review_note: String,
+    pub created_at: String,
+    pub reviewed_at: String,
+    pub organization_nested_kvm_enabled: bool,
+}
+
+impl AdminNestedKvmAccessRequestRow {
+    pub fn status_tone(&self) -> &'static str {
+        match self.status.as_str() {
+            "approved" => "success",
+            "pending" => "warning",
+            "denied" | "revoked" => "danger",
+            _ => "",
+        }
+    }
+}
+
+pub async fn list_nested_kvm_access_requests(
+    state: &AppState,
+    cookie: HeaderValue,
+    status: &str,
+    organization_id: &str,
+) -> Result<Vec<AdminNestedKvmAccessRequestRow>, ConnectError> {
+    let response = admin_client(state, cookie)
+        .list_nested_kvm_access_requests(ListNestedKvmAccessRequestsRequest {
+            status: status.to_owned(),
+            organization_id: organization_id.to_owned(),
+            limit: 100,
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    Ok(response
+        .requests
+        .into_iter()
+        .map(|req| AdminNestedKvmAccessRequestRow {
+            id: req.id,
+            organization_id: req.organization_id,
+            organization_name: req.organization_name,
+            organization_slug: req.organization_slug,
+            requester_email: req
+                .requester_email
+                .or(req.requester_user_id)
+                .unwrap_or_else(|| "Unknown".to_owned()),
+            reason: req.reason,
+            status: req.status,
+            review_note: req.review_note.unwrap_or_default(),
+            created_at: timestamp_text(req.created_at.into_option().map(|v| v.seconds)),
+            reviewed_at: timestamp_text(req.reviewed_at.into_option().map(|v| v.seconds)),
+            organization_nested_kvm_enabled: req.organization_nested_kvm_enabled,
+        })
+        .collect())
+}
+
+pub async fn approve_nested_kvm_access_request(
+    state: &AppState,
+    cookie: HeaderValue,
+    request_id: &str,
+    review_note: &str,
+) -> Result<(), ConnectError> {
+    admin_client(state, cookie)
+        .approve_nested_kvm_access_request(ApproveNestedKvmAccessRequestRequest {
+            request_id: request_id.to_owned(),
+            review_note: review_note.to_owned(),
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+pub async fn deny_nested_kvm_access_request(
+    state: &AppState,
+    cookie: HeaderValue,
+    request_id: &str,
+    review_note: &str,
+) -> Result<(), ConnectError> {
+    admin_client(state, cookie)
+        .deny_nested_kvm_access_request(DenyNestedKvmAccessRequestRequest {
+            request_id: request_id.to_owned(),
+            review_note: review_note.to_owned(),
+            ..Default::default()
+        })
+        .await?;
+    Ok(())
+}
+
+pub async fn revoke_organization_nested_kvm_access(
+    state: &AppState,
+    cookie: HeaderValue,
+    organization_id: &str,
+    review_note: &str,
+) -> Result<(), ConnectError> {
+    admin_client(state, cookie)
+        .revoke_organization_nested_kvm_access(RevokeOrganizationNestedKvmAccessRequest {
+            organization_id: organization_id.to_owned(),
+            review_note: review_note.to_owned(),
             ..Default::default()
         })
         .await?;

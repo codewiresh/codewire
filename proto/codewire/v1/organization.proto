@@ -51,6 +51,16 @@ service OrganizationService {
   rpc GetInvitationByToken(GetInvitationByTokenRequest) returns (GetInvitationByTokenResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+  // GetNestedKvmAccessStatus returns whether the organization has nested KVM
+  // approval and its access request history.
+  rpc GetNestedKvmAccessStatus(GetNestedKvmAccessStatusRequest)
+      returns (GetNestedKvmAccessStatusResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // RequestNestedKvmAccess submits a pending nested KVM access request for an
+  // organization. Restricted to organization owners and admins.
+  rpc RequestNestedKvmAccess(RequestNestedKvmAccessRequest)
+      returns (RequestNestedKvmAccessResponse);
 }
 
 enum OrgRole {
@@ -129,6 +139,8 @@ message Organization {
   // Whether this organization has access to Organization OpenTelemetry export
   // (`/{slug}/opentelemetry/` and `OrgOtelService` RPCs).
   bool otel_export = 19;
+  // Whether this organization is approved for hosted Metal V2 nested KVM.
+  bool nested_kvm = 20;
 }
 
 message OrganizationMembership {
@@ -332,4 +344,47 @@ message GetInvitationByTokenRequest {
 
 message GetInvitationByTokenResponse {
   OrgInvitation invitation = 1;
+}
+
+enum NestedKvmAccessRequestStatus {
+  NESTED_KVM_ACCESS_REQUEST_STATUS_UNSPECIFIED = 0;
+  NESTED_KVM_ACCESS_REQUEST_STATUS_PENDING = 1;
+  NESTED_KVM_ACCESS_REQUEST_STATUS_APPROVED = 2;
+  NESTED_KVM_ACCESS_REQUEST_STATUS_DENIED = 3;
+  NESTED_KVM_ACCESS_REQUEST_STATUS_REVOKED = 4;
+}
+
+message NestedKvmAccessRequest {
+  string id = 1;
+  string org_id = 2;
+  string org_name = 3;
+  string org_slug = 4;
+  optional string requester_user_id = 5;
+  optional string requester_email = 6;
+  string reason = 7;
+  NestedKvmAccessRequestStatus status = 8;
+  optional string reviewer_user_id = 9;
+  optional string review_note = 10;
+  google.protobuf.Timestamp created_at = 11;
+  optional google.protobuf.Timestamp reviewed_at = 12;
+  google.protobuf.Timestamp updated_at = 13;
+}
+
+message GetNestedKvmAccessStatusRequest {
+  string org_id = 1;
+}
+
+message GetNestedKvmAccessStatusResponse {
+  bool nested_kvm_enabled = 1;
+  optional NestedKvmAccessRequest latest_request = 2;
+  repeated NestedKvmAccessRequest requests = 3;
+}
+
+message RequestNestedKvmAccessRequest {
+  string org_id = 1;
+  string reason = 2;
+}
+
+message RequestNestedKvmAccessResponse {
+  NestedKvmAccessRequest request = 1;
 }

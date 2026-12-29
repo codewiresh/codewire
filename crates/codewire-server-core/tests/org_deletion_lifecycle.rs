@@ -2116,6 +2116,8 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             "mesh_network_policies:cascade",
             // Per-Mesh virtual Rex server settings go with their organization (0136).
             "mesh_rex_configs:cascade",
+            // Organization nested KVM access requests go with their organization (0175, #9010).
+            "nested_kvm_access_requests:cascade",
             "org_invitations:cascade",
             "org_members:cascade",
             // Organization OTLP export configuration and encrypted headers go

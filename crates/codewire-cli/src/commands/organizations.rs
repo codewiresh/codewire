@@ -38,6 +38,35 @@ pub(crate) enum OrgCommand {
         #[command(subcommand)]
         command: OrgInvitationCommand,
     },
+    #[command(
+        name = "request-access",
+        about = "Request access to an opt-in organization capability (for example nested-kvm)"
+    )]
+    RequestAccess(OrgRequestAccessArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct OrgRequestAccessArgs {
+    #[arg(
+        value_name = "CAPABILITY",
+        value_parser = ["nested-kvm"],
+        help = "Capability to request access for (nested-kvm)"
+    )]
+    pub(super) capability: String,
+    #[arg(
+        long,
+        value_name = "TEXT",
+        help = "Use-case justification for enabling this capability"
+    )]
+    pub(super) reason: String,
+    #[arg(
+        long,
+        value_name = "ID_OR_SLUG",
+        help = "Organization ID or slug (default: the current organization)"
+    )]
+    pub(super) org: Option<String>,
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    pub(super) output: OutputFormat,
 }
 
 #[derive(Debug, Subcommand)]
@@ -274,6 +303,25 @@ pub(crate) async fn handle_org_command(
                 revoke_invitation(&client, &platform, &paths, args).await?;
             }
         },
+        OrgCommand::RequestAccess(args) => {
+            let orgs = client.list_orgs().await.context("list orgs")?;
+            let org_id = resolve_org_id(&platform, &orgs, args.org.as_deref())?;
+            let request = client
+                .request_nested_kvm_access(&org_id, &args.reason)
+                .await
+                .context("request nested KVM access")?;
+            match args.output {
+                OutputFormat::Json => {
+                    println!("{}", serde_json::to_string_pretty(&request)?);
+                }
+                OutputFormat::Text => {
+                    println!(
+                        "Requested nested KVM access for {} ({}) — status: {} (request {}).",
+                        request.org_name, request.org_slug, request.status, request.id
+                    );
+                }
+            }
+        }
     }
 
     Ok(())

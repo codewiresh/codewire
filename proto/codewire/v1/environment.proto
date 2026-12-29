@@ -310,6 +310,8 @@ message Environment {
   // Short user-facing explanation paired with `wait_stage`. Empty when
   // `wait_stage` is empty.
   string wait_reason = 68;
+  // Whether this Sandbox opted into hosted Metal V2 nested KVM (`/dev/kvm`).
+  bool nested_kvm = 69;
 }
 
 // Persistent volume mount specification attached to a Sandbox.
@@ -485,6 +487,10 @@ message CreateEnvironmentRequest {
   // Optional persistent volumes to attach as extra virtio-blk ext4 mounts
   // (up to 4 per Sandbox; Metal V2 standard isolation only).
   repeated EnvironmentVolumeMount volumes = 51;
+  // Opt into hosted Metal V2 nested KVM (`/dev/kvm`) for this Sandbox.
+  // Requires organization-level nested KVM approval; unapproved organizations
+  // fail closed before billing with `nested_kvm_access_required`.
+  bool nested_kvm = 52;
 }
 
 // An environment's placement (#3609, #7668). At most one field is set.

@@ -520,6 +520,7 @@ pub(crate) async fn admit_fork_environment(
         idle_hibernate_seconds: input.idle_hibernate_seconds,
         isolation_tier: String::new(),
         dedicated_cpu: source.dedicated_cpu,
+        nested_kvm: false,
         project_spec: target_spec.clone(),
         expected_profile_revision: input.expected_profile_revision,
         confirm_personal_credentials: input.confirm_personal_credentials,

@@ -9,17 +9,20 @@ use std::sync::Arc;
 use buffa_types::{Duration, Struct, Timestamp, Value};
 use codewire_admin_proto::codewire::admin::v1::{
     AbuseSignalItem as ProtoAbuseSignalItem, AdjustOrganizationCreditRequest,
-    AdjustOrganizationCreditResponse, AdminService, AdminSuspendOrganizationRequest,
-    AdminSuspendOrganizationResponse, AdminUnsuspendOrganizationRequest,
-    AdminUnsuspendOrganizationResponse, AuditLogEntry as ProtoAuditLogEntry,
-    ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse, ClearOrgRateLimitOverrideRequest,
-    ClearOrgRateLimitOverrideResponse, ClearOrganizationEnvironmentQuotaRequest,
-    ClearOrganizationEnvironmentQuotaResponse, ClearUserRateLimitOverrideRequest,
-    ClearUserRateLimitOverrideResponse, CompleteNodeMaintenanceRequest,
-    CompleteNodeMaintenanceResponse, CreditLedgerEntry as ProtoCreditLedgerEntry,
-    EnvironmentLifecycleJournalEntry, EnvironmentQuota as ProtoEnvironmentQuota,
-    EnvironmentStartupTiming, FeedbackEntry as ProtoFeedbackEntry, FeedbackSender,
-    GetClusterCapacityRequest, GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest,
+    AdjustOrganizationCreditResponse, AdminNestedKvmAccessRequest, AdminService,
+    AdminSuspendOrganizationRequest, AdminSuspendOrganizationResponse,
+    AdminUnsuspendOrganizationRequest, AdminUnsuspendOrganizationResponse,
+    ApproveNestedKvmAccessRequestRequest, ApproveNestedKvmAccessRequestResponse,
+    AuditLogEntry as ProtoAuditLogEntry, ClearGlobalRateLimitRequest, ClearGlobalRateLimitResponse,
+    ClearOrgRateLimitOverrideRequest, ClearOrgRateLimitOverrideResponse,
+    ClearOrganizationEnvironmentQuotaRequest, ClearOrganizationEnvironmentQuotaResponse,
+    ClearUserRateLimitOverrideRequest, ClearUserRateLimitOverrideResponse,
+    CompleteNodeMaintenanceRequest, CompleteNodeMaintenanceResponse,
+    CreditLedgerEntry as ProtoCreditLedgerEntry, DenyNestedKvmAccessRequestRequest,
+    DenyNestedKvmAccessRequestResponse, EnvironmentLifecycleJournalEntry,
+    EnvironmentQuota as ProtoEnvironmentQuota, EnvironmentStartupTiming,
+    FeedbackEntry as ProtoFeedbackEntry, FeedbackSender, GetClusterCapacityRequest,
+    GetClusterCapacityResponse, GetDefaultEnvironmentQuotaRequest,
     GetDefaultEnvironmentQuotaResponse, GetEnvironmentStartupSummaryRequest,
     GetEnvironmentStartupSummaryResponse, GetEnvironmentStartupTimingsRequest,
     GetEnvironmentStartupTimingsResponse, GetMetalVmTelemetryRequest, GetMetalVmTelemetryResponse,
@@ -29,6 +32,7 @@ use codewire_admin_proto::codewire::admin::v1::{
     GetRateLimitsResponse, GetStatsRequest, GetStatsResponse, ListAuditLogsRequest,
     ListAuditLogsResponse, ListEnvironmentLifecycleJournalRequest,
     ListEnvironmentLifecycleJournalResponse, ListFeedbackRequest, ListFeedbackResponse,
+    ListNestedKvmAccessRequestsRequest, ListNestedKvmAccessRequestsResponse,
     ListOrganizationSandboxCountsRequest, ListOrganizationSandboxCountsResponse,
     ListOrganizationsRequest, ListOrganizationsResponse, ListStandardRuntimeOrganizationsRequest,
     ListStandardRuntimeOrganizationsResponse, MigrateEnvironmentRequest,
@@ -41,6 +45,7 @@ use codewire_admin_proto::codewire::admin::v1::{
     OrganizationSandboxCounts as ProtoOrganizationSandboxCounts,
     OrganizationSubscription as ProtoOrganizationSubscription, PrepareNodeMaintenanceRequest,
     PrepareNodeMaintenanceResponse, QuarantineMetalVmRequest, QuarantineMetalVmResponse,
+    RevokeOrganizationNestedKvmAccessRequest, RevokeOrganizationNestedKvmAccessResponse,
     SandboxCounts as ProtoSandboxCounts, SetDefaultEnvironmentQuotaRequest,
     SetDefaultEnvironmentQuotaResponse, SetGlobalRateLimitRequest, SetGlobalRateLimitResponse,
     SetOrgRateLimitOverrideRequest, SetOrgRateLimitOverrideResponse,
@@ -53,6 +58,7 @@ use codewire_admin_proto::codewire::admin::v1::{
     SetOrganizationEnvironmentQuotaRequest, SetOrganizationEnvironmentQuotaResponse,
     SetOrganizationGvisorEnvironmentsRequest, SetOrganizationGvisorEnvironmentsResponse,
     SetOrganizationMeshInboxRequest, SetOrganizationMeshInboxResponse,
+    SetOrganizationNestedKvmRequest, SetOrganizationNestedKvmResponse,
     SetOrganizationOtelExportRequest, SetOrganizationOtelExportResponse,
     SetOrganizationRateCardRequest, SetOrganizationRateCardResponse, SetOrganizationRexHubRequest,
     SetOrganizationRexHubResponse, SetOrganizationStandardRuntimeRequest,
@@ -722,6 +728,144 @@ impl AdminService for AdminConnectService {
             organization_id: organization_id.to_owned(),
             otel_export: request.otel_export,
             previous_otel_export: previous,
+            ..Default::default()
+        })
+    }
+
+    async fn set_organization_nested_kvm(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, SetOrganizationNestedKvmRequest>,
+    ) -> ServiceResult<SetOrganizationNestedKvmResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let organization_id = required_organization_id(request.organization_id)
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let previous = admin::set_organization_nested_kvm_core(
+            &self.state.pool,
+            &actor.user_id,
+            organization_id,
+            request.nested_kvm,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(SetOrganizationNestedKvmResponse {
+            organization_id: organization_id.to_owned(),
+            nested_kvm: request.nested_kvm,
+            previous_nested_kvm: previous,
+            ..Default::default()
+        })
+    }
+
+    async fn list_nested_kvm_access_requests(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ListNestedKvmAccessRequestsRequest>,
+    ) -> ServiceResult<ListNestedKvmAccessRequestsResponse> {
+        let _actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let requests = admin::list_nested_kvm_access_requests_core(
+            &self.state.pool,
+            Some(request.status),
+            Some(request.organization_id),
+            request.limit,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?
+        .into_iter()
+        .map(proto_admin_nested_kvm_request)
+        .collect::<AppResult<Vec<_>>>()
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(ListNestedKvmAccessRequestsResponse {
+            requests,
+            ..Default::default()
+        })
+    }
+
+    async fn approve_nested_kvm_access_request(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ApproveNestedKvmAccessRequestRequest>,
+    ) -> ServiceResult<ApproveNestedKvmAccessRequestResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let request_id = request.request_id.trim();
+        if request_id.is_empty() {
+            return Err(rpc_app_error(
+                &AppError::BadRequest("request_id is required".into()),
+                &ctx,
+            ));
+        }
+        let record = admin::approve_nested_kvm_access_request_core(
+            &self.state.pool,
+            &actor.user_id,
+            request_id,
+            request.review_note,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(ApproveNestedKvmAccessRequestResponse {
+            request: Some(
+                proto_admin_nested_kvm_request(record)
+                    .map_err(|error| rpc_app_error(&error, &ctx))?,
+            )
+            .into(),
+            ..Default::default()
+        })
+    }
+
+    async fn deny_nested_kvm_access_request(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, DenyNestedKvmAccessRequestRequest>,
+    ) -> ServiceResult<DenyNestedKvmAccessRequestResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let request_id = request.request_id.trim();
+        if request_id.is_empty() {
+            return Err(rpc_app_error(
+                &AppError::BadRequest("request_id is required".into()),
+                &ctx,
+            ));
+        }
+        let record = admin::deny_nested_kvm_access_request_core(
+            &self.state.pool,
+            &actor.user_id,
+            request_id,
+            request.review_note,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(DenyNestedKvmAccessRequestResponse {
+            request: Some(
+                proto_admin_nested_kvm_request(record)
+                    .map_err(|error| rpc_app_error(&error, &ctx))?,
+            )
+            .into(),
+            ..Default::default()
+        })
+    }
+
+    async fn revoke_organization_nested_kvm_access(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, RevokeOrganizationNestedKvmAccessRequest>,
+    ) -> ServiceResult<RevokeOrganizationNestedKvmAccessResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let organization_id = required_organization_id(request.organization_id)
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let previous = admin::revoke_organization_nested_kvm_access_core(
+            &self.state.pool,
+            &actor.user_id,
+            organization_id,
+            request.review_note,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(RevokeOrganizationNestedKvmAccessResponse {
+            organization_id: organization_id.to_owned(),
+            previous_nested_kvm: previous,
             ..Default::default()
         })
     }
@@ -1419,6 +1563,34 @@ fn proto_organization(value: AdminOrg) -> AppResult<ProtoOrganization> {
         suspended_by: value.suspended_by,
         abuse_score: value.abuse_score,
         abuse_level: value.abuse_level.to_owned(),
+        nested_kvm: value.nested_kvm,
+        ..Default::default()
+    })
+}
+
+fn proto_admin_nested_kvm_request(
+    value: admin::NestedKvmAccessRequestRecord,
+) -> AppResult<AdminNestedKvmAccessRequest> {
+    Ok(AdminNestedKvmAccessRequest {
+        id: value.id,
+        organization_id: value.organization_id,
+        organization_name: value.organization_name,
+        organization_slug: value.organization_slug,
+        requester_user_id: value.requester_user_id,
+        requester_email: value.requester_email,
+        reason: value.reason,
+        status: value.status,
+        reviewer_user_id: value.reviewer_user_id,
+        review_note: value.review_note,
+        created_at: Some(proto_timestamp(&value.created_at)?).into(),
+        reviewed_at: value
+            .reviewed_at
+            .as_deref()
+            .map(proto_timestamp)
+            .transpose()?
+            .into(),
+        updated_at: Some(proto_timestamp(&value.updated_at)?).into(),
+        organization_nested_kvm_enabled: value.organization_nested_kvm_enabled,
         ..Default::default()
     })
 }
@@ -1625,6 +1797,7 @@ fn proto_organization_overview(
             suspended_by: value.suspended_by,
             abuse_score: value.abuse_signals.score,
             abuse_level: value.abuse_signals.level.as_str().to_owned(),
+            nested_kvm: value.nested_kvm,
             ..Default::default()
         })
         .into(),

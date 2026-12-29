@@ -47,6 +47,8 @@ pub(in crate::routes) struct FeaturesSubmission {
     mesh_inbox: Option<String>,
     otel_export_was: Option<bool>,
     otel_export: Option<String>,
+    nested_kvm_was: Option<bool>,
+    nested_kvm: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +63,7 @@ pub(super) enum Feature {
     RexHub,
     MeshInbox,
     OtelExport,
+    NestedKvm,
 }
 
 /// The switches the administrator changed, with their new values: each one
@@ -112,6 +115,11 @@ pub(super) fn changes(form: &FeaturesSubmission) -> Vec<(Feature, bool)> {
             Feature::OtelExport,
             form.otel_export_was,
             form.otel_export.is_some(),
+        ),
+        (
+            Feature::NestedKvm,
+            form.nested_kvm_was,
+            form.nested_kvm.is_some(),
         ),
     ]
     .into_iter()
@@ -215,6 +223,10 @@ pub(in crate::routes) async fn set_organization_features(
                     enabled,
                 )
                 .await
+            }
+            Feature::NestedKvm => {
+                admin_connect::set_organization_nested_kvm(&state, cookie, organization_id, enabled)
+                    .await
             }
         };
         match result {

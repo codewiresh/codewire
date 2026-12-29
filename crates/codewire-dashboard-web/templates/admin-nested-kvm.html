@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="{{ view.i18n.lang() }}">
+  <head>
+    <meta charset="utf-8">
+    <script src="/assets/codewire/theme-v1.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true},{"code":"...","swap":true}]}' >
+    <title>Nested KVM Requests · Admin · Codewire</title>
+    <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/codewire/design-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/billing-admin-v1.css">
+    <script src="/assets/codewire/htmx-2.0.10.min.js" integrity="sha384-H5SrcfygHmAuTDZphMHqBJLc3FhssKjG7w/CeCpFReSfwBWDTKpkzPP8c+cLsK+V" defer></script>
+    <script src="/assets/codewire/dashboard-v1.js" defer></script>
+    <script src="/assets/codewire/live-v2.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="admin">
+    <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="{{ view.sidebar_collapsed }}">
+      <aside class="cw-sidebar-slot">{% include "sidebar.html" %}</aside>
+      <header class="cw-mobile-bar"><button class="cw-mobile-toggle" type="button" data-sidebar-toggle aria-label="Toggle sidebar"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-menu"/></svg></button><a class="cw-brand" href="/dashboard/"><img src="/assets/codewire/console-logo-v1.svg" alt=""><span class="cw-sr-only">Codewire</span></a></header>
+      <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
+      <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
+      <main class="cw-main">{% let crumb_scope = "admin" %}{% let crumb_page = "nested-kvm" %}{% include "console-header.html" %}<div class="cw-page cw-context-page">
+        <div class="cw-context-layout">
+          {% let admin_section = "nested-kvm" %}{% include "admin-nav.html" %}
+          <div class="cw-context-main cw-context-main--wide cw-admin-stack">
+            <header class="cw-admin-heading">
+              <div>
+                <h1 class="cw-page-title">Nested KVM access requests</h1>
+                <p>Review organization requests for hosted Metal V2 nested KVM (<code>/dev/kvm</code>). Approving atomically enables nested KVM for the organization and writes an audit entry.</p>
+              </div>
+            </header>
+            {% if !message.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ message }}</p>{% endif %}
+            {% if !error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ error }}</p>{% endif %}
+
+            <form class="cw-filter-form" method="get" action="/admin/nested-kvm/" aria-label="Filter nested KVM requests by status">
+              {% if view.has_selected_organization %}<input type="hidden" name="org" value="{{ view.selected_organization_slug }}">{% endif %}
+              <label class="cw-field"><span>Status</span><select class="cw-select" name="status">
+                <option value=""{% if status_filter.is_empty() %} selected{% endif %}>All</option>
+                <option value="pending"{% if status_filter == "pending" %} selected{% endif %}>Pending</option>
+                <option value="approved"{% if status_filter == "approved" %} selected{% endif %}>Approved</option>
+                <option value="denied"{% if status_filter == "denied" %} selected{% endif %}>Denied</option>
+                <option value="revoked"{% if status_filter == "revoked" %} selected{% endif %}>Revoked</option>
+              </select></label>
+              <button class="cw-button cw-button--outline" type="submit">Filter</button>
+            </form>
+
+            <section class="cw-section" aria-labelledby="nested-kvm-queue-heading" data-admin-nested-kvm-queue>
+              <header class="cw-section-header">
+                <div>
+                  <h2 id="nested-kvm-queue-heading" class="cw-section-title">Review queue</h2>
+                  <p class="cw-section-description">Pending requests are listed first, followed by reviewed history.</p>
+                </div>
+              </header>
+              {% if rows.is_empty() %}
+              <p class="cw-muted">No nested KVM access requests match this filter.</p>
+              {% else %}
+              <div class="cw-table-wrap cw-table-shell--plain">
+                <table class="cw-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Organization</th>
+                      <th scope="col">Requester</th>
+                      <th scope="col">Justification</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Submitted</th>
+                      <th scope="col">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {% for row in rows %}
+                    <tr data-nested-kvm-request-row="{{ row.id }}">
+                      <td><a href="/admin/organizations/{{ row.organization_id }}/">{{ row.organization_name }}</a><span class="cw-access-email"><code>{{ row.organization_slug }}</code></span></td>
+                      <td>{{ row.requester_email }}</td>
+                      <td>{{ row.reason }}{% if !row.review_note.is_empty() %}<p class="cw-muted">Note: {{ row.review_note }}</p>{% endif %}</td>
+                      <td><span class="cw-badge"{% if !row.status_tone().is_empty() %} data-tone="{{ row.status_tone() }}"{% endif %}>{{ row.status }}</span></td>
+                      <td>{{ row.created_at }}</td>
+                      <td>
+                        {% if row.status == "pending" %}
+                        <form method="post" action="/admin/nested-kvm/_actions/approve" class="cw-inline-form">
+                          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                          <input type="hidden" name="request_id" value="{{ row.id }}">
+                          <input class="cw-input" type="text" name="review_note" maxlength="2000" placeholder="Optional approval note">
+                          <button class="cw-button" type="submit">Approve</button>
+                        </form>
+                        <form method="post" action="/admin/nested-kvm/_actions/deny" class="cw-inline-form">
+                          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                          <input type="hidden" name="request_id" value="{{ row.id }}">
+                          <input class="cw-input" type="text" name="review_note" maxlength="2000" placeholder="Denial reason">
+                          <button class="cw-button cw-danger-button" type="submit">Deny</button>
+                        </form>
+                        {% else if row.organization_nested_kvm_enabled %}
+                        <form method="post" action="/admin/nested-kvm/_actions/revoke" class="cw-inline-form">
+                          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                          <input type="hidden" name="organization_id" value="{{ row.organization_id }}">
+                          <input class="cw-input" type="text" name="review_note" maxlength="2000" placeholder="Revocation reason">
+                          <button class="cw-button cw-danger-button" type="submit">Revoke</button>
+                        </form>
+                        {% else %}
+                        <span class="cw-muted">—</span>
+                        {% endif %}
+                      </td>
+                    </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+              </div>
+              {% endif %}
+            </section>
+          </div>
+        </div>
+      </div></main>
+    </div>
+  </body>
+</html>

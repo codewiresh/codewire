@@ -67,6 +67,7 @@ pub(super) fn create_body(
             None => format!("unknown-enum-value-{}", request.isolation_tier.to_i32()),
         },
         dedicated_cpu: request.dedicated_cpu,
+        nested_kvm: request.nested_kvm,
         project_spec,
         expected_profile_revision: request.expected_profile_revision,
         confirm_personal_credentials: request.confirm_personal_credentials,

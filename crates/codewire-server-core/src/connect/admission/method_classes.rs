@@ -300,6 +300,8 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.OrganizationService/ListMyInvitations", NeverKey),
     ("/codewire.v1.OrganizationService/AcceptInvitation", NeverKey),
     ("/codewire.v1.OrganizationService/GetInvitationByToken", NeverKey),
+    ("/codewire.v1.OrganizationService/GetNestedKvmAccessStatus", EveryKey),
+    ("/codewire.v1.OrganizationService/RequestNestedKvmAccess", NeverKey),
 
     // Organization OpenTelemetry export stores encrypted custom headers and
     // controls outbound telemetry destinations (#7761).

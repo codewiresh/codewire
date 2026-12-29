@@ -618,6 +618,7 @@ async fn org_admission_context_valkey_hit_invalidation_isolation_and_fail_open()
         org_id: org_id.into(),
         org_active: true,
         gvisor_environments_enabled: true,
+        nested_kvm_enabled: false,
         sub_plan: Some("pro".into()),
         sub_status: Some("active".into()),
         billing_plan: "pro".into(),

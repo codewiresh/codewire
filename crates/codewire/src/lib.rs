@@ -94,10 +94,12 @@ pub use codewire_proto::codewire::v1::{
     UploadArtifactChunkResponse, download_artifact_version_response,
 };
 pub use codewire_proto::codewire::v1::{
-    AcceptInvitationRequest, AcceptInvitationResponse, InvitationEmailStatus,
-    ListInvitationsRequest, ListInvitationsResponse, ListMembersRequest, ListMembersResponse,
-    ListMyInvitationsRequest, ListMyInvitationsResponse, OrgMember, RemoveMemberRequest,
-    RemoveMemberResponse, RevokeInvitationRequest, RevokeInvitationResponse,
+    AcceptInvitationRequest, AcceptInvitationResponse, GetNestedKvmAccessStatusRequest,
+    GetNestedKvmAccessStatusResponse, InvitationEmailStatus, ListInvitationsRequest,
+    ListInvitationsResponse, ListMembersRequest, ListMembersResponse, ListMyInvitationsRequest,
+    ListMyInvitationsResponse, NestedKvmAccessRequest, NestedKvmAccessRequestStatus, OrgMember,
+    RemoveMemberRequest, RemoveMemberResponse, RequestNestedKvmAccessRequest,
+    RequestNestedKvmAccessResponse, RevokeInvitationRequest, RevokeInvitationResponse,
 };
 pub use codewire_proto::codewire::v1::{
     AccessGrant, AccessPermission, ApiKey, ApiKeyPermissionList, ApplicationPort,
@@ -596,6 +598,30 @@ impl CodewireClient {
         self.inner
             .organizations
             .delete_organization_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn get_nested_kvm_access_status(
+        &self,
+        request: GetNestedKvmAccessStatusRequest,
+    ) -> Result<GetNestedKvmAccessStatusResponse, ClientError> {
+        self.inner
+            .organizations
+            .get_nested_kvm_access_status_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn request_nested_kvm_access(
+        &self,
+        request: RequestNestedKvmAccessRequest,
+    ) -> Result<RequestNestedKvmAccessResponse, ClientError> {
+        self.inner
+            .organizations
+            .request_nested_kvm_access_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
             .map_err(ClientError::from)

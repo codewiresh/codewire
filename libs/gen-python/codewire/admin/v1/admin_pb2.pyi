@@ -40,7 +40,7 @@ class GetStatsResponse(_message.Message):
     def __init__(self, total_environments: _Optional[int] = ..., active_environments: _Optional[int] = ..., monthly_cpu_hours: _Optional[float] = ..., monthly_memory_gb_hours: _Optional[float] = ..., monthly_cost_cents: _Optional[int] = ..., monthly_usage_nano_eur: _Optional[int] = ...) -> None: ...
 
 class Organization(_message.Message):
-    __slots__ = ("id", "name", "slug", "created_at", "billing_plan", "billing_status", "dedicated_cpu", "agent_chat", "automations", "gvisor_environments", "assistant_channels", "tailscale", "artifacts", "rex_hub", "mesh_inbox", "has_payment_method", "credit_balance_nano_eur", "otel_export", "usage_discount_bps", "suspended_at", "suspended_reason", "suspended_by", "abuse_score", "abuse_level")
+    __slots__ = ("id", "name", "slug", "created_at", "billing_plan", "billing_status", "dedicated_cpu", "agent_chat", "automations", "gvisor_environments", "assistant_channels", "tailscale", "artifacts", "rex_hub", "mesh_inbox", "has_payment_method", "credit_balance_nano_eur", "otel_export", "usage_discount_bps", "suspended_at", "suspended_reason", "suspended_by", "abuse_score", "abuse_level", "nested_kvm")
     ID_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     SLUG_FIELD_NUMBER: _ClassVar[int]
@@ -65,6 +65,7 @@ class Organization(_message.Message):
     SUSPENDED_BY_FIELD_NUMBER: _ClassVar[int]
     ABUSE_SCORE_FIELD_NUMBER: _ClassVar[int]
     ABUSE_LEVEL_FIELD_NUMBER: _ClassVar[int]
+    NESTED_KVM_FIELD_NUMBER: _ClassVar[int]
     id: str
     name: str
     slug: str
@@ -89,7 +90,8 @@ class Organization(_message.Message):
     suspended_by: str
     abuse_score: int
     abuse_level: str
-    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., slug: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., billing_plan: _Optional[str] = ..., billing_status: _Optional[str] = ..., dedicated_cpu: bool = ..., agent_chat: bool = ..., automations: bool = ..., gvisor_environments: bool = ..., assistant_channels: bool = ..., tailscale: bool = ..., artifacts: bool = ..., rex_hub: bool = ..., mesh_inbox: bool = ..., has_payment_method: bool = ..., credit_balance_nano_eur: _Optional[int] = ..., otel_export: bool = ..., usage_discount_bps: _Optional[int] = ..., suspended_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., suspended_reason: _Optional[str] = ..., suspended_by: _Optional[str] = ..., abuse_score: _Optional[int] = ..., abuse_level: _Optional[str] = ...) -> None: ...
+    nested_kvm: bool
+    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., slug: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., billing_plan: _Optional[str] = ..., billing_status: _Optional[str] = ..., dedicated_cpu: bool = ..., agent_chat: bool = ..., automations: bool = ..., gvisor_environments: bool = ..., assistant_channels: bool = ..., tailscale: bool = ..., artifacts: bool = ..., rex_hub: bool = ..., mesh_inbox: bool = ..., has_payment_method: bool = ..., credit_balance_nano_eur: _Optional[int] = ..., otel_export: bool = ..., usage_discount_bps: _Optional[int] = ..., suspended_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., suspended_reason: _Optional[str] = ..., suspended_by: _Optional[str] = ..., abuse_score: _Optional[int] = ..., abuse_level: _Optional[str] = ..., nested_kvm: bool = ...) -> None: ...
 
 class ListOrganizationsRequest(_message.Message):
     __slots__ = ()
@@ -920,6 +922,116 @@ class SetOrganizationOtelExportResponse(_message.Message):
     otel_export: bool
     previous_otel_export: bool
     def __init__(self, organization_id: _Optional[str] = ..., otel_export: bool = ..., previous_otel_export: bool = ...) -> None: ...
+
+class SetOrganizationNestedKvmRequest(_message.Message):
+    __slots__ = ("organization_id", "nested_kvm")
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    NESTED_KVM_FIELD_NUMBER: _ClassVar[int]
+    organization_id: str
+    nested_kvm: bool
+    def __init__(self, organization_id: _Optional[str] = ..., nested_kvm: bool = ...) -> None: ...
+
+class SetOrganizationNestedKvmResponse(_message.Message):
+    __slots__ = ("organization_id", "nested_kvm", "previous_nested_kvm")
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    NESTED_KVM_FIELD_NUMBER: _ClassVar[int]
+    PREVIOUS_NESTED_KVM_FIELD_NUMBER: _ClassVar[int]
+    organization_id: str
+    nested_kvm: bool
+    previous_nested_kvm: bool
+    def __init__(self, organization_id: _Optional[str] = ..., nested_kvm: bool = ..., previous_nested_kvm: bool = ...) -> None: ...
+
+class AdminNestedKvmAccessRequest(_message.Message):
+    __slots__ = ("id", "organization_id", "organization_name", "organization_slug", "requester_user_id", "requester_email", "reason", "status", "reviewer_user_id", "review_note", "created_at", "reviewed_at", "updated_at", "organization_nested_kvm_enabled")
+    ID_FIELD_NUMBER: _ClassVar[int]
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    ORGANIZATION_NAME_FIELD_NUMBER: _ClassVar[int]
+    ORGANIZATION_SLUG_FIELD_NUMBER: _ClassVar[int]
+    REQUESTER_USER_ID_FIELD_NUMBER: _ClassVar[int]
+    REQUESTER_EMAIL_FIELD_NUMBER: _ClassVar[int]
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    REVIEWER_USER_ID_FIELD_NUMBER: _ClassVar[int]
+    REVIEW_NOTE_FIELD_NUMBER: _ClassVar[int]
+    CREATED_AT_FIELD_NUMBER: _ClassVar[int]
+    REVIEWED_AT_FIELD_NUMBER: _ClassVar[int]
+    UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
+    ORGANIZATION_NESTED_KVM_ENABLED_FIELD_NUMBER: _ClassVar[int]
+    id: str
+    organization_id: str
+    organization_name: str
+    organization_slug: str
+    requester_user_id: str
+    requester_email: str
+    reason: str
+    status: str
+    reviewer_user_id: str
+    review_note: str
+    created_at: _timestamp_pb2.Timestamp
+    reviewed_at: _timestamp_pb2.Timestamp
+    updated_at: _timestamp_pb2.Timestamp
+    organization_nested_kvm_enabled: bool
+    def __init__(self, id: _Optional[str] = ..., organization_id: _Optional[str] = ..., organization_name: _Optional[str] = ..., organization_slug: _Optional[str] = ..., requester_user_id: _Optional[str] = ..., requester_email: _Optional[str] = ..., reason: _Optional[str] = ..., status: _Optional[str] = ..., reviewer_user_id: _Optional[str] = ..., review_note: _Optional[str] = ..., created_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., reviewed_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., updated_at: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., organization_nested_kvm_enabled: bool = ...) -> None: ...
+
+class ListNestedKvmAccessRequestsRequest(_message.Message):
+    __slots__ = ("status", "organization_id", "limit")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    LIMIT_FIELD_NUMBER: _ClassVar[int]
+    status: str
+    organization_id: str
+    limit: int
+    def __init__(self, status: _Optional[str] = ..., organization_id: _Optional[str] = ..., limit: _Optional[int] = ...) -> None: ...
+
+class ListNestedKvmAccessRequestsResponse(_message.Message):
+    __slots__ = ("requests",)
+    REQUESTS_FIELD_NUMBER: _ClassVar[int]
+    requests: _containers.RepeatedCompositeFieldContainer[AdminNestedKvmAccessRequest]
+    def __init__(self, requests: _Optional[_Iterable[_Union[AdminNestedKvmAccessRequest, _Mapping]]] = ...) -> None: ...
+
+class ApproveNestedKvmAccessRequestRequest(_message.Message):
+    __slots__ = ("request_id", "review_note")
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    REVIEW_NOTE_FIELD_NUMBER: _ClassVar[int]
+    request_id: str
+    review_note: str
+    def __init__(self, request_id: _Optional[str] = ..., review_note: _Optional[str] = ...) -> None: ...
+
+class ApproveNestedKvmAccessRequestResponse(_message.Message):
+    __slots__ = ("request",)
+    REQUEST_FIELD_NUMBER: _ClassVar[int]
+    request: AdminNestedKvmAccessRequest
+    def __init__(self, request: _Optional[_Union[AdminNestedKvmAccessRequest, _Mapping]] = ...) -> None: ...
+
+class DenyNestedKvmAccessRequestRequest(_message.Message):
+    __slots__ = ("request_id", "review_note")
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    REVIEW_NOTE_FIELD_NUMBER: _ClassVar[int]
+    request_id: str
+    review_note: str
+    def __init__(self, request_id: _Optional[str] = ..., review_note: _Optional[str] = ...) -> None: ...
+
+class DenyNestedKvmAccessRequestResponse(_message.Message):
+    __slots__ = ("request",)
+    REQUEST_FIELD_NUMBER: _ClassVar[int]
+    request: AdminNestedKvmAccessRequest
+    def __init__(self, request: _Optional[_Union[AdminNestedKvmAccessRequest, _Mapping]] = ...) -> None: ...
+
+class RevokeOrganizationNestedKvmAccessRequest(_message.Message):
+    __slots__ = ("organization_id", "review_note")
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    REVIEW_NOTE_FIELD_NUMBER: _ClassVar[int]
+    organization_id: str
+    review_note: str
+    def __init__(self, organization_id: _Optional[str] = ..., review_note: _Optional[str] = ...) -> None: ...
+
+class RevokeOrganizationNestedKvmAccessResponse(_message.Message):
+    __slots__ = ("organization_id", "previous_nested_kvm")
+    ORGANIZATION_ID_FIELD_NUMBER: _ClassVar[int]
+    PREVIOUS_NESTED_KVM_FIELD_NUMBER: _ClassVar[int]
+    organization_id: str
+    previous_nested_kvm: bool
+    def __init__(self, organization_id: _Optional[str] = ..., previous_nested_kvm: bool = ...) -> None: ...
 
 class ListStandardRuntimeOrganizationsRequest(_message.Message):
     __slots__ = ()

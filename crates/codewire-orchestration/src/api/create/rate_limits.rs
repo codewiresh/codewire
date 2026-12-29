@@ -247,6 +247,8 @@ struct CachedOrgEntitlements {
     org_id: String,
     org_active: bool,
     gvisor_environments_enabled: bool,
+    #[serde(default)]
+    nested_kvm_enabled: bool,
     sub_plan: Option<String>,
     sub_status: Option<String>,
     billing_plan: String,
@@ -327,6 +329,7 @@ impl CachedOrgEntitlements {
         CreateOrgAdmissionContext {
             org_active: self.org_active,
             gvisor_environments_enabled: self.gvisor_environments_enabled,
+            nested_kvm_enabled: self.nested_kvm_enabled,
             rate_limits,
             dedicated_cpu_allowed,
             quota_row: self.quota_row,
@@ -476,6 +479,7 @@ struct CreateOrgAdmissionRow {
     member_role: String,
     org_active: bool,
     gvisor_environments_enabled: bool,
+    nested_kvm_enabled: bool,
     sub_plan: Option<String>,
     sub_status: Option<String>,
     billing_plan: String,
@@ -508,6 +512,7 @@ struct CreateOrgAdmissionRow {
 pub(super) struct CreateOrgAdmissionContext {
     pub(super) org_active: bool,
     pub(super) gvisor_environments_enabled: bool,
+    pub(super) nested_kvm_enabled: bool,
     pub(super) rate_limits: SandboxRatePolicy,
     pub(super) dedicated_cpu_allowed: bool,
     pub(super) quota_row: crate::quota::OrgQuotaRow,
@@ -613,6 +618,7 @@ pub(super) async fn load_create_org_admission_context_with_cache(
         r#"SELECT m.role AS member_role,
                   (o.deletion_state = 'active') AS org_active,
                   o.gvisor_environments_enabled,
+                  o.nested_kvm_enabled,
                   os.plan AS sub_plan,
                   os.status AS sub_status,
                   o.billing_plan,
@@ -690,6 +696,7 @@ pub(super) async fn load_create_org_admission_context_with_cache(
         org_id: org_id.to_owned(),
         org_active: row.org_active,
         gvisor_environments_enabled: row.gvisor_environments_enabled,
+        nested_kvm_enabled: row.nested_kvm_enabled,
         sub_plan: row.sub_plan,
         sub_status: row.sub_status,
         billing_plan: row.billing_plan,

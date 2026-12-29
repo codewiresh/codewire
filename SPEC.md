@@ -273,6 +273,38 @@ The journey is
   reach the server.
 - The dashboard does not show labels yet.
 
+#### Hosted nested KVM access and per-sandbox gating
+
+Hosted Metal V2 nested KVM is strictly opt-in per organization and per sandbox
+(#8818, #9010) because nested virtualization widens the host attack surface and
+disables live migration and UFFD wake.
+
+- **Organization access request workflow.** Organization owners and admins
+  request nested KVM access with a justification note through Dashboard
+  Organization Settings (`/{slug}/nested-kvm/`) or
+  `cw org request-access nested-kvm --reason "<use case>"`. Organization members
+  can inspect current access and request status via Organization Settings or
+  `cw runtime capabilities -o json`. At most one `pending` request may exist per
+  organization at a time.
+- **Admin Console review.** Global administrators review pending and historical
+  requests in the Admin Console (`/admin/nested-kvm/` and
+  `/admin/organizations/{id}/`). Approving a request atomically updates the
+  request to `approved`, enables `organizations.nested_kvm_enabled`, and writes
+  an audit entry. Denying records a review note and marks the request `denied`.
+  Revoking atomically sets `organizations.nested_kvm_enabled = false`, marks
+  approved access `revoked`, writes an audit entry, and blocks new nested KVM
+  sandbox creates.
+- **Per-sandbox cloud gating.** Approved organizations opt into nested KVM per
+  sandbox with `cw create --cloud --nested-kvm` (or
+  `CreateEnvironmentRequest.nested_kvm = true`), rather than forcing every
+  sandbox in the organization onto nested KVM. Unapproved organizations fail
+  closed before billing with `failed_precondition` and structured error code
+  `nested_kvm_access_required`, carrying an actionable hint pointing to
+  Organization Settings and `cw org request-access nested-kvm`. Confidential
+  isolation and enrolled hosts refuse `--nested-kvm` fail-closed.
+- The acceptance journey is
+  [docs/journeys/nested-kvm.md](docs/journeys/nested-kvm.md).
+
 ### Placements
 
 A **placement** is where an environment runs. The same `cw` commands work in

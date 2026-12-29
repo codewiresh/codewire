@@ -293,6 +293,9 @@ pub fn hint_for_code(code: &str) -> Option<&'static str> {
             "Wait for in-flight organization mutations to be reconciled"
         }
         "access_denied" => "Only the environment creator or granted users can perform this action",
+        "nested_kvm_access_required" => {
+            "Request access in Dashboard Organization Settings or run 'cw org request-access nested-kvm --reason \"<use case>\"'"
+        }
         _ => return None,
     })
 }

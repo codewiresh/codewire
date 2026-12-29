@@ -180,6 +180,17 @@ pub(crate) struct AdminPricingTemplate<'a> {
 }
 
 #[derive(Template)]
+#[template(path = "admin-nested-kvm.html")]
+pub(crate) struct AdminNestedKvmTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) rows: &'a [crate::admin_connect::AdminNestedKvmAccessRequestRow],
+    pub(crate) status_filter: &'a str,
+    pub(crate) csrf_token: &'a str,
+    pub(crate) message: &'a str,
+    pub(crate) error: &'a str,
+}
+
+#[derive(Template)]
 #[template(path = "admin-rate-limits.html")]
 pub(crate) struct AdminRateLimitsTemplate<'a> {
     pub(crate) view: &'a DashboardView,

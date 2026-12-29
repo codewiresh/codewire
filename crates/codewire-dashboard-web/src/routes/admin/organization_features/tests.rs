@@ -36,7 +36,21 @@ fn submission(
         mesh_inbox: None,
         otel_export_was: None,
         otel_export: None,
+        nested_kvm_was: None,
+        nested_kvm: None,
     }
+}
+
+#[test]
+fn nested_kvm_has_its_own_switch() {
+    let mut form = submission((None, false), (None, false), (Some(true), true));
+    form.nested_kvm_was = Some(false);
+    form.nested_kvm = Some("on".into());
+    assert_eq!(changes(&form), [(Feature::NestedKvm, true)]);
+
+    form.nested_kvm_was = Some(true);
+    form.nested_kvm = None;
+    assert_eq!(changes(&form), [(Feature::NestedKvm, false)]);
 }
 
 #[test]
