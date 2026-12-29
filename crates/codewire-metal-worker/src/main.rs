@@ -15,7 +15,8 @@ use codewire_metal_worker::migration_tunnel::{
     DEFAULT_MIGRATION_PORT_END, DEFAULT_MIGRATION_PORT_START,
 };
 use codewire_metal_worker::mtls::{
-    CW_METAL_TLS_ALLOWED_CONTROL_SANS_ENV, CW_METAL_TLS_ALLOWED_PEER_SANS_ENV, MtlsAuthorizer,
+    AuthorizedMtlsPeer, CW_METAL_TLS_ALLOWED_CONTROL_SANS_ENV, CW_METAL_TLS_ALLOWED_PEER_SANS_ENV,
+    MtlsAuthorizer,
 };
 use codewire_metal_worker::netns::LinuxNetnsManager;
 use codewire_metal_worker::nvme_cache::NvmeChunkCache;
@@ -830,8 +831,12 @@ async fn async_main() -> anyhow::Result<()> {
             (Some((files, true)), Some(authorizer)) => {
                 let tls_listener = PeerTlsListener::new(listener, files)
                     .context("initialize mTLS control API listener")?;
+                let auth_listener = AuthorizedPeerTlsListener {
+                    inner: NoDelayTlsListener(tls_listener),
+                    authorizer: Arc::new(authorizer.clone()),
+                };
                 serve_control_listener(
-                    NoDelayTlsListener(tls_listener),
+                    auth_listener,
                     build_mtls_router(state, authorizer),
                     shutdown,
                 )
@@ -866,6 +871,30 @@ async fn async_main() -> anyhow::Result<()> {
         hosted.shutdown_warm_pull_vm().await;
     }
     serve_result
+}
+
+struct AuthorizedPeerTlsListener {
+    inner: NoDelayTlsListener<PeerTlsListener>,
+    authorizer: Arc<MtlsAuthorizer>,
+}
+
+impl axum::serve::Listener for AuthorizedPeerTlsListener {
+    type Io = <NoDelayTlsListener<PeerTlsListener> as axum::serve::Listener>::Io;
+    type Addr = AuthorizedMtlsPeer;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, peer) =
+            <NoDelayTlsListener<PeerTlsListener> as axum::serve::Listener>::accept(&mut self.inner)
+                .await;
+        let authorized = self.authorizer.authorize_peer_once(peer);
+        (stream, authorized)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner
+            .local_addr()
+            .map(|peer| self.authorizer.authorize_peer_once(peer))
+    }
 }
 
 struct NoDelayTcpListener(tokio::net::TcpListener);

@@ -66,13 +66,18 @@ impl MetalDriver {
     /// worker node, skipping unreachable nodes with a warning so one degraded
     /// worker never blinds telemetry or containment for healthy nodes.
     pub async fn list_all_telemetry(&self) -> Vec<VmTelemetrySnapshot> {
+        let futs = self.config.endpoints.iter().map(|ep| {
+            let node_name = ep.node_name.clone();
+            async move { (node_name, self.list_node_telemetry(&ep.node_name).await) }
+        });
+        let results = futures::future::join_all(futs).await;
         let mut all = Vec::new();
-        for ep in &self.config.endpoints {
-            match self.list_node_telemetry(&ep.node_name).await {
+        for (node_name, outcome) in results {
+            match outcome {
                 Ok(mut snaps) => all.append(&mut snaps),
                 Err(error) => {
                     tracing::warn!(
-                        node = %ep.node_name,
+                        node = %node_name,
                         %error,
                         "metal-v2 telemetry poll failed for worker node"
                     );

@@ -13,16 +13,18 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
 
 use crate::error::WorkerError;
 use crate::types::validate_vm_id;
 use crate::uffd::{
     CHUNK_SHA256_HEADER, CachedChunkSource, ChunkManifest, ChunkSource, FaultResolution,
-    MAX_CHUNK_BYTES, SNAPSHOT_ORG_HEADER, UffdPagerStats, probe_uffd_capability, sha256_hex,
+    HOST_PAGE_SIZE, MAX_CHUNK_BYTES, SNAPSHOT_ORG_HEADER, UffdPagerStats, probe_uffd_capability,
+    sha256_hex,
 };
 use crate::uffd_bridge::{FatalFaultCallback, UffdBridge, UffdBridgeMode, UffdFallbackPolicy};
+use crate::uffd_packed::{
+    R2_CHUNK_MAGIC_V2, compress_zstd_level1, decompress_zstd_bounded, is_zero_page,
+};
 use crate::uffd_scheduler::DownloadScheduler;
 
 /// Default per-request timeout for peer snapshot manifest and chunk fetches.
@@ -30,6 +32,19 @@ pub const DEFAULT_PEER_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Default per-VM read-through chunk cache budget (64 MiB).
 pub const DEFAULT_UFFD_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default host-wide shared UFFD RAM cache budget (256 MiB).
+pub const DEFAULT_HOST_UFFD_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Header used to negotiate zero-stripped zstd-L1 (`CWUFD02`) peer chunk
+/// encoding over pooled HTTP/2 peer links.
+pub const CHUNK_ENCODING_HEADER: &str = "x-codewire-chunk-encoding";
+/// Value of [`CHUNK_ENCODING_HEADER`] selecting `CWUFD02` peer framing.
+pub const CHUNK_ENCODING_CWUFD02: &str = "cwufd02";
+
+/// Fixed header size for `CWUFD02` peer wire frames:
+/// 8B magic (`CWUFD02\0`) + 4B `logical_len` + 4B `uncompressed_len`.
+const PEER_CWUFD02_HEADER_BYTES: usize = 16;
 
 /// Maximum serialized manifest response size accepted from a peer worker (8 MiB).
 const MAX_MANIFEST_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -164,14 +179,16 @@ impl PeerEndpointUrl {
     }
 }
 
-/// Authenticated, tenant-scoped HTTP/HTTPS client for fetching sparse snapshot
-/// manifests and verified RAM chunks from a peer `cw-metal-worker`.
+/// Authenticated, tenant-scoped pooled HTTP/2 client for fetching sparse
+/// snapshot manifests and verified (`CWUFD02`) RAM chunks from a peer
+/// `cw-metal-worker`.
 #[derive(Clone)]
 pub struct HttpPeerChunkSource {
     endpoint: PeerEndpointUrl,
     auth_token: Option<Arc<String>>,
     timeout: Duration,
-    https_client: Option<reqwest::Client>,
+    http_client: reqwest::Client,
+    mtls_enabled: bool,
 }
 
 impl std::fmt::Debug for HttpPeerChunkSource {
@@ -183,7 +200,7 @@ impl std::fmt::Debug for HttpPeerChunkSource {
                 &self.auth_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("timeout", &self.timeout)
-            .field("mtls_enabled", &self.https_client.is_some())
+            .field("mtls_enabled", &self.mtls_enabled)
             .finish()
     }
 }
@@ -204,7 +221,7 @@ impl HttpPeerChunkSource {
         tls: Option<&PeerTlsConfig>,
     ) -> Result<Self, WorkerError> {
         let endpoint = PeerEndpointUrl::parse(peer_worker_url)?;
-        let https_client = match (endpoint.is_https, tls) {
+        let (http_client, mtls_enabled) = match (endpoint.is_https, tls) {
             (false, Some(_)) => {
                 return Err(WorkerError::InvalidRequest(format!(
                     "plaintext http:// peer_worker_url {peer_worker_url:?} is forbidden when peer mTLS is enabled"
@@ -215,14 +232,15 @@ impl HttpPeerChunkSource {
                     "https:// peer_worker_url {peer_worker_url:?} requires peer mTLS configuration"
                 )));
             }
-            (false, None) => None,
-            (true, Some(tls)) => Some(build_peer_mtls_client(timeout, tls)?),
+            (false, None) => (build_peer_plain_client(timeout)?, false),
+            (true, Some(tls)) => (build_peer_mtls_client(timeout, tls)?, true),
         };
         Ok(Self {
             endpoint,
             auth_token,
             timeout,
-            https_client,
+            http_client,
+            mtls_enabled,
         })
     }
 
@@ -238,7 +256,7 @@ impl HttpPeerChunkSource {
             .endpoint
             .path_for(&format!("/v1/snapshots/{snapshot_id}/manifest"));
         let resp = self
-            .get_raw(&path, organization_id, MAX_MANIFEST_RESPONSE_BYTES)
+            .get_raw(&path, organization_id, MAX_MANIFEST_RESPONSE_BYTES, false)
             .await?;
         let manifest: ChunkManifest = serde_json::from_slice(&resp.body).map_err(|err| {
             WorkerError::Uffd(format!(
@@ -259,10 +277,11 @@ impl HttpPeerChunkSource {
         path: &str,
         organization_id: &str,
         max_bytes: usize,
+        accept_cwufd02: bool,
     ) -> Result<RawHttpResponse, WorkerError> {
         tokio::time::timeout(
             self.timeout,
-            self.get_raw_inner(path, organization_id, max_bytes),
+            self.get_raw_pooled(path, organization_id, max_bytes, accept_cwufd02),
         )
         .await
         .map_err(|_| {
@@ -274,86 +293,28 @@ impl HttpPeerChunkSource {
         })?
     }
 
-    async fn get_raw_inner(
+    async fn get_raw_pooled(
         &self,
         path: &str,
         organization_id: &str,
         max_bytes: usize,
-    ) -> Result<RawHttpResponse, WorkerError> {
-        if let Some(client) = &self.https_client {
-            return self
-                .get_raw_https(client, path, organization_id, max_bytes)
-                .await;
-        }
-        let mut stream = TcpStream::connect(&self.endpoint.connect_addr)
-            .await
-            .map_err(|err| {
-                WorkerError::Uffd(format!(
-                    "connect peer worker {} for {path}: {err}",
-                    self.endpoint.connect_addr
-                ))
-            })?;
-
-        let mut request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n{SNAPSHOT_ORG_HEADER}: {organization_id}\r\n",
-            self.endpoint.host_header
-        );
-        if let Some(token) = &self.auth_token {
-            validate_header_value(token, "authorization")?;
-            request.push_str("Authorization: Bearer ");
-            request.push_str(token);
-            request.push_str("\r\n");
-        }
-        request.push_str("\r\n");
-
-        stream
-            .write_all(request.as_bytes())
-            .await
-            .map_err(|err| WorkerError::Uffd(format!("write peer request {path}: {err}")))?;
-        stream
-            .flush()
-            .await
-            .map_err(|err| WorkerError::Uffd(format!("flush peer request {path}: {err}")))?;
-
-        let mut raw = Vec::new();
-        let mut limited = stream.take(u64::try_from(max_bytes).unwrap_or(u64::MAX));
-        limited
-            .read_to_end(&mut raw)
-            .await
-            .map_err(|err| WorkerError::Uffd(format!("read peer response {path}: {err}")))?;
-
-        let parsed = parse_http_response(&raw)?;
-        match parsed.status {
-            200..=299 => Ok(parsed),
-            401 => Err(WorkerError::Unauthorized),
-            403 => Err(WorkerError::EpochFencingViolation(format!(
-                "peer denied tenant-scoped snapshot access for {path}"
-            ))),
-            404 => Err(WorkerError::NotFound(path.to_owned())),
-            code => Err(WorkerError::Uffd(format!(
-                "peer worker returned HTTP {code} for {path}"
-            ))),
-        }
-    }
-
-    async fn get_raw_https(
-        &self,
-        client: &reqwest::Client,
-        path: &str,
-        organization_id: &str,
-        max_bytes: usize,
+        accept_cwufd02: bool,
     ) -> Result<RawHttpResponse, WorkerError> {
         let url = format!("{}{path}", self.endpoint.origin);
-        let mut req = client
+        let mut req = self
+            .http_client
             .get(&url)
             .header(SNAPSHOT_ORG_HEADER, organization_id);
+        if accept_cwufd02 {
+            req = req.header(CHUNK_ENCODING_HEADER, CHUNK_ENCODING_CWUFD02);
+        }
         if let Some(token) = &self.auth_token {
             validate_header_value(token, "authorization")?;
             req = req.bearer_auth(token.as_str());
         }
         let resp = req.send().await.map_err(|err| {
             WorkerError::Uffd(format!(
-                "peer worker HTTPS request {path} to {} failed: {err}",
+                "peer worker request {path} to {} failed: {err}",
                 self.endpoint.connect_addr
             ))
         })?;
@@ -363,19 +324,24 @@ impl HttpPeerChunkSource {
             .get(CHUNK_SHA256_HEADER)
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
+        let chunk_encoding = resp
+            .headers()
+            .get(CHUNK_ENCODING_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
         match status {
             200..=299 => {
                 let bytes = resp.bytes().await.map_err(|err| {
-                    WorkerError::Uffd(format!("read peer HTTPS response {path}: {err}"))
+                    WorkerError::Uffd(format!("read peer response {path}: {err}"))
                 })?;
                 if bytes.len() > max_bytes {
                     return Err(WorkerError::Uffd(format!(
-                        "peer HTTPS response {path} exceeded {max_bytes} bytes"
+                        "peer response {path} exceeded {max_bytes} bytes"
                     )));
                 }
                 Ok(RawHttpResponse {
-                    status,
                     chunk_sha256,
+                    chunk_encoding,
                     body: bytes.to_vec(),
                 })
             }
@@ -389,6 +355,17 @@ impl HttpPeerChunkSource {
             ))),
         }
     }
+}
+
+fn build_peer_plain_client(timeout: Duration) -> Result<reqwest::Client, WorkerError> {
+    reqwest::Client::builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(16)
+        .http2_adaptive_window(true)
+        .build()
+        .map_err(|err| WorkerError::Uffd(format!("build peer HTTP client: {err}")))
 }
 
 fn build_peer_mtls_client(
@@ -438,6 +415,9 @@ fn build_peer_mtls_client(
     let mut builder = reqwest::Client::builder()
         .connect_timeout(timeout)
         .timeout(timeout)
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(16)
+        .http2_adaptive_window(true)
         .tls_built_in_root_certs(false)
         .identity(identity);
     for cert in ca_certs {
@@ -446,6 +426,137 @@ fn build_peer_mtls_client(
     builder
         .build()
         .map_err(|err| WorkerError::Uffd(format!("build peer mTLS HTTP client: {err}")))
+}
+
+/// Encode a logical UFFD chunk into a zero-page-stripped zstd-L1 `CWUFD02`
+/// wire frame for peer-to-peer HTTP/2 transfer.
+pub fn encode_peer_chunk_cwufd02(logical_chunk: &[u8]) -> Result<Vec<u8>, WorkerError> {
+    let logical_len = u32::try_from(logical_chunk.len())
+        .map_err(|_| WorkerError::Uffd("peer chunk logical length exceeds u32".into()))?;
+    if logical_chunk.len() > MAX_CHUNK_BYTES as usize {
+        return Err(WorkerError::Uffd(format!(
+            "peer chunk logical length {} exceeds MAX_CHUNK_BYTES",
+            logical_chunk.len()
+        )));
+    }
+    let packed = if !logical_chunk.is_empty() && logical_chunk.len().is_multiple_of(HOST_PAGE_SIZE)
+    {
+        let total_pages = logical_chunk.len() / HOST_PAGE_SIZE;
+        let mut indices: Vec<u32> = Vec::new();
+        for page_idx in 0..total_pages {
+            let off = page_idx * HOST_PAGE_SIZE;
+            if !is_zero_page(&logical_chunk[off..off + HOST_PAGE_SIZE]) {
+                indices.push(u32::try_from(page_idx).unwrap_or(0));
+            }
+        }
+        let mut out = Vec::with_capacity(4 + indices.len() * (4 + HOST_PAGE_SIZE));
+        let count = u32::try_from(indices.len()).unwrap_or(0);
+        out.extend_from_slice(&count.to_le_bytes());
+        for &idx in &indices {
+            out.extend_from_slice(&idx.to_le_bytes());
+        }
+        for &idx in &indices {
+            let off = (idx as usize) * HOST_PAGE_SIZE;
+            out.extend_from_slice(&logical_chunk[off..off + HOST_PAGE_SIZE]);
+        }
+        out
+    } else {
+        logical_chunk.to_vec()
+    };
+
+    let uncompressed_len = u32::try_from(packed.len())
+        .map_err(|_| WorkerError::Uffd("peer packed chunk length exceeds u32".into()))?;
+    let compressed = compress_zstd_level1(&packed);
+    let mut wire = Vec::with_capacity(PEER_CWUFD02_HEADER_BYTES + compressed.len());
+    wire.extend_from_slice(&R2_CHUNK_MAGIC_V2);
+    wire.extend_from_slice(&logical_len.to_le_bytes());
+    wire.extend_from_slice(&uncompressed_len.to_le_bytes());
+    wire.extend_from_slice(&compressed);
+    Ok(wire)
+}
+
+/// Decode a `CWUFD02` peer wire frame back into its full logical chunk bytes.
+pub fn decode_peer_chunk_cwufd02(wire: &[u8]) -> Result<Vec<u8>, WorkerError> {
+    if wire.len() < PEER_CWUFD02_HEADER_BYTES || wire[0..8] != R2_CHUNK_MAGIC_V2 {
+        return Err(WorkerError::Uffd(
+            "invalid CWUFD02 peer chunk header".into(),
+        ));
+    }
+    let logical_len =
+        u32::from_le_bytes(wire[8..12].try_into().expect("4-byte logical_len")) as usize;
+    let uncompressed_len =
+        u32::from_le_bytes(wire[12..16].try_into().expect("4-byte uncompressed_len")) as usize;
+    if logical_len > MAX_CHUNK_BYTES as usize {
+        return Err(WorkerError::Uffd(format!(
+            "CWUFD02 peer chunk logical_len {logical_len} exceeds MAX_CHUNK_BYTES"
+        )));
+    }
+    let max_uncompressed = if logical_len.is_multiple_of(HOST_PAGE_SIZE) {
+        4 + (logical_len / HOST_PAGE_SIZE) * (4 + HOST_PAGE_SIZE)
+    } else {
+        logical_len
+    };
+    if uncompressed_len > max_uncompressed {
+        return Err(WorkerError::Uffd(format!(
+            "CWUFD02 peer chunk uncompressed_len {uncompressed_len} exceeds cap {max_uncompressed}"
+        )));
+    }
+    let packed = decompress_zstd_bounded(&wire[PEER_CWUFD02_HEADER_BYTES..], uncompressed_len)?;
+    if packed.len() != uncompressed_len {
+        return Err(WorkerError::Uffd(format!(
+            "CWUFD02 peer chunk decompressed length {} != declared {}",
+            packed.len(),
+            uncompressed_len
+        )));
+    }
+    if logical_len == 0 || !logical_len.is_multiple_of(HOST_PAGE_SIZE) {
+        if packed.len() != logical_len {
+            return Err(WorkerError::Uffd(
+                "CWUFD02 peer chunk raw length mismatch".into(),
+            ));
+        }
+        return Ok(packed);
+    }
+
+    if packed.len() < 4 {
+        return Err(WorkerError::Uffd(
+            "CWUFD02 peer chunk truncated page count".into(),
+        ));
+    }
+    let page_count =
+        u32::from_le_bytes(packed[0..4].try_into().expect("4-byte page_count")) as usize;
+    let total_pages = logical_len / HOST_PAGE_SIZE;
+    if page_count > total_pages {
+        return Err(WorkerError::Uffd(
+            "CWUFD02 peer chunk page_count exceeds logical pages".into(),
+        ));
+    }
+    let expected_packed_len = 4 + page_count * (4 + HOST_PAGE_SIZE);
+    if packed.len() != expected_packed_len {
+        return Err(WorkerError::Uffd(
+            "CWUFD02 peer chunk payload length mismatch".into(),
+        ));
+    }
+    let mut out = vec![0u8; logical_len];
+    let pages_start = 4 + page_count * 4;
+    for i in 0..page_count {
+        let idx_off = 4 + i * 4;
+        let page_idx = u32::from_le_bytes(
+            packed[idx_off..idx_off + 4]
+                .try_into()
+                .expect("4-byte page index"),
+        ) as usize;
+        if page_idx >= total_pages {
+            return Err(WorkerError::Uffd(
+                "CWUFD02 peer chunk page index out of range".into(),
+            ));
+        }
+        let src_off = pages_start + i * HOST_PAGE_SIZE;
+        let dst_off = page_idx * HOST_PAGE_SIZE;
+        out[dst_off..dst_off + HOST_PAGE_SIZE]
+            .copy_from_slice(&packed[src_off..src_off + HOST_PAGE_SIZE]);
+    }
+    Ok(out)
 }
 
 #[async_trait]
@@ -462,22 +573,31 @@ impl ChunkSource for HttpPeerChunkSource {
             .endpoint
             .path_for(&format!("/v1/snapshots/{snapshot_id}/chunks/{chunk_index}"));
         let resp = self
-            .get_raw(&path, organization_id, MAX_CHUNK_RESPONSE_BYTES)
+            .get_raw(&path, organization_id, MAX_CHUNK_RESPONSE_BYTES, true)
             .await?;
+        let body = if resp
+            .chunk_encoding
+            .as_deref()
+            .is_some_and(|enc| enc.eq_ignore_ascii_case(CHUNK_ENCODING_CWUFD02))
+        {
+            decode_peer_chunk_cwufd02(&resp.body)?
+        } else {
+            resp.body
+        };
         if let Some(expected_sha) = resp.chunk_sha256
-            && sha256_hex(&resp.body) != expected_sha
+            && sha256_hex(&body) != expected_sha
         {
             return Err(WorkerError::Uffd(format!(
                 "peer chunk header SHA-256 mismatch for {snapshot_id}:chunk:{chunk_index}"
             )));
         }
-        Ok(resp.body)
+        Ok(body)
     }
 }
 
 struct RawHttpResponse {
-    status: u16,
     chunk_sha256: Option<String>,
+    chunk_encoding: Option<String>,
     body: Vec<u8>,
 }
 
@@ -488,92 +608,6 @@ fn validate_header_value(value: &str, name: &str) -> Result<(), WorkerError> {
         )));
     }
     Ok(())
-}
-
-fn parse_http_response(raw: &[u8]) -> Result<RawHttpResponse, WorkerError> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| WorkerError::Uffd("malformed HTTP response from peer worker".into()))?;
-    let head = std::str::from_utf8(&raw[..split])
-        .map_err(|_| WorkerError::Uffd("non-UTF-8 HTTP headers from peer worker".into()))?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| WorkerError::Uffd("empty HTTP status line from peer worker".into()))?;
-    let mut status_parts = status_line.split_whitespace();
-    let _version = status_parts.next();
-    let status: u16 = status_parts
-        .next()
-        .ok_or_else(|| WorkerError::Uffd(format!("malformed peer status line: {status_line:?}")))?
-        .parse()
-        .map_err(|_| WorkerError::Uffd(format!("invalid peer status code: {status_line:?}")))?;
-
-    let mut chunk_sha256 = None;
-    let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
-    for line in lines {
-        if let Some((name, val)) = line.split_once(':') {
-            let lower = name.trim().to_ascii_lowercase();
-            let val = val.trim();
-            if lower == CHUNK_SHA256_HEADER {
-                chunk_sha256 = Some(val.to_owned());
-            } else if lower == "content-length" {
-                content_length = val.parse::<usize>().ok();
-            } else if lower == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
-            }
-        }
-    }
-
-    let raw_body = &raw[split + 4..];
-    let body = if is_chunked {
-        decode_chunked_body(raw_body)?
-    } else if let Some(len) = content_length {
-        if raw_body.len() < len {
-            return Err(WorkerError::Uffd(format!(
-                "truncated peer response body: expected {len} bytes, got {}",
-                raw_body.len()
-            )));
-        }
-        raw_body[..len].to_vec()
-    } else {
-        raw_body.to_vec()
-    };
-
-    Ok(RawHttpResponse {
-        status,
-        chunk_sha256,
-        body,
-    })
-}
-
-fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, WorkerError> {
-    let mut out = Vec::new();
-    loop {
-        let crlf = input
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or_else(|| WorkerError::Uffd("malformed chunked transfer framing".into()))?;
-        let size_line = std::str::from_utf8(&input[..crlf])
-            .map_err(|_| WorkerError::Uffd("non-UTF-8 chunk size header".into()))?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| WorkerError::Uffd(format!("invalid chunk size {size_hex:?}")))?;
-        input = &input[crlf + 2..];
-        if size == 0 {
-            break;
-        }
-        let end = size
-            .checked_add(2)
-            .ok_or_else(|| WorkerError::Uffd("chunk size overflow".into()))?;
-        if input.len() < end || &input[size..end] != b"\r\n" {
-            return Err(WorkerError::Uffd("truncated chunked body segment".into()));
-        }
-        out.extend_from_slice(&input[..size]);
-        input = &input[end..];
-    }
-    Ok(out)
 }
 
 /// Live UFFD lazy-paging session attached to a running `UffdLazyWake` VM.
@@ -744,17 +778,92 @@ mod tests {
     }
 
     #[test]
-    fn chunked_transfer_body_decodes_cleanly() {
-        let encoded = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        let decoded = decode_chunked_body(encoded).expect("decode chunked");
-        assert_eq!(decoded, b"hello world");
+    fn peer_cwufd02_roundtrip_strips_zero_pages_and_shrinks_payload() {
+        let mut chunk = vec![0u8; 64 * 1024]; // 16 pages, only 2 non-zero
+        chunk[HOST_PAGE_SIZE..HOST_PAGE_SIZE + 64].fill(0xAB);
+        chunk[10 * HOST_PAGE_SIZE..10 * HOST_PAGE_SIZE + 128].fill(0xCD);
+
+        let encoded = encode_peer_chunk_cwufd02(&chunk).expect("encode cwufd02");
+        assert!(
+            encoded.len() < chunk.len() / 4,
+            "expected zero-stripped zstd payload to be much smaller than 64 KiB, got {}",
+            encoded.len()
+        );
+        let decoded = decode_peer_chunk_cwufd02(&encoded).expect("decode cwufd02");
+        assert_eq!(decoded, chunk);
     }
 
     #[test]
-    fn chunked_transfer_body_refuses_overflowing_chunk_size() {
-        let overflow = format!("{:x}\r\nabc", usize::MAX);
-        assert!(decode_chunked_body(overflow.as_bytes()).is_err());
-        let near_overflow = format!("{:x}\r\nabc", usize::MAX - 1);
-        assert!(decode_chunked_body(near_overflow.as_bytes()).is_err());
+    fn peer_cwufd02_rejects_bad_magic_and_truncated_frames() {
+        assert!(decode_peer_chunk_cwufd02(b"BADMAGIC12345678").is_err());
+        assert!(decode_peer_chunk_cwufd02(b"CWUFD02\0").is_err());
+    }
+
+    #[tokio::test]
+    async fn shared_chunk_cache_deduplicates_within_tenant_and_isolates_cross_tenant() {
+        use crate::uffd::{ChunkDescriptor, SharedChunkCache};
+
+        struct StaticSource(Vec<u8>);
+        #[async_trait]
+        impl ChunkSource for StaticSource {
+            async fn fetch_chunk(
+                &self,
+                _organization_id: &str,
+                _snapshot_id: &str,
+                _chunk_index: u32,
+            ) -> Result<Vec<u8>, WorkerError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let data = vec![0x7Eu8; 16 * 1024];
+        let digest = sha256_hex(&data);
+        let upstream: Arc<dyn ChunkSource> = Arc::new(StaticSource(data.clone()));
+
+        let shared = Arc::new(SharedChunkCache::new(4 * 1024 * 1024));
+        let src_a =
+            CachedChunkSource::with_shared_cache(Arc::clone(&upstream), Arc::clone(&shared));
+        let src_b =
+            CachedChunkSource::with_shared_cache(Arc::clone(&upstream), Arc::clone(&shared));
+
+        let desc = ChunkDescriptor {
+            chunk_index: 0,
+            byte_len: u32::try_from(data.len()).unwrap(),
+            sha256_hex: digest,
+        };
+
+        // First fetch populates the shared host-wide RAM cache.
+        let got = src_a
+            .fetch_verified("org-a", "snap-1", &desc)
+            .await
+            .unwrap();
+        assert_eq!(got.as_slice(), data.as_slice());
+        assert_eq!(src_a.remote_fetches(), 1);
+
+        // Second source for the same org + same snapshot hits shared cache (0 remote fetches).
+        let hit_same = src_b
+            .fetch_verified("org-a", "snap-1", &desc)
+            .await
+            .unwrap();
+        assert_eq!(hit_same.as_slice(), data.as_slice());
+        assert_eq!(src_b.remote_fetches(), 0);
+        assert_eq!(src_b.cache_hits(), 1);
+
+        // Same org + different snapshot with identical content hits digest dedup (0 remote fetches).
+        let hit_dedup = src_b
+            .fetch_verified("org-a", "snap-2", &desc)
+            .await
+            .unwrap();
+        assert_eq!(hit_dedup.as_slice(), data.as_slice());
+        assert_eq!(src_b.remote_fetches(), 0);
+        assert_eq!(src_b.cache_hits(), 2);
+
+        // Different org MUST NOT share cached chunks across tenant boundary.
+        let miss_other_org = src_b
+            .fetch_verified("org-b", "snap-1", &desc)
+            .await
+            .unwrap();
+        assert_eq!(miss_other_org.as_slice(), data.as_slice());
+        assert_eq!(src_b.remote_fetches(), 1);
     }
 }

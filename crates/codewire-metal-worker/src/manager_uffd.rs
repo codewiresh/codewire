@@ -16,8 +16,8 @@ use crate::uffd::{
 };
 use crate::uffd_bridge::{FatalFaultCallback, UffdBridgeMode, UffdFallbackPolicy};
 use crate::uffd_peer::{
-    ActiveUffdSession, DEFAULT_PEER_FETCH_TIMEOUT, DEFAULT_UFFD_CACHE_BYTES, DemandFaultResponse,
-    FaultResolutionKind, HttpPeerChunkSource, PeerTlsConfig,
+    ActiveUffdSession, DEFAULT_PEER_FETCH_TIMEOUT, DemandFaultResponse, FaultResolutionKind,
+    HttpPeerChunkSource, PeerTlsConfig,
 };
 use crate::uffd_r2::{
     DEFAULT_R2_FETCH_TIMEOUT, HttpR2ObjectStore, R2AeadChunkSource, R2ObjectStore,
@@ -283,7 +283,10 @@ impl MetalVmManager {
             remote_source
         };
 
-        let cached = Arc::new(CachedChunkSource::new(upstream, DEFAULT_UFFD_CACHE_BYTES));
+        let cached = Arc::new(CachedChunkSource::with_shared_cache(
+            upstream,
+            Arc::clone(&self.uffd_ram_cache),
+        ));
         // Pre-warm the initial REAP hot chunk (or first present chunk)
         // concurrently with Cloud Hypervisor process setup so the first guest
         // fault hits RAM cache immediately.

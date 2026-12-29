@@ -26,7 +26,7 @@ use crate::migration::{
     RemoveOverlayRouteRequest, SourceFenceReceipt, SyncOverlayRouteRequest,
     TransferMigrationRequest, TransferMigrationResponse,
 };
-use crate::mtls::{MtlsAuthorizer, MtlsCallerRole};
+use crate::mtls::{AuthorizedMtlsPeer, MtlsAuthorizer, MtlsCallerRole};
 use crate::overlay::OverlayRouteEntry;
 use crate::telemetry::{
     QuarantineVmRequest, QuarantineVmResponse, ThrottleVmRequest, ThrottleVmResponse,
@@ -215,15 +215,28 @@ pub fn build_mtls_router(state: ServerState, authorizer: MtlsAuthorizer) -> Rout
         .merge(peer_snapshot)
 }
 
+fn resolve_mtls_role(
+    authorizer: &MtlsAuthorizer,
+    req: &Request,
+) -> Result<MtlsCallerRole, WorkerError> {
+    if let Some(ConnectInfo(cached)) = req.extensions().get::<ConnectInfo<AuthorizedMtlsPeer>>() {
+        return cached
+            .role
+            .clone()
+            .map_err(crate::mtls::AuthorizedMtlsError::into_worker_error);
+    }
+    let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<TlsPeer>>() else {
+        return Err(WorkerError::Unauthorized);
+    };
+    authorizer.authorize_peer(peer)
+}
+
 async fn require_control_plane_mtls(
     State(authorizer): State<Arc<MtlsAuthorizer>>,
     req: Request,
     next: Next,
 ) -> Response {
-    let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<TlsPeer>>() else {
-        return WorkerError::Unauthorized.into_response();
-    };
-    match authorizer.authorize_peer(peer) {
+    match resolve_mtls_role(&authorizer, &req) {
         Ok(MtlsCallerRole::ControlPlane) => next.run(req).await,
         Ok(MtlsCallerRole::PeerWorker) => WorkerError::Forbidden(
             "peer worker mTLS identity is not permitted on control-plane routes".to_owned(),
@@ -238,10 +251,7 @@ async fn require_peer_or_control_mtls(
     req: Request,
     next: Next,
 ) -> Response {
-    let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<TlsPeer>>() else {
-        return WorkerError::Unauthorized.into_response();
-    };
-    match authorizer.authorize_peer(peer) {
+    match resolve_mtls_role(&authorizer, &req) {
         Ok(MtlsCallerRole::ControlPlane | MtlsCallerRole::PeerWorker) => next.run(req).await,
         Err(err) => err.into_response(),
     }
@@ -1009,7 +1019,20 @@ async fn get_snapshot_chunk(
     if let Ok(val) = HeaderValue::from_str(&sha256_hex) {
         resp_headers.insert(HeaderName::from_static(CHUNK_SHA256_HEADER), val);
     }
-    Ok((StatusCode::OK, resp_headers, bytes).into_response())
+    let wants_cwufd02 = headers
+        .get(crate::uffd_peer::CHUNK_ENCODING_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case(crate::uffd_peer::CHUNK_ENCODING_CWUFD02));
+    let payload = if wants_cwufd02 {
+        resp_headers.insert(
+            HeaderName::from_static(crate::uffd_peer::CHUNK_ENCODING_HEADER),
+            HeaderValue::from_static(crate::uffd_peer::CHUNK_ENCODING_CWUFD02),
+        );
+        crate::uffd_peer::encode_peer_chunk_cwufd02(&bytes)?
+    } else {
+        bytes
+    };
+    Ok((StatusCode::OK, resp_headers, payload).into_response())
 }
 
 const VSOCK_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);

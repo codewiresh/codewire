@@ -92,6 +92,25 @@ impl DiskIoLimits {
         Ok(())
     }
 
+    /// Scale IOPS and bandwidth proportionally with vCPU tier (`<=2 vCPU`
+    /// keeps the configured baseline; larger tiers scale linearly up to the
+    /// validated ceilings) so larger VMs are not pinned to a flat 3,000 IOPS
+    /// cap while small VMs stay bounded.
+    pub fn tier_scaled(self, resources: VmResources) -> Self {
+        let scale = u64::from(resources.vcpus.max(2)) / 2;
+        Self {
+            max_bw_bytes_per_sec: self
+                .max_bw_bytes_per_sec
+                .saturating_mul(scale)
+                .clamp(MIN_DISK_MAX_BW_BYTES_PER_SEC, MAX_DISK_MAX_BW_BYTES_PER_SEC),
+            max_iops: self
+                .max_iops
+                .saturating_mul(scale)
+                .clamp(MIN_DISK_MAX_IOPS, MAX_DISK_MAX_IOPS),
+            refill_time_ms: self.refill_time_ms,
+        }
+    }
+
     pub fn to_ch_rate_limit_group_arg(self, group_id: &str) -> Result<String, WorkerError> {
         self.validate()?;
         if group_id.is_empty()
@@ -274,6 +293,11 @@ impl CloudHypervisorArgs {
             .map_err(WorkerError::InvalidRequest)?;
         let rate_limit_arg = match io_limits {
             Some(limits) => Some(limits.to_ch_rate_limit_group_arg("disk0")?),
+            None if !spec.extra_volumes.is_empty() => Some(
+                DiskIoLimits::default()
+                    .tier_scaled(spec.resources)
+                    .to_ch_rate_limit_group_arg("disk0")?,
+            ),
             None => None,
         };
         let api_socket = spec.vm_state_dir.join("ch.sock");
@@ -412,6 +436,13 @@ impl CloudHypervisorArgs {
                 ]);
                 let direct_opts =
                     crate::disk_io::cloud_hypervisor_disk_direct_opts(&spec.disk_path);
+                // Always pass `sparse=on` so guest `FITRIM` / `VIRTIO_BLK_T_DISCARD`
+                // punches holes in `state.raw` even when buffered I/O is used.
+                let disk_opts = if direct_opts.is_empty() {
+                    "sparse=on,"
+                } else {
+                    direct_opts
+                };
                 if let Some(group_arg) = rate_limit_arg {
                     args.extend([
                         "--rate-limit-group".to_owned(),
@@ -420,7 +451,7 @@ impl CloudHypervisorArgs {
                         format!(
                             "path={},{}image_type=raw,rate_limit_group=disk0",
                             spec.disk_path.display(),
-                            direct_opts
+                            disk_opts
                         ),
                     ]);
                 } else {
@@ -429,7 +460,7 @@ impl CloudHypervisorArgs {
                         format!(
                             "path={},{}image_type=raw,{}",
                             spec.disk_path.display(),
-                            direct_opts,
+                            disk_opts,
                             DEFAULT_DISK_RATE_LIMITER_ARGS
                         ),
                     ]);
@@ -437,15 +468,13 @@ impl CloudHypervisorArgs {
                 for vol in &spec.extra_volumes {
                     let readonly = if vol.read_only { "on" } else { "off" };
                     let direct = if vol.direct_io { "on" } else { "off" };
-                    let rate_arg = if vol.read_only {
-                        String::new()
-                    } else {
-                        ",bw_size=1258291200,bw_one_time_burst=1258291200,bw_refill_time=1000,ops_size=10000,ops_one_time_burst=10000,ops_refill_time=1000".to_owned()
-                    };
+                    // Share the VM's single tier-scaled `disk0` rate-limit group
+                    // across root and extra volumes so attaching extra disks
+                    // cannot multiply aggregate IOPS/bandwidth ceilings.
                     args.extend([
                         "--disk".to_owned(),
                         format!(
-                            "path={},readonly={readonly},direct={direct},serial={},image_type=raw,sparse=on{rate_arg}",
+                            "path={},readonly={readonly},direct={direct},serial={},image_type=raw,sparse=on,rate_limit_group=disk0",
                             vol.host_path.display(),
                             vol.serial,
                         ),
@@ -2376,5 +2405,99 @@ mod tests {
             cold.with_restore_ready_fd(9).is_err(),
             "ready_fd must be rejected without --restore"
         );
+    }
+
+    #[test]
+    fn tier_scaled_disk_io_limits_scale_with_vcpu_and_clamp_bounds() {
+        let base = DiskIoLimits::default();
+        let small = base.tier_scaled(VmResources {
+            vcpus: 1,
+            memory_mib: 1024,
+            disk_gib: 10,
+        });
+        assert_eq!(small.max_iops, DEFAULT_DISK_MAX_IOPS);
+        assert_eq!(
+            small.max_bw_bytes_per_sec,
+            DEFAULT_DISK_MAX_BW_BYTES_PER_SEC
+        );
+
+        let medium = base.tier_scaled(VmResources {
+            vcpus: 8,
+            memory_mib: 8192,
+            disk_gib: 20,
+        });
+        assert_eq!(medium.max_iops, DEFAULT_DISK_MAX_IOPS * 4);
+        assert_eq!(
+            medium.max_bw_bytes_per_sec,
+            DEFAULT_DISK_MAX_BW_BYTES_PER_SEC * 4
+        );
+
+        let huge = base.tier_scaled(VmResources {
+            vcpus: 64,
+            memory_mib: 65536,
+            disk_gib: 100,
+        });
+        assert_eq!(huge.max_bw_bytes_per_sec, MAX_DISK_MAX_BW_BYTES_PER_SEC);
+        assert!(huge.max_iops <= MAX_DISK_MAX_IOPS);
+    }
+
+    #[test]
+    fn extra_volumes_share_single_tier_scaled_rate_limit_group() {
+        let mut spec = sample_spec(LaunchMode::ColdBoot);
+        spec.resources.vcpus = 4;
+        spec.extra_volumes = vec![
+            VmmExtraVolume {
+                volume_id: "vol-1".into(),
+                host_path: PathBuf::from("/var/lib/cw/vol-1.raw"),
+                serial: "CWVOL0".into(),
+                mount_path: "/mnt/data".into(),
+                read_only: false,
+                direct_io: true,
+            },
+            VmmExtraVolume {
+                volume_id: "vol-2".into(),
+                host_path: PathBuf::from("/var/lib/cw/vol-2.raw"),
+                serial: "CWVOL1".into(),
+                mount_path: "/mnt/cache".into(),
+                read_only: true,
+                direct_io: false,
+            },
+        ];
+
+        let built =
+            CloudHypervisorArgs::build(Path::new("/usr/bin/cloud-hypervisor"), &spec).unwrap();
+        let groups: Vec<&str> = built
+            .args
+            .windows(2)
+            .filter_map(|w| (w[0] == "--rate-limit-group").then_some(w[1].as_str()))
+            .collect();
+        assert_eq!(
+            groups.len(),
+            1,
+            "must define exactly one shared rate-limit group"
+        );
+        assert!(groups[0].contains("id=disk0"));
+        assert!(groups[0].contains(&format!("ops_size={}", DEFAULT_DISK_MAX_IOPS * 2)));
+
+        let disks: Vec<&str> = built
+            .args
+            .windows(2)
+            .filter_map(|w| (w[0] == "--disk").then_some(w[1].as_str()))
+            .collect();
+        assert_eq!(disks.len(), 3);
+        for disk in disks {
+            assert!(
+                disk.contains("sparse=on"),
+                "disk must enable sparse=on: {disk}"
+            );
+            assert!(
+                disk.contains("rate_limit_group=disk0"),
+                "disk must share rate_limit_group=disk0: {disk}"
+            );
+            assert!(
+                !disk.contains("ops_size=10000"),
+                "extra volumes must not stack independent 10k IOPS limiters: {disk}"
+            );
+        }
     }
 }

@@ -81,12 +81,16 @@ pub trait SandboxApiTokenSource: Send + Sync + 'static {
 pub type TokenSourceFactory =
     Arc<dyn Fn(&str, Zeroizing<String>) -> Result<Arc<dyn SandboxApiTokenSource>> + Send + Sync>;
 
+/// Worker-wide shared upstream `reqwest::Client` cache keyed by target origin.
+type SharedUpstreamClients = Arc<Mutex<std::collections::HashMap<String, reqwest::Client>>>;
+
 /// Worker-wide configuration for spawning per-VM `<vsock_socket>_7785` proxies.
 #[derive(Clone)]
 pub struct MetalApiProxyConfig {
     pub api_addr: Option<SocketAddr>,
     pub extra_roots_pem: Option<Vec<u8>>,
     source_factory: TokenSourceFactory,
+    upstream_clients: SharedUpstreamClients,
 }
 
 impl MetalApiProxyConfig {
@@ -122,20 +126,33 @@ impl MetalApiProxyConfig {
             .transpose()?
             .flatten();
 
+        // Build one worker-wide pooled HTTP client for `:8087`
+        // (`IssueSandboxApiToken`) so spawning N VMs reuses a single TLS/H2
+        // connection pool and parses the CA bundle only once.
+        let binding_client = WorkspaceBindingTokenSource::build_client(
+            &binding_url,
+            binding_addr,
+            binding_roots_pem.as_deref(),
+        )?;
+        let endpoint_url = format!(
+            "{}{}",
+            binding_url.trim_end_matches('/'),
+            ISSUE_SANDBOX_API_TOKEN_PATH
+        );
+
         let source_factory: TokenSourceFactory = Arc::new(move |_vm_id, host_token| {
-            let src = WorkspaceBindingTokenSource::new(
-                binding_url.clone(),
-                binding_addr,
-                binding_roots_pem.clone(),
+            Ok(Arc::new(WorkspaceBindingTokenSource::with_client(
+                binding_client.clone(),
+                endpoint_url.clone(),
                 host_token,
-            )?;
-            Ok(Arc::new(src))
+            )))
         });
 
         Ok(Some(Self {
             api_addr,
             extra_roots_pem,
             source_factory,
+            upstream_clients: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }))
     }
 
@@ -150,6 +167,7 @@ impl MetalApiProxyConfig {
             api_addr,
             extra_roots_pem,
             source_factory,
+            upstream_clients: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -238,8 +256,17 @@ pub fn spawn_vm_api_proxy(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let api_addr = config.api_addr;
     let extra_roots_pem = config.extra_roots_pem.clone();
+    let upstream_clients = Arc::clone(&config.upstream_clients);
     let task = tokio::spawn(async move {
-        serve_listener(listener, source, api_addr, extra_roots_pem, shutdown_rx).await;
+        serve_listener_with_pool(
+            listener,
+            source,
+            api_addr,
+            extra_roots_pem,
+            upstream_clients,
+            shutdown_rx,
+        )
+        .await;
     });
     Ok(MetalApiProxyHandle {
         shutdown: shutdown_tx,
@@ -296,20 +323,21 @@ where
 }
 
 impl WorkspaceBindingTokenSource {
-    pub fn new(
-        binding_url: String,
+    pub fn build_client(
+        binding_url: &str,
         binding_addr: Option<SocketAddr>,
-        binding_roots_pem: Option<Vec<u8>>,
-        host_token: Zeroizing<String>,
-    ) -> Result<Self> {
-        let parsed = reqwest::Url::parse(&binding_url)
+        binding_roots_pem: Option<&[u8]>,
+    ) -> Result<reqwest::Client> {
+        let parsed = reqwest::Url::parse(binding_url)
             .with_context(|| format!("parse binding URL {binding_url:?}"))?;
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(MINT_RPC_TIMEOUT)
-            .timeout(MINT_RPC_TIMEOUT);
-        if let Some(pem) = binding_roots_pem.as_deref() {
+            .timeout(MINT_RPC_TIMEOUT)
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(16);
+        if let Some(pem) = binding_roots_pem {
             for cert in reqwest::Certificate::from_pem_bundle(pem)
                 .context("parse workspace-binding TLS roots")?
             {
@@ -319,19 +347,36 @@ impl WorkspaceBindingTokenSource {
         if let (Some(addr), Some(host)) = (binding_addr, parsed.host_str()) {
             builder = builder.resolve(host, addr);
         }
-        let client = builder
+        builder
             .build()
-            .context("build workspace-binding HTTP client")?;
+            .context("build workspace-binding HTTP client")
+    }
+
+    pub fn with_client(
+        client: reqwest::Client,
+        endpoint_url: String,
+        host_token: Zeroizing<String>,
+    ) -> Self {
+        Self {
+            client,
+            endpoint_url,
+            host_token,
+        }
+    }
+
+    pub fn new(
+        binding_url: String,
+        binding_addr: Option<SocketAddr>,
+        binding_roots_pem: Option<Vec<u8>>,
+        host_token: Zeroizing<String>,
+    ) -> Result<Self> {
+        let client = Self::build_client(&binding_url, binding_addr, binding_roots_pem.as_deref())?;
         let endpoint_url = format!(
             "{}{}",
             binding_url.trim_end_matches('/'),
             ISSUE_SANDBOX_API_TOKEN_PATH
         );
-        Ok(Self {
-            client,
-            endpoint_url,
-            host_token,
-        })
+        Ok(Self::with_client(client, endpoint_url, host_token))
     }
 }
 
@@ -493,7 +538,7 @@ struct ProxyState {
     tokens: Arc<TokenCache>,
     api_addr: Option<SocketAddr>,
     extra_roots_pem: Option<Vec<u8>>,
-    upstream_client: Arc<Mutex<Option<(String, reqwest::Client)>>>,
+    upstream_clients: SharedUpstreamClients,
 }
 
 impl ProxyState {
@@ -501,12 +546,13 @@ impl ProxyState {
         source: Arc<dyn SandboxApiTokenSource>,
         api_addr: Option<SocketAddr>,
         extra_roots_pem: Option<Vec<u8>>,
+        upstream_clients: SharedUpstreamClients,
     ) -> Self {
         Self {
             tokens: Arc::new(TokenCache::new(source)),
             api_addr,
             extra_roots_pem,
-            upstream_client: Arc::new(Mutex::new(None)),
+            upstream_clients,
         }
     }
 
@@ -531,10 +577,8 @@ impl ProxyState {
             None => (base_url.origin().ascii_serialization(), None),
         };
 
-        let mut guard = self.upstream_client.lock().await;
-        if let Some((cached_origin, client)) = guard.as_ref()
-            && cached_origin == &target_origin
-        {
+        let mut guard = self.upstream_clients.lock().await;
+        if let Some(client) = guard.get(&target_origin) {
             return Ok((client.clone(), target_origin));
         }
 
@@ -542,7 +586,9 @@ impl ProxyState {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
-            .timeout(UPSTREAM_CONNECT_TIMEOUT);
+            .timeout(UPSTREAM_CONNECT_TIMEOUT)
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(32);
         if target_origin.starts_with("http://") {
             builder = builder.http2_prior_knowledge();
         }
@@ -559,7 +605,7 @@ impl ProxyState {
         let client = builder
             .build()
             .map_err(|e| format!("build upstream HTTP client: {e}"))?;
-        *guard = Some((target_origin.clone(), client.clone()));
+        guard.insert(target_origin.clone(), client.clone());
         Ok((client, target_origin))
     }
 }
@@ -571,9 +617,33 @@ pub async fn serve_listener(
     source: Arc<dyn SandboxApiTokenSource>,
     api_addr: Option<SocketAddr>,
     extra_roots_pem: Option<Vec<u8>>,
+    shutdown: watch::Receiver<bool>,
+) {
+    serve_listener_with_pool(
+        listener,
+        source,
+        api_addr,
+        extra_roots_pem,
+        Arc::new(Mutex::new(std::collections::HashMap::new())),
+        shutdown,
+    )
+    .await;
+}
+
+async fn serve_listener_with_pool(
+    listener: UnixListener,
+    source: Arc<dyn SandboxApiTokenSource>,
+    api_addr: Option<SocketAddr>,
+    extra_roots_pem: Option<Vec<u8>>,
+    upstream_clients: SharedUpstreamClients,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let state = Arc::new(ProxyState::new(source, api_addr, extra_roots_pem));
+    let state = Arc::new(ProxyState::new(
+        source,
+        api_addr,
+        extra_roots_pem,
+        upstream_clients,
+    ));
     let permits = Arc::new(Semaphore::new(HOSTED_API_PROXY_MAX_CONNS));
 
     loop {

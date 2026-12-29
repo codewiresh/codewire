@@ -137,45 +137,13 @@ pub fn index_sparse_memory_file_with_hot_chunks(
     let mut candidate_chunks: Vec<u32> = chunk_extents.keys().copied().collect();
     candidate_chunks.sort_unstable();
 
-    let mut present_chunks = Vec::new();
-    let mut buf = vec![0u8; chunk_size_bytes as usize];
-
-    for chunk_index in candidate_chunks {
-        let offset = u64::from(chunk_index) * chunk_size_u64;
-        let remaining = total_memory_bytes.saturating_sub(offset);
-        let byte_len_u64 = remaining.min(chunk_size_u64);
-        let byte_len = usize::try_from(byte_len_u64)
-            .map_err(|_| WorkerError::Uffd("chunk byte_len exceeds usize".into()))?;
-        let slice = &mut buf[..byte_len];
-        slice.fill(0);
-
-        let mut has_nonzero_page = false;
-        if let Some(sub_extents) = chunk_extents.get(&chunk_index) {
-            for &(rel_start, rel_end) in sub_extents {
-                let sub_slice = &mut slice[rel_start..rel_end];
-                file.read_exact_at(sub_slice, offset + rel_start as u64)
-                    .map_err(WorkerError::Io)?;
-                if !has_nonzero_page {
-                    for page in sub_slice.as_chunks::<HOST_PAGE_SIZE>().0 {
-                        if !is_zero_page(page) {
-                            has_nonzero_page = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if !has_nonzero_page {
-            continue;
-        }
-        let byte_len_u32 = u32::try_from(byte_len)
-            .map_err(|_| WorkerError::Uffd("chunk byte_len exceeds u32".into()))?;
-        present_chunks.push(ChunkDescriptor {
-            chunk_index,
-            byte_len: byte_len_u32,
-            sha256_hex: sha256_hex(slice),
-        });
-    }
+    let present_chunks = index_candidate_chunks_parallel(
+        &file,
+        &candidate_chunks,
+        &chunk_extents,
+        total_memory_bytes,
+        chunk_size_bytes,
+    )?;
 
     let hot_chunks = build_reap_hot_chunks(demand_fault_order, dirty_chunks, &present_chunks);
     let manifest = ChunkManifest {
@@ -188,6 +156,87 @@ pub fn index_sparse_memory_file_with_hot_chunks(
     };
     manifest.validate()?;
     Ok(manifest)
+}
+
+/// Hash candidate sparse-memory chunks in parallel across 4–8 worker threads
+/// using lock-free `pread64` (`FileExt::read_exact_at`) on a shared `&File`.
+fn index_candidate_chunks_parallel(
+    file: &File,
+    candidate_chunks: &[u32],
+    chunk_extents: &HashMap<u32, Vec<(usize, usize)>>,
+    total_memory_bytes: u64,
+    chunk_size_bytes: u32,
+) -> Result<Vec<ChunkDescriptor>, WorkerError> {
+    let chunk_size_u64 = u64::from(chunk_size_bytes);
+    let process_slice = |indices: &[u32]| -> Result<Vec<ChunkDescriptor>, WorkerError> {
+        let mut out = Vec::with_capacity(indices.len());
+        let mut buf = vec![0u8; chunk_size_bytes as usize];
+        for &chunk_index in indices {
+            let offset = u64::from(chunk_index) * chunk_size_u64;
+            let remaining = total_memory_bytes.saturating_sub(offset);
+            let byte_len_u64 = remaining.min(chunk_size_u64);
+            let byte_len = usize::try_from(byte_len_u64)
+                .map_err(|_| WorkerError::Uffd("chunk byte_len exceeds usize".into()))?;
+            let slice = &mut buf[..byte_len];
+            slice.fill(0);
+
+            let mut has_nonzero_page = false;
+            if let Some(sub_extents) = chunk_extents.get(&chunk_index) {
+                for &(rel_start, rel_end) in sub_extents {
+                    let sub_slice = &mut slice[rel_start..rel_end];
+                    file.read_exact_at(sub_slice, offset + rel_start as u64)
+                        .map_err(WorkerError::Io)?;
+                    if !has_nonzero_page {
+                        for page in sub_slice.as_chunks::<HOST_PAGE_SIZE>().0 {
+                            if !is_zero_page(page) {
+                                has_nonzero_page = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !has_nonzero_page {
+                continue;
+            }
+            let byte_len_u32 = u32::try_from(byte_len)
+                .map_err(|_| WorkerError::Uffd("chunk byte_len exceeds u32".into()))?;
+            out.push(ChunkDescriptor {
+                chunk_index,
+                byte_len: byte_len_u32,
+                sha256_hex: sha256_hex(slice),
+            });
+        }
+        Ok(out)
+    };
+
+    if candidate_chunks.len() < 4 {
+        return process_slice(candidate_chunks);
+    }
+
+    let worker_count = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(4, 8)
+        .min(candidate_chunks.len());
+    let stride = candidate_chunks.len().div_ceil(worker_count);
+
+    let mut merged = Vec::with_capacity(candidate_chunks.len());
+    std::thread::scope(|scope| -> Result<(), WorkerError> {
+        let mut handles = Vec::with_capacity(worker_count);
+        for slice in candidate_chunks.chunks(stride) {
+            handles.push(scope.spawn(move || process_slice(slice)));
+        }
+        for handle in handles {
+            let part = handle.join().map_err(|_| {
+                WorkerError::Uffd("UFFD chunk indexing worker thread panicked".into())
+            })??;
+            merged.extend(part);
+        }
+        Ok(())
+    })?;
+    merged.sort_unstable_by_key(|desc| desc.chunk_index);
+    Ok(merged)
 }
 
 /// Atomically write and seal `uffd-manifest.json` (`0o444`) inside `snapshot_dir`.
@@ -267,6 +316,24 @@ fn sparse_data_extents(_file: &File, file_len: u64) -> Vec<(u64, u64)> {
 struct DiskSnapshotEntry {
     manifest: ChunkManifest,
     memory_path: PathBuf,
+    file: Arc<File>,
+    immutable_readonly: bool,
+}
+
+impl DiskSnapshotEntry {
+    fn open(manifest: ChunkManifest, memory_path: PathBuf) -> Result<Self, WorkerError> {
+        let file = File::open(&memory_path).map_err(WorkerError::Io)?;
+        let immutable_readonly = file
+            .metadata()
+            .map(|m| (m.permissions().mode() & 0o222) == 0)
+            .unwrap_or(false);
+        Ok(Self {
+            manifest,
+            memory_path,
+            file: Arc::new(file),
+            immutable_readonly,
+        })
+    }
 }
 
 /// Disk-backed sparse snapshot chunk store serving `pread` chunks directly from
@@ -332,16 +399,11 @@ impl SparseSnapshotStore {
                 memory_path.display()
             )));
         }
+        let entry = DiskSnapshotEntry::open(manifest, memory_path)?;
         self.entries
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                manifest.snapshot_id.clone(),
-                DiskSnapshotEntry {
-                    manifest,
-                    memory_path,
-                },
-            );
+            .insert(entry.manifest.snapshot_id.clone(), entry);
         Ok(())
     }
 
@@ -486,10 +548,7 @@ impl SparseSnapshotStore {
             )?;
             // Best-effort seal for future restarts; serving succeeds either way.
             let _ = write_sealed_manifest(&snapshot_dir, &manifest);
-            let entry = DiskSnapshotEntry {
-                manifest,
-                memory_path,
-            };
+            let entry = DiskSnapshotEntry::open(manifest, memory_path)?;
             self.entries
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -510,10 +569,7 @@ impl SparseSnapshotStore {
                 manifest.snapshot_id, snapshot_id
             )));
         }
-        let entry = DiskSnapshotEntry {
-            manifest,
-            memory_path,
-        };
+        let entry = DiskSnapshotEntry::open(manifest, memory_path)?;
         self.entries
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -558,14 +614,20 @@ impl SparseSnapshotStore {
         let byte_len = usize::try_from(desc.byte_len)
             .map_err(|_| WorkerError::Uffd("chunk byte_len exceeds usize".into()))?;
         let mut buf = vec![0u8; byte_len];
-        let file = File::open(&entry.memory_path).map_err(WorkerError::Io)?;
-        file.read_exact_at(&mut buf, offset)
+        entry
+            .file
+            .read_exact_at(&mut buf, offset)
             .map_err(WorkerError::Io)?;
-        let actual_sha = sha256_hex(&buf);
-        if actual_sha != desc.sha256_hex {
-            return Err(WorkerError::Uffd(format!(
-                "disk snapshot chunk {snapshot_id}:chunk:{chunk_index} failed SHA-256 verification"
-            )));
+        // Sealed `0o444` snapshot files are immutable once indexed; skip the
+        // redundant source-side SHA-256 recomputation since receivers always
+        // verify against the manifest's `ChunkDescriptor::sha256_hex`.
+        if !entry.immutable_readonly {
+            let actual_sha = sha256_hex(&buf);
+            if actual_sha != desc.sha256_hex {
+                return Err(WorkerError::Uffd(format!(
+                    "disk snapshot chunk {snapshot_id}:chunk:{chunk_index} failed SHA-256 verification"
+                )));
+            }
         }
         self.fetch_count.fetch_add(1, Ordering::AcqRel);
         Ok((buf, desc.sha256_hex.clone()))
@@ -786,5 +848,49 @@ mod tests {
             .get_chunk("org-alpha", "snap-sparse-1", 11)
             .expect("recovered read chunk 11");
         assert_eq!(got_11, chunk_11);
+    }
+
+    #[test]
+    fn parallel_indexing_hashes_many_chunks_in_order_and_uses_cached_ro_fd() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let snap_dir = tmp.path().join("snap-parallel-1");
+        fs::create_dir_all(&snap_dir).expect("mkdir");
+        let mem_path = snap_dir.join(MEMORY_RANGES_FILENAME);
+
+        let chunk_size: u32 = 16 * 1024;
+        let total_chunks: u32 = 12;
+        let total_size = u64::from(chunk_size) * u64::from(total_chunks);
+        let file = File::create(&mem_path).expect("create memory-ranges");
+        file.set_len(total_size).expect("truncate");
+
+        let mut expected = HashMap::new();
+        for idx in [0u32, 1, 3, 4, 6, 7, 9, 10, 11] {
+            let mut data = vec![u8::try_from(idx + 1).unwrap(); chunk_size as usize];
+            data[0..4].copy_from_slice(&idx.to_le_bytes());
+            file.write_all_at(&data, u64::from(chunk_size) * u64::from(idx))
+                .expect("write chunk");
+            expected.insert(idx, data);
+        }
+        drop(file);
+        fs::set_permissions(&mem_path, fs::Permissions::from_mode(0o444)).expect("seal readonly");
+
+        let store = SparseSnapshotStore::with_chunk_size(tmp.path().to_path_buf(), chunk_size);
+        let manifest = store
+            .index_snapshot_dir(&snap_dir, "org-par", "snap-parallel-1")
+            .expect("parallel index");
+
+        let got_indices: Vec<u32> = manifest
+            .present_chunks
+            .iter()
+            .map(|c| c.chunk_index)
+            .collect();
+        assert_eq!(got_indices, vec![0, 1, 3, 4, 6, 7, 9, 10, 11]);
+        for (idx, data) in &expected {
+            let (served, sha) = store
+                .get_chunk("org-par", "snap-parallel-1", *idx)
+                .expect("serve cached fd chunk");
+            assert_eq!(&served, data);
+            assert_eq!(sha, sha256_hex(data));
+        }
     }
 }

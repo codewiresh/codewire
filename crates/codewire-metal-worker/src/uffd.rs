@@ -1174,10 +1174,91 @@ struct CacheKey {
 
 #[derive(Default)]
 struct CacheState {
-    entries: HashMap<CacheKey, Arc<Vec<u8>>>,
+    entries: HashMap<CacheKey, (String, Arc<Vec<u8>>)>,
+    by_digest: HashMap<(String, String), Arc<Vec<u8>>>,
     order: VecDeque<CacheKey>,
     total_bytes: usize,
     inflight: HashMap<CacheKey, watch::Receiver<bool>>,
+}
+
+/// Host-wide bounded RAM chunk cache shared across concurrent UFFD wakes and
+/// forks on a worker node, enforcing strict per-tenant isolation while
+/// deduplicating both by `(organization_id, snapshot_id, chunk_index)` and by
+/// content-addressed `(organization_id, sha256_hex)`.
+pub struct SharedChunkCache {
+    max_cached_bytes: usize,
+    state: Mutex<CacheState>,
+}
+
+impl std::fmt::Debug for SharedChunkCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let total_bytes = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .total_bytes;
+        f.debug_struct("SharedChunkCache")
+            .field("max_cached_bytes", &self.max_cached_bytes)
+            .field("total_bytes", &total_bytes)
+            .finish()
+    }
+}
+
+impl SharedChunkCache {
+    pub fn new(max_cached_bytes: usize) -> Self {
+        Self {
+            max_cached_bytes,
+            state: Mutex::new(CacheState::default()),
+        }
+    }
+
+    pub fn max_cached_bytes(&self) -> usize {
+        self.max_cached_bytes
+    }
+
+    /// Evict all cached chunks from RAM (e.g. under host memory pressure or in
+    /// tests verifying read-through fallback to NVMe/peer storage).
+    pub fn clear(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.entries.clear();
+        guard.by_digest.clear();
+        guard.order.clear();
+        guard.total_bytes = 0;
+    }
+
+    fn insert_locked(
+        &self,
+        state: &mut CacheState,
+        key: CacheKey,
+        sha256_hex: String,
+        chunk: Arc<Vec<u8>>,
+    ) {
+        if self.max_cached_bytes == 0 || chunk.len() > self.max_cached_bytes {
+            return;
+        }
+        if state.entries.contains_key(&key) {
+            return;
+        }
+        while state.total_bytes.saturating_add(chunk.len()) > self.max_cached_bytes {
+            if let Some(evicted_key) = state.order.pop_front() {
+                if let Some((evicted_sha, evicted)) = state.entries.remove(&evicted_key) {
+                    state.total_bytes = state.total_bytes.saturating_sub(evicted.len());
+                    state
+                        .by_digest
+                        .remove(&(evicted_key.organization_id, evicted_sha));
+                }
+            } else {
+                break;
+            }
+        }
+        state.total_bytes = state.total_bytes.saturating_add(chunk.len());
+        state.by_digest.insert(
+            (key.organization_id.clone(), sha256_hex.clone()),
+            Arc::clone(&chunk),
+        );
+        state.order.push_back(key.clone());
+        state.entries.insert(key, (sha256_hex, chunk));
+    }
 }
 
 /// RAII guard owning a single-flight slot in [`CacheState::inflight`].
@@ -1186,25 +1267,30 @@ struct CacheState {
 /// awaiting upstream I/O, the `inflight` entry is removed and all coalesced
 /// waiters are woken immediately instead of deadlocking forever.
 struct InflightGuard<'a> {
-    state: &'a Mutex<CacheState>,
+    shared: &'a SharedChunkCache,
     key: Option<CacheKey>,
     tx: Option<watch::Sender<bool>>,
 }
 
 impl<'a> InflightGuard<'a> {
-    fn new(state: &'a Mutex<CacheState>, key: CacheKey, tx: watch::Sender<bool>) -> Self {
+    fn new(shared: &'a SharedChunkCache, key: CacheKey, tx: watch::Sender<bool>) -> Self {
         Self {
-            state,
+            shared,
             key: Some(key),
             tx: Some(tx),
         }
     }
 
-    fn finish(mut self, cache: &CachedChunkSource, chunk: Option<Arc<Vec<u8>>>) {
+    fn finish(mut self, sha256_hex: &str, chunk: Option<Arc<Vec<u8>>>) {
         if let Some(key) = self.key.take() {
-            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if let Some(chunk) = chunk {
-                cache.insert_cached_locked(&mut guard, key.clone(), chunk);
+                self.shared
+                    .insert_locked(&mut guard, key.clone(), sha256_hex.to_owned(), chunk);
             }
             guard.inflight.remove(&key);
         }
@@ -1217,7 +1303,11 @@ impl<'a> InflightGuard<'a> {
 impl Drop for InflightGuard<'_> {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             guard.inflight.remove(&key);
         }
         if let Some(tx) = self.tx.take() {
@@ -1230,8 +1320,7 @@ impl Drop for InflightGuard<'_> {
 /// mandatory SHA-256 verification against [`ChunkDescriptor`].
 pub struct CachedChunkSource {
     upstream: Arc<dyn ChunkSource>,
-    max_cached_bytes: usize,
-    state: Mutex<CacheState>,
+    shared: Arc<SharedChunkCache>,
     cache_hits: AtomicU64,
     remote_fetches: AtomicU64,
     remote_bytes_fetched: AtomicU64,
@@ -1242,7 +1331,7 @@ pub struct CachedChunkSource {
 impl std::fmt::Debug for CachedChunkSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CachedChunkSource")
-            .field("max_cached_bytes", &self.max_cached_bytes)
+            .field("max_cached_bytes", &self.shared.max_cached_bytes)
             .field("cache_hits", &self.cache_hits.load(Ordering::Acquire))
             .field(
                 "remote_fetches",
@@ -1254,10 +1343,16 @@ impl std::fmt::Debug for CachedChunkSource {
 
 impl CachedChunkSource {
     pub fn new(upstream: Arc<dyn ChunkSource>, max_cached_bytes: usize) -> Self {
+        Self::with_shared_cache(upstream, Arc::new(SharedChunkCache::new(max_cached_bytes)))
+    }
+
+    pub fn with_shared_cache(
+        upstream: Arc<dyn ChunkSource>,
+        shared: Arc<SharedChunkCache>,
+    ) -> Self {
         Self {
             upstream,
-            max_cached_bytes,
-            state: Mutex::new(CacheState::default()),
+            shared,
             cache_hits: AtomicU64::new(0),
             remote_fetches: AtomicU64::new(0),
             remote_bytes_fetched: AtomicU64::new(0),
@@ -1278,8 +1373,12 @@ impl CachedChunkSource {
             snapshot_id: snapshot_id.to_owned(),
             chunk_index,
         };
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let hit = guard.entries.get(&key).map(Arc::clone);
+        let guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let hit = guard.entries.get(&key).map(|(_, chunk)| Arc::clone(chunk));
         if hit.is_some() {
             self.cache_hits.fetch_add(1, Ordering::AcqRel);
         }
@@ -1287,7 +1386,8 @@ impl CachedChunkSource {
     }
 
     /// Fetch a chunk verified against `descriptor`, coalescing concurrent
-    /// requests for the same `(organization_id, snapshot_id, chunk_index)`.
+    /// requests for the same `(organization_id, snapshot_id, chunk_index)` and
+    /// deduplicating identical content within the same tenant.
     pub async fn fetch_verified(
         &self,
         organization_id: &str,
@@ -1299,13 +1399,23 @@ impl CachedChunkSource {
             snapshot_id: snapshot_id.to_owned(),
             chunk_index: descriptor.chunk_index,
         };
+        let digest_key = (organization_id.to_owned(), descriptor.sha256_hex.clone());
 
         loop {
             let inflight_guard = {
-                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(hit) = guard.entries.get(&key) {
+                let mut guard = self
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some((_, hit)) = guard.entries.get(&key) {
                     self.cache_hits.fetch_add(1, Ordering::AcqRel);
                     return Ok(Arc::clone(hit));
+                }
+                if let Some(hit) = guard.by_digest.get(&digest_key) {
+                    let hit = Arc::clone(hit);
+                    self.cache_hits.fetch_add(1, Ordering::AcqRel);
+                    return Ok(hit);
                 }
                 if let Some(rx) = guard.inflight.get(&key) {
                     self.coalesced_waiters.fetch_add(1, Ordering::AcqRel);
@@ -1313,7 +1423,7 @@ impl CachedChunkSource {
                 } else {
                     let (tx, rx) = watch::channel(false);
                     guard.inflight.insert(key.clone(), rx);
-                    Ok(InflightGuard::new(&self.state, key.clone(), tx))
+                    Ok(InflightGuard::new(&self.shared, key.clone(), tx))
                 }
             };
 
@@ -1357,30 +1467,12 @@ impl CachedChunkSource {
                 Err(err) => Err(err),
             };
 
-            guard.finish(self, verified.as_ref().ok().map(Arc::clone));
+            guard.finish(
+                &descriptor.sha256_hex,
+                verified.as_ref().ok().map(Arc::clone),
+            );
             return verified;
         }
-    }
-
-    fn insert_cached_locked(&self, state: &mut CacheState, key: CacheKey, chunk: Arc<Vec<u8>>) {
-        if self.max_cached_bytes == 0 || chunk.len() > self.max_cached_bytes {
-            return;
-        }
-        if state.entries.contains_key(&key) {
-            return;
-        }
-        while state.total_bytes.saturating_add(chunk.len()) > self.max_cached_bytes {
-            if let Some(evicted_key) = state.order.pop_front() {
-                if let Some(evicted) = state.entries.remove(&evicted_key) {
-                    state.total_bytes = state.total_bytes.saturating_sub(evicted.len());
-                }
-            } else {
-                break;
-            }
-        }
-        state.total_bytes = state.total_bytes.saturating_add(chunk.len());
-        state.order.push_back(key.clone());
-        state.entries.insert(key, chunk);
     }
 
     pub fn cache_hits(&self) -> u64 {

@@ -325,6 +325,49 @@ pub fn seal_sparse_disk_to_writer<W: Write>(
     let mut record_index: u32 = 0;
     let mut buf = vec![0u8; chunk_size_bytes as usize];
 
+    const SPARSE_ZERO_BLOCK_BYTES: usize = 4096;
+
+    let mut emit_nonzero_slice = |disk_pos: u64, data: &[u8]| -> Result<(), WorkerError> {
+        let compressed = compress_zstd_level1(data);
+        let plaintext_len = u32::try_from(data.len())
+            .map_err(|_| WorkerError::Vmm("disk chunk plaintext length overflow".into()))?;
+        let compressed_len = u32::try_from(compressed.len())
+            .map_err(|_| WorkerError::Vmm("disk chunk compressed length overflow".into()))?;
+        let aad = encode_record_aad(
+            organization_id,
+            capture_name,
+            logical_size_bytes,
+            record_index,
+            disk_pos,
+            plaintext_len,
+            compressed_len,
+            RECORD_FLAG_DATA,
+        )?;
+        let nonce = derive_record_nonce(base_nonce, record_index);
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &compressed,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| WorkerError::Vmm("disk snapshot AEAD encryption failed".into()))?;
+
+        let mut rec_hdr = [0u8; DISK_SNAPSHOT_RECORD_HEADER_BYTES];
+        rec_hdr[0..8].copy_from_slice(&disk_pos.to_le_bytes());
+        rec_hdr[8..12].copy_from_slice(&plaintext_len.to_le_bytes());
+        rec_hdr[12..16].copy_from_slice(&compressed_len.to_le_bytes());
+        rec_hdr[16] = RECORD_FLAG_DATA;
+        writer.write_all(&rec_hdr).map_err(WorkerError::Io)?;
+        writer.write_all(&ciphertext).map_err(WorkerError::Io)?;
+
+        record_index = record_index
+            .checked_add(1)
+            .ok_or_else(|| WorkerError::Vmm("disk snapshot record count overflow".into()))?;
+        Ok(())
+    };
+
     let mut write_data_range = |start: u64, end: u64| -> Result<(), WorkerError> {
         let mut pos = start;
         while pos < end {
@@ -334,47 +377,38 @@ pub fn seal_sparse_disk_to_writer<W: Write>(
             src_file
                 .read_exact_at(slice, pos)
                 .map_err(WorkerError::Io)?;
-            if !is_all_zero(slice) {
-                let compressed = compress_zstd_level1(slice);
-                let plaintext_len = u32::try_from(want)
-                    .map_err(|_| WorkerError::Vmm("disk chunk plaintext length overflow".into()))?;
-                let compressed_len = u32::try_from(compressed.len()).map_err(|_| {
-                    WorkerError::Vmm("disk chunk compressed length overflow".into())
-                })?;
-                let aad = encode_record_aad(
-                    organization_id,
-                    capture_name,
-                    logical_size_bytes,
-                    record_index,
-                    pos,
-                    plaintext_len,
-                    compressed_len,
-                    RECORD_FLAG_DATA,
-                )?;
-                let nonce = derive_record_nonce(base_nonce, record_index);
-                let ciphertext = cipher
-                    .encrypt(
-                        Nonce::from_slice(&nonce),
-                        Payload {
-                            msg: &compressed,
-                            aad: &aad,
-                        },
-                    )
-                    .map_err(|_| WorkerError::Vmm("disk snapshot AEAD encryption failed".into()))?;
 
-                let mut rec_hdr = [0u8; DISK_SNAPSHOT_RECORD_HEADER_BYTES];
-                rec_hdr[0..8].copy_from_slice(&pos.to_le_bytes());
-                rec_hdr[8..12].copy_from_slice(&plaintext_len.to_le_bytes());
-                rec_hdr[12..16].copy_from_slice(&compressed_len.to_le_bytes());
-                rec_hdr[16] = RECORD_FLAG_DATA;
-                writer.write_all(&rec_hdr).map_err(WorkerError::Io)?;
-                writer.write_all(&ciphertext).map_err(WorkerError::Io)?;
-
-                record_index = record_index.checked_add(1).ok_or_else(|| {
-                    WorkerError::Vmm("disk snapshot record count overflow".into())
-                })?;
+            // Skip all-zero 4 KiB blocks within each read window and emit one
+            // record per contiguous non-zero run so sparse holes survive R2
+            // round-trips without inflating snapshot bytes.
+            let mut cursor = 0usize;
+            while cursor < want {
+                let mut run_start = None;
+                while cursor < want {
+                    let block_end = (cursor + SPARSE_ZERO_BLOCK_BYTES).min(want);
+                    if !is_all_zero(&slice[cursor..block_end]) {
+                        run_start = Some(cursor);
+                        cursor = block_end;
+                        break;
+                    }
+                    cursor = block_end;
+                }
+                let Some(start_idx) = run_start else {
+                    break;
+                };
+                let mut run_end = cursor;
+                while cursor < want {
+                    let block_end = (cursor + SPARSE_ZERO_BLOCK_BYTES).min(want);
+                    if is_all_zero(&slice[cursor..block_end]) {
+                        break;
+                    }
+                    run_end = block_end;
+                    cursor = block_end;
+                }
+                let run_pos = pos.saturating_add(u64::try_from(start_idx).unwrap_or(0));
+                emit_nonzero_slice(run_pos, &slice[start_idx..run_end])?;
             }
-            pos = pos.saturating_add(want as u64);
+            pos = pos.saturating_add(u64::try_from(want).unwrap_or(0));
         }
         Ok(())
     };
@@ -1322,5 +1356,54 @@ mod tests {
         validate_s3_etag("\"abc</ETag><Part>").expect_err("xml injection rejected");
         validate_s3_etag("\"abc&amp;\"").expect_err("ampersand rejected");
         validate_s3_etag(&"a".repeat(257)).expect_err("overlong etag rejected");
+    }
+
+    #[test]
+    fn seal_and_hydrate_skips_4kib_zero_blocks_within_chunk() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("sparse-4k.raw");
+        let dst = tmp.path().join("hydrated-4k.raw");
+
+        // Allocate a 4 MiB file containing zeroes except two separated 4 KiB
+        // blocks inside the same 4 MiB chunk.
+        let total_len: usize = 4 * 1024 * 1024;
+        let mut raw = vec![0u8; total_len];
+        raw[4096..8192].fill(0x5A);
+        raw[2 * 1024 * 1024..2 * 1024 * 1024 + 4096].fill(0xA5);
+        fs::write(&src, &raw).expect("write source disk");
+
+        let dek = [0x42u8; R2_AES_256_KEY_BYTES];
+        let mut wire = Vec::new();
+        let sealed = seal_sparse_disk_to_writer(
+            &src,
+            "org-sparse",
+            "cw-snap-4k",
+            &dek,
+            4 * 1024 * 1024,
+            &mut wire,
+        )
+        .expect("seal sparse disk");
+
+        // Two separated 4 KiB non-zero blocks must emit 2 small records rather
+        // than sealing the entire 4 MiB chunk.
+        assert_eq!(sealed.chunk_count, 2);
+        assert!(
+            sealed.ciphertext_bytes < 16 * 1024,
+            "expected tiny ciphertext for two 4 KiB blocks, got {} bytes",
+            sealed.ciphertext_bytes
+        );
+
+        let hydrated = hydrate_sparse_disk_from_reader(
+            wire.as_slice(),
+            &dst,
+            "org-sparse",
+            "cw-snap-4k",
+            &dek,
+            Some(&sealed.sha256_hex),
+        )
+        .expect("hydrate sparse disk");
+        assert_eq!(hydrated.logical_size_bytes, total_len as u64);
+        assert_eq!(hydrated.chunk_count, 2);
+        assert_eq!(fs::read(&dst).expect("read hydrated disk"), raw);
     }
 }

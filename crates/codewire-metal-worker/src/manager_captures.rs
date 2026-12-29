@@ -100,12 +100,6 @@ fn copy_dir_tree_no_symlinks_with_mode_and_sync(
     Ok(())
 }
 
-/// Recursively copy a regular directory tree (refusing symlinks and special
-/// files) using `copy_regular_reflink_or_copy`.
-fn copy_dir_tree_no_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
-    copy_dir_tree_no_symlinks_with_mode_and_sync(src, dst, 0o600, true)
-}
-
 /// Recursively copy a regular directory tree without per-file `fsync()` for
 /// ephemeral staging and already-synced CoW reflinks.
 fn copy_dir_tree_no_symlinks_unsynced(src: &Path, dst: &Path) -> io::Result<()> {
@@ -809,7 +803,9 @@ impl MetalVmManager {
             .config
             .snapshot_root
             .join(format!(".staging-{clear_name}-{}", Uuid::new_v4()));
-        if let Err(err) = copy_dir_tree_no_symlinks(&raw_dir, &staging_dir) {
+        // Skip per-file `fsync()` on the ephemeral clearing clone; durability
+        // runs asynchronously when the cleared capture is promoted to `Kept`.
+        if let Err(err) = copy_dir_tree_no_symlinks_unsynced(&raw_dir, &staging_dir) {
             let _ = remove_capture_dir_if_exists(&staging_dir);
             return Err(WorkerError::Io(err));
         }
@@ -910,7 +906,7 @@ impl MetalVmManager {
             return Ok(existing);
         }
         let clear_dir = self.config.snapshot_root.join(format!("{kept_name}-clear"));
-        let mut clear_meta = read_capture_meta(&clear_dir)?;
+        let clear_meta = read_capture_meta(&clear_dir)?;
         if !matches!(
             clear_meta.clearing_state,
             CaptureClearingState::Succeeded { .. }
@@ -922,14 +918,6 @@ impl MetalVmManager {
         }
 
         crate::manager::ensure_snapshot_root_permissions(&self.config.snapshot_root)?;
-        let staging_dir = self
-            .config
-            .snapshot_root
-            .join(format!(".staging-kept-{kept_name}-{}", Uuid::new_v4()));
-        if let Err(err) = copy_dir_tree_no_symlinks(&clear_dir, &staging_dir) {
-            let _ = remove_capture_dir_if_exists(&staging_dir);
-            return Err(WorkerError::Io(err));
-        }
         let promoted_dm_thin = if clear_meta.dm_thin_snapshot
             && let Some(pool) = &self.dm_thin
         {
@@ -943,45 +931,49 @@ impl MetalVmManager {
         } else {
             false
         };
-        clear_meta.capture_name = kept_name.to_owned();
-        clear_meta.stage = CaptureStageKind::Kept;
-        clear_meta.already_exists = false;
-        if let Err(err) = write_capture_meta(&staging_dir, &clear_meta) {
-            let _ = remove_capture_dir_if_exists(&staging_dir);
+        let mut kept_meta = clear_meta.clone();
+        kept_meta.capture_name = kept_name.to_owned();
+        kept_meta.stage = CaptureStageKind::Kept;
+        kept_meta.already_exists = false;
+        // Promote `{kept_name}-clear` into `{kept_name}` in place via atomic
+        // `fs::rename` instead of copying and fsyncing the entire directory
+        // tree a second time. Roll back metadata on failure.
+        if let Err(err) = write_capture_meta(&clear_dir, &kept_meta) {
             if promoted_dm_thin && let Some(pool) = &self.dm_thin {
                 // Best-effort rollback of the promoted thin snapshot LV.
                 let _ = pool.remove_snapshot(kept_name);
             }
             return Err(err);
         }
-        if let Err(err) = seal_capture_dir_readonly(&staging_dir) {
-            let _ = remove_capture_dir_if_exists(&staging_dir);
+        if let Err(err) = seal_capture_dir_readonly(&clear_dir) {
+            let _ = write_capture_meta(&clear_dir, &clear_meta);
             if promoted_dm_thin && let Some(pool) = &self.dm_thin {
                 // Best-effort rollback of the promoted thin snapshot LV.
                 let _ = pool.remove_snapshot(kept_name);
             }
             return Err(err);
         }
-        if let Err(err) = fs::rename(&staging_dir, &kept_dir) {
-            let _ = remove_capture_dir_if_exists(&staging_dir);
+        if let Err(err) = fs::rename(&clear_dir, &kept_dir) {
             if kept_dir.join(CAPTURE_META_FILENAME).is_file() {
                 let mut existing = read_capture_meta(&kept_dir)?;
                 existing.already_exists = true;
                 return Ok(existing);
             }
+            let _ = write_capture_meta(&clear_dir, &clear_meta);
             if promoted_dm_thin && let Some(pool) = &self.dm_thin {
                 // Best-effort rollback of the promoted thin snapshot LV.
                 let _ = pool.remove_snapshot(kept_name);
             }
             return Err(WorkerError::Io(err));
         }
+        spawn_post_seal_durability_sync(kept_dir.clone(), self.config.snapshot_root.clone());
         spawn_index_capture_memory(
             Arc::clone(&self.disk_snapshots),
             kept_dir,
-            clear_meta.organization_id.clone(),
+            kept_meta.organization_id.clone(),
             kept_name.to_owned(),
         );
-        Ok(clear_meta)
+        Ok(kept_meta)
     }
 
     /// Delete raw and clearing capture artifacts for `kept_name`, and also

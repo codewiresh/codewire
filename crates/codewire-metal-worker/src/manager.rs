@@ -476,6 +476,9 @@ pub struct MetalVmManager {
     /// Bounded lock-free background teardown queue keeping netns/dir/LV and
     /// async VM teardown off the create/claim critical path (#8841).
     pub(crate) teardown_queue: Arc<crate::vmm_teardown::AsyncTeardownQueue>,
+    /// Host-wide bounded UFFD RAM cache shared across all concurrent UFFD
+    /// wakes and forks so N forks of a snapshot do not duplicate N×64 MiB.
+    pub(crate) uffd_ram_cache: Arc<crate::uffd::SharedChunkCache>,
 }
 
 impl MetalVmManager {
@@ -589,7 +592,15 @@ impl MetalVmManager {
             teardown_queue: Arc::new(crate::vmm_teardown::AsyncTeardownQueue::new(
                 crate::vmm_teardown::DEFAULT_ASYNC_TEARDOWN_CAPACITY,
             )),
+            uffd_ram_cache: Arc::new(crate::uffd::SharedChunkCache::new(
+                crate::uffd_peer::DEFAULT_HOST_UFFD_CACHE_BYTES,
+            )),
         })
+    }
+
+    /// Evict all entries from the host-wide shared UFFD RAM cache.
+    pub fn clear_uffd_ram_cache(&self) {
+        self.uffd_ram_cache.clear();
     }
 
     /// Enable the host-side `<vsock_socket>_7785` Sandbox API proxy for

@@ -1,7 +1,7 @@
 //! Host-side VM telemetry polling and anti-abuse containment (`throttle` /
 //! `quarantine` / `unquarantine`) for [`MetalVmManager`] (#8552).
 
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 
 use time::OffsetDateTime;
 
@@ -47,12 +47,22 @@ impl MetalVmManager {
     /// across all supervised VMs, updating bounded-cardinality Prometheus
     /// gauges and the latest-snapshot cache.
     pub async fn poll_telemetry_once(&self) -> Vec<VmTelemetrySnapshot> {
+        use futures::stream::{self, StreamExt as _};
+
+        const TELEMETRY_POLL_CONCURRENCY: usize = 32;
+
         let targets = self.collect_telemetry_targets();
-        let mut snapshots = Vec::with_capacity(targets.len());
+        let outcomes: Vec<TargetPollOutcome> = stream::iter(targets)
+            .map(|target| self.poll_target(target))
+            .buffer_unordered(TELEMETRY_POLL_CONCURRENCY)
+            .collect()
+            .await;
+
+        let mut snapshots = Vec::with_capacity(outcomes.len());
         let mut had_errors = false;
 
-        for target in targets {
-            match self.poll_target(target).await {
+        for outcome in outcomes {
+            match outcome {
                 TargetPollOutcome::Stale => {}
                 TargetPollOutcome::Polled {
                     snapshot,
@@ -476,7 +486,13 @@ impl MetalVmManager {
         }
 
         let mut had_error = false;
-        let cgroup_stats = match self.cgroups.read_stats(&target.cgroup) {
+        let cgroups = Arc::clone(&self.cgroups);
+        let cgroup_handle = target.cgroup.clone();
+        let cgroup_read = tokio::task::spawn_blocking(move || cgroups.read_stats(&cgroup_handle))
+            .await
+            .map_err(|err| WorkerError::Cgroup(format!("cgroup telemetry task panicked: {err}")))
+            .and_then(|res| res);
+        let cgroup_stats = match cgroup_read {
             Ok(stats) => stats,
             Err(err) => {
                 if !self.is_telemetry_target_current(&target) {

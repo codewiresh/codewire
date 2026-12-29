@@ -480,12 +480,15 @@ async fn poll_telemetry_ignores_sibling_vm_deleted_after_target_collection() {
     let poll_manager = Arc::clone(&manager);
     let poll_task = tokio::spawn(async move { poll_manager.poll_telemetry_once().await });
 
-    let (survivor_id, victim_id, release_first) = tokio::select! {
-        _ = entered_a.notified() => ("vm-turn-a", "vm-turn-b", release_a),
-        _ = entered_b.notified() => ("vm-turn-b", "vm-turn-a", release_b),
+    let (survivor_id, victim_id, release_first, release_second) = tokio::select! {
+        _ = entered_a.notified() => ("vm-turn-a", "vm-turn-b", release_a, release_b),
+        _ = entered_b.notified() => ("vm-turn-b", "vm-turn-a", release_b, release_a),
     };
     manager.destroy_vm(victim_id).await.unwrap();
     release_first.notify_one();
+    // Concurrent polling may have already entered the victim's counter gate;
+    // release it so `poll_target` completes its post-destroy staleness check.
+    release_second.notify_one();
 
     let snapshots = poll_task.await.unwrap();
     assert_eq!(snapshots.len(), 1);

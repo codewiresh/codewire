@@ -342,6 +342,15 @@ const POD_RUNTIME_ARCH_DENIED_SYSCALLS: &[libc::c_long] = &[AARCH64_SYS_KEXEC_FI
 
 pub(crate) fn build_pod_runtime_syscall_filter() -> Vec<libc::sock_filter> {
     let mut filter = base_filter();
+    // Early-allow fast path for the hottest Cloud Hypervisor vCPU and io_uring
+    // syscalls (`ioctl` for `KVM_RUN`, `io_uring_enter`, `futex`) so they
+    // bypass the ~50-entry linear deny scan on every VM exit and I/O submit.
+    filter.extend([
+        bpf_equal(libc::SYS_ioctl as u32, 2, 0),
+        bpf_equal(libc::SYS_io_uring_enter as u32, 1, 0),
+        bpf_equal(libc::SYS_futex as u32, 0, 1),
+        bpf_statement(BPF_RET_K, SECCOMP_RET_ALLOW),
+    ]);
     append_denials(
         &mut filter,
         POD_RUNTIME_DENIED_SYSCALLS

@@ -42,6 +42,45 @@ pub struct MtlsAuthorizer {
     peer_worker_sans: BTreeSet<String>,
 }
 
+/// Cloneable connection-scoped mTLS authorization failure cached in
+/// [`AuthorizedMtlsPeer`] on TLS accept so per-request middleware never
+/// re-parses X.509 DER or SAN extensions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthorizedMtlsError {
+    Unauthorized,
+    Forbidden(String),
+}
+
+impl AuthorizedMtlsError {
+    pub fn into_worker_error(self) -> WorkerError {
+        match self {
+            Self::Unauthorized => WorkerError::Unauthorized,
+            Self::Forbidden(msg) => WorkerError::Forbidden(msg),
+        }
+    }
+}
+
+/// Connection-scoped mTLS peer identity whose caller role was verified once on
+/// TLS accept and attached as `ConnectInfo<AuthorizedMtlsPeer>`.
+#[derive(Clone, Debug)]
+pub struct AuthorizedMtlsPeer {
+    pub peer: TlsPeer,
+    pub role: Result<MtlsCallerRole, AuthorizedMtlsError>,
+}
+
+impl MtlsAuthorizer {
+    /// Resolve and cache the caller role once on TLS accept.
+    pub fn authorize_peer_once(&self, peer: TlsPeer) -> AuthorizedMtlsPeer {
+        let role = match self.authorize_peer(&peer) {
+            Ok(role) => Ok(role),
+            Err(WorkerError::Unauthorized) => Err(AuthorizedMtlsError::Unauthorized),
+            Err(WorkerError::Forbidden(msg)) => Err(AuthorizedMtlsError::Forbidden(msg)),
+            Err(other) => Err(AuthorizedMtlsError::Forbidden(other.to_string())),
+        };
+        AuthorizedMtlsPeer { peer, role }
+    }
+}
+
 impl MtlsAuthorizer {
     /// Construct an authorizer from explicit control-plane and peer-worker SAN
     /// allowlists.
@@ -291,5 +330,8 @@ mod tests {
         };
         let err = auth.authorize_peer(&peer).unwrap_err();
         assert!(matches!(err, WorkerError::Unauthorized));
+
+        let cached = auth.authorize_peer_once(peer);
+        assert_eq!(cached.role, Err(AuthorizedMtlsError::Unauthorized));
     }
 }

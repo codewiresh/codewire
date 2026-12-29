@@ -300,8 +300,8 @@ async fn snapshot_vm_indexes_sparse_memory_for_cross_node_peer_uffd_wake_and_nvm
     let peer_fetches_after_first = source_mgr.disk_snapshots().fetch_count();
     assert_eq!(peer_fetches_after_first, 1);
 
-    // Wake VM 2 on worker-b for the same snapshot -> hits local NVMe cache with
-    // zero additional peer chunk fetches!
+    // Wake VM 2 on worker-b for the same snapshot -> hits the host-wide shared
+    // UFFD RAM cache with zero additional peer chunk fetches or NVMe reads.
     target_mgr
         .create_vm(CreateVmRequest {
             vm_id: "vm-dst-2".into(),
@@ -316,7 +316,7 @@ async fn snapshot_vm_indexes_sparse_memory_for_cross_node_peer_uffd_wake_and_nvm
             },
             launch_mode: LaunchMode::UffdLazyWake {
                 snapshot_id: "snap-disk-1".into(),
-                peer_worker_url: Some(peer_url),
+                peer_worker_url: Some(peer_url.clone()),
                 r2_source: None,
             },
             daemon_token: "d-dst-2".into(),
@@ -339,12 +339,58 @@ async fn snapshot_vm_indexes_sparse_memory_for_cross_node_peer_uffd_wake_and_nvm
         .handle_vm_uffd_fault("vm-dst-2", 0)
         .await
         .expect("demand fault vm-dst-2");
-    let cache_after_second = target_mgr.nvme_cache_stats().expect("nvme stats");
-    assert!(cache_after_second.hits >= 1);
     assert_eq!(
         source_mgr.disk_snapshots().fetch_count(),
         peer_fetches_after_first,
-        "second VM wake must serve chunk 0 from local NVMe cache without hitting peer"
+        "second VM wake must serve chunk 0 from shared host RAM cache without hitting peer"
+    );
+
+    // Evict the host RAM cache and wake VM 3 -> falls through to the local NVMe
+    // read-through cache with zero additional peer chunk fetches!
+    target_mgr.clear_uffd_ram_cache();
+    target_mgr
+        .create_vm(CreateVmRequest {
+            vm_id: "vm-dst-3".into(),
+            environment_id: "env-dst-3".into(),
+            organization_id: "org-alpha".into(),
+            claim_uid: "claim-dst-3".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 256,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::UffdLazyWake {
+                snapshot_id: "snap-disk-1".into(),
+                peer_worker_url: Some(peer_url),
+                r2_source: None,
+            },
+            daemon_token: "d-dst-3".into(),
+            egress_token: "e-dst-3".into(),
+            sandbox_api_token: None,
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: None,
+            nested_kvm: false,
+            volumes: Vec::new(),
+        })
+        .await
+        .expect("wake vm-dst-3");
+    let _fault3 = target_mgr
+        .handle_vm_uffd_fault("vm-dst-3", 0)
+        .await
+        .expect("demand fault vm-dst-3");
+    let cache_after_evict = target_mgr.nvme_cache_stats().expect("nvme stats");
+    assert!(cache_after_evict.hits >= 1);
+    assert_eq!(
+        source_mgr.disk_snapshots().fetch_count(),
+        peer_fetches_after_first,
+        "third VM wake after RAM cache eviction must serve chunk 0 from local NVMe cache without hitting peer"
     );
 
     // Delete snapshot on worker-a and verify disk index is cleaned up.
@@ -358,6 +404,7 @@ async fn snapshot_vm_indexes_sparse_memory_for_cross_node_peer_uffd_wake_and_nvm
 
     target_mgr.destroy_vm("vm-dst-1").await.expect("destroy 1");
     target_mgr.destroy_vm("vm-dst-2").await.expect("destroy 2");
+    target_mgr.destroy_vm("vm-dst-3").await.expect("destroy 3");
     server_a.abort();
 }
 

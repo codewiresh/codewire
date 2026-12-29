@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -274,49 +274,143 @@ pub fn parse_psi_pressure(raw: &str) -> PsiPressure {
     pressure
 }
 
+/// Compute tier-proportional cgroup v2 `io.weight` (`1..=10000`) from `resources`.
+///
+/// Scales linearly at 100 weight units per vCPU so larger VMs receive
+/// proportional NVMe I/O bandwidth under contention while background worker
+/// jobs can run at `io.weight=10`.
+pub fn io_weight_for_resources(resources: VmResources) -> u32 {
+    resources.vcpus.saturating_mul(100).clamp(10, 10_000)
+}
+
+/// Format a tier-proportional cgroup v2 `io.max` line for block device
+/// `device_maj_min` (e.g. `"259:0"`), matching [`crate::vmm::DiskIoLimits::tier_scaled`].
+pub fn io_max_line_for_resources(device_maj_min: &str, resources: VmResources) -> String {
+    let scaled = crate::vmm::DiskIoLimits::default().tier_scaled(resources);
+    format!(
+        "{device_maj_min} rbps={} wbps={} riops={} wiops={}\n",
+        scaled.max_bw_bytes_per_sec, scaled.max_bw_bytes_per_sec, scaled.max_iops, scaled.max_iops
+    )
+}
+
+/// Read a small cgroup file relative to an already-open directory FD using
+/// `openat(2)` on Linux so polling 7 stats files avoids repeated path walks.
+#[cfg(target_os = "linux")]
+fn read_cgroup_file_at(dir_fd: std::os::fd::RawFd, name: &std::ffi::CStr) -> Option<String> {
+    use std::io::Read as _;
+    use std::os::fd::FromRawFd as _;
+
+    // SAFETY: `dir_fd` is a valid open directory descriptor for the duration of
+    // this call, and `name` is a valid NUL-terminated relative filename.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is a newly opened descriptor owned exclusively here.
+    let mut file = unsafe { fs::File::from_raw_fd(fd) };
+    let mut buf = String::with_capacity(256);
+    file.read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
+
 /// Read cgroup v2 resource and PSI files from a VM leaf cgroup directory.
 /// Missing optional files (such as `io.stat` or `*.pressure` on kernels without
 /// PSI enabled) default to zero rather than failing the whole poll.
 pub fn read_cgroup_v2_stats(dir: &Path) -> Result<CgroupVmStats, WorkerError> {
-    if !dir.exists() {
-        return Err(WorkerError::Cgroup(format!(
-            "cgroup directory {} does not exist",
-            dir.display()
-        )));
-    }
-    let cpu = fs::read_to_string(dir.join("cpu.stat"))
-        .map(|raw| parse_cpu_stat(&raw))
-        .unwrap_or_default();
-    let memory_current_bytes = fs::read_to_string(dir.join("memory.current"))
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    let pids_current = fs::read_to_string(dir.join("pids.current"))
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u32>().ok())
-        .unwrap_or(0);
-    let io = fs::read_to_string(dir.join("io.stat"))
-        .map(|raw| parse_io_stat(&raw))
-        .unwrap_or_default();
-    let cpu_pressure = fs::read_to_string(dir.join("cpu.pressure"))
-        .map(|raw| parse_psi_pressure(&raw))
-        .unwrap_or_default();
-    let memory_pressure = fs::read_to_string(dir.join("memory.pressure"))
-        .map(|raw| parse_psi_pressure(&raw))
-        .unwrap_or_default();
-    let io_pressure = fs::read_to_string(dir.join("io.pressure"))
-        .map(|raw| parse_psi_pressure(&raw))
-        .unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
 
-    Ok(CgroupVmStats {
-        cpu,
-        memory_current_bytes,
-        pids_current,
-        io,
-        cpu_pressure,
-        memory_pressure,
-        io_pressure,
-    })
+        let dir_file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(dir)
+            .map_err(|err| {
+                WorkerError::Cgroup(format!("open cgroup directory {}: {err}", dir.display()))
+            })?;
+        let dir_fd = dir_file.as_raw_fd();
+
+        let cpu = read_cgroup_file_at(dir_fd, c"cpu.stat")
+            .map(|raw| parse_cpu_stat(&raw))
+            .unwrap_or_default();
+        let memory_current_bytes = read_cgroup_file_at(dir_fd, c"memory.current")
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let pids_current = read_cgroup_file_at(dir_fd, c"pids.current")
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let io = read_cgroup_file_at(dir_fd, c"io.stat")
+            .map(|raw| parse_io_stat(&raw))
+            .unwrap_or_default();
+        let cpu_pressure = read_cgroup_file_at(dir_fd, c"cpu.pressure")
+            .map(|raw| parse_psi_pressure(&raw))
+            .unwrap_or_default();
+        let memory_pressure = read_cgroup_file_at(dir_fd, c"memory.pressure")
+            .map(|raw| parse_psi_pressure(&raw))
+            .unwrap_or_default();
+        let io_pressure = read_cgroup_file_at(dir_fd, c"io.pressure")
+            .map(|raw| parse_psi_pressure(&raw))
+            .unwrap_or_default();
+
+        Ok(CgroupVmStats {
+            cpu,
+            memory_current_bytes,
+            pids_current,
+            io,
+            cpu_pressure,
+            memory_pressure,
+            io_pressure,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if !dir.exists() {
+            return Err(WorkerError::Cgroup(format!(
+                "cgroup directory {} does not exist",
+                dir.display()
+            )));
+        }
+        let cpu = fs::read_to_string(dir.join("cpu.stat"))
+            .map(|raw| parse_cpu_stat(&raw))
+            .unwrap_or_default();
+        let memory_current_bytes = fs::read_to_string(dir.join("memory.current"))
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let pids_current = fs::read_to_string(dir.join("pids.current"))
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let io = fs::read_to_string(dir.join("io.stat"))
+            .map(|raw| parse_io_stat(&raw))
+            .unwrap_or_default();
+        let cpu_pressure = fs::read_to_string(dir.join("cpu.pressure"))
+            .map(|raw| parse_psi_pressure(&raw))
+            .unwrap_or_default();
+        let memory_pressure = fs::read_to_string(dir.join("memory.pressure"))
+            .map(|raw| parse_psi_pressure(&raw))
+            .unwrap_or_default();
+        let io_pressure = fs::read_to_string(dir.join("io.pressure"))
+            .map(|raw| parse_psi_pressure(&raw))
+            .unwrap_or_default();
+
+        Ok(CgroupVmStats {
+            cpu,
+            memory_current_bytes,
+            pids_current,
+            io,
+            cpu_pressure,
+            memory_pressure,
+            io_pressure,
+        })
+    }
 }
 
 /// Manages per-VM cgroup v2 slices.
@@ -396,6 +490,8 @@ pub trait CgroupManager: Send + Sync {
 pub struct LinuxCgroupV2Manager {
     root: PathBuf,
     init_lock: Mutex<()>,
+    cached_root: OnceLock<PathBuf>,
+    io_device_maj_min: Option<String>,
 }
 
 impl LinuxCgroupV2Manager {
@@ -403,7 +499,18 @@ impl LinuxCgroupV2Manager {
         Self {
             root,
             init_lock: Mutex::new(()),
+            cached_root: OnceLock::new(),
+            io_device_maj_min: std::env::var("CW_METAL_CGROUP_IO_DEVICE")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
         }
+    }
+
+    pub fn with_io_device(mut self, device_maj_min: impl Into<String>) -> Self {
+        let trimmed = device_maj_min.into().trim().to_owned();
+        self.io_device_maj_min = (!trimmed.is_empty()).then_some(trimmed);
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -412,17 +519,20 @@ impl LinuxCgroupV2Manager {
 
     /// Resolve and prepare the cgroup v2 root where per-VM leaf slices live.
     ///
-    /// Inside a Kubernetes container running in a private cgroup namespace
-    /// (`/proc/self/cgroup` is `0::/`), writing a PID to a sibling host slice
-    /// under a `hostPath`-mounted `/sys/fs/cgroup` fails with `ENOENT` under
-    /// `nsdelegate`. Mounting `cgroup2` at `/var/lib/cw-metal-worker/cgroup`
-    /// exposes the container's own cgroup namespace root so per-VM slices are
-    /// nested under the Pod's cgroup ceiling.
+    /// Cached in [`Self::cached_root`] after the first successful preparation
+    /// so subsequent VM creates and memory-pressure samples avoid re-probing
+    /// `/proc/self/cgroup` and `cgroup.subtree_control`.
     fn resolve_and_prepare_root(&self) -> Result<PathBuf, WorkerError> {
+        if let Some(cached) = self.cached_root.get() {
+            return Ok(cached.clone());
+        }
         let _guard = self
             .init_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cached) = self.cached_root.get() {
+            return Ok(cached.clone());
+        }
         let in_container_cgroup_ns = self.root.starts_with("/sys/fs/cgroup")
             && Path::new("/sys/fs/cgroup/kubepods").exists()
             && fs::read_to_string("/proc/self/cgroup")
@@ -462,18 +572,52 @@ impl LinuxCgroupV2Manager {
         if subtree_control.exists() {
             let current = fs::read_to_string(&subtree_control).unwrap_or_default();
             let controllers: Vec<&str> = current.split_whitespace().collect();
-            if !controllers.contains(&"cpu")
+            let available =
+                fs::read_to_string(effective_root.join("cgroup.controllers")).unwrap_or_default();
+            let io_available =
+                available.is_empty() || available.split_whitespace().any(|ctrl| ctrl == "io");
+            let missing_core = !controllers.contains(&"cpu")
                 || !controllers.contains(&"memory")
-                || !controllers.contains(&"pids")
-            {
-                write_cgroup_file(
-                    &effective_root,
-                    "cgroup.subtree_control",
-                    "+cpu +memory +pids\n",
-                )?;
+                || !controllers.contains(&"pids");
+            let missing_io = io_available && !controllers.contains(&"io");
+            if missing_core || missing_io {
+                if io_available {
+                    if write_cgroup_file(
+                        &effective_root,
+                        "cgroup.subtree_control",
+                        "+cpu +memory +pids +io\n",
+                    )
+                    .is_err()
+                        && missing_core
+                    {
+                        write_cgroup_file(
+                            &effective_root,
+                            "cgroup.subtree_control",
+                            "+cpu +memory +pids\n",
+                        )?;
+                    }
+                } else if missing_core {
+                    write_cgroup_file(
+                        &effective_root,
+                        "cgroup.subtree_control",
+                        "+cpu +memory +pids\n",
+                    )?;
+                }
             }
         }
+        let _ = self.cached_root.set(effective_root.clone());
         Ok(effective_root)
+    }
+
+    fn apply_io_qos(&self, dir: &Path, resources: VmResources) {
+        let weight = io_weight_for_resources(resources);
+        // Best-effort: `io.weight` and `io.max` exist only when `+io` is active
+        // in the enclosing cgroup hierarchy.
+        let _ = write_cgroup_file(dir, "io.weight", &format!("{weight}\n"));
+        if let Some(dev) = self.io_device_maj_min.as_deref() {
+            let line = io_max_line_for_resources(dev, resources);
+            let _ = write_cgroup_file(dir, "io.max", &line);
+        }
     }
 }
 
@@ -498,6 +642,7 @@ impl CgroupManager for LinuxCgroupV2Manager {
         )?;
         write_cgroup_file(&dir, "memory.max", &format!("{memory_max_bytes}\n"))?;
         write_cgroup_file(&dir, "pids.max", &format!("{pids_max}\n"))?;
+        self.apply_io_qos(&dir, resources);
 
         Ok(CgroupHandle {
             path: dir,
@@ -525,6 +670,7 @@ impl CgroupManager for LinuxCgroupV2Manager {
             &format!("{cpu_quota_us} {cpu_period_us}\n"),
         )?;
         write_cgroup_file(&handle.path, "memory.max", &format!("{memory_max_bytes}\n"))?;
+        self.apply_io_qos(&handle.path, resources);
 
         Ok(CgroupHandle {
             path: handle.path.clone(),
@@ -567,42 +713,39 @@ impl CgroupManager for LinuxCgroupV2Manager {
     }
 
     fn destroy(&self, handle: &CgroupHandle) -> Result<(), WorkerError> {
-        let kill_path = handle.path.join("cgroup.kill");
-        if kill_path.exists() {
-            // Best-effort atomic kill of any lingering VMM threads before rmdir.
-            let _ = fs::write(&kill_path, "1\n");
-        }
-        // Kernel thread teardown after `cgroup.kill` is asynchronous, so retry
-        // briefly on EBUSY (re-issuing `cgroup.kill` periodically) before failing.
-        for attempt in 0..50 {
-            match fs::remove_dir(&handle.path) {
-                Ok(()) => return Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(err) if err.raw_os_error() == Some(16) && attempt < 49 => {
-                    if attempt % 10 == 9 && kill_path.exists() {
-                        let _ = fs::write(&kill_path, "1\n");
-                    }
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Err(err) => {
-                    return Err(WorkerError::Cgroup(format!(
-                        "remove {}: {err}",
-                        handle.path.display()
-                    )));
-                }
-            }
-        }
-        Ok(())
+        destroy_cgroup_dir_with(&handle.path, 50, Duration::from_millis(20), |path| {
+            fs::remove_dir(path)
+        })
     }
 
     fn remove_empty(&self, handle: &CgroupHandle) -> Result<(), WorkerError> {
+        match fs::remove_dir(&handle.path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {}
+            Err(err) => {
+                return Err(WorkerError::Cgroup(format!(
+                    "remove empty cgroup {}: {err}",
+                    handle.path.display()
+                )));
+            }
+        }
+        // `remove_empty` is only called after `cgroup.procs` has been verified
+        // empty, so offloading residual kernel teardown `EBUSY` polling to an
+        // async task cannot leak live processes or defeat UID-slot quarantine.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let path = handle.path.clone();
+            rt.spawn(async move {
+                reap_empty_cgroup_dir_async(path).await;
+            });
+            return Ok(());
+        }
         for attempt in 0..25 {
+            thread::sleep(Duration::from_millis(10));
             match fs::remove_dir(&handle.path) {
                 Ok(()) => return Ok(()),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(err) if err.raw_os_error() == Some(16) && attempt < 24 => {
-                    thread::sleep(Duration::from_millis(10));
-                }
+                Err(err) if err.raw_os_error() == Some(libc::EBUSY) && attempt < 24 => {}
                 Err(err) => {
                     return Err(WorkerError::Cgroup(format!(
                         "remove empty cgroup {}: {err}",
@@ -611,7 +754,10 @@ impl CgroupManager for LinuxCgroupV2Manager {
                 }
             }
         }
-        Ok(())
+        Err(WorkerError::Cgroup(format!(
+            "remove empty cgroup {}: directory remained EBUSY after retries",
+            handle.path.display()
+        )))
     }
 
     fn memory_limit_mib(&self) -> Option<u32> {
@@ -649,6 +795,72 @@ impl CgroupManager for LinuxCgroupV2Manager {
             }
         }
         pressure
+    }
+}
+
+/// Synchronously kill and remove a cgroup v2 leaf directory, never returning
+/// `Ok(())` while `rmdir` still reports `EBUSY`.
+///
+/// Waiting for actual `rmdir` completion (and returning `Err` if `EBUSY`
+/// persists) preserves UID-slot quarantine (#9017/#9019): callers never
+/// release `uid_slot` back to `UidPool` while processes may still be alive in
+/// the cgroup.
+fn destroy_cgroup_dir_with(
+    path: &Path,
+    max_attempts: usize,
+    delay: Duration,
+    mut remove_dir: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<(), WorkerError> {
+    let kill_path = path.join("cgroup.kill");
+    if kill_path.exists() {
+        // Best-effort atomic kill of any lingering VMM threads before rmdir.
+        let _ = fs::write(&kill_path, "1\n");
+    }
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        match remove_dir(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.raw_os_error() == Some(libc::EBUSY) && attempt + 1 < attempts => {
+                if attempt % 10 == 9 && kill_path.exists() {
+                    // Best-effort re-kill of any lingering VMM threads before retry.
+                    let _ = fs::write(&kill_path, "1\n");
+                }
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+            }
+            Err(err) => {
+                return Err(WorkerError::Cgroup(format!(
+                    "remove {}: {err}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Err(WorkerError::Cgroup(format!(
+        "remove {}: cgroup directory remained EBUSY after {attempts} attempts",
+        path.display()
+    )))
+}
+
+async fn reap_empty_cgroup_dir_async(path: PathBuf) {
+    const MAX_ATTEMPTS: usize = 25;
+    for attempt in 0..MAX_ATTEMPTS {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        match fs::remove_dir(&path) {
+            Ok(()) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) if err.raw_os_error() == Some(libc::EBUSY) && attempt + 1 < MAX_ATTEMPTS => {}
+            Err(err) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    error = %err,
+                    "async empty cgroup directory reap exited before removal"
+                );
+                return;
+            }
+        }
     }
 }
 
@@ -1504,6 +1716,129 @@ mod tests {
             pids_max: super::DEFAULT_VMM_PIDS_MAX,
         };
         mgr.remove_empty(&handle).unwrap();
+        assert!(!leaf.exists());
+    }
+
+    #[test]
+    fn cgroup_io_weight_and_subtree_control_enable_plus_io() {
+        use super::CgroupManager as _;
+
+        assert_eq!(
+            super::io_weight_for_resources(crate::types::VmResources {
+                vcpus: 1,
+                memory_mib: 1024,
+                disk_gib: 10,
+            }),
+            100
+        );
+        assert_eq!(
+            super::io_weight_for_resources(crate::types::VmResources {
+                vcpus: 8,
+                memory_mib: 8192,
+                disk_gib: 20,
+            }),
+            800
+        );
+        let io_max = super::io_max_line_for_resources(
+            "259:0",
+            crate::types::VmResources {
+                vcpus: 4,
+                memory_mib: 4096,
+                disk_gib: 20,
+            },
+        );
+        assert!(io_max.starts_with("259:0 rbps="));
+        assert!(io_max.contains("riops=6000 wiops=6000"));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("cgroup.controllers"),
+            "cpu memory pids io\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("cgroup.subtree_control"),
+            "cpu memory pids\n",
+        )
+        .unwrap();
+
+        let mgr =
+            super::LinuxCgroupV2Manager::new(dir.path().to_path_buf()).with_io_device("259:0");
+        let handle = mgr
+            .create(
+                "io-test-1",
+                crate::types::VmResources {
+                    vcpus: 4,
+                    memory_mib: 4096,
+                    disk_gib: 20,
+                },
+            )
+            .unwrap();
+
+        let subtree = std::fs::read_to_string(dir.path().join("cgroup.subtree_control")).unwrap();
+        assert!(
+            subtree.contains("+io"),
+            "expected +io in subtree_control, got {subtree:?}"
+        );
+        let weight = std::fs::read_to_string(handle.path.join("io.weight")).unwrap();
+        assert_eq!(weight.trim(), "400");
+        let max_written = std::fs::read_to_string(handle.path.join("io.max")).unwrap();
+        assert_eq!(max_written, io_max);
+
+        // Subsequent create uses the OnceLock-cached root without re-writing subtree_control.
+        std::fs::write(
+            dir.path().join("cgroup.subtree_control"),
+            "cached-sentinel\n",
+        )
+        .unwrap();
+        let _handle2 = mgr
+            .create(
+                "io-test-2",
+                crate::types::VmResources {
+                    vcpus: 2,
+                    memory_mib: 2048,
+                    disk_gib: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("cgroup.subtree_control")).unwrap(),
+            "cached-sentinel\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_never_returns_ok_on_persistent_ebusy_and_waits_for_rmdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = dir.path().join("vm-busy");
+        std::fs::create_dir(&leaf).unwrap();
+
+        // Persistent EBUSY must return Err even inside a Tokio runtime so
+        // callers quarantine uid_slot instead of releasing it early.
+        let mut attempts = 0usize;
+        let err = super::destroy_cgroup_dir_with(&leaf, 4, std::time::Duration::ZERO, |_| {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+        })
+        .expect_err("persistent EBUSY must fail closed");
+        assert_eq!(attempts, 4);
+        assert!(
+            matches!(err, crate::error::WorkerError::Cgroup(_)),
+            "unexpected error variant: {err}"
+        );
+
+        // Transient EBUSY followed by actual removal waits and returns Ok(()).
+        let mut transient_attempts = 0usize;
+        super::destroy_cgroup_dir_with(&leaf, 4, std::time::Duration::ZERO, |path| {
+            transient_attempts += 1;
+            if transient_attempts < 3 {
+                Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+            } else {
+                std::fs::remove_dir(path)
+            }
+        })
+        .expect("transient EBUSY should succeed once rmdir completes");
+        assert_eq!(transient_attempts, 3);
         assert!(!leaf.exists());
     }
 }

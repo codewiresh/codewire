@@ -17,9 +17,10 @@
 //!   ptrace, bpf, kexec, modules, swap, SysV IPC).
 
 use std::io;
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use rustix::fs::{Mode, OFlags, open};
 
@@ -84,6 +85,47 @@ pub struct MetalVmmFilesystemSpec {
     pub allow_tun: bool,
 }
 
+/// Process-wide cache of static `O_PATH | O_CLOEXEC | O_NOFOLLOW` descriptors
+/// shared across every `prepare_metal_vmm_filesystem_domain` call so VM launch
+/// avoids re-opening ~10 static system paths on every spawn.
+struct StaticLandlockFds {
+    dev_kvm: Option<OwnedFd>,
+    dev_tun: Option<OwnedFd>,
+    library_dirs: Vec<OwnedFd>,
+    ld_so_cache: Option<OwnedFd>,
+    dev_null: Option<OwnedFd>,
+    proc_dir: Option<OwnedFd>,
+}
+
+fn static_landlock_fds() -> &'static StaticLandlockFds {
+    static CACHE: OnceLock<StaticLandlockFds> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let file_flags = OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let dir_flags = file_flags | OFlags::DIRECTORY;
+
+        let dev_kvm = open("/dev/kvm", file_flags, Mode::empty()).ok();
+        let dev_tun = open("/dev/net/tun", file_flags, Mode::empty()).ok();
+        let mut library_dirs = Vec::with_capacity(4);
+        for libraries in ["/usr/lib", "/usr/lib64", "/lib", "/lib64"] {
+            if let Ok(fd) = open(libraries, dir_flags, Mode::empty()) {
+                library_dirs.push(fd);
+            }
+        }
+        let ld_so_cache = open("/etc/ld.so.cache", file_flags, Mode::empty()).ok();
+        let dev_null = open("/dev/null", file_flags, Mode::empty()).ok();
+        let proc_dir = open("/proc", dir_flags, Mode::empty()).ok();
+
+        StaticLandlockFds {
+            dev_kvm,
+            dev_tun,
+            library_dirs,
+            ld_so_cache,
+            dev_null,
+            proc_dir,
+        }
+    })
+}
+
 /// Build the Landlock v3 filesystem domain for a single `cw-metal-worker` VMM
 /// before `fork`. The child calls [`PreparedFilesystemDomain::restrict_self`]
 /// in `pre_exec`.
@@ -100,6 +142,7 @@ pub fn prepare_metal_vmm_filesystem_domain(
     let ruleset = create_filesystem_ruleset()?;
     let file_flags = OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW;
     let dir_flags = file_flags | OFlags::DIRECTORY;
+    let cached = static_landlock_fds();
 
     let vm_dir = open(&spec.vm_state_dir, dir_flags, Mode::empty())?;
     add_path_beneath_rule(
@@ -140,62 +183,79 @@ pub fn prepare_metal_vmm_filesystem_domain(
     }
 
     if spec.allow_kvm {
-        add_opened_rule(
-            &ruleset,
-            Path::new("/dev/kvm"),
-            file_flags,
-            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
-        )?;
-    }
-
-    if spec.allow_tun {
-        add_opened_rule(
-            &ruleset,
-            Path::new("/dev/net/tun"),
-            file_flags,
-            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
-        )?;
-    }
-
-    for libraries in ["/usr/lib", "/usr/lib64", "/lib", "/lib64"] {
-        match open(libraries, dir_flags, Mode::empty()) {
-            Ok(descriptor) => add_path_beneath_rule(
+        if let Some(fd) = &cached.dev_kvm {
+            add_path_beneath_rule(
                 &ruleset,
-                descriptor.as_raw_fd(),
-                LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE,
-            )?,
-            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
-            }
-            Err(error) => return Err(error.into()),
+                fd.as_raw_fd(),
+                LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+            )?;
+        } else {
+            add_opened_rule(
+                &ruleset,
+                Path::new("/dev/kvm"),
+                file_flags,
+                LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+            )?;
         }
     }
 
-    match add_opened_rule(
-        &ruleset,
-        Path::new("/etc/ld.so.cache"),
-        file_flags,
-        LANDLOCK_ACCESS_FS_READ_FILE,
-    ) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        result => result?,
+    if spec.allow_tun {
+        if let Some(fd) = &cached.dev_tun {
+            add_path_beneath_rule(
+                &ruleset,
+                fd.as_raw_fd(),
+                LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+            )?;
+        } else {
+            add_opened_rule(
+                &ruleset,
+                Path::new("/dev/net/tun"),
+                file_flags,
+                LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+            )?;
+        }
     }
 
-    add_opened_rule(
-        &ruleset,
-        Path::new("/dev/null"),
-        file_flags,
-        LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
-    )?;
+    for fd in &cached.library_dirs {
+        add_path_beneath_rule(
+            &ruleset,
+            fd.as_raw_fd(),
+            LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE,
+        )?;
+    }
+
+    if let Some(fd) = &cached.ld_so_cache {
+        add_path_beneath_rule(&ruleset, fd.as_raw_fd(), LANDLOCK_ACCESS_FS_READ_FILE)?;
+    }
+
+    if let Some(fd) = &cached.dev_null {
+        add_path_beneath_rule(
+            &ruleset,
+            fd.as_raw_fd(),
+            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+        )?;
+    } else {
+        add_opened_rule(
+            &ruleset,
+            Path::new("/dev/null"),
+            file_flags,
+            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
+        )?;
+    }
 
     // Read-only file access under `/proc` (no `READ_DIR`) permits the child to
     // open `/proc/self/pagemap` across `fork+exec` for `shared=off` sparse
     // migration while denying `/proc` enumeration.
-    add_opened_rule(
-        &ruleset,
-        Path::new("/proc"),
-        dir_flags,
-        LANDLOCK_ACCESS_FS_READ_FILE,
-    )?;
+    if let Some(fd) = &cached.proc_dir {
+        add_path_beneath_rule(&ruleset, fd.as_raw_fd(), LANDLOCK_ACCESS_FS_READ_FILE)?;
+    } else {
+        add_opened_rule(
+            &ruleset,
+            Path::new("/proc"),
+            dir_flags,
+            LANDLOCK_ACCESS_FS_READ_FILE,
+        )?;
+    }
 
     Ok(PreparedFilesystemDomain::from_ruleset(ruleset))
 }
@@ -205,9 +265,12 @@ pub fn prepare_metal_vmm_filesystem_domain(
 /// Denies mount/namespace/module/ptrace/bpf/kexec/swap/SysV IPC plus
 /// `socket(AF_VSOCK, ...)` and `socket(AF_PACKET, ...)`, while permitting
 /// `pread64` (for `/proc/self/pagemap`), `io_uring_*`, KVM `ioctl`, and
-/// `AF_UNIX` hybrid-vsock.
+/// `AF_UNIX` hybrid-vsock. The compiled BPF bytecode is cached process-wide in
+/// a [`OnceLock`] so every VMM spawn skips filter construction.
 pub fn prepare_metal_vmm_syscall_filter() -> PreparedSyscallFilter {
-    PreparedSyscallFilter::from_raw(build_pod_runtime_syscall_filter())
+    static FILTER: OnceLock<Vec<libc::sock_filter>> = OnceLock::new();
+    let bytecode = FILTER.get_or_init(build_pod_runtime_syscall_filter);
+    PreparedSyscallFilter::from_raw(bytecode.clone())
 }
 
 /// Drop the calling process to `identity` and permanently lock privileges.
@@ -520,5 +583,21 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn seccomp_filter_cached_and_fast_paths_hot_vmm_syscalls() {
+        let a = build_pod_runtime_syscall_filter();
+        let b = build_pod_runtime_syscall_filter();
+        assert_eq!(a.len(), b.len());
+        // The first 12 instructions (right after arch + x32 checks) must include
+        // early-allow jumps for SYS_ioctl, SYS_io_uring_enter, and SYS_futex.
+        let head = &a[..12.min(a.len())];
+        assert!(head.iter().any(|i| i.k == libc::SYS_ioctl as u32));
+        assert!(head.iter().any(|i| i.k == libc::SYS_io_uring_enter as u32));
+        assert!(head.iter().any(|i| i.k == libc::SYS_futex as u32));
+        // Calling the cached constructor twice succeeds without error.
+        let _f1 = prepare_metal_vmm_syscall_filter();
+        let _f2 = prepare_metal_vmm_syscall_filter();
     }
 }
