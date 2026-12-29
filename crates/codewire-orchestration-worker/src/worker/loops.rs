@@ -1340,6 +1340,7 @@ pub(super) struct LivenessRow {
     pub(super) claim_name: String,
     pub(super) pod_name: String,
     pub(super) pod_ip: String,
+    pub(super) node_name: String,
     pub(super) workspace_pvc_name: String,
     /// The bound workspace Pod UID (Program #2238 design §10).
     pub(super) bound_pod_uid: Option<String>,
@@ -1348,6 +1349,11 @@ pub(super) struct LivenessRow {
     /// A runtime mutation, such as a daemon repair, holds the environment: it
     /// owns any replacement of its runtime (#3944, #4311).
     pub(super) runtime_mutation_active: bool,
+    /// An inline create fast-path request still holds the active generation
+    /// claim (`inline-create:active:%`). Defer liveness within transitional
+    /// grace so a concurrent reconcile never bumps the generation and triggers
+    /// a spurious cold-reboot while inline create is finalizing (#8109).
+    pub(super) inline_create_active: bool,
 }
 
 impl LivenessRow {
@@ -1421,6 +1427,7 @@ pub(super) async fn sandbox_liveness_rows_for_cell(
                   COALESCE(b.sandbox_claim_name, '') AS claim_name,
                   COALESCE(b.pod_name, '') AS pod_name,
                   COALESCE(b.pod_ip, '') AS pod_ip,
+                  COALESCE(b.node_name, '') AS node_name,
                   COALESCE(b.workspace_pvc_name, '') AS workspace_pvc_name,
                   b.pod_uid AS bound_pod_uid,
                   b.setup_owner_generation,
@@ -1430,7 +1437,13 @@ pub(super) async fn sandbox_liveness_rows_for_cell(
                        WHERE l.environment_id = e.id
                          AND l.mutation_class = 'environment_runtime_dispatch'
                          AND l.state = 'active'
-                  ) AS runtime_mutation_active
+                  ) AS runtime_mutation_active,
+                  EXISTS (
+                      SELECT 1 FROM environment_operation_generation_claims c
+                       WHERE c.environment_id = e.id
+                         AND c.generation = e.environment_operation_generation
+                         AND c.workflow_run_id LIKE 'inline-create:active:%'
+                  ) AS inline_create_active
              FROM environments e
              JOIN sandbox_environment_backend b ON b.environment_id = e.id
             WHERE e.type = 'sandbox'
@@ -1465,11 +1478,13 @@ pub(super) async fn sandbox_liveness_rows_for_cell(
             claim_name: row.try_get("claim_name").unwrap_or_default(),
             pod_name: row.try_get("pod_name").unwrap_or_default(),
             pod_ip: row.try_get("pod_ip").unwrap_or_default(),
+            node_name: row.try_get("node_name").unwrap_or_default(),
             workspace_pvc_name: row.try_get("workspace_pvc_name").unwrap_or_default(),
             bound_pod_uid: row.try_get("bound_pod_uid").unwrap_or(None),
             setup_owner_generation: row.try_get("setup_owner_generation").unwrap_or(None),
             setup_owner_status: row.try_get("setup_owner_status").unwrap_or_default(),
             runtime_mutation_active: row.try_get("runtime_mutation_active").unwrap_or(true),
+            inline_create_active: row.try_get("inline_create_active").unwrap_or(false),
         });
     }
     Ok(rows)
@@ -1523,6 +1538,15 @@ pub(super) async fn observe_sandbox_liveness(
         return None;
     }
     let grace = time::Duration::try_from(SANDBOX_TRANSITIONAL_LIVENESS_GRACE).unwrap();
+    if inline_create_active_within_grace(now, row, grace) {
+        tracing::debug!(
+            environment_id = row.id,
+            operation_generation = row.operation_generation,
+            state = row.state,
+            "sandbox liveness: active inline create owns sandbox readiness"
+        );
+        return None;
+    }
     if row.namespace.is_empty() {
         if row.state != "running" && now - row.state_changed_at < grace {
             return None;
@@ -1537,8 +1561,13 @@ pub(super) async fn observe_sandbox_liveness(
         return None;
     }
 
+    let placement = Placement::new(&row.namespace);
+    if !row.node_name.is_empty() {
+        runtime.hint_environment_node(&placement, &row.id, &row.pod_name, &row.node_name);
+    }
+
     let probe = match runtime
-        .probe_known(&Placement::new(&row.namespace), &row.id, &row.pod_name)
+        .probe_known(&placement, &row.id, &row.pod_name)
         .await
     {
         Ok(p) => p,
@@ -1718,6 +1747,14 @@ fn setup_activity_active(row: &LivenessRow) -> bool {
             row.setup_owner_status.as_str(),
             "claimed" | "running" | "reaping"
         )
+}
+
+fn inline_create_active_within_grace(
+    now: time::OffsetDateTime,
+    row: &LivenessRow,
+    grace: time::Duration,
+) -> bool {
+    row.inline_create_active && now - row.state_changed_at < grace
 }
 
 /// A claim that is not Ready for a reason that resolves on its own while the
@@ -2074,11 +2111,13 @@ mod tests {
             claim_name: String::new(),
             pod_name: "p".into(),
             pod_ip: "10.0.0.1".into(),
+            node_name: String::new(),
             workspace_pvc_name: String::new(),
             bound_pod_uid: None,
             setup_owner_generation: None,
             setup_owner_status: String::new(),
             runtime_mutation_active: false,
+            inline_create_active: false,
         }
     }
 
@@ -2656,5 +2695,23 @@ mod tests {
         .await;
         assert!(drained, "draining during hung heartbeat must return true");
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn inline_create_active_defers_liveness_within_grace_and_expires_after() {
+        let grace = time::Duration::try_from(SANDBOX_TRANSITIONAL_LIVENESS_GRACE).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+
+        let mut fresh = row("running", 4);
+        fresh.inline_create_active = true;
+        assert!(inline_create_active_within_grace(now, &fresh, grace));
+
+        let mut inactive = row("running", 4);
+        inactive.inline_create_active = false;
+        assert!(!inline_create_active_within_grace(now, &inactive, grace));
+
+        let mut expired = row("running", 65);
+        expired.inline_create_active = true;
+        assert!(!inline_create_active_within_grace(now, &expired, grace));
     }
 }

@@ -2424,3 +2424,160 @@ async fn live_migration_overlay_fencing_is_o1_and_does_not_block_on_slow_third_p
         "live migration cutover must not block on slow 3rd peer (1500ms); took {elapsed:?}"
     );
 }
+
+#[tokio::test]
+async fn find_vm_fails_closed_when_one_node_errors_and_peer_returns_404() {
+    let token = "test-find-vm-partial-err-token";
+    let (_dir, healthy_url) = spawn_named_test_worker("metal-healthy", token, None).await;
+    // Closed loopback port simulates a transiently unreachable worker node.
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let dead_addr = dead_listener.local_addr().expect("addr");
+    drop(dead_listener);
+
+    let driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![
+            MetalWorkerEndpoint {
+                node_name: "metal-unreachable".into(),
+                base_url: format!("http://{dead_addr}"),
+            },
+            MetalWorkerEndpoint {
+                node_name: "metal-healthy".into(),
+                base_url: healthy_url,
+            },
+        ],
+        auth_token: token.into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-partial").unwrap(),
+        request_timeout: Duration::from_secs(2),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    })
+    .expect("construct driver");
+
+    let err = driver
+        .find_vm("sandbox-env-on-unreachable-node")
+        .await
+        .expect_err(
+            "partial node unreachable + peer 404 must fail closed instead of returning Ok(None)",
+        );
+    assert!(
+        err.to_string().contains("GET http://"),
+        "expected HTTP transport error, got: {err:#}"
+    );
+}
+
+#[tokio::test]
+async fn prove_access_returns_rotated_pod_uid_and_waits_for_matching_host_key() {
+    struct MutableHostKeyStore {
+        current: std::sync::Mutex<Option<(i64, Option<String>, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::sandbox::host_keys::HostKeyStore for MutableHostKeyStore {
+        async fn current_host_key(
+            &self,
+            _environment_id: &str,
+        ) -> Result<Option<(i64, String)>, sqlx::Error> {
+            Ok(self
+                .current
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(generation, _, key)| (*generation, key.clone())))
+        }
+
+        async fn current_host_key_with_pod(
+            &self,
+            _environment_id: &str,
+        ) -> Result<Option<(i64, Option<String>, String)>, sqlx::Error> {
+            Ok(self.current.lock().unwrap().clone())
+        }
+    }
+
+    let token = "test-prove-access-token";
+    let (_dir, url) = spawn_test_worker(token).await;
+    let driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-v2-test-node-0".into(),
+            base_url: url,
+        }],
+        auth_token: token.into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-prove").unwrap(),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    })
+    .expect("construct driver");
+
+    let placement = Placement::new("metal-v2");
+    let env_id = "env-prove-rotated-1";
+    let created = driver
+        .claim_with_details(&placement, &sample_claim("org-prove", env_id))
+        .await
+        .expect("create VM");
+    let initial_claim_uid = created.claim.uid.clone();
+
+    // Stop and start the VM so cw-metal-worker rotates incarnation_uid (pod_uid).
+    driver.scale_down(&created.claim).await.expect("stop VM");
+    let scaled_down = driver
+        .wait_scaled_down(
+            &created.claim,
+            &created.claim.name,
+            &[],
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("wait stopped");
+    driver
+        .scale_up(&created.claim, &scaled_down, "")
+        .await
+        .expect("start VM");
+    let restarted = driver
+        .wait_vm_ready(&created.claim.name, Duration::from_secs(5))
+        .await
+        .expect("wait running");
+    let rotated_pod_uid = restarted.pod_uid().to_owned();
+    assert_ne!(
+        rotated_pod_uid, initial_claim_uid,
+        "start_vm must rotate incarnation_uid away from initial claim_uid"
+    );
+
+    // Seed with the stale initial pod's host key; prove_access_fast must NOT
+    // accept the stale key and must wait until the rotated pod_uid's key arrives.
+    let valid_key =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+    let store = Arc::new(MutableHostKeyStore {
+        current: std::sync::Mutex::new(Some((1, Some(initial_claim_uid), valid_key.to_owned()))),
+    });
+    let hub = Arc::new(crate::workspace_binding::HostKeyNotifications::default());
+    let store_bg = Arc::clone(&store);
+    let hub_bg = Arc::clone(&hub);
+    let rotated_for_bg = rotated_pod_uid.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        *store_bg.current.lock().unwrap() = Some((2, Some(rotated_for_bg), valid_key.to_owned()));
+        hub_bg.notify(env_id);
+    });
+
+    let proven = driver
+        .prove_access_fast(
+            &placement,
+            env_id,
+            Duration::from_secs(2),
+            store.as_ref(),
+            Some(hub),
+            None,
+        )
+        .await
+        .expect("prove_access_fast must succeed once rotated pod_uid host key is recorded");
+    assert_eq!(proven, rotated_pod_uid);
+}

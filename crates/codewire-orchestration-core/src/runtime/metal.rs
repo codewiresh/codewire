@@ -461,7 +461,6 @@ impl MetalDriver {
 
     async fn find_vm(&self, vm_id: &str) -> anyhow::Result<Option<(usize, VmRecord)>> {
         let mut last_err: Option<anyhow::Error> = None;
-        let mut any_reachable = false;
         let cached_idx = match self.endpoint_for_vm(vm_id) {
             Some(idx) => Some(idx),
             None => self.lookup_cached_endpoint_for_vm(vm_id).await,
@@ -471,7 +470,6 @@ impl MetalDriver {
                 Ok(Some(rec)) => return Ok(Some((idx, rec))),
                 Ok(None) => {
                     self.route_cache.invalidate_vm(vm_id);
-                    any_reachable = true;
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -493,7 +491,7 @@ impl MetalDriver {
                     self.record_vm_endpoint(vm_id, idx);
                     return Ok(Some((idx, rec)));
                 }
-                Ok(None) => any_reachable = true,
+                Ok(None) => {}
                 Err(err) => {
                     tracing::warn!(
                         vm_id,
@@ -505,9 +503,9 @@ impl MetalDriver {
                 }
             }
         }
-        if any_reachable {
-            return Ok(None);
-        }
+        // Fail closed when any worker was unreachable and the VM was not found
+        // elsewhere: returning `Ok(None)` would falsely tell liveness or create
+        // that a VM running on the unreachable node does not exist.
         match last_err {
             Some(err) => Err(err),
             None => Ok(None),
@@ -2545,14 +2543,74 @@ impl RuntimeAccess for MetalDriver {
 
     async fn prove_access(
         &self,
+        placement: &Placement,
+        environment_id: &str,
+        timeout: Duration,
+        host_keys: &dyn HostKeyStore,
+    ) -> anyhow::Result<String> {
+        self.prove_access_fast(placement, environment_id, timeout, host_keys, None, None)
+            .await
+    }
+
+    async fn prove_access_fast(
+        &self,
         _placement: &Placement,
         environment_id: &str,
         timeout: Duration,
-        _host_keys: &dyn HostKeyStore,
+        host_keys: &dyn HostKeyStore,
+        host_key_notifications: Option<Arc<crate::workspace_binding::HostKeyNotifications>>,
+        _bound_pod_hint: Option<tokio::sync::watch::Receiver<Option<super::BoundPodHint>>>,
     ) -> anyhow::Result<String> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let vm_id = self.resolve_vm_id_for_env(environment_id).await;
         let rec = self.wait_vm_ready(&vm_id, timeout).await?;
-        Ok(rec.claim_uid)
+        let pod_uid = rec.pod_uid().to_owned();
+        if rec.confidential {
+            return Ok(pod_uid);
+        }
+        // Wait until the guest daemon's SSH host key for this exact incarnation
+        // (`pod_uid`) is recorded so callers never mark the VM running before
+        // `GetEnvironmentHostKey` can serve the current key.
+        let mut notify = host_key_notifications
+            .as_ref()
+            .map(|hub| hub.subscribe(environment_id));
+        loop {
+            match host_keys.current_host_key_with_pod(environment_id).await {
+                Ok(Some((_, recorded_pod_uid, key)))
+                    if crate::workspace_binding::valid_host_key(&key)
+                        && recorded_pod_uid
+                            .as_deref()
+                            .is_none_or(|recorded| recorded == pod_uid) =>
+                {
+                    return Ok(pod_uid);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::debug!(
+                        environment_id,
+                        pod_uid = %pod_uid,
+                        %error,
+                        "retrying metal host-key readiness lookup"
+                    );
+                }
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                bail!(
+                    "timed out waiting for metal VM {vm_id} (pod_uid={pod_uid}) to record its SSH host key"
+                );
+            }
+            let sleep_for = Duration::from_millis(25).min(remaining);
+            match notify.as_mut() {
+                Some(sub) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(sleep_for) => {}
+                        _ = sub.notified() => {}
+                    }
+                }
+                None => tokio::time::sleep(sleep_for).await,
+            }
+        }
     }
 
     async fn ssh_ready(

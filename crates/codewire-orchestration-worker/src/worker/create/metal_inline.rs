@@ -63,6 +63,24 @@ const METAL_DAEMON_RETRY_POLL: Duration = Duration::from_millis(3);
 /// Fallback wait before first tunnel probe when `host_key_notifications` is
 /// unavailable or the host key was recorded on another replica.
 const METAL_DAEMON_INITIAL_NOTIFY_WAIT: Duration = Duration::from_millis(25);
+/// Retry window for `verify_inline_interception_and_front_door` when
+/// `EgressService::Admit` is still committing `ca_given` / `front_door_hosts`
+/// right after `TokensAck` returns `daemon_ready = true` (e.g. during 4c/16G
+/// `virtio-mem` hot-resize or burst load).
+const INLINE_INTERCEPTION_VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
+const INLINE_INTERCEPTION_VERIFY_POLL: Duration = Duration::from_millis(25);
+
+/// Returns `true` only when `POST /v1/vms` already returned both the VM's
+/// virtual IP and its SSH host public key (so TX3 will commit the host key
+/// atomically). When `inline_host_key` is absent (cold boot, golden restore, or
+/// `BindWorkspace` fallback), `prove_access_fast` must wait for the guest's
+/// recorded host key before marking the environment `running`.
+pub(super) fn can_short_circuit_metal_prove_access(
+    claimed_member_ip: Option<&str>,
+    inline_host_key: Option<&str>,
+) -> bool {
+    claimed_member_ip.is_some_and(|ip| !ip.is_empty()) && inline_host_key.is_some()
+}
 
 /// Credentialed `metal-v2` workspace binding already committed inside
 /// `insert_environment`'s single durable Postgres transaction (#8613).
@@ -557,16 +575,14 @@ pub async fn try_metal_v2_inline_create(
     let ((proven_pod_uid, pod_ip), daemon) = authority
         .run_while_authoritative_for_states_after_commit(CREATE_MUTATION_STATES, async {
             let prove_ip_fut = async {
-                if let Some(ip) = claimed_member_ip {
-                    return Ok::<_, anyhow::Error>((claim_uid.clone(), ip));
-                }
-                let member = runtime.observe_member(&placement, &vm_id).await?;
-                if let Some(member) = member
-                    && member.phase.as_deref() == Some("Running")
-                    && member.uid.as_deref() == Some(claim_uid.as_str())
-                    && !member.ip.is_empty()
-                {
-                    return Ok::<_, anyhow::Error>((claim_uid.clone(), member.ip));
+                if can_short_circuit_metal_prove_access(
+                    claimed_member_ip.as_deref(),
+                    inline_host_key.as_deref(),
+                ) {
+                    return Ok::<_, anyhow::Error>((
+                        claim_uid.clone(),
+                        claimed_member_ip.expect("checked is_some"),
+                    ));
                 }
                 let proven = runtime
                     .prove_access_fast(
@@ -578,11 +594,14 @@ pub async fn try_metal_v2_inline_create(
                         None,
                     )
                     .await?;
-                let ip = runtime
-                    .observe_member(&placement, &vm_id)
-                    .await?
-                    .map(|m| m.ip)
-                    .unwrap_or_default();
+                let ip = match claimed_member_ip {
+                    Some(ip) => ip,
+                    None => runtime
+                        .observe_member(&placement, &vm_id)
+                        .await?
+                        .map(|m| m.ip)
+                        .unwrap_or_default(),
+                };
                 anyhow::ensure!(!ip.is_empty(), "metal VM {vm_id} reported empty virtual IP");
                 Ok((proven, ip))
             };
@@ -1042,29 +1061,42 @@ pub(super) async fn verify_inline_interception_and_front_door(
     pod_uid: &str,
     managed_credential_clients: &str,
 ) -> anyhow::Result<()> {
-    let (ca_given_res, report_res, extra_hosts_res) = tokio::join!(
-        crate::egress::interception_trust::read(pool, pod_uid),
-        crate::egress::front_door_hosts::read(pool, pod_uid),
-        load_profile_bound_hosts(pool, env_id),
-    );
-    if ca_given_res? != Some(true) {
-        anyhow::bail!(
-            "metal-v2 credentialed inline create: interception CA trust not recorded for pod {pod_uid}"
+    let extra_hosts = load_profile_bound_hosts(pool, env_id).await?;
+    let deadline = tokio::time::Instant::now() + INLINE_INTERCEPTION_VERIFY_TIMEOUT;
+    loop {
+        let (ca_given_res, report_res) = tokio::join!(
+            crate::egress::interception_trust::read(pool, pod_uid),
+            crate::egress::front_door_hosts::read(pool, pod_uid),
         );
+        let ca_given = ca_given_res?;
+        let report = report_res?;
+        if ca_given == Some(true)
+            && let Some(report) = report
+        {
+            let missing =
+                missing_inline_front_door_hosts(managed_credential_clients, &report, &extra_hosts)?;
+            if !missing.is_empty() {
+                let _ =
+                    crate::egress::front_door_hosts::record_unserved(pool, pod_uid, &missing).await;
+                return Err(
+                    super::front_door_hosts::FrontDoorHostsUnserved { hosts: missing }.into(),
+                );
+            }
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            if ca_given != Some(true) {
+                anyhow::bail!(
+                    "metal-v2 credentialed inline create: interception CA trust not recorded for pod {pod_uid}"
+                );
+            }
+            anyhow::bail!(
+                "metal-v2 credentialed inline create: front-door host report missing for pod {pod_uid}"
+            );
+        }
+        tokio::time::sleep(INLINE_INTERCEPTION_VERIFY_POLL.min(remaining)).await;
     }
-    let Some(report) = report_res? else {
-        anyhow::bail!(
-            "metal-v2 credentialed inline create: front-door host report missing for pod {pod_uid}"
-        );
-    };
-    let extra_hosts = extra_hosts_res?;
-    let missing =
-        missing_inline_front_door_hosts(managed_credential_clients, &report, &extra_hosts)?;
-    if !missing.is_empty() {
-        let _ = crate::egress::front_door_hosts::record_unserved(pool, pod_uid, &missing).await;
-        return Err(super::front_door_hosts::FrontDoorHostsUnserved { hosts: missing }.into());
-    }
-    Ok(())
 }
 
 /// Loads any canonical bound registry or generic host-bound credential hosts
@@ -1532,5 +1564,25 @@ mod tests {
         let mut empty_uid = pre;
         empty_uid.claim_uid.clear();
         assert!(!empty_uid.matches("sandbox-env-1", true, true));
+    }
+
+    #[test]
+    fn short_circuit_metal_prove_access_requires_both_member_ip_and_inline_host_key() {
+        assert!(can_short_circuit_metal_prove_access(
+            Some("100.64.1.2"),
+            Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey"),
+        ));
+        assert!(!can_short_circuit_metal_prove_access(
+            Some("100.64.1.2"),
+            None,
+        ));
+        assert!(!can_short_circuit_metal_prove_access(
+            Some(""),
+            Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey"),
+        ));
+        assert!(!can_short_circuit_metal_prove_access(
+            None,
+            Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey"),
+        ));
     }
 }
