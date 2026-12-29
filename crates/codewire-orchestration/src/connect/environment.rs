@@ -315,6 +315,7 @@ impl proto::EnvironmentService for EnvironmentConnectService {
             })
             .collect();
         let withheld_credentials_checked = created.withheld_credentials_checked;
+        let operation_id = created.operation_id.unwrap_or_default();
         let err_org_id = org_id.clone();
         let err_user_id = user.user_id.clone();
         super::audit::spawn_created_if_needed(
@@ -345,6 +346,7 @@ impl proto::EnvironmentService for EnvironmentConnectService {
             .into(),
             withheld_credentials,
             withheld_credentials_checked,
+            operation_id,
             ..Default::default()
         })
     }
@@ -400,6 +402,7 @@ impl proto::EnvironmentService for EnvironmentConnectService {
                 .map_err(|error| environment_rpc_error(&error, &ctx))?,
             )
             .into(),
+            operation_id: outcome.operation_id.unwrap_or_default(),
             ..Default::default()
         })
     }
@@ -546,6 +549,7 @@ impl proto::EnvironmentService for EnvironmentConnectService {
             )
             .into(),
             poll_interval: poll_interval.into(),
+            operation_id: result.operation_id.unwrap_or_default(),
             ..Default::default()
         })
     }
@@ -739,6 +743,7 @@ impl proto::EnvironmentService for EnvironmentConnectService {
             status: result.status.into(),
             outcome: proto_start_outcome(result.outcome).into(),
             completes_with_log: true,
+            operation_id: result.operation_id.unwrap_or_default(),
             ..Default::default()
         })
     }

@@ -551,6 +551,11 @@ What to do next:
     )]
     Snapshot(SnapshotArgs),
     #[command(
+        about = "Inspect, resume, and cancel durable cloud operations",
+        long_about = "Inspect, resume, and cancel durable cloud operations (`op_…`).\n\nShows the last completed step, current step, last progress timestamp, surviving workspace disk state (`intact`, `unchanged`, `partially_written`, `unknown`), typed failure reasons, and safe next actions. Resuming an interrupted operation is idempotent and never creates a duplicate sandbox.\n\n  cw ops ls --env app\n  cw ops get op_… -o json\n  cw ops resume op_…\n  cw ops cancel op_…"
+    )]
+    Ops(OpsArgs),
+    #[command(
         about = "Save, restore and remove VM checkpoints of running VMs",
         long_about = "Save, restore and remove VM checkpoints.\n\nWith --cloud, a VM checkpoint is a per-Sandbox live save point (memory and disk) on a running or suspended standard cloud Sandbox, for in-place restore. Checkpoints stay with their Sandbox (up to 10 per Sandbox) and are deleted automatically when it is destroyed.\n\nLocally, a VM checkpoint saves a running local VM's memory, device state and disks at one instant, on this host. It holds everything the VM's memory held, delivered sign-ins included, and is never exported.\n\n  cw --cloud checkpoint save app --name before-refactor\n  cw --cloud checkpoint ls --env app\n  cw --cloud checkpoint restore before-refactor --env app --yes\n  cw checkpoint create app --name before-refactor\n  cw checkpoint ls\n  cw checkpoint inspect before-refactor\n  cw checkpoint restore before-refactor     (puts app back at that instant)\n  cw create --local --checkpoint before-refactor --name app-2\n                                            (runs it beside app instead)\n  cw checkpoint rm before-refactor"
     )]
@@ -1130,6 +1135,7 @@ where
         Command::Audit(args) => commands::audit::handle(&globals, args).await,
         Command::Fork(args) => handle_fork_command(&globals, args).await,
         Command::Snapshot(args) => handle_snapshot_command(&globals, args).await,
+        Command::Ops(args) => handle_ops_command(&globals, args).await,
         Command::Checkpoint(args) => handle_checkpoint_command(&globals, args).await,
         Command::Network { command } => Box::pin(handle_network_command(&globals, command)).await,
         Command::Mesh { command } => handle_mesh_command(&globals, command).await,

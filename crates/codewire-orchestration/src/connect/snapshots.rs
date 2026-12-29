@@ -37,7 +37,7 @@ impl SnapshotService for SnapshotConnectService {
     ) -> ServiceResult<CreateSnapshotResponse> {
         let user = auth_user(&ctx)?.clone();
         let request = request.view();
-        let row = Box::pin(create_snapshot_core(
+        let outcome = Box::pin(create_snapshot_core(
             &self.state,
             &user,
             request.org_id,
@@ -47,7 +47,7 @@ impl SnapshotService for SnapshotConnectService {
         .await
         .map_err(|error| rpc_app_error(&error, &ctx))?;
         let taken = crate::audit::What::Lifecycle(crate::audit::Lifecycle::SnapshotTaken {
-            snapshot: row.name.clone(),
+            snapshot: outcome.snapshot.name.clone(),
         });
         super::audit::record_action(
             &self.state.pool,
@@ -59,7 +59,8 @@ impl SnapshotService for SnapshotConnectService {
         )
         .await;
         connectrpc::Response::ok(CreateSnapshotResponse {
-            snapshot: Some(self.proto_snapshot(row)).into(),
+            snapshot: Some(self.proto_snapshot(outcome.snapshot)).into(),
+            operation_id: outcome.operation_id.unwrap_or_default(),
             ..Default::default()
         })
     }

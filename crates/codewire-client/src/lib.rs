@@ -35,6 +35,7 @@ pub use codewire::*;
 use codewire_proto::codewire::console::v1::BillingServiceClient;
 use codewire_proto::codewire::v1::{
     ArtifactServiceClient, EnvironmentImportServiceClient, MeshPeerServiceClient,
+    OperationServiceClient,
 };
 
 #[cfg(feature = "desktop-keyring")]
@@ -57,8 +58,9 @@ pub use codewire_proto::codewire::v1::{
     AbortArtifactUploadRequest, AbortArtifactUploadResponse, AbortImportRequest,
     AbortImportResponse, AckSelfInboxRequest, AckSelfInboxResponse, BeginArtifactUploadRequest,
     BeginArtifactUploadResponse, CacheOidcRule, CacheOrgConfig, CacheUsageSummary,
-    CompleteArtifactUploadRequest, CompleteArtifactUploadResponse, CompleteImportRequest,
-    CompleteImportResponse, CompleteLocalMeshPeerTaskRequest, CompleteLocalMeshPeerTaskResponse,
+    CancelOperationRequest, CancelOperationResponse, CompleteArtifactUploadRequest,
+    CompleteArtifactUploadResponse, CompleteImportRequest, CompleteImportResponse,
+    CompleteLocalMeshPeerTaskRequest, CompleteLocalMeshPeerTaskResponse,
     CreateCacheOidcRuleRequest, CreateCacheOidcRuleResponse, DeleteCacheOidcRuleRequest,
     DeleteCacheOidcRuleResponse, DownloadArtifactVersionRequest, DownloadArtifactVersionResponse,
     EnvironmentBoundSecretsRequest, EnvironmentBoundSecretsResponse,
@@ -67,25 +69,28 @@ pub use codewire_proto::codewire::v1::{
     EnvironmentImportStatus, ExecMeshPeerCommandRequest, ExecMeshPeerCommandResponse,
     GetCacheConfigRequest, GetCacheConfigResponse, GetImportStatusRequest, GetImportStatusResponse,
     GetMeshMessageRequest, GetMeshMessageResponse, GetMeshNetworkPolicyRequest,
-    GetMeshNetworkPolicyResponse, HeartbeatLocalMeshPeerRequest, HeartbeatLocalMeshPeerResponse,
-    LaunchMeshPeerSessionRequest, LaunchMeshPeerSessionResponse, ListArtifactsRequest,
-    ListArtifactsResponse, ListCacheOidcRulesRequest, ListCacheOidcRulesResponse,
-    ListMeshPeersRequest, ListMeshPeersResponse, ListSelfSessionsRequest, ListSelfSessionsResponse,
-    LocalBootBinding, LocalBootBoundSecret, LocalBootBoundSecrets, LocalMeshDeliverMailboxResult,
-    LocalMeshDeliverMailboxTask, LocalMeshDeliverManagedResult, LocalMeshDeliverManagedTask,
-    LocalMeshDeliverReplyResult, LocalMeshDeliverReplyTask, LocalMeshExecCommandTask,
-    LocalMeshLaunchSessionTask, LocalMeshPeerTask, LocalMeshReadMailboxResult,
-    LocalMeshReadMailboxTask, LocalMeshReadManagedRecordResult, LocalMeshReadManagedRecordTask,
-    LocalMeshSendTerminalResult, LocalMeshSendTerminalTask, MeshInboxEntry, MeshMessageState,
-    MeshNetworkAccess, MeshPeer, MeshPeerMessage, MeshPeerPlacement, MeshPeerSession,
-    MeshReportStatus, PollLocalMeshPeerTaskRequest, PollLocalMeshPeerTaskResponse,
+    GetMeshNetworkPolicyResponse, GetOperationRequest, GetOperationResponse,
+    HeartbeatLocalMeshPeerRequest, HeartbeatLocalMeshPeerResponse, LaunchMeshPeerSessionRequest,
+    LaunchMeshPeerSessionResponse, ListArtifactsRequest, ListArtifactsResponse,
+    ListCacheOidcRulesRequest, ListCacheOidcRulesResponse, ListMeshPeersRequest,
+    ListMeshPeersResponse, ListOperationsRequest, ListOperationsResponse, ListSelfSessionsRequest,
+    ListSelfSessionsResponse, LocalBootBinding, LocalBootBoundSecret, LocalBootBoundSecrets,
+    LocalMeshDeliverMailboxResult, LocalMeshDeliverMailboxTask, LocalMeshDeliverManagedResult,
+    LocalMeshDeliverManagedTask, LocalMeshDeliverReplyResult, LocalMeshDeliverReplyTask,
+    LocalMeshExecCommandTask, LocalMeshLaunchSessionTask, LocalMeshPeerTask,
+    LocalMeshReadMailboxResult, LocalMeshReadMailboxTask, LocalMeshReadManagedRecordResult,
+    LocalMeshReadManagedRecordTask, LocalMeshSendTerminalResult, LocalMeshSendTerminalTask,
+    MeshInboxEntry, MeshMessageState, MeshNetworkAccess, MeshPeer, MeshPeerMessage,
+    MeshPeerPlacement, MeshPeerSession, MeshReportStatus, Operation, OperationDiskState,
+    OperationState, PollLocalMeshPeerTaskRequest, PollLocalMeshPeerTaskResponse,
     PurgeCacheScopeRequest, PurgeCacheScopeResponse, ReadSelfInboxRequest, ReadSelfInboxResponse,
-    SendMeshMessageRequest, SendMeshMessageResponse, UpdateArtifactVisibilityRequest,
-    UpdateArtifactVisibilityResponse, UpdateCacheConfigRequest, UpdateCacheConfigResponse,
-    UpdateMeshNetworkPolicyRequest, UpdateMeshNetworkPolicyResponse, UploadArtifactChunkRequest,
-    UploadArtifactChunkResponse, UploadImportPartRequest, UploadImportPartResponse,
-    WaitMeshEventsRequest, WaitMeshEventsResponse, WithheldCredential,
-    complete_local_mesh_peer_task_request, local_mesh_peer_task,
+    ResumeOperationRequest, ResumeOperationResponse, SendMeshMessageRequest,
+    SendMeshMessageResponse, UpdateArtifactVisibilityRequest, UpdateArtifactVisibilityResponse,
+    UpdateCacheConfigRequest, UpdateCacheConfigResponse, UpdateMeshNetworkPolicyRequest,
+    UpdateMeshNetworkPolicyResponse, UploadArtifactChunkRequest, UploadArtifactChunkResponse,
+    UploadImportPartRequest, UploadImportPartResponse, WaitMeshEventsRequest,
+    WaitMeshEventsResponse, WithheldCredential, complete_local_mesh_peer_task_request,
+    local_mesh_peer_task,
 };
 pub use coordinator::{
     COORDINATOR_SETUP_TIMEOUT, CoordinatorPeerSession, Error as CoordinatorError,
@@ -200,6 +205,59 @@ impl CodewireClient {
             self.sdk.transport(),
             self.sdk.config().connect_config()?,
         ))
+    }
+
+    fn operation_client(
+        &self,
+    ) -> Result<OperationServiceClient<ReqwestConnectTransport>, ClientError> {
+        Ok(OperationServiceClient::new(
+            self.sdk.transport(),
+            self.sdk.config().connect_config()?,
+        ))
+    }
+
+    pub async fn get_operation(
+        &self,
+        request: GetOperationRequest,
+    ) -> Result<GetOperationResponse, ClientError> {
+        self.operation_client()?
+            .get_operation_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn list_operations(
+        &self,
+        request: ListOperationsRequest,
+    ) -> Result<ListOperationsResponse, ClientError> {
+        self.operation_client()?
+            .list_operations_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn resume_operation(
+        &self,
+        request: ResumeOperationRequest,
+    ) -> Result<ResumeOperationResponse, ClientError> {
+        self.operation_client()?
+            .resume_operation_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn cancel_operation(
+        &self,
+        request: CancelOperationRequest,
+    ) -> Result<CancelOperationResponse, ClientError> {
+        self.operation_client()?
+            .cancel_operation_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
     }
 
     pub async fn get_import_status(

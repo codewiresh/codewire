@@ -69,7 +69,15 @@ use crate::worker_config::SandboxWorkerCfg;
 pub const FAILURE_NOT_STOPPED: &str = "environment_not_stopped";
 /// The clearing container failed, so nothing is kept.
 pub const FAILURE_CLEARING: &str = "clearing_failed";
-/// Any other failure, after its retries.
+/// Raw disk/checkpoint capture step failed before clearing.
+pub const FAILURE_CAPTURE_RAW: &str = "capture_raw_failed";
+/// Live VM quiesce or pause handshake timed out during raw capture.
+pub const FAILURE_QUIESCE_TIMEOUT: &str = "quiesce_timeout";
+/// Keeping or finalizing the cleared snapshot failed.
+pub const FAILURE_SNAPSHOT_KEEP: &str = "snapshot_keep_failed";
+/// Capture was explicitly cancelled via `cw ops cancel`.
+pub const FAILURE_CAPTURE_CANCELLED: &str = "capture_cancelled";
+/// Legacy fallback code kept for compatibility with older persisted rows.
 pub const FAILURE_CAPTURE: &str = "capture_failed";
 
 /// How long the clearing container may take to start and finish.

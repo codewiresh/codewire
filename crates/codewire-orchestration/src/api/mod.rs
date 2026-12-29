@@ -52,6 +52,7 @@ pub mod logs;
 pub mod mesh_peer;
 pub mod mesh_rex;
 pub mod network_policies;
+pub mod operations;
 #[cfg(test)]
 mod org_deleting_database_tests;
 pub mod org_otel;

@@ -439,6 +439,8 @@ pub struct EnvironmentResizePlan {
 pub struct EnvironmentResizeResult {
     pub operation: EnvironmentResizeOperation,
     pub environment: Environment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -807,6 +809,7 @@ mod tests {
     #[test]
     fn environment_resize_result_keeps_operation_and_environment_shape() {
         let result = EnvironmentResizeResult {
+            operation_id: None,
             operation: EnvironmentResizeOperation {
                 id: "resize_1".to_string(),
                 environment_id: "env_1".to_string(),

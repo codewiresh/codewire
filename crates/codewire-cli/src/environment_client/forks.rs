@@ -57,11 +57,11 @@ pub(crate) fn proto_fork_environment_request(
 }
 
 impl EnvironmentClient {
-    pub(crate) async fn fork_environment(
+    pub(crate) async fn fork_environment_with_operation(
         &self,
         org_id: &str,
         input: &ForkEnvironmentInput,
-    ) -> anyhow::Result<Environment> {
+    ) -> anyhow::Result<(Environment, Option<String>)> {
         let response = match self
             .inner
             .fork_environment(proto_fork_environment_request(org_id, input))
@@ -70,6 +70,8 @@ impl EnvironmentClient {
             Ok(response) => response,
             Err(error) => return Err(self.refusal(error, org_id).await),
         };
+        let operation_id =
+            (!response.operation_id.trim().is_empty()).then_some(response.operation_id);
         let environment = response
             .environment
             .into_option()
@@ -80,7 +82,16 @@ impl EnvironmentClient {
             environment.org_id == org_id,
             "ForkEnvironment returned an environment in a different organization"
         );
-        Ok(environment)
+        Ok((environment, operation_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fork_environment(
+        &self,
+        org_id: &str,
+        input: &ForkEnvironmentInput,
+    ) -> anyhow::Result<Environment> {
+        Ok(self.fork_environment_with_operation(org_id, input).await?.0)
     }
 }
 

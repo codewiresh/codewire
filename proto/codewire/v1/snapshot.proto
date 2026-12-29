@@ -83,6 +83,9 @@ message CreateSnapshotRequest {
 
 message CreateSnapshotResponse {
   Snapshot snapshot = 1;
+  // Stable orchestration operation ID (`op_...`) when snapshot capture was
+  // dispatched through `public.orchestration_jobs` (#9012).
+  string operation_id = 2;
 }
 
 message ListSnapshotsRequest {

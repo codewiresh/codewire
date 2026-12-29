@@ -43,6 +43,7 @@
     "codewire.v1.MeshNodeService": "mesh",
     "codewire.v1.MeshPeerService": "orchestration",
     "codewire.v1.MeshRexService": "orchestration",
+    "codewire.v1.OperationService": "orchestration",
     "codewire.v1.OrgOtelService": "orchestration",
     "codewire.v1.OrganizationService": "orchestration",
     "codewire.v1.PortService": "orchestration",

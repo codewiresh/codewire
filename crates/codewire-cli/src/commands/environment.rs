@@ -1657,6 +1657,12 @@ async fn handle_platform_environment_resize(
         )
         .await
         .context("start platform environment resize")?;
+    let operation_id = result.operation_id.clone();
+    if matches!(args.output, OutputFormat::Text)
+        && let Some(op_id) = operation_id.as_deref()
+    {
+        eprintln!("Operation: {op_id}");
+    }
     let mut last_state = String::new();
     while matches!(
         result.operation.state.as_str(),
@@ -1672,6 +1678,7 @@ async fn handle_platform_environment_resize(
             .await
             .context("follow platform environment resize")?;
     }
+    result.operation_id = operation_id.clone();
 
     match args.output {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&result)?),
@@ -1683,6 +1690,9 @@ async fn handle_platform_environment_resize(
                 format_resize_memory(applied.memory_mb),
                 format_resize_disk(applied.disk_gb)
             );
+            if let Some(op_id) = operation_id.as_deref() {
+                println!("Operation: {op_id}");
+            }
         }
         OutputFormat::Text => {}
     }

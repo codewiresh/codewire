@@ -246,6 +246,12 @@ fn check_snapshot_source(env: &EnvSummary) -> AppResult<()> {
 }
 
 /// The create API's span: the snapshot id is recorded once the row exists.
+/// Result of admitting and dispatching a hosted disk snapshot capture (#9012).
+pub struct CreateSnapshotOutcome {
+    pub snapshot: SnapshotRow,
+    pub operation_id: Option<String>,
+}
+
 #[tracing::instrument(
     level = "debug",
     name = "create_snapshot",
@@ -258,7 +264,7 @@ pub async fn create_snapshot_core(
     org_id: &str,
     environment_id: &str,
     name: &str,
-) -> AppResult<SnapshotRow> {
+) -> AppResult<CreateSnapshotOutcome> {
     require_org_member(&state.pool, user, org_id).await?;
     require_environment_access(
         &state.pool,
@@ -307,7 +313,7 @@ pub async fn create_snapshot_core(
     let owned_runtime_profile = env.runtime_profile.clone();
     let owned_isolation_tier = env.isolation_tier.clone();
     run_environment_runtime_mutation(&state.pool, org_id, environment_id, async move {
-        let result: AppResult<SnapshotRow> = async {
+        let result: AppResult<CreateSnapshotOutcome> = async {
             let t_total = std::time::Instant::now();
             let t_insert = std::time::Instant::now();
             let row = insert_snapshot(
@@ -349,7 +355,7 @@ pub async fn create_snapshot_core(
                         &row.id,
                     )
                     .await
-                    .or(Ok(row));
+                    .unwrap_or(row);
                     let readback_ms =
                         u64::try_from(t_readback.elapsed().as_millis()).unwrap_or(u64::MAX);
                     tracing::info!(
@@ -360,7 +366,10 @@ pub async fn create_snapshot_core(
                         total_ms = u64::try_from(t_total.elapsed().as_millis()).unwrap_or(u64::MAX),
                         "create_snapshot_core: inline metal-v2 capture settled"
                     );
-                    return final_row;
+                    return Ok(CreateSnapshotOutcome {
+                        snapshot: final_row,
+                        operation_id: None,
+                    });
                 }
             }
             // Enqueue durable `orchestration_jobs` capture (single-flight + pg_notify).
@@ -369,22 +378,31 @@ pub async fn create_snapshot_core(
                 &row.id,
             )
             .with_environment_id(&owned_environment_id);
-            if let Err(err) =
-                crate::worker::jobs::store::enqueue_job(&owned_state.pool, &job_req).await
+            let op_id = match crate::worker::jobs::store::enqueue_job_returning_id(
+                &owned_state.pool,
+                &job_req,
+            )
+            .await
             {
-                tracing::error!(
-                    snapshot_id = %row.id,
-                    error = %err,
-                    "failed to enqueue orchestration_jobs snapshot_capture"
-                );
-                dispatch_ambiguous.store(true, Ordering::Release);
-                return Err(coded(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    "failed to start the snapshot",
-                ));
-            }
-            Ok(row)
+                Ok(op_id) => op_id,
+                Err(err) => {
+                    tracing::error!(
+                        snapshot_id = %row.id,
+                        error = %err,
+                        "failed to enqueue orchestration_jobs snapshot_capture"
+                    );
+                    dispatch_ambiguous.store(true, Ordering::Release);
+                    return Err(coded(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "failed to start the snapshot",
+                    ));
+                }
+            };
+            Ok(CreateSnapshotOutcome {
+                snapshot: row,
+                operation_id: Some(op_id),
+            })
         }
         .await;
         match result {

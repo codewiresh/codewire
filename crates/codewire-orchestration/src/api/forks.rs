@@ -64,6 +64,7 @@ pub struct ForkEnvironmentOutcome {
     /// Source Sandbox name (or ID fallback) for `ACTION_CREATED` audit,
     /// `None` when replaying an idempotent `request_id`.
     pub source_name: Option<String>,
+    pub operation_id: Option<String>,
 }
 
 #[derive(Debug, FromRow)]
@@ -665,6 +666,7 @@ pub async fn fork_environment_core(
             return Ok(ForkEnvironmentOutcome {
                 environment,
                 source_name: None,
+                operation_id: None,
             });
         }
     }
@@ -758,28 +760,33 @@ pub async fn fork_environment_core(
                         return Ok(ForkEnvironmentOutcome {
                             environment,
                             source_name: Some(source_name),
+                            operation_id: None,
                         });
                     }
                     crate::worker::metal_inline_ops::InlineForkOutcome::TriggerTargetCreate => {
-                        if super::environments::trigger_environment_for_cell(
-                            &owned_state,
-                            &environment.id,
-                            &environment.cell_id,
-                            "create",
-                        )
-                        .await
-                        .is_err()
-                        {
-                            dispatch_ambiguous.store(true, Ordering::Release);
-                            return Err(coded(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "internal_error",
-                                "failed to start the forked environment",
-                            ));
-                        }
+                        let op_id =
+                            match super::environments::trigger_environment_for_cell_returning_id(
+                                &owned_state,
+                                &environment.id,
+                                &environment.cell_id,
+                                "create",
+                            )
+                            .await
+                            {
+                                Ok(op_id) => op_id,
+                                Err(_) => {
+                                    dispatch_ambiguous.store(true, Ordering::Release);
+                                    return Err(coded(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "internal_error",
+                                        "failed to start the forked environment",
+                                    ));
+                                }
+                            };
                         return Ok(ForkEnvironmentOutcome {
                             environment,
                             source_name: Some(source_name),
+                            operation_id: op_id,
                         });
                     }
                     crate::worker::metal_inline_ops::InlineForkOutcome::FallbackToTemporal => {}
@@ -790,24 +797,31 @@ pub async fn fork_environment_core(
                 &fork_capture_id,
             )
             .with_environment_id(&environment.id);
-            if let Err(err) =
-                crate::worker::jobs::store::enqueue_job(&owned_state.pool, &job_req).await
+            let op_id = match crate::worker::jobs::store::enqueue_job_returning_id(
+                &owned_state.pool,
+                &job_req,
+            )
+            .await
             {
-                tracing::error!(
-                    fork_capture_id = %fork_capture_id,
-                    error = %err,
-                    "failed to enqueue orchestration_jobs fork_capture"
-                );
-                dispatch_ambiguous.store(true, Ordering::Release);
-                return Err(coded(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    "failed to start the live fork",
-                ));
-            }
+                Ok(op_id) => op_id,
+                Err(err) => {
+                    tracing::error!(
+                        fork_capture_id = %fork_capture_id,
+                        error = %err,
+                        "failed to enqueue orchestration_jobs fork_capture"
+                    );
+                    dispatch_ambiguous.store(true, Ordering::Release);
+                    return Err(coded(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "failed to start the live fork",
+                    ));
+                }
+            };
             Ok(ForkEnvironmentOutcome {
                 environment,
                 source_name: Some(source_name),
+                operation_id: Some(op_id),
             })
         }
         .await;

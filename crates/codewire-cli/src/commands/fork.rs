@@ -167,6 +167,8 @@ pub(crate) struct PlatformForkView {
     pub(crate) source_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) total_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) operation_id: Option<String>,
     pub(crate) location: &'static str,
 }
 
@@ -176,12 +178,14 @@ impl PlatformForkView {
         source_environment_id: &str,
         source_name: &str,
         total_ms: Option<u64>,
+        operation_id: Option<String>,
     ) -> Self {
         Self {
             environment,
             source_environment_id: source_environment_id.to_owned(),
             source_name: source_name.to_owned(),
             total_ms,
+            operation_id,
             location: "platform",
         }
     }
@@ -573,7 +577,11 @@ pub(crate) fn format_single_fork_text(
         format!("cw --cloud info {name}")
     };
     let next = render_next(&next_cmd, style);
-    format!("{headline}\n{next}")
+    if let Some(op_id) = view.operation_id.as_deref() {
+        format!("{headline}\nOperation: {op_id}\n{next}")
+    } else {
+        format!("{headline}\n{next}")
+    }
 }
 
 pub(crate) fn format_multi_fork_text(
@@ -749,8 +757,11 @@ pub(crate) async fn handle_fork_command(globals: &Globals, args: ForkArgs) -> an
             labels: plan.labels.clone(),
         };
 
-        let admitted = match client.fork_environment(&org_id, &input).await {
-            Ok(env) => env,
+        let (admitted, operation_id) = match client
+            .fork_environment_with_operation(&org_id, &input)
+            .await
+        {
+            Ok(res) => res,
             Err(error) => {
                 if !created_names.is_empty() {
                     eprintln!("Already created: {}.", created_names.join(", "));
@@ -758,6 +769,11 @@ pub(crate) async fn handle_fork_command(globals: &Globals, args: ForkArgs) -> an
                 return Err(fork_refused(error, &source_name, target_name.as_deref()));
             }
         };
+        if args.output == OutputFormat::Text
+            && let Some(op_id) = operation_id.as_deref()
+        {
+            eprintln!("Operation: {op_id}");
+        }
 
         let fork_display_name = environment_display_name(&admitted).to_owned();
         if args.output == OutputFormat::Text
@@ -827,6 +843,7 @@ pub(crate) async fn handle_fork_command(globals: &Globals, args: ForkArgs) -> an
             &source_env.id,
             &source_name,
             total_ms,
+            operation_id,
         ));
     }
 

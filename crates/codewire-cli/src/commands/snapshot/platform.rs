@@ -29,6 +29,8 @@ struct PlatformSnapshotView {
     size_bytes: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     region: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation_id: Option<String>,
     location: &'static str,
 }
 
@@ -52,6 +54,7 @@ impl From<&Snapshot> for PlatformSnapshotView {
             failure_code: snapshot.failure_code.clone(),
             size_bytes: snapshot.size_bytes,
             region: (!snapshot.region.trim().is_empty()).then(|| snapshot.region.trim().to_owned()),
+            operation_id: None,
             location: "platform",
         }
     }
@@ -61,6 +64,10 @@ fn failure_text(code: Option<&str>) -> &'static str {
     match code {
         Some("environment_not_stopped") => "the environment was not stopped",
         Some("clearing_failed") => "its delivered sign-ins could not be cleared",
+        Some("capture_raw_failed") => "raw disk snapshot capture failed",
+        Some("quiesce_timeout") => "live VM quiesce timed out before capture",
+        Some("snapshot_keep_failed") => "finalizing the cleared snapshot failed",
+        Some("capture_cancelled") => "the snapshot capture was cancelled",
         _ => "the capture failed",
     }
 }
@@ -364,10 +371,15 @@ pub(super) async fn handle_platform_snapshot_command(
                 Some(name) => name.to_owned(),
                 None => default_snapshot_name(environment, time::OffsetDateTime::now_utc()),
             };
-            let created = client
-                .create_snapshot(&org_id, &environment_id, &name)
+            let (created, operation_id) = client
+                .create_snapshot_with_operation(&org_id, &environment_id, &name)
                 .await
                 .map_err(|error| create_refused(error, environment, &name))?;
+            if args.output == OutputFormat::Text
+                && let Some(op_id) = operation_id.as_deref()
+            {
+                eprintln!("Operation: {op_id}");
+            }
             let snapshot = wait_for_capture(&client, &org_id, &created.id).await?;
             if snapshot.state.as_known() != Some(SnapshotState::Ready) {
                 anyhow::bail!(
@@ -377,9 +389,16 @@ pub(super) async fn handle_platform_snapshot_command(
                 );
             }
             match args.output {
-                OutputFormat::Json => super::print_json(&PlatformSnapshotView::from(&snapshot)),
+                OutputFormat::Json => {
+                    let mut view = PlatformSnapshotView::from(&snapshot);
+                    view.operation_id = operation_id;
+                    super::print_json(&view)
+                }
                 OutputFormat::Text => {
                     println!("{}", created_text(&snapshot));
+                    if let Some(op_id) = operation_id.as_deref() {
+                        println!("Operation: {op_id}");
+                    }
                     Ok(())
                 }
             }

@@ -284,6 +284,11 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     // Choosing an environment's policy changes what it may reach.
     ("/codewire.v1.NetworkPolicyService/UpdateEnvironmentNetworkPolicy", Needs(P::WriteNetworkPolicies)),
 
+    ("/codewire.v1.OperationService/GetOperation", EveryKey),
+    ("/codewire.v1.OperationService/ListOperations", EveryKey),
+    ("/codewire.v1.OperationService/ResumeOperation", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.OperationService/CancelOperation", Needs(P::WriteEnvironments)),
+
     // A key lists only its own organization.
     ("/codewire.v1.OrganizationService/ListOrganizations", EveryKey),
     ("/codewire.v1.OrganizationService/CreateOrganization", NeverKey),

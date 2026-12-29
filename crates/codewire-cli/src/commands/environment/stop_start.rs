@@ -242,7 +242,7 @@ pub(super) async fn start(
         let was_hibernated = environment.hibernated();
         let summary = super::lifecycle::cloud_summary(&environment, Outcome::Started, &names);
         crate::commands::lifecycle_output::print_context(&summary, &caps);
-        Box::pin(start_platform_environment_with_progress(
+        let operation_id = Box::pin(start_platform_environment_with_progress(
             environment_client,
             org_id,
             &environment_id,
@@ -256,6 +256,9 @@ pub(super) async fn start(
         ))
         .await?;
         crate::commands::lifecycle_output::print_summary(&summary, &caps);
+        if let Some(op_id) = operation_id.as_deref() {
+            println!("Operation: {op_id}");
+        }
         if was_hibernated {
             let after = environment_client
                 .get_environment(org_id, &environment_id)
@@ -286,23 +289,45 @@ pub(super) async fn start(
         &InterruptNotice::new(VmLocation::Cloud, "start", &args.environment),
     ))
     .await;
-    if let Err(error) = started
-        && !already(
-            environment_client,
-            org_id,
-            &environment_id,
-            &error,
-            "running",
-        )
-        .await
-    {
-        return Err(error);
-    }
-    // The start has finished, so report its state, as stop does.
-    let response = StatusResponse {
-        status: "running".to_owned(),
+    let operation_id = match started {
+        Ok(op_id) => op_id,
+        Err(error) => {
+            if !already(
+                environment_client,
+                org_id,
+                &environment_id,
+                &error,
+                "running",
+            )
+            .await
+            {
+                return Err(error);
+            }
+            None
+        }
     };
-    print_env_status(&args.environment, &response, args.output)?;
+    // The start has finished, so report its state, as stop does.
+    match args.output {
+        OutputFormat::Json => {
+            let mut value = serde_json::json!({ "status": "running" });
+            if let (Some(op_id), Some(obj)) = (operation_id.as_deref(), value.as_object_mut()) {
+                obj.insert(
+                    "operation_id".to_owned(),
+                    serde_json::Value::String(op_id.to_owned()),
+                );
+            }
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        OutputFormat::Text => {
+            let response = StatusResponse {
+                status: "running".to_owned(),
+            };
+            print_env_status(&args.environment, &response, args.output)?;
+            if let Some(op_id) = operation_id.as_deref() {
+                println!("Operation: {op_id}");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -643,12 +668,17 @@ pub(super) async fn start_platform_environment_with_progress(
     began: Instant,
     caps: &crate::output::Capabilities,
     interrupt: &InterruptNotice,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<String>> {
     let cursor = log_cursor(client, org_id, environment_id).await;
     let started = client
         .start_environment(org_id, environment_id)
         .await
         .context("start environment")?;
+    if !caps.is_machine()
+        && let Some(op_id) = started.operation_id.as_deref()
+    {
+        eprintln!("Operation: {op_id}");
+    }
     let feed = progress::PlatformLogFeed {
         client,
         org_id,
@@ -663,7 +693,8 @@ pub(super) async fn start_platform_environment_with_progress(
         caps,
         interrupt,
     )
-    .await
+    .await?;
+    Ok(started.operation_id)
 }
 
 /// Where a start's own log rows begin: rows up to now belong to earlier

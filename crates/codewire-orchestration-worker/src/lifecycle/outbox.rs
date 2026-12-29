@@ -72,7 +72,7 @@ impl Service<PgLifecycleStore> {
         isolation_tier: &str,
         quota: StartQuota<'_>,
         outbox_kind: JobKind,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<String> {
         if isolation_tier != "standard"
             && isolation_tier != "gvisor"
             && isolation_tier != "confidential"
@@ -150,9 +150,9 @@ impl Service<PgLifecycleStore> {
         };
         PgLifecycleStore::append_log_and_journal(&mut tx, env_id, entry).await?;
         let req = EnqueueJobRequest::new(outbox_kind, env_id).with_environment_id(env_id);
-        store::enqueue_job_in_tx(&mut tx, &req).await?;
+        let op_id = store::enqueue_job_returning_id_in_tx(&mut tx, &req).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(op_id)
     }
 
     /// Atomically reset an errored Confidential environment to `pending` /
@@ -162,7 +162,7 @@ impl Service<PgLifecycleStore> {
         &self,
         env_id: &str,
         org_id: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<String> {
         let mut tx = self.store.pool.begin().await?;
         let changed = sqlx::query(
             r#"UPDATE environments SET state = 'pending', desired_state = 'started', stop_reason = NULL,
@@ -199,9 +199,9 @@ impl Service<PgLifecycleStore> {
         )
         .await?;
         let req = EnqueueJobRequest::new(JobKind::SevSnpBoot, env_id).with_environment_id(env_id);
-        store::enqueue_job_in_tx(&mut tx, &req).await?;
+        let op_id = store::enqueue_job_returning_id_in_tx(&mut tx, &req).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(op_id)
     }
 
     /// Atomically reset an errored or pending environment for retry and
@@ -211,7 +211,7 @@ impl Service<PgLifecycleStore> {
         &self,
         env_id: &str,
         outbox_kind: JobKind,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<String> {
         let mut tx = self.store.pool.begin().await?;
         if let Some(authority) = &self.store.authority {
             authority.lock_transaction(&mut tx).await?;
@@ -250,8 +250,8 @@ impl Service<PgLifecycleStore> {
             .await?;
         }
         let req = EnqueueJobRequest::new(outbox_kind, env_id).with_environment_id(env_id);
-        store::enqueue_job_in_tx(&mut tx, &req).await?;
+        let op_id = store::enqueue_job_returning_id_in_tx(&mut tx, &req).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(op_id)
     }
 }

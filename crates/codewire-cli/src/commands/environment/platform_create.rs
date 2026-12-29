@@ -136,6 +136,7 @@ pub(super) async fn handle_platform_env_create(
     .await?;
     let environment = created.environment;
     let create_withheld = created.withheld_credentials;
+    let operation_id = created.operation_id;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(name) = environment
         .name
@@ -189,12 +190,14 @@ pub(super) async fn handle_platform_env_create(
             )
             .await;
             let caps = super::super::lifecycle_output::capabilities(args.output);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(
-                    &provenance.add_to(serde_json::to_value(&environment)?)
-                )?
-            );
+            let mut value = provenance.add_to(serde_json::to_value(&environment)?);
+            if let (Some(op_id), Some(obj)) = (operation_id.as_deref(), value.as_object_mut()) {
+                obj.insert(
+                    "operation_id".to_owned(),
+                    serde_json::Value::String(op_id.to_owned()),
+                );
+            }
+            println!("{}", serde_json::to_string_pretty(&value)?);
             lifecycle::withheld::print_withheld(&withheld, &caps);
         }
         OutputFormat::Text if args.follow && !args.no_wait => {
@@ -262,6 +265,9 @@ pub(super) async fn handle_platform_env_create(
             };
             let elapsed = progress::format_duration(began.elapsed(), true);
             print_created_with_withheld(summary, Some(&elapsed), &withheld, &caps);
+            if let Some(op_id) = operation_id.as_deref() {
+                println!("Operation: {op_id}");
+            }
         }
         OutputFormat::Text => {
             let withheld = lifecycle::withheld::resolve_withheld_credentials(
@@ -277,6 +283,9 @@ pub(super) async fn handle_platform_env_create(
                 &withheld,
                 &caps,
             );
+            if let Some(op_id) = operation_id.as_deref() {
+                println!("Operation: {op_id}");
+            }
         }
     }
     super::idle_stop::note_after_create(&environment, args.output);

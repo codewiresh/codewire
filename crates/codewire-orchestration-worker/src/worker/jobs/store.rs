@@ -41,14 +41,17 @@ pub async fn enqueue_job_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     req: &EnqueueJobRequest,
 ) -> Result<EnqueueOutcome, sqlx::Error> {
-    let job_id = uuid::Uuid::new_v4().to_string();
+    let job_id = super::operations::new_operation_id();
     let kind = req.kind.as_str();
     let step = req.kind.initial_step().as_str();
+    let initial_checkpoint = serde_json::json!({
+        "last_progress_at": super::operations::format_progress_timestamp(time::OffsetDateTime::now_utc()),
+    });
 
     let inserted: Option<String> = sqlx::query_scalar(
         "INSERT INTO public.orchestration_jobs
-             (id, kind, subject_id, environment_id, generation, state, step, payload_json, max_attempts)
-         VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8)
+             (id, kind, subject_id, environment_id, generation, state, step, payload_json, checkpoint_json, max_attempts)
+         VALUES ($1, $2, $3, $4, $5, 'pending', $6, $7, $8, $9)
          ON CONFLICT (kind, subject_id) WHERE state IN ('pending', 'running')
          DO NOTHING
          RETURNING id",
@@ -60,6 +63,7 @@ pub async fn enqueue_job_in_tx(
     .bind(req.generation)
     .bind(step)
     .bind(&req.payload)
+    .bind(&initial_checkpoint)
     .bind(req.max_attempts)
     .fetch_optional(&mut **tx)
     .await?;
@@ -74,6 +78,44 @@ pub async fn enqueue_job_in_tx(
     } else {
         Ok(EnqueueOutcome::AlreadyActive)
     }
+}
+
+/// Atomically enqueue a job (or resolve the already-active single-flight job
+/// for `(kind, subject_id)`) and return its stable `op_...` identifier.
+pub async fn enqueue_job_returning_id_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    req: &EnqueueJobRequest,
+) -> Result<String, sqlx::Error> {
+    match enqueue_job_in_tx(tx, req).await? {
+        EnqueueOutcome::Enqueued { job_id } => Ok(job_id),
+        EnqueueOutcome::AlreadyActive => {
+            let existing: Option<String> = sqlx::query_scalar(
+                "SELECT id
+                   FROM public.orchestration_jobs
+                  WHERE kind = $1
+                    AND subject_id = $2
+                    AND state IN ('pending', 'running')
+                  ORDER BY created_at DESC
+                  LIMIT 1",
+            )
+            .bind(req.kind.as_str())
+            .bind(&req.subject_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            Ok(existing.unwrap_or_else(super::operations::new_operation_id))
+        }
+    }
+}
+
+/// Convenience single-transaction wrapper around [`enqueue_job_returning_id_in_tx`].
+pub async fn enqueue_job_returning_id(
+    pool: &PgPool,
+    req: &EnqueueJobRequest,
+) -> Result<String, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let job_id = enqueue_job_returning_id_in_tx(&mut tx, req).await?;
+    tx.commit().await?;
+    Ok(job_id)
 }
 
 /// Convenience single-transaction wrapper around [`enqueue_job_in_tx`].
@@ -186,11 +228,24 @@ pub async fn advance_step(
     next_step: JobStep,
     checkpoint: &serde_json::Value,
 ) -> Result<bool, sqlx::Error> {
+    let mut merged = checkpoint.clone();
+    if let Some(map) = merged.as_object_mut() {
+        map.insert(
+            "last_completed_step".to_owned(),
+            serde_json::json!(from_step.as_str()),
+        );
+        map.insert(
+            "last_progress_at".to_owned(),
+            serde_json::json!(super::operations::format_progress_timestamp(
+                time::OffsetDateTime::now_utc()
+            )),
+        );
+    }
     let mut tx = pool.begin().await?;
     let result = sqlx::query(
         "UPDATE public.orchestration_jobs
             SET step = $3,
-                checkpoint_json = $4,
+                checkpoint_json = checkpoint_json || $4::jsonb,
                 updated_at = now()
           WHERE id = $1
             AND state = 'running'
@@ -199,7 +254,7 @@ pub async fn advance_step(
     .bind(lease.job_id)
     .bind(lease.lease_owner)
     .bind(next_step.as_str())
-    .bind(checkpoint)
+    .bind(&merged)
     .execute(&mut *tx)
     .await?;
     if result.rows_affected() != 1 {
@@ -231,11 +286,24 @@ pub async fn complete_job(
     final_step: JobStep,
     checkpoint: &serde_json::Value,
 ) -> Result<bool, sqlx::Error> {
+    let mut merged = checkpoint.clone();
+    if let Some(map) = merged.as_object_mut() {
+        map.insert(
+            "last_completed_step".to_owned(),
+            serde_json::json!(final_step.as_str()),
+        );
+        map.insert(
+            "last_progress_at".to_owned(),
+            serde_json::json!(super::operations::format_progress_timestamp(
+                time::OffsetDateTime::now_utc()
+            )),
+        );
+    }
     let mut tx = pool.begin().await?;
     let result = sqlx::query(
         "UPDATE public.orchestration_jobs
             SET state = 'completed',
-                checkpoint_json = $3,
+                checkpoint_json = checkpoint_json || $3::jsonb,
                 lease_owner = NULL,
                 lease_expires_at = NULL,
                 last_error = NULL,
@@ -247,7 +315,7 @@ pub async fn complete_job(
     )
     .bind(lease.job_id)
     .bind(lease.lease_owner)
-    .bind(checkpoint)
+    .bind(&merged)
     .execute(&mut *tx)
     .await?;
     if result.rows_affected() != 1 {
@@ -296,6 +364,15 @@ pub async fn retry_or_fail_job_at_step(
 ) -> Result<Option<JobState>, sqlx::Error> {
     let backoff_secs = backoff.as_secs_f64().max(0.1);
     let truncated_error: String = error_message.chars().take(1024).collect();
+    let typed_failure = JobKind::parse(lease.kind)
+        .map(|k| super::operations::typed_failure_code_for_step(k, from_step))
+        .unwrap_or("step_failed");
+    let fail_patch = serde_json::json!({
+        "failure_code": typed_failure,
+        "last_progress_at": super::operations::format_progress_timestamp(
+            time::OffsetDateTime::now_utc()
+        ),
+    });
     let mut tx = pool.begin().await?;
     let new_state: Option<String> = sqlx::query_scalar(
         "UPDATE public.orchestration_jobs
@@ -304,6 +381,10 @@ pub async fn retry_or_fail_job_at_step(
                 run_after = CASE
                     WHEN attempts >= max_attempts THEN run_after
                     ELSE now() + make_interval(secs => $4)
+                END,
+                checkpoint_json = CASE
+                    WHEN attempts >= max_attempts THEN checkpoint_json || $6::jsonb
+                    ELSE checkpoint_json
                 END,
                 lease_owner = NULL,
                 lease_expires_at = NULL,
@@ -320,6 +401,7 @@ pub async fn retry_or_fail_job_at_step(
     .bind(&truncated_error)
     .bind(backoff_secs)
     .bind(next_step.as_str())
+    .bind(&fail_patch)
     .fetch_optional(&mut *tx)
     .await?;
 
@@ -356,10 +438,20 @@ pub async fn fail_job(
     error_message: &str,
 ) -> Result<bool, sqlx::Error> {
     let truncated_error: String = error_message.chars().take(1024).collect();
+    let typed_failure = JobKind::parse(lease.kind)
+        .map(|k| super::operations::typed_failure_code_for_step(k, step))
+        .unwrap_or("step_failed");
+    let fail_patch = serde_json::json!({
+        "failure_code": typed_failure,
+        "last_progress_at": super::operations::format_progress_timestamp(
+            time::OffsetDateTime::now_utc()
+        ),
+    });
     let mut tx = pool.begin().await?;
     let result = sqlx::query(
         "UPDATE public.orchestration_jobs
             SET state = 'failed',
+                checkpoint_json = checkpoint_json || $4::jsonb,
                 lease_owner = NULL,
                 lease_expires_at = NULL,
                 last_error = $3,
@@ -372,6 +464,7 @@ pub async fn fail_job(
     .bind(lease.job_id)
     .bind(lease.lease_owner)
     .bind(&truncated_error)
+    .bind(&fail_patch)
     .execute(&mut *tx)
     .await?;
     if result.rows_affected() != 1 {

@@ -483,8 +483,8 @@ async fn poll_fork_ready_times_out_with_next_step() {
 fn formats_single_multi_and_json_outputs() {
     let env1 = sample_env("env-f1", "app-fork-1", "running", true);
     let env2 = sample_env("env-f2", "app-fork-2", "running", true);
-    let view1 = PlatformForkView::new(env1.clone(), "env-src", "app", Some(14_200));
-    let view2 = PlatformForkView::new(env2, "env-src", "app", Some(12_800));
+    let view1 = PlatformForkView::new(env1.clone(), "env-src", "app", Some(14_200), None);
+    let view2 = PlatformForkView::new(env2, "env-src", "app", Some(12_800), None);
 
     let waited_text = format_single_fork_text(&view1, true, plain_style());
     assert!(
@@ -499,6 +499,7 @@ fn formats_single_multi_and_json_outputs() {
         "env-src",
         "app",
         None,
+        Some("op_test1234".to_owned()),
     );
     let nowait_text = format_single_fork_text(&nowait_view, false, plain_style());
     assert!(
@@ -525,8 +526,14 @@ fn formats_single_multi_and_json_outputs() {
         "{table}"
     );
 
-    let single_json: serde_json::Value =
-        serde_json::to_value(PlatformForkView::new(env1, "env-src", "app", Some(5000))).unwrap();
+    let single_json: serde_json::Value = serde_json::to_value(PlatformForkView::new(
+        env1,
+        "env-src",
+        "app",
+        Some(5000),
+        None,
+    ))
+    .unwrap();
     assert_eq!(single_json["id"], "env-f1");
     assert_eq!(single_json["name"], "app-fork-1");
     assert_eq!(single_json["state"], "running");

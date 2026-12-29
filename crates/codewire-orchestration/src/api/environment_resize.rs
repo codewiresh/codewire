@@ -16,7 +16,7 @@ use super::ApiState;
 use super::environment_daemon::list_environment_daemon_sessions_core;
 use super::environments::{
     Environment, admission_quota, fetch_env_summary, get_environment_core,
-    require_environment_access, require_org_member, trigger_environment,
+    require_environment_access, require_org_member,
 };
 use crate::confidential_storage::require_confidential_access;
 use crate::resize_metrics::{self, RequestOutcome};
@@ -62,6 +62,7 @@ pub struct PlanEnvironmentResizeResult {
 pub struct ResizeEnvironmentResult {
     pub operation: EnvironmentResizeOperation,
     pub environment: Environment,
+    pub operation_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -563,17 +564,23 @@ async fn resize_environment_core_inner(
                 "request_id was already used with different resize resources or consent",
             ));
         }
-        if operation.is_active() {
-            trigger_environment(state, &params.environment_id, "resize")
-                .await
-                .map_err(|_| {
-                    coded(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "resize_dispatch_failed",
-                        "failed to redispatch environment resize",
-                    )
-                })?;
-        }
+        let operation_id = if operation.is_active() {
+            super::environments::trigger_environment_returning_id(
+                state,
+                &params.environment_id,
+                "resize",
+            )
+            .await
+            .map_err(|_| {
+                coded(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "resize_dispatch_failed",
+                    "failed to redispatch environment resize",
+                )
+            })?
+        } else {
+            None
+        };
         return Ok((
             ResizeEnvironmentResult {
                 operation,
@@ -584,6 +591,7 @@ async fn resize_environment_core_inner(
                     &params.environment_id,
                 )
                 .await?,
+                operation_id,
             },
             RequestOutcome::Idempotent,
         ));
@@ -643,7 +651,7 @@ async fn resize_environment_core_inner(
         async move {
             let state = &owned_state;
             let params = owned_params;
-            let result: AppResult<(EnvironmentResizeOperation, bool)> = async {
+            let result: AppResult<(EnvironmentResizeOperation, bool, Option<String>)> = async {
                 let (operation, admitted) = begin_resize_operation_with_enforcement(
                     &state.pool,
                     state.credit_enforcement,
@@ -653,19 +661,28 @@ async fn resize_environment_core_inner(
                     quota.max_memory_mb,
                 )
                 .await?;
-                if operation.is_active()
-                    && trigger_environment(state, &params.environment_id, "resize")
-                        .await
-                        .is_err()
-                {
-                    dispatch_ambiguous.store(true, Ordering::Release);
-                    return Err(coded(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "resize_dispatch_failed",
-                        "failed to dispatch environment resize",
-                    ));
-                }
-                Ok((operation, admitted))
+                let operation_id = if operation.is_active() {
+                    match super::environments::trigger_environment_returning_id(
+                        state,
+                        &params.environment_id,
+                        "resize",
+                    )
+                    .await
+                    {
+                        Ok(op_id) => op_id,
+                        Err(_) => {
+                            dispatch_ambiguous.store(true, Ordering::Release);
+                            return Err(coded(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "resize_dispatch_failed",
+                                "failed to dispatch environment resize",
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+                Ok((operation, admitted, operation_id))
             }
             .await;
             match result {
@@ -679,13 +696,14 @@ async fn resize_environment_core_inner(
     )
     .await?;
 
-    let (operation, admitted) = operation;
+    let (operation, admitted, operation_id) = operation;
     let environment =
         get_environment_core(state, user, &params.org_id, &params.environment_id).await?;
     Ok((
         ResizeEnvironmentResult {
             operation,
             environment,
+            operation_id,
         },
         if admitted {
             RequestOutcome::Accepted
@@ -1019,6 +1037,7 @@ pub async fn get_resize_operation_core(
     Ok(ResizeEnvironmentResult {
         operation: scan_operation(&row)?,
         environment: get_environment_core(state, user, org_id, environment_id).await?,
+        operation_id: None,
     })
 }
 

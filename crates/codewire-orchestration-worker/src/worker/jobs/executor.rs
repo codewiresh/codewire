@@ -424,7 +424,7 @@ async fn run_snapshot_capture_step(
                 .checkpoint_json
                 .get("failure_code")
                 .and_then(|v| v.as_str())
-                .unwrap_or("capture_failed");
+                .unwrap_or(snapshots::FAILURE_CAPTURE_RAW);
             match snapshots::abandon_capture(ctx, snapshot_id, code).await {
                 Ok(()) => StepOutcome::Complete {
                     checkpoint: serde_json::json!({ "abandoned": true, "failure_code": code }),
@@ -503,7 +503,7 @@ async fn run_checkpoint_capture_step(
                 .checkpoint_json
                 .get("failure_code")
                 .and_then(|v| v.as_str())
-                .unwrap_or("capture_failed");
+                .unwrap_or(snapshots::FAILURE_CAPTURE_RAW);
             match checkpoints::abandon_capture(ctx, checkpoint_id, code).await {
                 Ok(()) => StepOutcome::Complete {
                     checkpoint: serde_json::json!({ "abandoned": true, "failure_code": code }),
@@ -630,7 +630,7 @@ async fn run_fork_capture_step(
                 .checkpoint_json
                 .get("failure_code")
                 .and_then(|v| v.as_str())
-                .unwrap_or("capture_failed");
+                .unwrap_or(forks::FAILURE_FORK_CAPTURE_RAW);
             match forks::abandon_capture(ctx, fork_id, code).await {
                 Ok(()) => StepOutcome::Complete {
                     checkpoint: serde_json::json!({ "abandoned": true, "failure_code": code }),

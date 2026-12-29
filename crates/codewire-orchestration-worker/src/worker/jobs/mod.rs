@@ -18,6 +18,7 @@ pub mod deletion_steps;
 pub mod dispatch;
 pub mod executor;
 pub mod lifecycle_steps;
+pub mod operations;
 pub mod reconciler;
 pub mod runner;
 pub mod store;

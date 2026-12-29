@@ -558,6 +558,9 @@ message CreateEnvironmentResponse {
   // usable). Older servers leave this false so clients fall back to
   // GetAccessProfile + ListCredentials.
   bool withheld_credentials_checked = 3;
+  // Stable orchestration operation ID (`op_...`) when creation was dispatched
+  // through `public.orchestration_jobs` (#9012). Empty when settled inline.
+  string operation_id = 4;
 }
 
 message GetEnvironmentRequest {
@@ -688,6 +691,9 @@ message ResizeEnvironmentResponse {
   EnvironmentResizeOperation operation = 1;
   Environment environment = 2;
   google.protobuf.Duration poll_interval = 3;
+  // Stable orchestration operation ID (`op_...`) when resize was dispatched
+  // through `public.orchestration_jobs` (#9012).
+  string operation_id = 4;
 }
 
 message GetEnvironmentResizeOperationRequest {
@@ -737,6 +743,9 @@ message StartEnvironmentResponse {
   // setup when the start retried a create. Unset from older servers, whose
   // starts write no such row (#3938).
   bool completes_with_log = 3;
+  // Stable orchestration operation ID (`op_...`) when start/retry was
+  // dispatched through `public.orchestration_jobs` (#9012).
+  string operation_id = 4;
 }
 
 message SuspendEnvironmentRequest {
@@ -1255,4 +1264,7 @@ message ForkEnvironmentRequest {
 
 message ForkEnvironmentResponse {
   Environment environment = 1;
+  // Stable orchestration operation ID (`op_...`) when fork capture was
+  // dispatched through `public.orchestration_jobs` (#9012).
+  string operation_id = 2;
 }

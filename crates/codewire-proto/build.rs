@@ -51,6 +51,7 @@ pub(crate) const PROTOS: &[&str] = &[
     "codewire/v1/mesh_node.proto",
     "codewire/v1/mesh_peer.proto",
     "codewire/v1/mesh_rex.proto",
+    "codewire/v1/operation.proto",
     "codewire/v1/organization.proto",
     "codewire/v1/otel_export.proto",
     "codewire/v1/port.proto",

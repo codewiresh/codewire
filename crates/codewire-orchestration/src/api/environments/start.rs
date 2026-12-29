@@ -48,40 +48,51 @@ pub(crate) async fn start_environment_core(
                         crate::worker::jobs::cold_oci_pull_jobs_enabled()
                             .then_some(crate::worker::jobs::JobKind::ColdOciPull)
                     };
-                    let retry = match boot_job_kind {
+                    let retry_op_id = match boot_job_kind {
                         Some(crate::worker::jobs::JobKind::SevSnpBoot)
                             if env.state == "error" =>
                         {
                             lifecycle
                                 .retry_confidential_start_with_outbox(&env.id, org_id)
                                 .await
+                                .map(Some)
                         }
-                        Some(kind) => lifecycle.reset_for_retry_with_outbox(&env.id, kind).await,
+                        Some(kind) => lifecycle
+                            .reset_for_retry_with_outbox(&env.id, kind)
+                            .await
+                            .map(Some),
                         None if env.state == "error" && env.isolation_tier == "confidential" => {
-                            lifecycle.retry_confidential_start(&env.id, org_id).await
+                            lifecycle
+                                .retry_confidential_start(&env.id, org_id)
+                                .await
+                                .map(|()| None)
                         }
-                        None => lifecycle.reset_for_retry(&env.id).await,
+                        None => lifecycle.reset_for_retry(&env.id).await.map(|()| None),
                     };
-                    if retry.is_err() {
+                    let Ok(mut operation_id) = retry_op_id else {
                         return Err(coded(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "internal_error",
                             "failed to reset environment",
                         ));
-                    }
-                    if boot_job_kind.is_none()
-                        && trigger_environment(state, &env.id, "create").await.is_err()
-                    {
-                        dispatch_ambiguous.store(true, Ordering::Release);
-                        return Err(coded(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "internal_error",
-                            "failed to retry environment create",
-                        ));
+                    };
+                    if boot_job_kind.is_none() {
+                        match trigger_environment_returning_id(state, &env.id, "create").await {
+                            Ok(triggered_id) => operation_id = triggered_id,
+                            Err(_) => {
+                                dispatch_ambiguous.store(true, Ordering::Release);
+                                return Err(coded(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "internal_error",
+                                    "failed to retry environment create",
+                                ));
+                            }
+                        }
                     }
                     return Ok(StartEnvironmentResult {
                         status: "retry requested",
                         outcome: StartOutcomeCore::Retried,
+                        operation_id,
                     });
                 }
                 _ => {
@@ -116,36 +127,45 @@ pub(crate) async fn start_environment_core(
                         crate::worker::jobs::JobKind::R2UffdWake,
                     )
                     .await
+                    .map(Some)
             } else {
                 lifecycle
                     .admit_start(&env.id, org_id, &env.isolation_tier, start_quota)
                     .await
+                    .map(|()| None)
             };
-            if let Err(error) = admit_res {
-                let error = match error.downcast::<AppError>() {
-                    Ok(refused) => return Err(refused),
-                    Err(error) => error,
-                };
-                tracing::error!(%error, environment_id = env.id, "start environment admission failed");
-                return Err(coded(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    "failed to start environment",
-                ));
-            }
-            if !use_r2_uffd_wake_jobs
-                && trigger_environment(state, &env.id, "start").await.is_err()
-            {
-                dispatch_ambiguous.store(true, Ordering::Release);
-                return Err(coded(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    "failed to request environment start",
-                ));
+            let mut operation_id = match admit_res {
+                Ok(op_id) => op_id,
+                Err(error) => {
+                    let error = match error.downcast::<AppError>() {
+                        Ok(refused) => return Err(refused),
+                        Err(error) => error,
+                    };
+                    tracing::error!(%error, environment_id = env.id, "start environment admission failed");
+                    return Err(coded(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "failed to start environment",
+                    ));
+                }
+            };
+            if !use_r2_uffd_wake_jobs {
+                match trigger_environment_returning_id(state, &env.id, "start").await {
+                    Ok(triggered_id) => operation_id = triggered_id,
+                    Err(_) => {
+                        dispatch_ambiguous.store(true, Ordering::Release);
+                        return Err(coded(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal_error",
+                            "failed to request environment start",
+                        ));
+                    }
+                }
             }
             Ok(StartEnvironmentResult {
                 status: "start requested",
                 outcome: StartOutcomeCore::Started,
+                operation_id,
             })
         }
         .await;

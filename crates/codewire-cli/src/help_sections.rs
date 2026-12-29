@@ -28,6 +28,7 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
             "use",
             "current",
             "snapshot",
+            "ops",
         ],
     ),
     HelpSection::everyday(

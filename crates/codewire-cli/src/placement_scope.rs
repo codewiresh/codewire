@@ -63,6 +63,7 @@ pub(crate) fn validate_placement_scope(
             // the local-VM refusal.
             | Command::Audit(_)
             | Command::Snapshot(_)
+            | Command::Ops(_)
             | Command::Checkpoint(_)
             | Command::Secrets(_)
             | Command::Env(_)

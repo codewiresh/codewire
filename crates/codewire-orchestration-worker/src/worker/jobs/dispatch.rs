@@ -105,6 +105,51 @@ pub async fn enqueue_environment_action_job(
     Ok(Some(outcome))
 }
 
+/// Like [`enqueue_environment_action_job`], returning the stable `op_...`
+/// identifier for the newly enqueued or already-active single-flight job.
+pub async fn enqueue_environment_action_job_returning_id(
+    pool: &PgPool,
+    env_id: &str,
+    action: &str,
+) -> anyhow::Result<Option<String>> {
+    let kind = match action {
+        "destroy" => Some(JobKind::DestroyGc),
+        "stop" => Some(JobKind::R2Hibernate),
+        "start" => Some(JobKind::R2UffdWake),
+        "restore" => Some(JobKind::CheckpointRestore),
+        "resize" => Some(JobKind::EnvironmentResize),
+        "retry_setup" => Some(JobKind::RetrySetup),
+        "restart_sources" => Some(JobKind::RestartSources),
+        "create" | "reconcile" => {
+            let row = sqlx::query_as::<_, EnvironmentDispatchRow>(
+                "SELECT state, desired_state, isolation_tier
+                   FROM public.environments
+                  WHERE id = $1",
+            )
+            .bind(env_id)
+            .fetch_optional(pool)
+            .await?;
+            let Some(row) = row else {
+                if action == "reconcile" {
+                    return Ok(None);
+                }
+                anyhow::bail!("cannot dispatch '{action}' for unknown environment '{env_id}'");
+            };
+            resolve_native_job_kind(action, &row.state, &row.desired_state, &row.isolation_tier)?
+        }
+        other => {
+            resolve_native_job_kind(other, "", "", "")?;
+            None
+        }
+    };
+    let Some(kind) = kind else {
+        return Ok(None);
+    };
+    let req = EnqueueJobRequest::new(kind, env_id).with_environment_id(env_id);
+    let op_id = store::enqueue_job_returning_id(pool, &req).await?;
+    Ok(Some(op_id))
+}
+
 /// Execution-cell [`CellCommandExecutor`] backed purely by
 /// `public.orchestration_jobs` when Temporal is disabled.
 pub struct NativeJobCommandExecutor {

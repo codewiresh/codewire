@@ -261,6 +261,7 @@ pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[
             field(1, "operation", LOCAL),
             field(2, "environment", LOCAL),
             field(3, "poll_interval", LOCAL),
+            field(4, "operation_id", ZERO),
         ],
     },
     MessageSemantics {
@@ -306,6 +307,7 @@ pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[
             field(1, "status", FIXED),
             field(2, "outcome", LOCAL),
             field(3, "completes_with_log", ZERO),
+            field(4, "operation_id", ZERO),
         ],
     },
     MessageSemantics {

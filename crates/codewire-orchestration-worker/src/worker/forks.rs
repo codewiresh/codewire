@@ -52,6 +52,14 @@ pub const FAILURE_NOT_FORKABLE: &str = "environment_not_forkable";
 /// Cloud Hypervisor `vm.snapshot` did not produce a host-verified live
 /// checkpoint record; direct live forks fail closed rather than degrading.
 pub const FAILURE_LIVE_FORK_UNAVAILABLE: &str = "live_fork_unavailable";
+/// Raw live-fork capture step failed before clearing.
+pub const FAILURE_FORK_CAPTURE_RAW: &str = "fork_capture_raw_failed";
+/// Finalizing the cleared fork capture failed.
+pub const FAILURE_FORK_KEEP: &str = "fork_keep_failed";
+/// Triggering target Sandbox creation from the kept fork capture failed.
+pub const FAILURE_FORK_TARGET_CREATE: &str = "fork_target_create_failed";
+/// Live fork was explicitly cancelled via `cw ops cancel`.
+pub const FAILURE_FORK_CANCELLED: &str = "fork_cancelled";
 
 async fn lock_capturing(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -669,6 +677,10 @@ fn failure_reason(failure_code: &str) -> &'static str {
         FAILURE_NOT_FORKABLE => "source sandbox is no longer eligible for a live fork",
         FAILURE_LIVE_FORK_UNAVAILABLE => "failed to capture a live VM checkpoint for the fork",
         FAILURE_CLEARING => "live fork verification failed",
+        FAILURE_FORK_CAPTURE_RAW => "raw live fork capture step failed before verification",
+        FAILURE_FORK_KEEP => "failed to finalize the verified live fork capture",
+        FAILURE_FORK_TARGET_CREATE => "failed to start the forked sandbox after capture",
+        FAILURE_FORK_CANCELLED => "live fork was cancelled",
         _ => "failed to capture live fork from source sandbox",
     }
 }

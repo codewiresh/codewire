@@ -1117,10 +1117,28 @@ pub(crate) enum StartOutcomeCore {
     Retried,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct StartEnvironmentResult {
     pub(crate) status: &'static str,
     pub(crate) outcome: StartOutcomeCore,
+    pub(crate) operation_id: Option<String>,
+}
+
+async fn trigger_environment_local_returning_id(
+    state: &ApiState,
+    env_id: &str,
+    action: &str,
+) -> anyhow::Result<Option<String>> {
+    if let Some(trigger) = state.temporal_trigger.as_deref() {
+        trigger.trigger_environment(env_id, action).await?;
+        return Ok(None);
+    }
+    crate::worker::jobs::dispatch::enqueue_environment_action_job_returning_id(
+        &state.pool,
+        env_id,
+        action,
+    )
+    .await
 }
 
 async fn trigger_environment_local(
@@ -1128,12 +1146,25 @@ async fn trigger_environment_local(
     env_id: &str,
     action: &str,
 ) -> anyhow::Result<()> {
-    if let Some(trigger) = state.temporal_trigger.as_deref() {
-        return trigger.trigger_environment(env_id, action).await;
-    }
-    crate::worker::jobs::dispatch::enqueue_environment_action_job(&state.pool, env_id, action)
+    trigger_environment_local_returning_id(state, env_id, action)
         .await
         .map(|_| ())
+}
+
+/// Lifecycle trigger returning the enqueued `orchestration_jobs` `op_...` ID
+/// when dispatched locally without Temporal (#9012).
+pub(crate) async fn trigger_environment_for_cell_returning_id(
+    state: &ApiState,
+    env_id: &str,
+    cell_id: &str,
+    action: &str,
+) -> anyhow::Result<Option<String>> {
+    let trimmed_cell = cell_id.trim();
+    if trimmed_cell.is_empty() || trimmed_cell == state.local_cell_id.as_str() {
+        return trigger_environment_local_returning_id(state, env_id, action).await;
+    }
+    trigger_environment_for_cell(state, env_id, cell_id, action).await?;
+    Ok(None)
 }
 
 /// Lifecycle trigger via local Temporal SignalWithStart (or native
@@ -1179,6 +1210,18 @@ pub(crate) async fn trigger_environment(
     env_id: &str,
     action: &str,
 ) -> anyhow::Result<()> {
+    trigger_environment_returning_id(state, env_id, action)
+        .await
+        .map(|_| ())
+}
+
+/// Like [`trigger_environment`], returning the `op_...` operation ID when
+/// dispatched locally into `public.orchestration_jobs` (#9012).
+pub(crate) async fn trigger_environment_returning_id(
+    state: &ApiState,
+    env_id: &str,
+    action: &str,
+) -> anyhow::Result<Option<String>> {
     if state.cell_dispatcher.is_some() || state.regions.options().len() > 1 {
         let cell_id: Option<String> =
             sqlx::query_scalar("SELECT cell_id FROM environments WHERE id = $1")
@@ -1186,10 +1229,11 @@ pub(crate) async fn trigger_environment(
                 .fetch_optional(&state.pool)
                 .await?;
         if let Some(cell_id) = cell_id {
-            return trigger_environment_for_cell(state, env_id, &cell_id, action).await;
+            return trigger_environment_for_cell_returning_id(state, env_id, &cell_id, action)
+                .await;
         }
     }
-    trigger_environment_local(state, env_id, action).await
+    trigger_environment_local_returning_id(state, env_id, action).await
 }
 
 /// The slice of `getEnvironment` the write handlers consume.

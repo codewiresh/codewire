@@ -571,14 +571,16 @@ class WithheldCredential(_message.Message):
     def __init__(self, profile_name: _Optional[str] = ..., capability_slot: _Optional[str] = ..., credential: _Optional[_Union[_credential_pb2.Credential, _Mapping]] = ...) -> None: ...
 
 class CreateEnvironmentResponse(_message.Message):
-    __slots__ = ("environment", "withheld_credentials", "withheld_credentials_checked")
+    __slots__ = ("environment", "withheld_credentials", "withheld_credentials_checked", "operation_id")
     ENVIRONMENT_FIELD_NUMBER: _ClassVar[int]
     WITHHELD_CREDENTIALS_FIELD_NUMBER: _ClassVar[int]
     WITHHELD_CREDENTIALS_CHECKED_FIELD_NUMBER: _ClassVar[int]
+    OPERATION_ID_FIELD_NUMBER: _ClassVar[int]
     environment: Environment
     withheld_credentials: _containers.RepeatedCompositeFieldContainer[WithheldCredential]
     withheld_credentials_checked: bool
-    def __init__(self, environment: _Optional[_Union[Environment, _Mapping]] = ..., withheld_credentials: _Optional[_Iterable[_Union[WithheldCredential, _Mapping]]] = ..., withheld_credentials_checked: bool = ...) -> None: ...
+    operation_id: str
+    def __init__(self, environment: _Optional[_Union[Environment, _Mapping]] = ..., withheld_credentials: _Optional[_Iterable[_Union[WithheldCredential, _Mapping]]] = ..., withheld_credentials_checked: bool = ..., operation_id: _Optional[str] = ...) -> None: ...
 
 class GetEnvironmentRequest(_message.Message):
     __slots__ = ("org_id", "environment_id")
@@ -741,14 +743,16 @@ class ResizeEnvironmentRequest(_message.Message):
     def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ..., cpu_millicores: _Optional[int] = ..., memory_mb: _Optional[int] = ..., disk_gb: _Optional[int] = ..., request_id: _Optional[str] = ..., force: bool = ..., disruption_policy: _Optional[_Union[EnvironmentResizeDisruptionPolicy, str]] = ...) -> None: ...
 
 class ResizeEnvironmentResponse(_message.Message):
-    __slots__ = ("operation", "environment", "poll_interval")
+    __slots__ = ("operation", "environment", "poll_interval", "operation_id")
     OPERATION_FIELD_NUMBER: _ClassVar[int]
     ENVIRONMENT_FIELD_NUMBER: _ClassVar[int]
     POLL_INTERVAL_FIELD_NUMBER: _ClassVar[int]
+    OPERATION_ID_FIELD_NUMBER: _ClassVar[int]
     operation: EnvironmentResizeOperation
     environment: Environment
     poll_interval: _duration_pb2.Duration
-    def __init__(self, operation: _Optional[_Union[EnvironmentResizeOperation, _Mapping]] = ..., environment: _Optional[_Union[Environment, _Mapping]] = ..., poll_interval: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+    operation_id: str
+    def __init__(self, operation: _Optional[_Union[EnvironmentResizeOperation, _Mapping]] = ..., environment: _Optional[_Union[Environment, _Mapping]] = ..., poll_interval: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., operation_id: _Optional[str] = ...) -> None: ...
 
 class GetEnvironmentResizeOperationRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "operation_id")
@@ -805,14 +809,16 @@ class StartEnvironmentRequest(_message.Message):
     def __init__(self, org_id: _Optional[str] = ..., environment_id: _Optional[str] = ...) -> None: ...
 
 class StartEnvironmentResponse(_message.Message):
-    __slots__ = ("status", "outcome", "completes_with_log")
+    __slots__ = ("status", "outcome", "completes_with_log", "operation_id")
     STATUS_FIELD_NUMBER: _ClassVar[int]
     OUTCOME_FIELD_NUMBER: _ClassVar[int]
     COMPLETES_WITH_LOG_FIELD_NUMBER: _ClassVar[int]
+    OPERATION_ID_FIELD_NUMBER: _ClassVar[int]
     status: str
     outcome: StartOutcome
     completes_with_log: bool
-    def __init__(self, status: _Optional[str] = ..., outcome: _Optional[_Union[StartOutcome, str]] = ..., completes_with_log: bool = ...) -> None: ...
+    operation_id: str
+    def __init__(self, status: _Optional[str] = ..., outcome: _Optional[_Union[StartOutcome, str]] = ..., completes_with_log: bool = ..., operation_id: _Optional[str] = ...) -> None: ...
 
 class SuspendEnvironmentRequest(_message.Message):
     __slots__ = ("org_id", "environment_id")
@@ -1569,7 +1575,9 @@ class ForkEnvironmentRequest(_message.Message):
     def __init__(self, org_id: _Optional[str] = ..., source_environment_id: _Optional[str] = ..., name: _Optional[str] = ..., ttl_seconds: _Optional[int] = ..., project_spec: _Optional[_Union[_common_pb2.ProjectSpec, _Mapping]] = ..., expected_profile_revision: _Optional[int] = ..., confirm_personal_credentials: bool = ..., confirm_personal_secrets: bool = ..., omit_application_previews: bool = ..., network: _Optional[str] = ..., network_policy: _Optional[str] = ..., organization: _Optional[str] = ..., request_id: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., idle_suspend_seconds: _Optional[int] = ..., idle_hibernate_seconds: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., visibility: _Optional[_Union[EnvironmentVisibility, str]] = ..., region: _Optional[str] = ...) -> None: ...
 
 class ForkEnvironmentResponse(_message.Message):
-    __slots__ = ("environment",)
+    __slots__ = ("environment", "operation_id")
     ENVIRONMENT_FIELD_NUMBER: _ClassVar[int]
+    OPERATION_ID_FIELD_NUMBER: _ClassVar[int]
     environment: Environment
-    def __init__(self, environment: _Optional[_Union[Environment, _Mapping]] = ...) -> None: ...
+    operation_id: str
+    def __init__(self, environment: _Optional[_Union[Environment, _Mapping]] = ..., operation_id: _Optional[str] = ...) -> None: ...

@@ -1,0 +1,108 @@
+syntax = "proto3";
+
+package codewire.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// OperationService exposes durable orchestration_jobs progress, workspace disk
+// safety, and idempotent resume/cancel recovery for long-running lifecycle and
+// capture operations (#9012).
+service OperationService {
+  rpc GetOperation(GetOperationRequest) returns (GetOperationResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  rpc ListOperations(ListOperationsRequest) returns (ListOperationsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  rpc ResumeOperation(ResumeOperationRequest) returns (ResumeOperationResponse);
+
+  rpc CancelOperation(CancelOperationRequest) returns (CancelOperationResponse);
+}
+
+// OperationState mirrors public.orchestration_jobs.state.
+enum OperationState {
+  OPERATION_STATE_UNSPECIFIED = 0;
+  OPERATION_STATE_PENDING = 1;
+  OPERATION_STATE_RUNNING = 2;
+  OPERATION_STATE_COMPLETED = 3;
+  OPERATION_STATE_FAILED = 4;
+  OPERATION_STATE_CANCELLED = 5;
+}
+
+// OperationDiskState classifies the surviving workspace disk state for an
+// operation (#9012).
+enum OperationDiskState {
+  OPERATION_DISK_STATE_UNSPECIFIED = 0;
+  OPERATION_DISK_STATE_INTACT = 1;
+  OPERATION_DISK_STATE_UNCHANGED = 2;
+  OPERATION_DISK_STATE_PARTIALLY_WRITTEN = 3;
+  OPERATION_DISK_STATE_UNKNOWN = 4;
+}
+
+// Operation is one customer-visible orchestration job with persisted step
+// progress, disk safety, typed failure reason, and safe next actions.
+message Operation {
+  string id = 1;
+  string kind = 2;
+  string subject_id = 3;
+  string environment_id = 4;
+  string environment_name = 5;
+  OperationState state = 6;
+  string last_completed_step = 7;
+  string current_step = 8;
+  google.protobuf.Timestamp last_progress_at = 9;
+  OperationDiskState disk_state = 10;
+  repeated string safe_next_actions = 11;
+  string failure_code = 12;
+  string last_error = 13;
+  int32 attempts = 14;
+  int32 max_attempts = 15;
+  google.protobuf.Timestamp created_at = 16;
+  google.protobuf.Timestamp updated_at = 17;
+  google.protobuf.Timestamp completed_at = 18;
+}
+
+message GetOperationRequest {
+  string org_id = 1;
+  string operation_id = 2;
+}
+
+message GetOperationResponse {
+  Operation operation = 1;
+}
+
+message ListOperationsRequest {
+  string org_id = 1;
+  // Optional environment ID or name filter.
+  string environment_id = 2;
+  int32 limit = 3;
+}
+
+message ListOperationsResponse {
+  repeated Operation operations = 1;
+}
+
+message ResumeOperationRequest {
+  string org_id = 1;
+  string operation_id = 2;
+}
+
+message ResumeOperationResponse {
+  Operation operation = 1;
+  // True when the operation was already pending or running and returned as an
+  // idempotent no-op without creating a duplicate job or Sandbox.
+  bool already_active = 2;
+}
+
+message CancelOperationRequest {
+  string org_id = 1;
+  string operation_id = 2;
+}
+
+message CancelOperationResponse {
+  Operation operation = 1;
+  // True when the operation was already cancelled.
+  bool already_cancelled = 2;
+}

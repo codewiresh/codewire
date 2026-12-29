@@ -53,6 +53,9 @@ pub struct CreatedEnvironment {
     /// talking to an older server or replaying an idempotent request so the
     /// CLI falls back to `GetAccessProfile` + `ListCredentials`.
     pub withheld_credentials: Option<Vec<rpc::WithheldCredential>>,
+    /// Stable orchestration operation ID (`op_...`) when creation was
+    /// dispatched through `public.orchestration_jobs` (#9012).
+    pub operation_id: Option<String>,
 }
 
 fn created_environment_from_response(
@@ -70,9 +73,11 @@ fn created_environment_from_response(
     let withheld_credentials = response
         .withheld_credentials_checked
         .then_some(response.withheld_credentials);
+    let operation_id = (!response.operation_id.trim().is_empty()).then_some(response.operation_id);
     Ok(CreatedEnvironment {
         environment,
         withheld_credentials,
+        operation_id,
     })
 }
 
@@ -494,11 +499,14 @@ impl EnvironmentClient {
             Ok(response) => response,
             Err(error) => return Err(self.refusal(error, org_id).await),
         };
-        legacy_environment_resize_response(
+        let op_id = (!response.operation_id.trim().is_empty()).then_some(response.operation_id);
+        let (mut res, poll) = legacy_environment_resize_response(
             response.operation.into_option(),
             response.environment.into_option(),
             response.poll_interval.into_option(),
-        )
+        )?;
+        res.operation_id = op_id;
+        Ok((res, poll))
     }
 
     pub async fn plan_environment_resize(
@@ -705,12 +713,12 @@ impl EnvironmentClient {
         })
     }
 
-    pub async fn create_snapshot(
+    pub async fn create_snapshot_with_operation(
         &self,
         org_id: &str,
         environment_id: &str,
         name: &str,
-    ) -> anyhow::Result<rpc::Snapshot> {
+    ) -> anyhow::Result<(rpc::Snapshot, Option<String>)> {
         let response = self
             .inner
             .create_snapshot(rpc::CreateSnapshotRequest {
@@ -721,10 +729,93 @@ impl EnvironmentClient {
             })
             .await
             .map_err(display_client_error)?;
-        response
+        let op_id = (!response.operation_id.trim().is_empty()).then_some(response.operation_id);
+        let snapshot = response
             .snapshot
             .into_option()
-            .ok_or_else(|| anyhow::anyhow!("CreateSnapshot returned no snapshot"))
+            .ok_or_else(|| anyhow::anyhow!("CreateSnapshot returned no snapshot"))?;
+        Ok((snapshot, op_id))
+    }
+
+    pub async fn get_operation(
+        &self,
+        org_id: &str,
+        operation_id: &str,
+    ) -> anyhow::Result<rpc::Operation> {
+        let response = self
+            .inner
+            .get_operation(rpc::GetOperationRequest {
+                org_id: org_id.to_string(),
+                operation_id: operation_id.to_string(),
+                ..Default::default()
+            })
+            .await
+            .map_err(display_client_error)?;
+        response
+            .operation
+            .into_option()
+            .ok_or_else(|| anyhow::anyhow!("GetOperation returned no operation"))
+    }
+
+    pub async fn list_operations(
+        &self,
+        org_id: &str,
+        environment_id: Option<&str>,
+        limit: i32,
+    ) -> anyhow::Result<Vec<rpc::Operation>> {
+        let response = self
+            .inner
+            .list_operations(rpc::ListOperationsRequest {
+                org_id: org_id.to_string(),
+                environment_id: environment_id.unwrap_or_default().to_string(),
+                limit,
+                ..Default::default()
+            })
+            .await
+            .map_err(display_client_error)?;
+        Ok(response.operations)
+    }
+
+    pub async fn resume_operation(
+        &self,
+        org_id: &str,
+        operation_id: &str,
+    ) -> anyhow::Result<(rpc::Operation, bool)> {
+        let response = self
+            .inner
+            .resume_operation(rpc::ResumeOperationRequest {
+                org_id: org_id.to_string(),
+                operation_id: operation_id.to_string(),
+                ..Default::default()
+            })
+            .await
+            .map_err(display_client_error)?;
+        let op = response
+            .operation
+            .into_option()
+            .ok_or_else(|| anyhow::anyhow!("ResumeOperation returned no operation"))?;
+        Ok((op, response.already_active))
+    }
+
+    pub async fn cancel_operation(
+        &self,
+        org_id: &str,
+        operation_id: &str,
+    ) -> anyhow::Result<(rpc::Operation, bool)> {
+        let response = self
+            .inner
+            .cancel_operation(rpc::CancelOperationRequest {
+                org_id: org_id.to_string(),
+                operation_id: operation_id.to_string(),
+                ..Default::default()
+            })
+            .await
+            .map_err(display_client_error)?;
+        let op = response
+            .operation
+            .into_option()
+            .ok_or_else(|| anyhow::anyhow!("CancelOperation returned no operation"))?;
+        Ok((op, response.already_cancelled))
     }
 
     pub async fn list_snapshots(&self, org_id: &str) -> anyhow::Result<Vec<rpc::Snapshot>> {
@@ -815,8 +906,11 @@ impl EnvironmentClient {
             Ok(response) => response,
             Err(error) => return Err(self.refusal(error, org_id).await),
         };
+        let operation_id =
+            (!response.operation_id.trim().is_empty()).then_some(response.operation_id);
         Ok(StartResponse {
             completes_with_log: response.completes_with_log,
+            operation_id,
         })
     }
 
@@ -1269,6 +1363,7 @@ impl EnvironmentClient {
 #[derive(Debug)]
 pub struct StartResponse {
     pub completes_with_log: bool,
+    pub operation_id: Option<String>,
 }
 
 /// Why a create that left the organization to the server didn't happen.
@@ -1654,6 +1749,7 @@ fn legacy_environment_resize_response(
         EnvironmentResizeResult {
             operation,
             environment,
+            operation_id: None,
         },
         poll_interval.and_then(proto_duration_to_std),
     ))

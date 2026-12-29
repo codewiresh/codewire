@@ -20,7 +20,7 @@ use sqlx::{PgPool, Row};
 use super::ApiState;
 use super::environments::{
     ENV_SELECT_COLS, ENV_SELECT_JOINS, Environment, OrgQuota, admission_quota, coded, format_time,
-    scan_environment, shutdown_deadline_string, trigger_environment_for_cell,
+    scan_environment, shutdown_deadline_string,
 };
 use crate::confidential_storage::require_confidential_access;
 use crate::egress::confidential_hold;
@@ -1080,6 +1080,7 @@ pub(crate) struct CreateEnvironmentOutcome {
     pub(crate) environment: Environment,
     pub(crate) withheld_credentials: Vec<super::environment_sources::WithheldCredentialEntry>,
     pub(crate) withheld_credentials_checked: bool,
+    pub(crate) operation_id: Option<String>,
 }
 
 enum InsertEnvironmentAttempt {
@@ -2405,6 +2406,7 @@ pub(crate) async fn create_environment_with_withheld_core(
                 environment,
                 withheld_credentials: Vec::new(),
                 withheld_credentials_checked: false,
+                operation_id: None,
             });
         }
     }
@@ -2789,6 +2791,7 @@ pub(crate) async fn create_environment_with_withheld_core(
                                 environment: updated.map(|updated| *updated).unwrap_or(env),
                                 withheld_credentials,
                                 withheld_credentials_checked: true,
+                                operation_id: None,
                             });
                         }
                     }
@@ -2807,36 +2810,51 @@ pub(crate) async fn create_environment_with_withheld_core(
                     } else {
                         None
                     };
-                    if let Some(kind) = local_boot_job_kind {
+                    let operation_id = if let Some(kind) = local_boot_job_kind {
                         let req = crate::worker::jobs::EnqueueJobRequest::new(kind, &env.id)
                             .with_environment_id(&env.id);
-                        if crate::worker::jobs::store::enqueue_job(&state.pool, &req)
-                            .await
-                            .is_err()
-                        {
-                            dispatch_ambiguous.store(true, Ordering::Release);
-                            return Err(coded(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "internal_error",
-                                "failed to start environment lifecycle",
-                            ));
-                        }
-                    } else if trigger_environment_for_cell(state, &env.id, &env.cell_id, "create")
+                        match crate::worker::jobs::store::enqueue_job_returning_id(
+                            &state.pool,
+                            &req,
+                        )
                         .await
-                        .is_err()
-                    {
-                        dispatch_ambiguous.store(true, Ordering::Release);
-                        return Err(coded(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "internal_error",
-                            "failed to start environment lifecycle",
-                        ));
-                    }
+                        {
+                            Ok(op_id) => Some(op_id),
+                            Err(_) => {
+                                dispatch_ambiguous.store(true, Ordering::Release);
+                                return Err(coded(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "internal_error",
+                                    "failed to start environment lifecycle",
+                                ));
+                            }
+                        }
+                    } else {
+                        match super::environments::trigger_environment_for_cell_returning_id(
+                            state,
+                            &env.id,
+                            &env.cell_id,
+                            "create",
+                        )
+                        .await
+                        {
+                            Ok(op_id) => op_id,
+                            Err(_) => {
+                                dispatch_ambiguous.store(true, Ordering::Release);
+                                return Err(coded(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "internal_error",
+                                    "failed to start environment lifecycle",
+                                ));
+                            }
+                        }
+                    };
 
                     Ok(CreateEnvironmentOutcome {
                         environment: env,
                         withheld_credentials,
                         withheld_credentials_checked: true,
+                        operation_id,
                     })
                 }
                 .await;

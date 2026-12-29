@@ -41,6 +41,7 @@ observed on Dev; none of the others is observed yet.
 | A preview's sign-in, policy or port changes | D15 | the sign-in page or a refusal | `preview-cloud-loopback` ([previews-and-ports.md](previews-and-ports.md)) | #6102 |
 | The desktop viewer ends | D16 | the close reason and Reconnect | `desktop-dashboard-ends`, `desktop-lifetime` ([desktop.md](desktop.md)) | none |
 | An agent session stopped | D17 | the session's end state | `sandbox-session-stop` ([cloud-sandbox.md](cloud-sandbox.md)) | none |
+| A lifecycle or capture operation disconnects or fails mid-flight | R1, D1 | stable `operation_id` (`op_…`) in CLI text and `-o json`, `cw ops get/ls/resume/cancel` showing step progress, `disk_state`, typed failure reasons, and idempotent recovery without duplicate Sandboxes (#9012) | `interrupt-operation-recovery`, below | #9012 (Dev walk pending) |
 
 A restart a member asks for (`cw env daemon repair`, a resize in restart
 mode, or a source change that needs one; R10–R12) is planned, says so before
@@ -244,4 +245,63 @@ Issue: infra#2986.
   reconnect line, or the cap is found and recorded on infra#2986.
 - **Gotchas:** idle stop ends a quiet Sandbox first; keep the loop
   printing, or turn idle stop off for the walk.
+- **Observed:** not yet observed.
+
+## `interrupt-operation-recovery`: inspect, resume, or cancel an interrupted operation without duplicate Sandboxes
+
+Issue: #9012.
+
+- **Entry points:** `cw --cloud create`, `cw --cloud start`,
+  `cw --cloud snapshot create`, `cw --cloud fork`, `cw --cloud resize`, and
+  `cw --cloud ops get|ls|resume|cancel` (`codewire.v1.OperationService`).
+- **Contract:**
+  - `create`, `start`, `snapshot create`, `fork`, and `resize` return a stable
+    `operation_id` (`op_…`) backed by `public.orchestration_jobs` (#8840) and
+    surface it in CLI text output and `-o json` completion receipts.
+  - `cw ops get <op_id> [-o json]`, `cw ops ls [--env ENV]`,
+    `cw ops resume <op_id>`, and `cw ops cancel <op_id>` report `state`,
+    `last_completed_step`, `current_step`, `last_progress_at`, `disk_state`
+    (`intact` | `unchanged` | `partially_written` | `unknown`),
+    `safe_next_actions` (e.g. `retry`, `cancel`, `start`), and typed
+    step-level `failure_code` / `last_error` (replacing catch-all
+    `capture_failed` with step-specific failure codes such as
+    `capture_raw_failed`, `quiesce_timeout`, `clearing_failed`,
+    `snapshot_keep_failed`, `fork_capture_raw_failed`, `fork_keep_failed`,
+    `fork_target_create_failed`, `capture_cancelled`, `fork_cancelled`).
+  - `cw ops resume <op_id>` is idempotent: retrying an interrupted step or
+    repairing a missing runtime object reuses the existing operation and
+    environment identity and never creates a duplicate billable Sandbox.
+- **States to exercise:**
+  - a disk snapshot or live fork capture interrupted mid-flight;
+  - a Sandbox start or create whose client disconnects during startup;
+  - resuming a failed or cancelled operation from a second terminal, and
+    calling `cw ops resume` twice on the same `operation_id`;
+  - cancelling an in-flight operation and verifying surviving workspace disk
+    state.
+- **Driving it:**
+  1. Start a cloud Sandbox create or start (`cw --cloud start ENV -o json`)
+     and disconnect the first terminal mid-flight after capturing the
+     `operation_id`.
+  2. From a second terminal, run `cw --cloud ops ls --env ENV` and
+     `cw --cloud ops get <op_id> -o json` to inspect `state`,
+     `last_completed_step`, `current_step`, `last_progress_at`, `disk_state`,
+     and `safe_next_actions`.
+  3. Trigger a snapshot or fork capture, interrupt or cancel it with
+     `cw --cloud ops cancel <op_id>`, verify `disk_state` reports `unchanged`
+     and `failure_code` names the specific step rather than catch-all
+     `capture_failed`.
+  4. Resume the interrupted operation with `cw --cloud ops resume <op_id>`
+     (and repeat the resume call), then confirm `cw --cloud ls` shows zero
+     duplicate Sandboxes created.
+- **Proof:**
+  - `operation_id` (`op_…`) appears in both text and `-o json` output for
+    `create`, `start`, `snapshot create`, `fork`, and `resize`;
+  - `cw ops get` and `cw ops ls` accurately report step progress,
+    `last_progress_at` (unaffected by lease heartbeats), `disk_state`, and
+    `safe_next_actions`;
+  - `cw ops resume` is idempotent and creates zero duplicate Sandboxes;
+  - `cw ops cancel` leaves the source workspace disk intact/unchanged.
+- **Gotchas:** only operations backed by `public.orchestration_jobs` carry an
+  `op_…` handle; operations settled synchronously inline without enqueuing a
+  background job omit `operation_id`.
 - **Observed:** not yet observed.
