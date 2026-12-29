@@ -660,7 +660,7 @@ async fn async_main() -> anyhow::Result<()> {
             .with_disk_io_limits(disk_io_limits)
             .context("configure per-VM disk IO limits")?
             .with_tap_isolation(Arc::clone(&tap_ebpf))
-            .with_peer_auth_token(peer_auth_token)
+            .with_peer_auth_token(peer_auth_token.clone())
             .with_migration_tunnel_addrs(migration_bind_ip, migration_advertise_ip)
             .with_migration_tunnel_port_range(migration_port_start, migration_port_end);
     if let Some(pool) = dm_thin_pool.clone() {
@@ -695,7 +695,7 @@ async fn async_main() -> anyhow::Result<()> {
         nvme_evictor.register_tier(Arc::new(UffdChunkEvictionTier::new(cache)));
     }
     manager = manager.with_nvme_evictor(Arc::clone(&nvme_evictor));
-    if let Some(peer_tls) = peer_tls_config {
+    if let Some(peer_tls) = peer_tls_config.clone() {
         manager = manager.with_peer_tls(peer_tls);
     }
     if let Some(api_proxy_cfg) = codewire_metal_worker::api_proxy::MetalApiProxyConfig::from_env()
@@ -740,6 +740,25 @@ async fn async_main() -> anyhow::Result<()> {
     }
     #[cfg(feature = "hosted-guest")]
     if let Some(hosted) = hosted_backend.as_ref() {
+        let erofs_peer_urls = codewire_metal_worker::erofs_peer::parse_erofs_peer_urls(
+            std::env::var(codewire_metal_worker::erofs_peer::CW_METAL_EROFS_PEER_URLS_ENV)
+                .ok()
+                .as_deref(),
+        );
+        if !erofs_peer_urls.is_empty() {
+            let fetcher = codewire_metal_worker::erofs_peer::PeerErofsFetcher::from_peer_urls(
+                &erofs_peer_urls,
+                Some(Arc::new(peer_auth_token)),
+                peer_tls_config.as_ref(),
+            );
+            if fetcher.is_enabled() {
+                tracing::info!(
+                    peer_count = erofs_peer_urls.len(),
+                    "configured peer EROFS layer cache fetcher"
+                );
+                hosted.set_peer_erofs_fetcher(fetcher);
+            }
+        }
         hosted.set_cgroup_manager(cgroups_for_hosted);
         hosted.set_memory_budget(manager.memory_budget());
         hosted.set_warm_pool_metrics(manager.warm_pool_metrics());

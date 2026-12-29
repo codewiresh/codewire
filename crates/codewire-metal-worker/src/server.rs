@@ -187,6 +187,8 @@ fn build_peer_snapshot_routes() -> Router<ServerState> {
             "/v1/snapshots/{snapshot_id}/chunks/{chunk_index}",
             get(get_snapshot_chunk),
         )
+        .route("/v1/erofs/records/{image_key}", get(get_peer_erofs_record))
+        .route("/v1/erofs/layers/{digest}", get(get_peer_erofs_layer))
 }
 
 /// Build the `cw-metal-worker` HTTP router with mandatory mTLS client
@@ -1028,6 +1030,50 @@ async fn get_snapshot_chunk(
         bytes
     };
     Ok((StatusCode::OK, resp_headers, payload).into_response())
+}
+
+async fn get_peer_erofs_record(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(image_key): Path<String>,
+) -> Result<Response, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    let manager = Arc::clone(&state.manager);
+    let (body, sha256_hex) =
+        tokio::task::spawn_blocking(move || manager.load_peer_erofs_record(&image_key))
+            .await
+            .map_err(|err| {
+                WorkerError::Vmm(format!("load peer EROFS record task failed: {err}"))
+            })??;
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&sha256_hex) {
+        resp_headers.insert(
+            HeaderName::from_static(crate::erofs_peer::EROFS_SHA256_HEADER),
+            val,
+        );
+    }
+    Ok((StatusCode::OK, resp_headers, body).into_response())
+}
+
+async fn get_peer_erofs_layer(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(digest): Path<String>,
+) -> Result<Response, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    let manager = Arc::clone(&state.manager);
+    let digest_for_open = digest.clone();
+    let verified =
+        tokio::task::spawn_blocking(move || manager.open_peer_erofs_layer(&digest_for_open))
+            .await
+            .map_err(|err| {
+                WorkerError::Vmm(format!("open peer EROFS layer task failed: {err}"))
+            })??;
+    crate::erofs_peer::build_streaming_layer_response(&digest, verified)
 }
 
 const VSOCK_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);

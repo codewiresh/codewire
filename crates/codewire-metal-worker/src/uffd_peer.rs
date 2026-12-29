@@ -170,12 +170,46 @@ impl PeerEndpointUrl {
         })
     }
 
-    fn path_for(&self, suffix: &str) -> String {
+    pub(crate) fn is_https(&self) -> bool {
+        self.is_https
+    }
+
+    pub(crate) fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub(crate) fn connect_addr(&self) -> &str {
+        &self.connect_addr
+    }
+
+    pub(crate) fn path_for(&self, suffix: &str) -> String {
         if self.path_prefix.is_empty() {
             suffix.to_owned()
         } else {
             format!("{}{suffix}", self.path_prefix)
         }
+    }
+}
+
+/// Build a pooled HTTP/2 peer worker client enforcing fail-closed mTLS policy:
+/// plaintext `http://` is rejected when `tls` is configured, and `https://`
+/// requires `tls`.
+pub(crate) fn build_peer_http_client(
+    endpoint: &PeerEndpointUrl,
+    timeout: Duration,
+    tls: Option<&PeerTlsConfig>,
+) -> Result<(reqwest::Client, bool), WorkerError> {
+    match (endpoint.is_https(), tls) {
+        (false, Some(_)) => Err(WorkerError::InvalidRequest(format!(
+            "plaintext http:// peer_worker_url {:?} is forbidden when peer mTLS is enabled",
+            endpoint.origin()
+        ))),
+        (true, None) => Err(WorkerError::InvalidRequest(format!(
+            "https:// peer_worker_url {:?} requires peer mTLS configuration",
+            endpoint.origin()
+        ))),
+        (false, None) => Ok((build_peer_plain_client(timeout)?, false)),
+        (true, Some(tls)) => Ok((build_peer_mtls_client(timeout, tls)?, true)),
     }
 }
 
@@ -221,20 +255,7 @@ impl HttpPeerChunkSource {
         tls: Option<&PeerTlsConfig>,
     ) -> Result<Self, WorkerError> {
         let endpoint = PeerEndpointUrl::parse(peer_worker_url)?;
-        let (http_client, mtls_enabled) = match (endpoint.is_https, tls) {
-            (false, Some(_)) => {
-                return Err(WorkerError::InvalidRequest(format!(
-                    "plaintext http:// peer_worker_url {peer_worker_url:?} is forbidden when peer mTLS is enabled"
-                )));
-            }
-            (true, None) => {
-                return Err(WorkerError::InvalidRequest(format!(
-                    "https:// peer_worker_url {peer_worker_url:?} requires peer mTLS configuration"
-                )));
-            }
-            (false, None) => (build_peer_plain_client(timeout)?, false),
-            (true, Some(tls)) => (build_peer_mtls_client(timeout, tls)?, true),
-        };
+        let (http_client, mtls_enabled) = build_peer_http_client(&endpoint, timeout, tls)?;
         Ok(Self {
             endpoint,
             auth_token,
@@ -601,7 +622,7 @@ struct RawHttpResponse {
     body: Vec<u8>,
 }
 
-fn validate_header_value(value: &str, name: &str) -> Result<(), WorkerError> {
+pub(crate) fn validate_header_value(value: &str, name: &str) -> Result<(), WorkerError> {
     if value.trim().is_empty() || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
         return Err(WorkerError::InvalidRequest(format!(
             "invalid HTTP header value for {name}"

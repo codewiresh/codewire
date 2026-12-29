@@ -122,6 +122,8 @@ async fn mtls_router_matches_plain_router_routes_and_enforces_client_cert() {
         (Method::GET, "/v1/snapshots/snap-missing/manifest"),
         (Method::GET, "/v1/snapshots/snap-missing/chunks/0"),
         (Method::POST, "/v1/snapshots/snap-missing/upload-r2"),
+        (Method::GET, "/v1/erofs/records/invalid"),
+        (Method::GET, "/v1/erofs/layers/invalid"),
     ];
     for (method, uri) in routes {
         let mtls_unauth = mtls

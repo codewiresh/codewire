@@ -439,6 +439,10 @@ pub struct MetalVmManager {
     pub(crate) peer_auth_token: Option<Arc<String>>,
     /// Optional mTLS client configuration for worker-to-worker UFFD fetches.
     pub(crate) peer_tls: Option<crate::uffd_peer::PeerTlsConfig>,
+    /// Server-side reader and bounded SHA-256 cache for peer EROFS fetches.
+    pub(crate) erofs_peer_store: Arc<crate::erofs_peer::ErofsPeerStore>,
+    /// Optional override for `(oci_images_root, erofs_layer_cache_dir)` used in tests.
+    pub(crate) erofs_cache_roots_override: Option<(PathBuf, PathBuf)>,
     /// Optional bearer token used when accessing an internal R2 HTTP gateway.
     pub(crate) r2_auth_token: Option<Arc<String>>,
     /// Optional pod/host IPv4 address of this worker reported on [`VmRecord`].
@@ -592,6 +596,8 @@ impl MetalVmManager {
             uffd_fallback_policy: UffdFallbackPolicy::InMemoryFallback,
             peer_auth_token: None,
             peer_tls: None,
+            erofs_peer_store: Arc::new(crate::erofs_peer::ErofsPeerStore::new()),
+            erofs_cache_roots_override: None,
             r2_auth_token: None,
             worker_ip: None,
             cpu_burst_max_vcpus: 0,
@@ -662,6 +668,63 @@ impl MetalVmManager {
     ) -> Self {
         self.sandbox_api_proxy = Some(config);
         self
+    }
+
+    /// Configure explicit `(oci_images_root, erofs_layer_cache_dir)` roots for
+    /// peer EROFS layer and record serving (overrides `VmmBackend::erofs_cache_roots`).
+    pub fn with_erofs_cache_roots(
+        mut self,
+        oci_images_root: PathBuf,
+        erofs_layer_cache_dir: PathBuf,
+    ) -> Self {
+        self.erofs_cache_roots_override = Some((oci_images_root, erofs_layer_cache_dir));
+        self
+    }
+
+    fn resolve_erofs_cache_roots(&self) -> Result<(PathBuf, PathBuf), WorkerError> {
+        self.erofs_cache_roots_override
+            .clone()
+            .or_else(|| self.vmm.erofs_cache_roots())
+            .ok_or_else(|| {
+                WorkerError::NotFound("EROFS peer cache is not enabled on this node".into())
+            })
+    }
+
+    /// Open a verified read-only `<digest>.erofs` layer for peer HTTP streaming.
+    pub fn open_peer_erofs_layer(
+        &self,
+        digest: &str,
+    ) -> Result<crate::erofs_peer::VerifiedErofsLayerFile, WorkerError> {
+        if !codewire_vmm_guest_probe::erofs_layer::is_valid_layer_digest(digest) {
+            return Err(WorkerError::InvalidRequest(format!(
+                "invalid EROFS layer digest {digest:?}"
+            )));
+        }
+        let (_oci_root, erofs_dir) = self.resolve_erofs_cache_roots()?;
+        self.erofs_peer_store.open_verified_layer(
+            &erofs_dir,
+            digest,
+            crate::erofs_peer::MAX_PEER_EROFS_LAYER_BYTES,
+        )
+    }
+
+    /// Load a verified `PeerErofsRecordResponse` (JSON bytes + SHA-256 hex) for `image_key`.
+    pub fn load_peer_erofs_record(
+        &self,
+        image_key: &str,
+    ) -> Result<(Vec<u8>, String), WorkerError> {
+        if !codewire_vmm_guest_probe::erofs_layer::is_valid_layer_digest(image_key) {
+            return Err(WorkerError::InvalidRequest(format!(
+                "invalid OCI image key {image_key:?}"
+            )));
+        }
+        let (oci_root, erofs_dir) = self.resolve_erofs_cache_roots()?;
+        self.erofs_peer_store.load_verified_record(
+            &oci_root,
+            &erofs_dir,
+            image_key,
+            crate::erofs_peer::MAX_PEER_EROFS_LAYER_BYTES,
+        )
     }
 
     pub(crate) fn spawn_vm_api_proxy(

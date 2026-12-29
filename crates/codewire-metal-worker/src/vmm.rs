@@ -1017,6 +1017,12 @@ pub trait VmmBackend: Send + Sync {
     fn scheduler_hints(&self) -> (Vec<WarmPoolSlotHint>, Vec<String>) {
         (Vec::new(), Vec::new())
     }
+    /// Directories holding sealed OCI image records (`<image_key>/record.json`)
+    /// and content-addressed `.erofs` layer blobs (`<digest>.erofs`), when this
+    /// backend maintains a node-local EROFS layer cache.
+    fn erofs_cache_roots(&self) -> Option<(PathBuf, PathBuf)> {
+        None
+    }
     /// Whether this backend's staged guest `cw` binary supports async
     /// `WorkspaceAccess` fetch after inline vsock binding (#8721).
     /// Fails closed to `false` by default so orchestration never sends

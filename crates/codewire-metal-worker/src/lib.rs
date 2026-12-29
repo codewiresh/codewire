@@ -10,6 +10,7 @@ pub mod credentials;
 pub mod disk_io;
 pub mod disk_snapshot_r2;
 pub mod dm_thin;
+pub mod erofs_peer;
 pub mod error;
 #[cfg(target_os = "linux")]
 pub(crate) mod fs_guard;

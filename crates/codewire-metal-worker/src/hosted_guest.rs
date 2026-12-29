@@ -1068,6 +1068,7 @@ struct OciImageCacheState {
     uid_base: u32,
     in_flight: Mutex<HashMap<String, Arc<Notify>>>,
     erofs_singleflight: ErofsLayerSingleflight,
+    peer_erofs_fetcher: Mutex<crate::erofs_peer::PeerErofsFetcher>,
     zot_http_client: reqwest::Client,
     active_leases: ActiveKeyLeases,
     lru: Mutex<BoundedLruKeys>,
@@ -1085,6 +1086,7 @@ impl OciImageCacheState {
             uid_base,
             in_flight: Mutex::new(HashMap::new()),
             erofs_singleflight: ErofsLayerSingleflight::new(),
+            peer_erofs_fetcher: Mutex::new(crate::erofs_peer::PeerErofsFetcher::default()),
             zot_http_client: reqwest::Client::new(),
             active_leases: ActiveKeyLeases::default(),
             lru: Mutex::new(BoundedLruKeys::new(max_entries)),
@@ -1267,6 +1269,20 @@ impl OciImageCacheState {
         hasher.update(b"codewire-metal-oci-image-v1\0");
         hasher.update(normalized_ref.as_bytes());
         format!("{:x}", hasher.finalize())
+    }
+
+    fn set_peer_erofs_fetcher(&self, fetcher: crate::erofs_peer::PeerErofsFetcher) {
+        *self
+            .peer_erofs_fetcher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = fetcher;
+    }
+
+    fn peer_erofs_fetcher(&self) -> crate::erofs_peer::PeerErofsFetcher {
+        self.peer_erofs_fetcher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn erofs_layer_cache_dir(&self) -> PathBuf {
@@ -2237,6 +2253,13 @@ impl HostedGuestVmmBackend {
     /// dedicated per-standby cgroup leaves and migrate cleanly on claim.
     pub fn set_cgroup_manager(&self, cgroups: Arc<dyn crate::cgroup::CgroupManager>) {
         *self.cgroups.lock().unwrap_or_else(PoisonError::into_inner) = Some(cgroups);
+    }
+
+    /// Configure peer `cw-metal-worker` endpoints for verified mTLS `.erofs`
+    /// layer and `record.json` distribution before falling back to local Phase-1
+    /// OCI pull VMs.
+    pub fn set_peer_erofs_fetcher(&self, fetcher: crate::erofs_peer::PeerErofsFetcher) {
+        self.oci_image_cache.set_peer_erofs_fetcher(fetcher);
     }
 
     /// Attach the worker's NVMe watermark pressure evictor so OCI pulls and
@@ -3627,7 +3650,8 @@ impl HostedGuestVmmBackend {
         // shared base layer observes the freshly promoted `.erofs` blob and
         // skips downloading/converting it.
         let _layer_singleflight_guard = if erofs_enabled {
-            let planned_keys = match resolve_metal_oci_mirror_addr(&self.config).ok().flatten() {
+            let mut planned_keys = match resolve_metal_oci_mirror_addr(&self.config).ok().flatten()
+            {
                 Some(mirror_addr) => {
                     resolve_zot_erofs_layer_keys(
                         &self.oci_image_cache.zot_http_client,
@@ -3638,14 +3662,48 @@ impl HostedGuestVmmBackend {
                 }
                 None => Vec::new(),
             };
-            Some(
-                self.oci_image_cache
-                    .erofs_singleflight
-                    .acquire_or_wait(&planned_keys, |layer_key| {
-                        is_erofs_layer_cached(&erofs_cache_dir, layer_key)
-                    })
-                    .await,
-            )
+            let peer_fetcher = self.oci_image_cache.peer_erofs_fetcher();
+            let mut expected_layer_sha256s = std::collections::BTreeMap::new();
+            if peer_fetcher.is_enabled()
+                && let Some(peer_rec) = peer_fetcher
+                    .fetch_record_from_peers(key, normalized_ref)
+                    .await
+            {
+                for layer_key in peer_rec.record.erofs_layers {
+                    if !planned_keys.contains(&layer_key) {
+                        planned_keys.push(layer_key);
+                    }
+                }
+                expected_layer_sha256s = peer_rec.layer_sha256s;
+            }
+            let guard = self
+                .oci_image_cache
+                .erofs_singleflight
+                .acquire_or_wait(&planned_keys, |layer_key| {
+                    is_erofs_layer_cached(&erofs_cache_dir, layer_key)
+                })
+                .await;
+            if peer_fetcher.is_enabled() && !planned_keys.is_empty() {
+                let summary = peer_fetcher
+                    .prewarm_layers_from_peers(
+                        &planned_keys,
+                        &expected_layer_sha256s,
+                        &erofs_cache_dir,
+                        Some((0, 0)),
+                    )
+                    .await;
+                if summary.fetched > 0 {
+                    tracing::info!(
+                        image = %normalized_ref,
+                        fetched = summary.fetched,
+                        already_cached = summary.already_cached,
+                        missed = summary.missed,
+                        bytes_fetched = summary.bytes_fetched,
+                        "pre-warmed verified EROFS layers from peer workers"
+                    );
+                }
+            }
+            Some(guard)
         } else {
             None
         };
@@ -6807,6 +6865,13 @@ impl VmmBackend for HostedGuestVmmBackend {
 
     fn runtime_logs_since(&self, vm_id: &str, since: Duration, limit_bytes: usize) -> Vec<u8> {
         self.runtime_logs.read_since(vm_id, since, limit_bytes)
+    }
+
+    fn erofs_cache_roots(&self) -> Option<(PathBuf, PathBuf)> {
+        Some((
+            self.oci_image_cache.cache_root.clone(),
+            self.oci_image_cache.erofs_layer_cache_dir(),
+        ))
     }
 
     fn scheduler_hints(&self) -> (Vec<crate::types::WarmPoolSlotHint>, Vec<String>) {
