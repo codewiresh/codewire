@@ -21,7 +21,7 @@ use codewire_metal_worker::admission::{
 };
 use codewire_metal_worker::cgroup::{
     CgroupHandle, DEFAULT_CPU_PERIOD_US, DEFAULT_VMM_PIDS_MAX, InMemoryCgroupManager,
-    VMM_MEMORY_OVERHEAD_MIB,
+    cgroup_memory_max_bytes,
 };
 use codewire_metal_worker::ch_api::MigrationTransportUrl;
 use codewire_metal_worker::error::WorkerError;
@@ -137,9 +137,7 @@ impl Fixture {
                 path: PathBuf::from("/sys/fs/cgroup/cw-metal-worker.slice/vm-sandbox-1"),
                 cpu_quota_us: u64::from(resources.vcpus) * DEFAULT_CPU_PERIOD_US,
                 cpu_period_us: DEFAULT_CPU_PERIOD_US,
-                memory_max_bytes: (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB)
-                    * 1024
-                    * 1024,
+                memory_max_bytes: cgroup_memory_max_bytes(resources.memory_mib),
                 pids_max: DEFAULT_VMM_PIDS_MAX,
             },
             io_limits: DiskIoLimits::default(),

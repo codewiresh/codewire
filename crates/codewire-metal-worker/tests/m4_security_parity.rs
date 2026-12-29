@@ -19,7 +19,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use codewire_metal_worker::cgroup::{
     CgroupManager, DEFAULT_CPU_PERIOD_US, DEFAULT_VMM_PIDS_MAX, InMemoryCgroupManager,
-    LinuxCgroupV2Manager, VMM_MEMORY_OVERHEAD_MIB, validate_cgroup_v2_limits,
+    LinuxCgroupV2Manager, cgroup_memory_max_bytes, validate_cgroup_v2_limits,
 };
 use codewire_metal_worker::credentials::{ScopedVmCredentials, constant_time_token_eq};
 use codewire_metal_worker::error::WorkerError;
@@ -1301,7 +1301,7 @@ async fn m4_noisy_neighbor_bounds_reject_unbounded_cgroups_disk_limits_and_capac
 
     // Unbounded ("max") or inflated limits must fail closed.
     let expected_cpu = format!("{} {}\n", 4 * DEFAULT_CPU_PERIOD_US, DEFAULT_CPU_PERIOD_US);
-    let expected_mem = format!("{}\n", (2048 + VMM_MEMORY_OVERHEAD_MIB) * 1024 * 1024);
+    let expected_mem = format!("{}\n", cgroup_memory_max_bytes(2048));
     let expected_pids = format!("{DEFAULT_VMM_PIDS_MAX}\n");
 
     for (file, bad_val) in [
@@ -2094,9 +2094,7 @@ async fn m4_p0_7_failed_cgroup_destroy_quarantines_uid_slot_instead_of_recycling
                 path: PathBuf::from(format!("/sys/fs/cgroup/cw-metal-worker.slice/vm-{vm_id}")),
                 cpu_quota_us: u64::from(resources.vcpus) * DEFAULT_CPU_PERIOD_US,
                 cpu_period_us: DEFAULT_CPU_PERIOD_US,
-                memory_max_bytes: (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB)
-                    * 1024
-                    * 1024,
+                memory_max_bytes: cgroup_memory_max_bytes(resources.memory_mib),
                 pids_max: DEFAULT_VMM_PIDS_MAX,
             })
         }
@@ -2110,9 +2108,7 @@ async fn m4_p0_7_failed_cgroup_destroy_quarantines_uid_slot_instead_of_recycling
                 path: handle.path.clone(),
                 cpu_quota_us: u64::from(resources.vcpus) * DEFAULT_CPU_PERIOD_US,
                 cpu_period_us: DEFAULT_CPU_PERIOD_US,
-                memory_max_bytes: (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB)
-                    * 1024
-                    * 1024,
+                memory_max_bytes: cgroup_memory_max_bytes(resources.memory_mib),
                 pids_max: handle.pids_max,
             })
         }

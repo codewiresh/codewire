@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use codewire_metal_worker::cgroup::{
     CgroupManager, DEFAULT_CPU_PERIOD_US, DEFAULT_VMM_PIDS_MAX, LinuxCgroupV2Manager,
-    VMM_MEMORY_OVERHEAD_MIB, validate_cgroup_v2_limits,
+    cgroup_memory_max_bytes, validate_cgroup_v2_limits,
 };
 use codewire_metal_worker::error::WorkerError;
 use codewire_metal_worker::nvme_cache::{NvmeChunkCache, NvmeReadThroughChunkSource};
@@ -399,10 +399,7 @@ fn noisy_neighbor_cgroup_v2_and_ch_disk_io_bounds_are_enforced() {
         .expect("create cgroup v2 slice");
     assert_eq!(handle.cpu_period_us, DEFAULT_CPU_PERIOD_US);
     assert_eq!(handle.cpu_quota_us, 4 * DEFAULT_CPU_PERIOD_US);
-    assert_eq!(
-        handle.memory_max_bytes,
-        (2048 + VMM_MEMORY_OVERHEAD_MIB) * 1024 * 1024
-    );
+    assert_eq!(handle.memory_max_bytes, cgroup_memory_max_bytes(2048));
     assert_eq!(handle.pids_max, DEFAULT_VMM_PIDS_MAX);
     handle.verify_bounds(resources).expect("bounds verified");
     validate_cgroup_v2_limits(&handle.path, resources).expect("files verified");

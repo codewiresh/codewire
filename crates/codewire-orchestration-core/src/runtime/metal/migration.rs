@@ -186,7 +186,18 @@ impl MetalDriver {
             let _permit = permit;
             if let Some(publisher) = publisher {
                 match publisher.publish_upsert(&req).await {
-                    Ok(_) => return,
+                    Ok(receivers) if pubsub_publish_reached_fleet(receivers, endpoints.len()) => {
+                        return;
+                    }
+                    Ok(receivers) => {
+                        tracing::warn!(
+                            vm_id = %req.certificate.vm_id,
+                            epoch = req.certificate.epoch,
+                            receivers,
+                            expected_peers = endpoints.len(),
+                            "Valkey overlay pub/sub publish reached fewer subscribers than fleet size; falling back to HTTP overlay sync"
+                        );
+                    }
                     Err(err) => {
                         tracing::warn!(
                             vm_id = %req.certificate.vm_id,
@@ -672,7 +683,7 @@ impl MetalDriver {
             .cloned()
             .collect();
         if !remaining_peers.is_empty() || self.overlay_publisher.is_some() {
-            self.spawn_peer_overlay_broadcast(req, remaining_peers);
+            self.spawn_peer_overlay_broadcast(req, remaining_peers, self.config.endpoints.len());
         }
         Ok(synced)
     }
@@ -681,6 +692,7 @@ impl MetalDriver {
         &self,
         req: SyncOverlayRouteRequest,
         fallback_peers: Vec<super::config::MetalWorkerEndpoint>,
+        expected_fleet_peers: usize,
     ) {
         let Ok(permit) = self.overlay_sync_semaphore.clone().try_acquire_owned() else {
             tracing::debug!(
@@ -701,7 +713,20 @@ impl MetalDriver {
             let _permit = permit;
             if let Some(publisher) = publisher {
                 match publisher.publish_upsert(&req).await {
-                    Ok(_) => return,
+                    Ok(receivers)
+                        if pubsub_publish_reached_fleet(receivers, expected_fleet_peers) =>
+                    {
+                        return;
+                    }
+                    Ok(receivers) => {
+                        tracing::warn!(
+                            vm_id = %req.certificate.vm_id,
+                            epoch = req.certificate.epoch,
+                            receivers,
+                            expected_peers = expected_fleet_peers,
+                            "Valkey overlay pub/sub broadcast reached fewer subscribers than fleet size; falling back to HTTP peers"
+                        );
+                    }
                     Err(err) => {
                         tracing::warn!(
                             vm_id = %req.certificate.vm_id,
@@ -747,7 +772,20 @@ impl MetalDriver {
         };
         if let Some(publisher) = self.overlay_publisher.as_ref() {
             match publisher.publish_remove(&req).await {
-                Ok(_) => return,
+                Ok(receivers)
+                    if pubsub_publish_reached_fleet(receivers, self.config.endpoints.len()) =>
+                {
+                    return;
+                }
+                Ok(receivers) => {
+                    tracing::warn!(
+                        vm_id = %cert.vm_id,
+                        epoch = cert.epoch,
+                        receivers,
+                        expected_peers = self.config.endpoints.len(),
+                        "Valkey overlay pub/sub remove reached fewer subscribers than fleet size; falling back to HTTP remove"
+                    );
+                }
                 Err(err) => {
                     tracing::warn!(
                         vm_id = %cert.vm_id,
@@ -849,6 +887,14 @@ pub(super) fn resolve_worker_overlay_ip(
     node_overlay_ip(endpoint_idx)
 }
 
+/// Returns `true` when a Valkey `PUBLISH` reply reached at least every
+/// configured worker peer (and at least one subscriber), so HTTP overlay
+/// fallback can be skipped safely.
+pub(super) fn pubsub_publish_reached_fleet(receivers: i64, expected_peers: usize) -> bool {
+    let min_receivers = i64::try_from(expected_peers.max(1)).unwrap_or(i64::MAX);
+    receivers >= min_receivers
+}
+
 /// Deterministic underlay IPv4 address for worker endpoint `idx` in `10.240.0.0/16`
 /// when Geneve peer underlay IPs are not explicitly configured.
 fn node_overlay_ip(endpoint_idx: usize) -> Ipv4Addr {
@@ -889,5 +935,276 @@ mod tests {
             ),
             Ipv4Addr::new(10, 240, 0, 4)
         );
+    }
+
+    #[test]
+    fn pubsub_publish_reached_fleet_rejects_zero_and_partial_subscribers() {
+        assert!(!pubsub_publish_reached_fleet(0, 0));
+        assert!(!pubsub_publish_reached_fleet(0, 1));
+        assert!(!pubsub_publish_reached_fleet(0, 3));
+        assert!(!pubsub_publish_reached_fleet(1, 3));
+        assert!(!pubsub_publish_reached_fleet(2, 3));
+        assert!(pubsub_publish_reached_fleet(3, 3));
+        assert!(pubsub_publish_reached_fleet(5, 3));
+    }
+
+    #[tokio::test]
+    async fn overlay_pubsub_zero_subscribers_falls_back_to_http_on_upsert_migrate_and_remove() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use axum::{Json, Router, routing::post};
+        use codewire_metal_worker::overlay_pubsub::{
+            OverlayPubSubEndpoint, OverlayPubSubPublisher,
+        };
+        use codewire_metal_worker::types::{VmPhase, VmResources};
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+
+        use crate::runtime::metal::config::{MetalDriverConfig, MetalWorkerEndpoint};
+        use crate::sandbox::template::MetalV2OrgGate;
+
+        // Mock Valkey server that accepts PUBLISH and always replies `:0\r\n`
+        // (zero subscribers received the publish).
+        let vk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vk_port = vk_listener.local_addr().unwrap().port();
+        let vk_publishes = Arc::new(AtomicUsize::new(0));
+        let vk_publishes_task = Arc::clone(&vk_publishes);
+        let vk_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = vk_listener.accept().await {
+                let vk_publishes = Arc::clone(&vk_publishes_task);
+                tokio::spawn(async move {
+                    let (read_half, mut writer) = stream.into_split();
+                    let mut reader = BufReader::new(read_half);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let Some(count) = line
+                            .trim()
+                            .strip_prefix('*')
+                            .and_then(|s| s.parse::<usize>().ok())
+                        else {
+                            break;
+                        };
+                        for _ in 0..count {
+                            line.clear();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let len: usize = line
+                                .trim()
+                                .strip_prefix('$')
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            let mut buf = vec![0_u8; len + 2];
+                            if reader.read_exact(&mut buf).await.is_err() {
+                                return;
+                            }
+                        }
+                        vk_publishes.fetch_add(1, Ordering::SeqCst);
+                        if writer.write_all(b":0\r\n").await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        async fn spawn_route_worker() -> (
+            String,
+            Arc<AtomicUsize>,
+            Arc<AtomicUsize>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let upserts = Arc::new(AtomicUsize::new(0));
+            let removes = Arc::new(AtomicUsize::new(0));
+            let upserts_c = Arc::clone(&upserts);
+            let removes_c = Arc::clone(&removes);
+            let app = Router::new()
+                .route(
+                    "/v1/overlay/routes",
+                    post(move |Json(req): Json<SyncOverlayRouteRequest>| {
+                        let upserts = Arc::clone(&upserts_c);
+                        async move {
+                            upserts.fetch_add(1, Ordering::SeqCst);
+                            Json(OverlayRouteEntry {
+                                vm_id: req.certificate.vm_id,
+                                organization_id: req.certificate.organization_id,
+                                tenant_vni: req.certificate.tenant_vni,
+                                virtual_ip: req.certificate.virtual_ip,
+                                active_epoch: req.certificate.epoch,
+                                owner_node: req.certificate.owner_node,
+                                owner_node_ip: req.owner_node_ip,
+                                geneve_port: req.geneve_port,
+                                flags: 0,
+                                updated_at: OffsetDateTime::now_utc(),
+                            })
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/overlay/routes/remove",
+                    post(move |Json(_req): Json<RemoveOverlayRouteRequest>| {
+                        let removes = Arc::clone(&removes_c);
+                        async move {
+                            removes.fetch_add(1, Ordering::SeqCst);
+                            axum::http::StatusCode::NO_CONTENT
+                        }
+                    }),
+                );
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (format!("http://{addr}"), upserts, removes, task)
+        }
+
+        let (url_a, upserts_a, removes_a, task_a) = spawn_route_worker().await;
+        let (url_b, upserts_b, removes_b, task_b) = spawn_route_worker().await;
+        let (url_c, upserts_c, removes_c, task_c) = spawn_route_worker().await;
+
+        let config = MetalDriverConfig {
+            endpoints: vec![
+                MetalWorkerEndpoint {
+                    node_name: "node-a".into(),
+                    base_url: url_a,
+                },
+                MetalWorkerEndpoint {
+                    node_name: "node-b".into(),
+                    base_url: url_b,
+                },
+                MetalWorkerEndpoint {
+                    node_name: "node-c".into(),
+                    base_url: url_c,
+                },
+            ],
+            auth_token: "tok".into(),
+            default_golden_snapshot_id: None,
+            org_gate: MetalV2OrgGate::parse("org-1").unwrap(),
+            request_timeout: Duration::from_secs(5),
+            tls: None,
+            epoch_authority: None,
+            default_igvm_path: None,
+            r2_gateway_url: None,
+            confidential_render: None,
+        };
+        let publisher = OverlayPubSubPublisher::new(
+            OverlayPubSubEndpoint::parse(&format!("valkey://127.0.0.1:{vk_port}"), None).unwrap(),
+        );
+        let driver = MetalDriver::new(config)
+            .unwrap()
+            .with_overlay_publisher(Some(Arc::new(publisher)));
+
+        let record = VmRecord {
+            vm_id: "vm-fallback-1".into(),
+            environment_id: "env-fallback-1".into(),
+            organization_id: "org-1".into(),
+            claim_uid: "claim-1".into(),
+            incarnation_uid: None,
+            operation_generation: 1,
+            node_name: "node-a".into(),
+            phase: VmPhase::Running,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2_048,
+                disk_gib: 10,
+            },
+            burst_vcpus: None,
+            uid: 100_000,
+            gid: 100_000,
+            cgroup_path: "/sys/fs/cgroup/vm-fallback-1".into(),
+            netns_name: "cw-vm-fallback-1".into(),
+            guest_ip: "100.64.0.2".into(),
+            virtual_ip: Ipv4Addr::new(100, 96, 0, 10),
+            worker_ip: Some(Ipv4Addr::new(10, 60, 0, 1)),
+            tenant_vni: codewire_metal_worker::overlay::derive_tenant_vni("org-1"),
+            migration_epoch: 1,
+            daemon_addr: "100.96.0.10:7777".into(),
+            ssh_addr: "100.96.0.10:2222".into(),
+            shared_memory_disabled: true,
+            pagemap_verified: true,
+            image_digest: None,
+            image_ref: None,
+            created_at: OffsetDateTime::now_utc(),
+            stopped_at: None,
+            inline_bound: false,
+            inline_interception: None,
+            host_public_key_openssh: None,
+            defaults_generation: None,
+            daemon_ready: true,
+            restore_generation: None,
+            confidential: false,
+            nested_kvm: false,
+            desired_resources: None,
+        };
+
+        // 1. Initial route sync: PUBLISH returns Ok(0) -> must fall back to HTTP on all 3 peers.
+        driver
+            .register_initial_overlay_route(&record, 0)
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if upserts_a.load(Ordering::SeqCst) >= 1
+                && upserts_b.load(Ordering::SeqCst) >= 1
+                && upserts_c.load(Ordering::SeqCst) >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(upserts_a.load(Ordering::SeqCst), 1);
+        assert_eq!(upserts_b.load(Ordering::SeqCst), 1);
+        assert_eq!(upserts_c.load(Ordering::SeqCst), 1);
+
+        // 2. Migration peer broadcast: source (node-a) + target (node-b) synced synchronously,
+        //    remaining peer (node-c) must receive HTTP fallback when PUBLISH returns Ok(0).
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let mig_cert = driver
+            .epoch_authority
+            .issue_certificate(EpochIssueParams {
+                vm_id: record.vm_id.clone(),
+                organization_id: record.organization_id.clone(),
+                tenant_vni: record.tenant_vni,
+                virtual_ip: record.virtual_ip,
+                epoch: 2,
+                owner_node: "node-b".into(),
+                previous_owner_node: Some("node-a".into()),
+                migration_id: "mig-fallback".into(),
+                now_unix_secs: now,
+                ttl_secs: DEFAULT_EPOCH_CERT_TTL_SECS,
+            })
+            .unwrap();
+        driver
+            .sync_overlay_route_for_migration(
+                &mig_cert,
+                Ipv4Addr::new(10, 60, 0, 2),
+                DEFAULT_GENEVE_PORT,
+                "node-a",
+                "node-b",
+            )
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if upserts_c.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(upserts_c.load(Ordering::SeqCst), 2);
+
+        // 3. Remove overlay route: PUBLISH returns Ok(0) -> must fall back to HTTP remove on all 3 peers.
+        driver.remove_overlay_route_for_vm(&record).await;
+        assert_eq!(removes_a.load(Ordering::SeqCst), 1);
+        assert_eq!(removes_b.load(Ordering::SeqCst), 1);
+        assert_eq!(removes_c.load(Ordering::SeqCst), 1);
+        assert!(vk_publishes.load(Ordering::SeqCst) >= 3);
+
+        task_a.abort();
+        task_b.abort();
+        task_c.abort();
+        vk_task.abort();
     }
 }

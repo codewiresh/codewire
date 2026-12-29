@@ -3381,6 +3381,25 @@ impl MetalVmManager {
             .worker_memory_headroom_mib
             .saturating_add(active_memory_mib)
             .saturating_add(warm_pool_memory_mib);
+        let pressure = self.cgroups.worker_memory_pressure();
+        let budget = self.memory_budget();
+        let schedulable_memory_mib = if !budget.real_rss_within_admission_bound(pressure) {
+            Some(0)
+        } else {
+            let (effective_ratio, _) = budget.effective_overcommit_ratio(false, pressure);
+            if effective_ratio.is_overcommitted() {
+                let reserved_base_mib = self
+                    .worker_memory_headroom_mib
+                    .saturating_add(warm_pool_memory_mib);
+                let physical_allocatable_for_active_mib =
+                    effective_total_mib.saturating_sub(reserved_base_mib);
+                let allocatable_for_active_mib =
+                    effective_ratio.scale_mib(physical_allocatable_for_active_mib);
+                Some(reserved_base_mib.saturating_add(allocatable_for_active_mib))
+            } else {
+                None
+            }
+        };
         let mut active_vms_by_org = BTreeMap::new();
         for shard in &self.shards {
             let guard = shard.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3407,6 +3426,7 @@ impl MetalVmManager {
             used_vcpus: self.used_vcpus.load(Ordering::Acquire),
             total_memory_mib: effective_total_mib,
             used_memory_mib,
+            schedulable_memory_mib,
             max_vms: self.config.max_vms,
             active_vms: self.active_vms.load(Ordering::Acquire),
             pagemap_verified: self.pagemap_verified,

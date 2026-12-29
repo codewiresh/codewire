@@ -31,6 +31,7 @@ fn sample_capacity(node_name: &str) -> NodeCapacity {
         used_vcpus: 0,
         total_memory_mib: 65_536,
         used_memory_mib: 512,
+        schedulable_memory_mib: None,
         max_vms: 128,
         active_vms: 0,
         pagemap_verified: true,

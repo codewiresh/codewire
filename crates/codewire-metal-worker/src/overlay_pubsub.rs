@@ -40,6 +40,13 @@ const PUBSUB_IO_TIMEOUT: Duration = Duration::from_millis(250);
 const PUBSUB_POOL_SIZE: usize = 4;
 const SUBSCRIBER_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const SUBSCRIBER_MAX_BACKOFF: Duration = Duration::from_secs(2);
+/// Idle interval before sending a RESP2 `PING` probe on the `SUBSCRIBE` socket
+/// so half-open / silent TCP drops are detected quickly instead of waiting for
+/// the OS TCP keepalive timer.
+const SUBSCRIBER_PING_INTERVAL: Duration = Duration::from_secs(15);
+/// Maximum wait for a `PONG` (or any valid RESP frame) after sending `PING`
+/// before treating the `SUBSCRIBE` socket as dead and reconnecting.
+const SUBSCRIBER_PONG_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESP_BULK_BYTES: usize = 256 * 1024;
 const MAX_RESP_ARRAY_LEN: usize = 16;
 
@@ -274,16 +281,48 @@ pub fn spawn_overlay_pubsub_subscriber_on_channel(
     endpoint: OverlayPubSubEndpoint,
     channel: String,
     manager: Arc<MetalVmManager>,
+    shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    spawn_overlay_pubsub_subscriber_with_keepalive(
+        endpoint,
+        channel,
+        manager,
+        shutdown,
+        SUBSCRIBER_PING_INTERVAL,
+        SUBSCRIBER_PONG_TIMEOUT,
+    )
+}
+
+pub(crate) fn spawn_overlay_pubsub_subscriber_with_keepalive(
+    endpoint: OverlayPubSubEndpoint,
+    channel: String,
+    manager: Arc<MetalVmManager>,
     mut shutdown: watch::Receiver<bool>,
+    ping_interval: Duration,
+    pong_timeout: Duration,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut backoff = SUBSCRIBER_INITIAL_BACKOFF;
         while !*shutdown.borrow() {
-            match run_subscriber_session(&endpoint, &channel, &manager, &mut shutdown).await {
+            let mut subscribed = false;
+            match run_subscriber_session(
+                &endpoint,
+                &channel,
+                &manager,
+                &mut shutdown,
+                ping_interval,
+                pong_timeout,
+                &mut subscribed,
+            )
+            .await
+            {
                 Ok(()) => break,
                 Err(err) => {
                     if *shutdown.borrow() {
                         break;
+                    }
+                    if subscribed {
+                        backoff = SUBSCRIBER_INITIAL_BACKOFF;
                     }
                     tracing::debug!(
                         channel = %channel,
@@ -310,6 +349,9 @@ async fn run_subscriber_session(
     channel: &str,
     manager: &MetalVmManager,
     shutdown: &mut watch::Receiver<bool>,
+    ping_interval: Duration,
+    pong_timeout: Duration,
+    subscribed: &mut bool,
 ) -> Result<(), String> {
     let mut conn = connect_valkey(endpoint).await?;
     let sub_cmd = encode_resp_array(&["SUBSCRIBE", channel]);
@@ -318,31 +360,76 @@ async fn run_subscriber_session(
         .map_err(|_| "valkey SUBSCRIBE write timeout".to_owned())?
         .map_err(|e| format!("valkey SUBSCRIBE write: {e}"))?;
 
+    // Wait for the initial SUBSCRIBE acknowledgement with a bounded timeout so
+    // a blackholed socket fails promptly and reconnect backoff resets only
+    // after subscription actually succeeds.
+    let ack = tokio::select! {
+        changed = shutdown.changed() => {
+            if changed.is_err() || *shutdown.borrow() {
+                return Ok(());
+            }
+            return Err("valkey SUBSCRIBE interrupted".to_owned());
+        }
+        res = tokio::time::timeout(PUBSUB_IO_TIMEOUT, read_resp_value(&mut conn.reader)) => {
+            res.map_err(|_| "valkey SUBSCRIBE ack timeout".to_owned())??
+        }
+    };
+    *subscribed = true;
+    handle_subscriber_frame(channel, manager, ack);
+
+    let ping_cmd = encode_resp_array(&["PING"]);
+    let mut awaiting_pong = false;
+
     loop {
         if *shutdown.borrow() {
             return Ok(());
         }
-        let frame = tokio::select! {
+        let wait_timeout = if awaiting_pong {
+            pong_timeout
+        } else {
+            ping_interval
+        };
+        let read_outcome = tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     return Ok(());
                 }
                 continue;
             }
-            res = read_resp_value(&mut conn.reader) => res?,
+            res = tokio::time::timeout(wait_timeout, read_resp_value(&mut conn.reader)) => res,
         };
-        if let RespValue::Array(items) = frame
-            && items.len() == 3
-            && let (
-                RespValue::Bulk(Some(kind)),
-                RespValue::Bulk(Some(msg_channel)),
-                RespValue::Bulk(Some(payload)),
-            ) = (&items[0], &items[1], &items[2])
-            && kind == "message"
-            && msg_channel == channel
-        {
-            apply_overlay_broadcast(manager, payload);
+        match read_outcome {
+            Ok(Ok(frame)) => {
+                awaiting_pong = false;
+                handle_subscriber_frame(channel, manager, frame);
+            }
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                if awaiting_pong {
+                    return Err("valkey SUBSCRIBE keepalive PONG timeout".to_owned());
+                }
+                tokio::time::timeout(PUBSUB_IO_TIMEOUT, conn.writer.write_all(&ping_cmd))
+                    .await
+                    .map_err(|_| "valkey SUBSCRIBE PING write timeout".to_owned())?
+                    .map_err(|e| format!("valkey SUBSCRIBE PING write: {e}"))?;
+                awaiting_pong = true;
+            }
         }
+    }
+}
+
+fn handle_subscriber_frame(channel: &str, manager: &MetalVmManager, frame: RespValue) {
+    if let RespValue::Array(items) = frame
+        && items.len() == 3
+        && let (
+            RespValue::Bulk(Some(kind)),
+            RespValue::Bulk(Some(msg_channel)),
+            RespValue::Bulk(Some(payload)),
+        ) = (&items[0], &items[1], &items[2])
+        && kind == "message"
+        && msg_channel == channel
+    {
+        apply_overlay_broadcast(manager, payload);
     }
 }
 

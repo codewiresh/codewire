@@ -1041,3 +1041,72 @@ async fn closed_loop_balloon_reclaimer_inflates_holds_deflates_and_skips_sev_snp
     )));
     assert!(metrics_text.contains(&format!("{BALLOON_RECLAIMED_MIB_METRIC} 0")));
 }
+
+#[tokio::test]
+async fn capacity_advertises_schedulable_memory_for_overcommit_and_clamps_under_pressure() {
+    let dir = tempfile::tempdir().unwrap();
+    let cgroups = Arc::new(InMemoryCgroupManager::default());
+    // Healthy live cgroup RSS & PSI (well below 80% RSS / 10% PSI).
+    cgroups.set_worker_memory_pressure(WorkerMemoryPressure {
+        memory_current_mib: Some(4_096),
+        memory_psi_some_avg10_bps: Some(50),
+    });
+    let cfg = WorkerConfig {
+        node_name: "metal-cap-overcommit".to_owned(),
+        state_root: dir.path().to_path_buf(),
+        kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+        snapshot_root: dir.path().join("snapshots"),
+        total_vcpus: 64,
+        total_memory_mib: 16_384,
+        max_vms: 64,
+        uid_base: DEFAULT_UID_BASE,
+    };
+    let manager = Arc::new(
+        MetalVmManager::new(
+            cfg,
+            cgroups.clone(),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(InProcessVmmBackend::new()),
+        )
+        .unwrap()
+        .with_memory_overcommit_ratio(MemoryOvercommitRatio::from_f64(3.0).unwrap()),
+    );
+
+    // 1. Healthy 3.0x overcommit: schedulable_memory_mib = headroom (512) + 3 * (16384 - 512) = 48128.
+    let cap = manager.capacity();
+    assert_eq!(cap.total_memory_mib, 16_384);
+    assert_eq!(
+        cap.schedulable_memory_mib,
+        Some(
+            DEFAULT_WORKER_MEMORY_HEADROOM_MIB + 3 * (16_384 - DEFAULT_WORKER_MEMORY_HEADROOM_MIB)
+        )
+    );
+    assert_eq!(
+        cap.effective_schedulable_memory_mib(false),
+        DEFAULT_WORKER_MEMORY_HEADROOM_MIB + 3 * (16_384 - DEFAULT_WORKER_MEMORY_HEADROOM_MIB)
+    );
+    assert_eq!(
+        cap.effective_schedulable_memory_mib(true),
+        16_384,
+        "SEV-SNP confidential VMs stay strictly at 1.0x physical RAM"
+    );
+
+    // 2. PSI spike clamps effective overcommit to 1.0x (schedulable_memory_mib = None).
+    cgroups.set_worker_memory_pressure(WorkerMemoryPressure {
+        memory_current_mib: Some(4_096),
+        memory_psi_some_avg10_bps: Some(1_000),
+    });
+    let cap_psi = manager.capacity();
+    assert_eq!(cap_psi.schedulable_memory_mib, None);
+    assert_eq!(cap_psi.effective_schedulable_memory_mib(false), 16_384);
+
+    // 3. 82% RSS spillover (13,435 / 16,384 MiB) clamps schedulable_memory_mib to Some(0).
+    cgroups.set_worker_memory_pressure(WorkerMemoryPressure {
+        memory_current_mib: Some(13_435),
+        memory_psi_some_avg10_bps: Some(0),
+    });
+    let cap_spill = manager.capacity();
+    assert_eq!(cap_spill.schedulable_memory_mib, Some(0));
+    assert_eq!(cap_spill.effective_schedulable_memory_mib(false), 0);
+    assert_eq!(cap_spill.effective_schedulable_memory_mib(true), 0);
+}

@@ -7,7 +7,7 @@ use std::sync::{Arc, PoisonError};
 use time::OffsetDateTime;
 
 use crate::admission::VmAdmissionRequest;
-use crate::cgroup::{CgroupHandle, DEFAULT_CPU_PERIOD_US, VMM_MEMORY_OVERHEAD_MIB};
+use crate::cgroup::{CgroupHandle, DEFAULT_CPU_PERIOD_US, cgroup_memory_max_bytes};
 use crate::error::WorkerError;
 use crate::manager::{ManagedVm, MetalVmManager, ShardSlot};
 use crate::types::{
@@ -235,8 +235,7 @@ impl MetalVmManager {
             cpu_quota_us: u64::from(effective_resources.vcpus)
                 .saturating_mul(DEFAULT_CPU_PERIOD_US),
             cpu_period_us: DEFAULT_CPU_PERIOD_US,
-            memory_max_bytes: (u64::from(effective_resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB)
-                .saturating_mul(1024 * 1024),
+            memory_max_bytes: cgroup_memory_max_bytes(effective_resources.memory_mib),
             pids_max: old_cgroup.pids_max,
         };
         let mut admission_spec = launch_spec_base;

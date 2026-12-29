@@ -1442,6 +1442,7 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
             used_vcpus: 16,
             total_memory_mib: 65_536,
             used_memory_mib: 32_768,
+            schedulable_memory_mib: None,
             max_vms: 64,
             active_vms: 8,
             pagemap_verified: true,
@@ -1465,6 +1466,7 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
             used_vcpus: 2,
             total_memory_mib: 65_536,
             used_memory_mib: 4_096,
+            schedulable_memory_mib: None,
             max_vms: 64,
             active_vms: 1,
             pagemap_verified: true,
@@ -1612,6 +1614,7 @@ fn mock_node_capacity(
         used_vcpus,
         total_memory_mib,
         used_memory_mib,
+        schedulable_memory_mib: None,
         max_vms: 64,
         active_vms,
         pagemap_verified: true,
@@ -2025,5 +2028,170 @@ async fn bounded_org_spread_rank_saturates_after_four_vms_per_node_into_bin_pack
         ranked_below_bound,
         vec![1, 0],
         "below the per-node spread bound, HA spread still prefers node-b"
+    );
+}
+
+#[tokio::test]
+async fn scheduler_respects_overcommit_spillover_sev_snp_clamp_and_proportional_overhead() {
+    let config = MetalDriverConfig {
+        endpoints: vec![
+            MetalWorkerEndpoint {
+                node_name: "node-overcommit".into(),
+                base_url: "http://127.0.0.1:1".into(),
+            },
+            MetalWorkerEndpoint {
+                node_name: "node-spillover".into(),
+                base_url: "http://127.0.0.1:2".into(),
+            },
+        ],
+        auth_token: "tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-1").unwrap(),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    };
+    let client = reqwest::Client::new();
+    let sched = scheduler::MetalScheduler::with_valkey(2, Duration::from_secs(60), None);
+
+    // Node 0 has 64 GiB physical RAM and already used 80_000 MiB (> 1.0x physical),
+    // but advertises 3.0x effective schedulable memory (192_000 MiB).
+    // Node 1 is full at 1.0x physical RAM (no overcommit).
+    let mut cap0 = mock_node_capacity(
+        "node-overcommit",
+        64,
+        16,
+        65_536,
+        80_000,
+        10,
+        BTreeMap::new(),
+    );
+    cap0.schedulable_memory_mib = Some(192_000);
+    cap0.sev_snp_capable = true;
+    let mut cap1 = mock_node_capacity(
+        "node-spillover",
+        64,
+        16,
+        65_536,
+        65_536,
+        10,
+        BTreeMap::new(),
+    );
+    cap1.sev_snp_capable = true;
+    sched.apply_pushed_capacity(0, cap0.clone());
+    sched.apply_pushed_capacity(1, cap1.clone());
+
+    let standard_8g = VmResources {
+        vcpus: 4,
+        memory_mib: 8_192,
+        disk_gib: 20,
+    };
+    assert!(
+        sched
+            .is_node_eligible(
+                &client,
+                &config,
+                0,
+                "org-1",
+                standard_8g,
+                None,
+                false,
+                false
+            )
+            .await,
+        "standard VM must be admitted on overcommitted node even when used_memory_mib > physical RAM"
+    );
+    assert!(
+        !sched
+            .is_node_eligible(
+                &client,
+                &config,
+                1,
+                "org-1",
+                standard_8g,
+                None,
+                false,
+                false
+            )
+            .await,
+        "non-overcommitted full node must remain ineligible"
+    );
+
+    // AMD SEV-SNP confidential VMs must stay strictly at 1.0x physical RAM and
+    // reject node 0 even though schedulable_memory_mib is 192_000 MiB.
+    assert!(
+        !sched
+            .is_node_eligible(&client, &config, 0, "org-1", standard_8g, None, false, true)
+            .await,
+        "SEV-SNP confidential VM must ignore overcommit and clamp to 1.0x physical RAM"
+    );
+
+    // Spillover: when node 0's real RSS breaches headroom (schedulable_memory_mib = Some(0))
+    // and node 1 has free memory, placement spills cleanly to node 1.
+    cap0.schedulable_memory_mib = Some(0);
+    cap0.warm_pool_memory_mib = Some(2_048);
+    cap1.used_memory_mib = 16_384;
+    sched.apply_pushed_capacity(0, cap0);
+    sched.apply_pushed_capacity(1, cap1);
+    let ranked_spill = sched
+        .rank_candidates(
+            &client,
+            &config,
+            "org-1",
+            standard_8g,
+            None,
+            false,
+            false,
+            0,
+        )
+        .await;
+    assert_eq!(
+        ranked_spill,
+        vec![1],
+        "node clamped to 0 schedulable RAM under RSS pressure must spill to peer"
+    );
+
+    // Proportional VMM overhead check: a 32 GiB VM requires 32_768 + 288 = 33_056 MiB
+    // (not the legacy 32_768 + 128 = 32_896 MiB). A node with 33_000 MiB free must reject it,
+    // while a node with 33_056 MiB free admits it.
+    let cap_tight = mock_node_capacity(
+        "node-overcommit",
+        64,
+        0,
+        65_536,
+        65_536 - 33_000,
+        0,
+        BTreeMap::new(),
+    );
+    let cap_exact = mock_node_capacity(
+        "node-spillover",
+        64,
+        0,
+        65_536,
+        65_536 - 33_056,
+        0,
+        BTreeMap::new(),
+    );
+    sched.apply_pushed_capacity(0, cap_tight);
+    sched.apply_pushed_capacity(1, cap_exact);
+    let vm_32g = VmResources {
+        vcpus: 8,
+        memory_mib: 32_768,
+        disk_gib: 40,
+    };
+    assert!(
+        !sched
+            .is_node_eligible(&client, &config, 0, "org-1", vm_32g, None, false, false)
+            .await,
+        "32 GiB VM needs 288 MiB proportional overhead (33_056 MiB total), not 128 MiB"
+    );
+    assert!(
+        sched
+            .is_node_eligible(&client, &config, 1, "org-1", vm_32g, None, false, false)
+            .await,
+        "node with exact 33_056 MiB free must admit 32 GiB VM"
     );
 }

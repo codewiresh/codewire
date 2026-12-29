@@ -30,7 +30,7 @@ use subtle::ConstantTimeEq as _;
 use time::OffsetDateTime;
 
 use crate::cgroup::{
-    CgroupHandle, DEFAULT_CPU_PERIOD_US, DEFAULT_VMM_PIDS_MAX, VMM_MEMORY_OVERHEAD_MIB,
+    CgroupHandle, DEFAULT_CPU_PERIOD_US, DEFAULT_VMM_PIDS_MAX, cgroup_memory_max_bytes,
 };
 use crate::confidential::{
     ConfidentialVmmSpec, is_valid_host_data_hex, validate_sev_snp_resources,
@@ -762,8 +762,7 @@ impl VmAdmissionGate {
                 ),
             ));
         }
-        let expected_mem =
-            (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB).saturating_mul(1024 * 1024);
+        let expected_mem = cgroup_memory_max_bytes(resources.memory_mib);
         if cgroup.memory_max_bytes != expected_mem {
             return Err((
                 AdmissionDenyReason::CgroupMemoryLimitInvalid,

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use codewire_metal_worker::cgroup::{
     CgroupHandle, CgroupManager, DEFAULT_CPU_PERIOD_US, DEFAULT_VMM_PIDS_MAX,
-    VMM_MEMORY_OVERHEAD_MIB,
+    cgroup_memory_max_bytes,
 };
 use codewire_metal_worker::ch_api::MigrationTransportUrl;
 use codewire_metal_worker::error::WorkerError;
@@ -114,9 +114,7 @@ impl CgroupManager for ToggleFailCgroupManager {
             path: self.root.join(vm_id),
             cpu_quota_us: u64::from(resources.vcpus) * DEFAULT_CPU_PERIOD_US,
             cpu_period_us: DEFAULT_CPU_PERIOD_US,
-            memory_max_bytes: (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB)
-                * 1024
-                * 1024,
+            memory_max_bytes: cgroup_memory_max_bytes(resources.memory_mib),
             pids_max: DEFAULT_VMM_PIDS_MAX,
         })
     }
@@ -130,9 +128,7 @@ impl CgroupManager for ToggleFailCgroupManager {
             path: handle.path.clone(),
             cpu_quota_us: u64::from(resources.vcpus) * DEFAULT_CPU_PERIOD_US,
             cpu_period_us: DEFAULT_CPU_PERIOD_US,
-            memory_max_bytes: (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB)
-                * 1024
-                * 1024,
+            memory_max_bytes: cgroup_memory_max_bytes(resources.memory_mib),
             pids_max: handle.pids_max,
         })
     }

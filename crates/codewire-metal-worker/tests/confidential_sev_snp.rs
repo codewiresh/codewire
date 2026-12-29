@@ -503,7 +503,7 @@ fn admission_gate_audits_and_counts_confidential_denials() {
         path: PathBuf::from("/sys/fs/cgroup/cw-metal-worker/sandbox-conf-1"),
         cpu_quota_us: 200_000,
         cpu_period_us: 100_000,
-        memory_max_bytes: (4096 + 128) * 1024 * 1024,
+        memory_max_bytes: codewire_metal_worker::cgroup::cgroup_memory_max_bytes(4096),
         pids_max: 256,
     };
     let req = VmAdmissionRequest::for_launch(
@@ -576,7 +576,7 @@ async fn admission_pins_igvm_path_and_lockfile_sha256_fail_closed() {
         path: PathBuf::from("/sys/fs/cgroup/cw-metal-worker/sandbox-conf-1"),
         cpu_quota_us: 200_000,
         cpu_period_us: 100_000,
-        memory_max_bytes: (4096 + 128) * 1024 * 1024,
+        memory_max_bytes: codewire_metal_worker::cgroup::cgroup_memory_max_bytes(4096),
         pids_max: 256,
     };
 

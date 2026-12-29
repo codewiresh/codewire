@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 
 use crate::cgroup::{
     CgroupHandle, CgroupManager, CgroupVmStats, DEFAULT_CPU_PERIOD_US, DEFAULT_VMM_PIDS_MAX,
-    VMM_MEMORY_OVERHEAD_MIB,
+    cgroup_memory_max_bytes,
 };
 use crate::ch_api::{MigrationTransportUrl, VmCounters};
 use crate::error::WorkerError;
@@ -58,8 +58,7 @@ impl CgroupManager for ControlledCgroupManager {
             path,
             cpu_quota_us: u64::from(resources.vcpus).saturating_mul(DEFAULT_CPU_PERIOD_US),
             cpu_period_us: DEFAULT_CPU_PERIOD_US,
-            memory_max_bytes: (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB)
-                .saturating_mul(1024 * 1024),
+            memory_max_bytes: cgroup_memory_max_bytes(resources.memory_mib),
             pids_max: DEFAULT_VMM_PIDS_MAX,
         })
     }
@@ -73,8 +72,7 @@ impl CgroupManager for ControlledCgroupManager {
             path: handle.path.clone(),
             cpu_quota_us: u64::from(resources.vcpus).saturating_mul(DEFAULT_CPU_PERIOD_US),
             cpu_period_us: DEFAULT_CPU_PERIOD_US,
-            memory_max_bytes: (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB)
-                .saturating_mul(1024 * 1024),
+            memory_max_bytes: cgroup_memory_max_bytes(resources.memory_mib),
             pids_max: handle.pids_max,
         })
     }

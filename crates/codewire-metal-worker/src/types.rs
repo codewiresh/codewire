@@ -434,6 +434,15 @@ pub struct NodeCapacity {
     pub used_vcpus: u32,
     pub total_memory_mib: u32,
     pub used_memory_mib: u32,
+    /// Effective schedulable memory ceiling (MiB) for standard (non-confidential)
+    /// VMs after applying the worker's fail-closed `CW_METAL_MEMORY_OVERCOMMIT_RATIO`
+    /// and live cgroup RSS/PSI guardrails (#9046).
+    ///
+    /// `None` on legacy workers or when effective overcommit is `1.0x`; `Some(0)`
+    /// when live cgroup RSS has breached admission headroom. AMD SEV-SNP
+    /// confidential VMs never exceed physical `total_memory_mib`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedulable_memory_mib: Option<u32>,
     pub max_vms: u32,
     pub active_vms: u32,
     pub pagemap_verified: bool,
@@ -476,6 +485,27 @@ pub struct NodeCapacity {
     /// refusing new non-migration VM placement (#8109 M2).
     #[serde(default)]
     pub cordoned: bool,
+}
+
+impl NodeCapacity {
+    /// Effective schedulable memory ceiling (MiB) for placing a VM on this node.
+    ///
+    /// AMD SEV-SNP confidential VMs pin 100% of guest RAM in hardware and never
+    /// exceed physical `total_memory_mib`, while still respecting real-RSS
+    /// admission clamps when `schedulable_memory_mib < total_memory_mib`.
+    pub const fn effective_schedulable_memory_mib(&self, is_confidential: bool) -> u32 {
+        match self.schedulable_memory_mib {
+            Some(schedulable) if is_confidential => {
+                if schedulable < self.total_memory_mib {
+                    schedulable
+                } else {
+                    self.total_memory_mib
+                }
+            }
+            Some(schedulable) => schedulable,
+            None => self.total_memory_mib,
+        }
+    }
 }
 
 /// Response returned by `POST /v1/node/cordon` and `POST /v1/node/uncordon`.

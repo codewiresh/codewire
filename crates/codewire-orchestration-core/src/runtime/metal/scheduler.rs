@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow};
-use codewire_metal_worker::memory_budget::{PER_VM_MEMORY_OVERHEAD_MIB, vm_memory_footprint_mib};
+use codewire_metal_worker::memory_budget::vm_proportional_memory_footprint_mib;
 use codewire_metal_worker::types::{CreateVmRequest, NodeCapacity, VmRecord, VmResources};
 use codewire_server_core::hot_cache::{
     METAL_CAPACITY_TTL_SECS, NS_METAL_CAPACITY, ValkeyHotCache, global_hot_cache,
@@ -486,10 +486,10 @@ impl MetalScheduler {
             let active_vms = cap.active_vms.saturating_add(snapshot.reserved_vms);
 
             let free_vcpus = cap.total_vcpus.saturating_sub(used_vcpus);
-            let free_memory_mib = cap.total_memory_mib.saturating_sub(used_memory_mib);
+            let memory_ceiling_mib = cap.effective_schedulable_memory_mib(require_sev_snp);
+            let free_memory_mib = memory_ceiling_mib.saturating_sub(used_memory_mib);
             let free_vm_slots = cap.max_vms.saturating_sub(active_vms);
-            let required_memory_mib =
-                vm_memory_footprint_mib(resources.memory_mib, PER_VM_MEMORY_OVERHEAD_MIB);
+            let required_memory_mib = vm_proportional_memory_footprint_mib(resources.memory_mib);
             let warm_tier = if require_sev_snp {
                 WarmAffinityTier::Cold
             } else {
@@ -498,19 +498,25 @@ impl MetalScheduler {
             // CoW-aware workers advertise `warm_pool_memory_mib`: all idle
             // warm-pool standbys are evictable on demand so active VMs may
             // claim up to `free_memory_mib + warm_pool_memory_mib` (still
-            // strictly reserving 100% of `required_memory_mib` on the node).
+            // strictly reserving 100% of `required_memory_mib` on the node),
+            // unless real-RSS pressure clamped `memory_ceiling_mib` to 0.
             // Legacy workers omit `warm_pool_memory_mib` and pre-reserve 100%
             // nominal RAM per warm standby, so a matching warm claim needs 0
             // net extra RAM there.
-            let effective_free_memory_mib = match cap.warm_pool_memory_mib {
-                Some(warm_pool_mib) => free_memory_mib.saturating_add(warm_pool_mib),
-                None if warm_tier == WarmAffinityTier::WarmStandby => {
-                    free_memory_mib.saturating_add(required_memory_mib)
+            let effective_free_memory_mib = if memory_ceiling_mib == 0 {
+                0
+            } else {
+                match cap.warm_pool_memory_mib {
+                    Some(warm_pool_mib) => free_memory_mib.saturating_add(warm_pool_mib),
+                    None if warm_tier == WarmAffinityTier::WarmStandby => {
+                        free_memory_mib.saturating_add(required_memory_mib)
+                    }
+                    None => free_memory_mib,
                 }
-                None => free_memory_mib,
             };
 
             if free_vcpus < resources.vcpus
+                || required_memory_mib > cap.total_memory_mib
                 || effective_free_memory_mib < required_memory_mib
                 || free_vm_slots == 0
             {
@@ -530,7 +536,8 @@ impl MetalScheduler {
                 );
             let bounded_org_vms = org_active_vms.min(ORG_SPREAD_BOUND_PER_NODE);
             let org_spread_rank = ORG_SPREAD_BOUND_PER_NODE.saturating_sub(bounded_org_vms);
-            let headroom_bps = headroom_score_bps(cap, free_vcpus, free_memory_mib);
+            let headroom_bps =
+                headroom_score_bps(cap, free_vcpus, free_memory_mib, memory_ceiling_mib);
             let bin_pack_small = resources.memory_mib <= SMALL_SHAPE_BIN_PACK_MAX_MEMORY_MIB;
             let (fit_score_bps, fit_memory_rank, fit_vcpu_rank) = if bin_pack_small {
                 (
@@ -571,8 +578,7 @@ impl MetalScheduler {
         nested_kvm: bool,
     ) -> ReservationReceipt {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let reserved_memory_mib =
-            vm_memory_footprint_mib(resources.memory_mib, PER_VM_MEMORY_OVERHEAD_MIB);
+        let reserved_memory_mib = vm_proportional_memory_footprint_mib(resources.memory_mib);
         let mut warm_slot_idx = None;
         let mut charged_memory_mib = reserved_memory_mib;
         if let Some(slot) = state.nodes.get_mut(idx) {
@@ -714,11 +720,16 @@ async fn fetch_node_capacity(
     resp.json().await.with_context(|| format!("decode {url}"))
 }
 
-fn headroom_score_bps(cap: &NodeCapacity, free_vcpus: u32, free_memory_mib: u32) -> u64 {
-    let total_mem = u64::from(cap.total_memory_mib.max(1));
+fn headroom_score_bps(
+    cap: &NodeCapacity,
+    free_vcpus: u32,
+    free_memory_mib: u32,
+    memory_ceiling_mib: u32,
+) -> u64 {
+    let total_mem = u64::from(memory_ceiling_mib.max(1));
     let total_vcpu = u64::from(cap.total_vcpus.max(1));
-    let mem_bps = u64::from(free_memory_mib).saturating_mul(10_000) / total_mem;
-    let vcpu_bps = u64::from(free_vcpus).saturating_mul(10_000) / total_vcpu;
+    let mem_bps = (u64::from(free_memory_mib).saturating_mul(10_000) / total_mem).min(10_000);
+    let vcpu_bps = (u64::from(free_vcpus).saturating_mul(10_000) / total_vcpu).min(10_000);
     // Weight RAM headroom slightly higher than vCPU since memory is typically
     // the tighter bin-packing constraint on bare-metal VM hosts.
     (mem_bps

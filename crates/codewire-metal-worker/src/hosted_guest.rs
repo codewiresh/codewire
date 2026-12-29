@@ -9855,10 +9855,7 @@ mod tests {
                     path: PathBuf::from(format!("/mem/cg/{vm_id}")),
                     cpu_quota_us: u64::from(resources.vcpus) * crate::cgroup::DEFAULT_CPU_PERIOD_US,
                     cpu_period_us: crate::cgroup::DEFAULT_CPU_PERIOD_US,
-                    memory_max_bytes: (u64::from(resources.memory_mib)
-                        + crate::cgroup::VMM_MEMORY_OVERHEAD_MIB)
-                        * 1024
-                        * 1024,
+                    memory_max_bytes: crate::cgroup::cgroup_memory_max_bytes(resources.memory_mib),
                     pids_max: crate::cgroup::DEFAULT_VMM_PIDS_MAX,
                 })
             }

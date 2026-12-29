@@ -20,8 +20,17 @@ use crate::types::VmResources;
 pub const DEFAULT_CPU_PERIOD_US: u64 = 100_000;
 /// Default PID ceiling for a single Cloud Hypervisor VMM + vCPU/io_uring threads.
 pub const DEFAULT_VMM_PIDS_MAX: u32 = 256;
-/// Overhead memory added above guest RAM for the VMM process itself (MiB).
+/// Legacy fixed per-VM overhead constant (MiB); actual cgroup `memory.max`
+/// caps use proportional overhead via [`cgroup_memory_max_bytes`].
 pub const VMM_MEMORY_OVERHEAD_MIB: u64 = 128;
+
+/// Compute the exact per-VM cgroup v2 `memory.max` limit (bytes) aligned with
+/// [`crate::memory_budget::vm_proportional_memory_footprint_mib`]
+/// (`guest_memory_mib + 32 MiB + guest_memory_mib / 128`).
+pub const fn cgroup_memory_max_bytes(guest_memory_mib: u32) -> u64 {
+    (crate::memory_budget::vm_proportional_memory_footprint_mib(guest_memory_mib) as u64)
+        .saturating_mul(1024 * 1024)
+}
 
 /// Handle to a created per-VM cgroup v2 directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,8 +48,7 @@ impl CgroupHandle {
     pub fn verify_bounds(&self, resources: VmResources) -> Result<(), WorkerError> {
         resources.validate().map_err(WorkerError::InvalidRequest)?;
         let expected_quota = u64::from(resources.vcpus).saturating_mul(DEFAULT_CPU_PERIOD_US);
-        let expected_mem =
-            (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB).saturating_mul(1024 * 1024);
+        let expected_mem = cgroup_memory_max_bytes(resources.memory_mib);
         if self.cpu_period_us != DEFAULT_CPU_PERIOD_US || self.cpu_quota_us != expected_quota {
             return Err(WorkerError::Cgroup(format!(
                 "cgroup cpu.max mismatch: got {} {}, expected {expected_quota} {DEFAULT_CPU_PERIOD_US}",
@@ -631,8 +639,7 @@ impl CgroupManager for LinuxCgroupV2Manager {
 
         let cpu_period_us: u64 = DEFAULT_CPU_PERIOD_US;
         let cpu_quota_us = u64::from(resources.vcpus).saturating_mul(cpu_period_us);
-        let memory_max_bytes =
-            (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB).saturating_mul(1024 * 1024);
+        let memory_max_bytes = cgroup_memory_max_bytes(resources.memory_mib);
         let pids_max = DEFAULT_VMM_PIDS_MAX;
 
         write_cgroup_file(
@@ -661,8 +668,7 @@ impl CgroupManager for LinuxCgroupV2Manager {
         resources.validate().map_err(WorkerError::InvalidRequest)?;
         let cpu_period_us: u64 = DEFAULT_CPU_PERIOD_US;
         let cpu_quota_us = u64::from(resources.vcpus).saturating_mul(cpu_period_us);
-        let memory_max_bytes =
-            (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB).saturating_mul(1024 * 1024);
+        let memory_max_bytes = cgroup_memory_max_bytes(resources.memory_mib);
 
         write_cgroup_file(
             &handle.path,
@@ -1330,8 +1336,7 @@ impl CgroupManager for InMemoryCgroupManager {
         resources.validate().map_err(WorkerError::InvalidRequest)?;
         let cpu_period_us: u64 = DEFAULT_CPU_PERIOD_US;
         let cpu_quota_us = u64::from(resources.vcpus).saturating_mul(cpu_period_us);
-        let memory_max_bytes =
-            (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB).saturating_mul(1024 * 1024);
+        let memory_max_bytes = cgroup_memory_max_bytes(resources.memory_mib);
         let handle = CgroupHandle {
             path: PathBuf::from(format!("/sys/fs/cgroup/cw-metal-worker.slice/vm-{vm_id}")),
             cpu_quota_us,
@@ -1384,8 +1389,7 @@ impl CgroupManager for InMemoryCgroupManager {
         resources.validate().map_err(WorkerError::InvalidRequest)?;
         let cpu_period_us: u64 = DEFAULT_CPU_PERIOD_US;
         let cpu_quota_us = u64::from(resources.vcpus).saturating_mul(cpu_period_us);
-        let memory_max_bytes =
-            (u64::from(resources.memory_mib) + VMM_MEMORY_OVERHEAD_MIB).saturating_mul(1024 * 1024);
+        let memory_max_bytes = cgroup_memory_max_bytes(resources.memory_mib);
         let updated = CgroupHandle {
             path: handle.path.clone(),
             cpu_quota_us,
@@ -1861,5 +1865,51 @@ mod tests {
         .expect("transient EBUSY should succeed once rmdir completes");
         assert_eq!(transient_attempts, 3);
         assert!(!leaf.exists());
+    }
+
+    #[test]
+    fn cgroup_memory_max_aligns_with_proportional_vmm_overhead() {
+        use super::{CgroupManager as _, InMemoryCgroupManager, LinuxCgroupV2Manager};
+        use crate::types::VmResources;
+
+        // 32 GiB VM: 32_768 + (32 + 32_768 / 128) = 32_768 + 288 = 33_056 MiB.
+        let res_32g = VmResources {
+            vcpus: 8,
+            memory_mib: 32_768,
+            disk_gib: 40,
+        };
+        let expected_32g = 33_056_u64 * 1024 * 1024;
+        assert_eq!(super::cgroup_memory_max_bytes(32_768), expected_32g);
+        assert_eq!(
+            super::cgroup_memory_max_bytes(16_384),
+            (16_384_u64 + 160) * 1024 * 1024
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let linux_mgr = LinuxCgroupV2Manager::new(dir.path().to_path_buf());
+        let handle = linux_mgr.create("vm-32g", res_32g).unwrap();
+        assert_eq!(handle.memory_max_bytes, expected_32g);
+        handle.verify_bounds(res_32g).unwrap();
+        super::validate_cgroup_v2_limits(&handle.path, res_32g).unwrap();
+
+        // Legacy hardcoded 128 MiB overhead must be rejected for 32 GiB VMs.
+        let legacy_mem = (32_768_u64 + super::VMM_MEMORY_OVERHEAD_MIB) * 1024 * 1024;
+        std::fs::write(handle.path.join("memory.max"), format!("{legacy_mem}\n")).unwrap();
+        assert!(
+            super::validate_cgroup_v2_limits(&handle.path, res_32g).is_err(),
+            "legacy 128 MiB cap must fail validation against 288 MiB proportional overhead"
+        );
+
+        // In-memory manager matches on both create and update.
+        let mem_mgr = InMemoryCgroupManager::default();
+        let h_inmem = mem_mgr.create("vm-inmem", res_32g).unwrap();
+        assert_eq!(h_inmem.memory_max_bytes, expected_32g);
+        let res_16g = VmResources {
+            vcpus: 4,
+            memory_mib: 16_384,
+            disk_gib: 40,
+        };
+        let h_updated = mem_mgr.update(&h_inmem, res_16g).unwrap();
+        assert_eq!(h_updated.memory_max_bytes, (16_384_u64 + 160) * 1024 * 1024);
     }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use codewire_metal_worker::cgroup::{
-    DEFAULT_CPU_PERIOD_US, InMemoryCgroupManager, VMM_MEMORY_OVERHEAD_MIB,
+    DEFAULT_CPU_PERIOD_US, InMemoryCgroupManager, cgroup_memory_max_bytes,
 };
 use codewire_metal_worker::ch_api;
 use codewire_metal_worker::error::WorkerError;
@@ -107,10 +107,7 @@ async fn live_resize_updates_cgroup_capacity_and_rolls_back_on_vmm_failure() {
 
     let cg = cgroups.get(&PathBuf::from(&grown.cgroup_path)).unwrap();
     assert_eq!(cg.cpu_quota_us, 4 * DEFAULT_CPU_PERIOD_US);
-    assert_eq!(
-        cg.memory_max_bytes,
-        (4_096 + VMM_MEMORY_OVERHEAD_MIB) * 1024 * 1024
-    );
+    assert_eq!(cg.memory_max_bytes, cgroup_memory_max_bytes(4_096));
 
     let grow_delta_mib =
         codewire_metal_worker::memory_budget::vm_proportional_memory_footprint_mib(4_096)
@@ -140,7 +137,7 @@ async fn live_resize_updates_cgroup_capacity_and_rolls_back_on_vmm_failure() {
     assert_eq!(cg_after_fail.cpu_quota_us, 4 * DEFAULT_CPU_PERIOD_US);
     assert_eq!(
         cg_after_fail.memory_max_bytes,
-        (4_096 + VMM_MEMORY_OVERHEAD_MIB) * 1024 * 1024
+        cgroup_memory_max_bytes(4_096)
     );
     assert_eq!(manager.capacity().used_vcpus, 4);
     assert_eq!(
@@ -294,10 +291,7 @@ async fn disk_growth_and_uid_fenced_replacement_apply_desired_resources() {
         .get(&PathBuf::from(&replaced.record.cgroup_path))
         .unwrap();
     assert_eq!(cg.cpu_quota_us, 4 * DEFAULT_CPU_PERIOD_US);
-    assert_eq!(
-        cg.memory_max_bytes,
-        (4_096 + VMM_MEMORY_OVERHEAD_MIB) * 1024 * 1024
-    );
+    assert_eq!(cg.memory_max_bytes, cgroup_memory_max_bytes(4_096));
     assert_eq!(manager.capacity().used_vcpus, 4);
 
     // Stale UID replacement returns AlreadyReplaced without disturbing the new incarnation.
@@ -358,10 +352,7 @@ async fn stopped_vm_desired_size_and_disk_growth_apply_on_next_start() {
 
     let cg = cgroups.get(&PathBuf::from(&started.cgroup_path)).unwrap();
     assert_eq!(cg.cpu_quota_us, 4 * DEFAULT_CPU_PERIOD_US);
-    assert_eq!(
-        cg.memory_max_bytes,
-        (6_144 + VMM_MEMORY_OVERHEAD_MIB) * 1024 * 1024
-    );
+    assert_eq!(cg.memory_max_bytes, cgroup_memory_max_bytes(6_144));
 }
 
 #[tokio::test]
