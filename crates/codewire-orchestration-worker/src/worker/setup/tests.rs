@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Default, Clone)]
 struct MockState {
     calls: Vec<String>,
+    log_metadata: Vec<(String, Option<serde_json::Value>)>,
     phases: Vec<i32>,
     complete: bool,
     error: Option<(i32, String)>,
@@ -78,9 +79,9 @@ impl SetupStore for Mock {
         completion: PhaseCompletion<'_>,
     ) -> anyhow::Result<()> {
         let mut state = self.0.lock().unwrap();
-        state
-            .calls
-            .push(format!("log:{}:{}", completion.step, completion.status));
+        let key = format!("log:{}:{}", completion.step, completion.status);
+        state.calls.push(key.clone());
+        state.log_metadata.push((key, completion.data));
         state.phases.push(completion.next_phase);
         Ok(())
     }
@@ -118,13 +119,12 @@ impl SetupOps for Mock {
         step: &str,
         status: &str,
         _message: &str,
-        _data: Option<serde_json::Value>,
+        data: Option<serde_json::Value>,
     ) -> anyhow::Result<()> {
-        self.0
-            .lock()
-            .unwrap()
-            .calls
-            .push(format!("log:{step}:{status}"));
+        let mut state = self.0.lock().unwrap();
+        let key = format!("log:{step}:{status}");
+        state.calls.push(key.clone());
+        state.log_metadata.push((key, data));
         Ok(())
     }
     async fn ensure_can_commit(&self) -> anyhow::Result<()> {
@@ -208,6 +208,50 @@ async fn post_start_runs_script_after_completed_setup_without_replaying_install(
     assert!(!state.complete);
     assert_eq!(input.setup_phase, 7);
     assert!(input.setup_complete);
+    let completed_meta = state
+        .log_metadata
+        .iter()
+        .find(|(k, _)| k == "log:startup_script:completed")
+        .and_then(|(_, v)| v.as_ref());
+    assert!(
+        completed_meta
+            .and_then(|v| v.get("duration_ms"))
+            .and_then(|v| v.as_i64())
+            .is_some(),
+        "post-start startup_script completion must include duration_ms metadata: {completed_meta:?}"
+    );
+}
+
+#[tokio::test]
+async fn setup_phase_completions_record_duration_ms_metadata() {
+    let mock = Mock::new();
+    let mut runner = Runner {
+        store: mock.clone(),
+        ops: mock.clone(),
+    };
+    let mut input = full_inputs();
+    runner.run(&mut input).await.unwrap();
+    let state = mock.state();
+    for expected in [
+        "log:health_check:completed",
+        "log:configure_environment:completed",
+        "log:git_clone:completed",
+        "log:install:completed",
+        "log:startup_script:completed",
+        "log:register_ports:completed",
+    ] {
+        let meta = state
+            .log_metadata
+            .iter()
+            .find(|(k, _)| k == expected)
+            .and_then(|(_, v)| v.as_ref());
+        assert!(
+            meta.and_then(|v| v.get("duration_ms"))
+                .and_then(|v| v.as_i64())
+                .is_some(),
+            "{expected} must include duration_ms metadata: {meta:?}"
+        );
+    }
 }
 
 #[tokio::test]

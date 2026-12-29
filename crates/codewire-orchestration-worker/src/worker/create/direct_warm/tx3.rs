@@ -316,7 +316,7 @@ impl DirectCreateCommitEntries {
                 "configure_environment",
                 "completed",
                 config_label,
-                None,
+                Some(serde_json::json!({ "duration_ms": 0 })),
                 true,
             );
             entries.push_worker_checkpoint(

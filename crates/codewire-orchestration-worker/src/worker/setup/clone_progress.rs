@@ -174,12 +174,26 @@ pub(super) fn progress_metadata(
     })
 }
 
-/// The row metadata that scopes a per-repository `started` or `completed`
+/// The row metadata that scopes a per-repository `started` or `warning`
 /// row under the phase-level `git_clone` rows.
 pub(super) fn repository_metadata(repo_index: usize, repo_count: usize) -> serde_json::Value {
     serde_json::json!({
         "repo_index": repo_index,
         "repo_count": repo_count,
+    })
+}
+
+/// The row metadata for a per-repository `completed` row, including its
+/// exact elapsed duration.
+pub(super) fn repository_completed_metadata(
+    repo_index: usize,
+    repo_count: usize,
+    elapsed: std::time::Duration,
+) -> serde_json::Value {
+    serde_json::json!({
+        "repo_index": repo_index,
+        "repo_count": repo_count,
+        "duration_ms": i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
     })
 }
 

@@ -84,7 +84,7 @@ impl SetupPhaseAuthority {
                 phase: "configure_environment",
                 status: "completed",
                 message: "",
-                metadata: None,
+                metadata: Some(serde_json::json!({ "duration_ms": 0 })),
             },
             PendingEnvironmentLog {
                 phase: "complete",

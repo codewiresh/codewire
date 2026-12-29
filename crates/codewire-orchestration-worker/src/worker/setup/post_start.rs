@@ -139,6 +139,7 @@ pub(super) async fn run_post_start_script(
     if input.startup_script.is_empty() {
         return Ok(());
     }
+    let started = std::time::Instant::now();
     ops.emit_log(
         &input.environment_id,
         input.setup_phase,
@@ -163,7 +164,7 @@ pub(super) async fn run_post_start_script(
         "startup_script",
         status,
         &message,
-        None,
+        super::duration_ms_meta(started),
     )
     .await
 }

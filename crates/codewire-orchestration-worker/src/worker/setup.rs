@@ -401,7 +401,7 @@ pub trait SetupOps {
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 }
 
-fn duration_ms_meta(started: std::time::Instant) -> Option<serde_json::Value> {
+pub(super) fn duration_ms_meta(started: std::time::Instant) -> Option<serde_json::Value> {
     Some(serde_json::json!({ "duration_ms": started.elapsed().as_millis() as i64 }))
 }
 
@@ -476,6 +476,7 @@ impl<S: SetupStore, O: SetupOps> Runner<S, O> {
             if !self.begin_phase(input, phase).await? {
                 return Ok(());
             }
+            let started = std::time::Instant::now();
             self.ops
                 .emit_log(&env_id, phase, "configure_environment", "started", "", None)
                 .await?;
@@ -487,7 +488,7 @@ impl<S: SetupStore, O: SetupOps> Runner<S, O> {
                 "configure_environment",
                 "completed",
                 "",
-                None,
+                duration_ms_meta(started),
             )
             .await?;
         }
@@ -503,6 +504,7 @@ impl<S: SetupStore, O: SetupOps> Runner<S, O> {
             if !self.begin_phase(input, phase).await? {
                 return Ok(());
             }
+            let started = std::time::Instant::now();
             self.ops
                 .emit_log(&env_id, phase, "git_clone", "started", "", None)
                 .await?;
@@ -517,13 +519,21 @@ impl<S: SetupStore, O: SetupOps> Runner<S, O> {
                         "git_clone",
                         "failed",
                         &format!("{e:#}"),
-                        None,
+                        duration_ms_meta(started),
                     )
                     .await?;
                 return Err(anyhow::anyhow!("git clone: {e:#}"));
             }
-            self.finish_phase(input, phase, 3, "git_clone", "completed", "", None)
-                .await?;
+            self.finish_phase(
+                input,
+                phase,
+                3,
+                "git_clone",
+                "completed",
+                "",
+                duration_ms_meta(started),
+            )
+            .await?;
         }
 
         if input.setup_phase <= 3 && !input.install_command.is_empty() {
@@ -531,6 +541,7 @@ impl<S: SetupStore, O: SetupOps> Runner<S, O> {
             if !self.begin_phase(input, phase).await? {
                 return Ok(());
             }
+            let started = std::time::Instant::now();
             self.ops
                 .emit_log(&env_id, phase, "install", "started", "", None)
                 .await?;
@@ -539,12 +550,27 @@ impl<S: SetupStore, O: SetupOps> Runner<S, O> {
                     return Err(e);
                 }
                 self.ops
-                    .emit_log(&env_id, phase, "install", "failed", &format!("{e:#}"), None)
+                    .emit_log(
+                        &env_id,
+                        phase,
+                        "install",
+                        "failed",
+                        &format!("{e:#}"),
+                        duration_ms_meta(started),
+                    )
                     .await?;
                 return Err(anyhow::anyhow!("install: {e:#}"));
             }
-            self.finish_phase(input, phase, 4, "install", "completed", "", None)
-                .await?;
+            self.finish_phase(
+                input,
+                phase,
+                4,
+                "install",
+                "completed",
+                "",
+                duration_ms_meta(started),
+            )
+            .await?;
         }
 
         if input.setup_phase <= 4 && !input.startup_script.is_empty() {
@@ -552,6 +578,7 @@ impl<S: SetupStore, O: SetupOps> Runner<S, O> {
             if !self.begin_phase(input, phase).await? {
                 return Ok(());
             }
+            let started = std::time::Instant::now();
             self.ops
                 .emit_log(&env_id, phase, "startup_script", "started", "", None)
                 .await?;
@@ -567,13 +594,21 @@ impl<S: SetupStore, O: SetupOps> Runner<S, O> {
                         "startup_script",
                         "warning",
                         &format!("{e:#}"),
-                        None,
+                        duration_ms_meta(started),
                     )
                     .await?;
                 }
                 Ok(()) => {
-                    self.finish_phase(input, phase, 5, "startup_script", "completed", "", None)
-                        .await?;
+                    self.finish_phase(
+                        input,
+                        phase,
+                        5,
+                        "startup_script",
+                        "completed",
+                        "",
+                        duration_ms_meta(started),
+                    )
+                    .await?;
                 }
             }
         }
@@ -583,9 +618,18 @@ impl<S: SetupStore, O: SetupOps> Runner<S, O> {
             if !self.begin_phase(input, phase).await? {
                 return Ok(());
             }
+            let started = std::time::Instant::now();
             self.ops.register_ports(input).await?;
-            self.finish_phase(input, phase, 7, "register_ports", "completed", "", None)
-                .await?;
+            self.finish_phase(
+                input,
+                phase,
+                7,
+                "register_ports",
+                "completed",
+                "",
+                duration_ms_meta(started),
+            )
+            .await?;
         }
 
         self.complete(input).await
@@ -1722,6 +1766,7 @@ impl SetupOps for WorkerSetupOps<'_> {
                     this.phase_authority
                         .ensure_active(this.active_phase)
                         .await?;
+                    let repo_started = std::time::Instant::now();
                     if repo_count > 1 {
                         this.emit_clone_row(
                             "started",
@@ -1880,7 +1925,11 @@ impl SetupOps for WorkerSetupOps<'_> {
                         this.emit_clone_row(
                             "completed",
                             &format!("Cloned repository {repo_index} of {repo_count}"),
-                            clone_progress::repository_metadata(repo_index, repo_count),
+                            clone_progress::repository_completed_metadata(
+                                repo_index,
+                                repo_count,
+                                repo_started.elapsed(),
+                            ),
                         )
                         .await;
                     }

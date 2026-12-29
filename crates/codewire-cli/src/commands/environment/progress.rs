@@ -1227,11 +1227,9 @@ fn stage_elapsed(event: &EnvironmentLog, stage: Option<&OpenStage>) -> Option<St
     }
     let started = stage?.started_at?;
     let ended = parse_log_time(&event.created_at)?;
-    let seconds = (ended - started).whole_seconds().max(0);
-    Some(format_duration(
-        Duration::from_secs(seconds.unsigned_abs()),
-        false,
-    ))
+    let elapsed = Duration::try_from(ended - started).unwrap_or(Duration::ZERO);
+    let precise = started.nanosecond() != 0 || ended.nanosecond() != 0;
+    Some(format_duration(elapsed, precise))
 }
 
 /// `67ms` (`0ms` for zero, `<1ms` for non-zero sub-millisecond durations) when

@@ -2475,3 +2475,122 @@ async fn create_asks_the_api_when_setup_saw_no_ready_daemon() {
     result.unwrap();
     assert!(asked, "no row: the API is asked as before");
 }
+
+#[test]
+fn subsecond_server_timestamps_render_millisecond_and_tenths_durations_without_duration_ms() {
+    let logs = vec![
+        row(
+            "1",
+            "configure_environment",
+            "started",
+            "Configuring environment",
+            "2026-09-29T10:00:00.100Z",
+            None,
+        ),
+        row(
+            "2",
+            "configure_environment",
+            "completed",
+            "Configuring environment",
+            "2026-09-29T10:00:00.433Z",
+            None,
+        ),
+        row(
+            "3",
+            "git_clone",
+            "started",
+            "Cloning repositories",
+            "2026-09-29T10:00:01.000Z",
+            None,
+        ),
+        row(
+            "4",
+            "git_clone",
+            "completed",
+            "Cloning repositories",
+            "2026-09-29T10:00:01.085Z",
+            None,
+        ),
+        row(
+            "5",
+            "install",
+            "started",
+            "Running install command",
+            "2026-09-29T10:00:02.100Z",
+            None,
+        ),
+        row(
+            "6",
+            "install",
+            "completed",
+            "Running install command",
+            "2026-09-29T10:00:03.300Z",
+            None,
+        ),
+        row(
+            "7",
+            "startup_script",
+            "started",
+            "Running startup script",
+            "2026-09-29T10:00:04.250000Z",
+            None,
+        ),
+        row(
+            "8",
+            "startup_script",
+            "completed",
+            "Running startup script",
+            "2026-09-29T10:00:04.250500Z",
+            None,
+        ),
+        row(
+            "9",
+            "register_ports",
+            "started",
+            "Registering ports",
+            "2026-09-29T10:00:05.100Z",
+            None,
+        ),
+        row(
+            "10",
+            "register_ports",
+            "completed",
+            "Registering ports",
+            "2026-09-29T10:00:20.400Z",
+            None,
+        ),
+        // Clock skew backwards still clamps to 0ms when timestamps are sub-second.
+        row(
+            "11",
+            "sync",
+            "started",
+            "Syncing",
+            "2026-09-29T10:00:30.500Z",
+            None,
+        ),
+        row(
+            "12",
+            "sync",
+            "completed",
+            "Synced",
+            "2026-09-29T10:00:30.200Z",
+            None,
+        ),
+    ];
+
+    assert_eq!(
+        stored(&logs),
+        "  ◐ Configuring environment\n\
+         \x20 ✓ Configuring environment  333ms\n\
+         \x20 ◐ Cloning repositories\n\
+         \x20 ✓ Cloning repositories  85ms\n\
+         \x20 ◐ Running install command\n\
+         \x20 ✓ Running install command  1.2s\n\
+         \x20 ◐ Running startup script\n\
+         \x20 ✓ Running startup script  <1ms\n\
+         \x20 ◐ Registering ports\n\
+         \x20 ✓ Registering ports  15s\n\
+         \x20 ◐ Syncing\n\
+         \x20 ✓ Synced  0ms\n"
+    );
+}
