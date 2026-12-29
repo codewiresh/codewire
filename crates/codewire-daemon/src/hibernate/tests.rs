@@ -708,3 +708,164 @@ async fn rebind_updates_launch_projection_identity_and_enables_bridge_from_no_pr
     .expect("projected exec must succeed once process directory is ensured");
     assert!(!prepared.launch_rendezvous_absent_for_test());
 }
+
+/// Regression for #8109: on a fast live-checkpoint fork, `/codewire/run/env.sh`
+/// must already be rotated with the forked sandbox's projection before
+/// `on_rebind_serving` marks the sandbox ready.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn live_fork_rebind_rotates_env_file_before_on_rebind_serving() {
+    use std::sync::Mutex as StdMutex;
+
+    struct CheckingPlatform {
+        inner: Arc<FakeHibernatePlatform>,
+        env_file: PathBuf,
+        seen_at_serving: StdMutex<Option<String>>,
+    }
+
+    impl HibernatePlatform for CheckingPlatform {
+        fn hold_for_hibernate(&self) {
+            self.inner.hold_for_hibernate();
+        }
+        fn release_on_refusal(&self) {
+            self.inner.release_on_refusal();
+        }
+        fn ask_hibernate(&self) -> Pending<'_, io::Result<bool>> {
+            self.inner.ask_hibernate()
+        }
+        fn wait_for_restore_and_rebind(&self) -> Pending<'_, Result<ReboundIdentity, String>> {
+            self.inner.wait_for_restore_and_rebind()
+        }
+        fn on_rebind_serving(&self) -> Pending<'_, ()> {
+            let contents = std::fs::read_to_string(&self.env_file).unwrap_or_default();
+            *self.seen_at_serving.lock().unwrap() = Some(contents);
+            self.inner.on_rebind_serving()
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let run_dir = temp.path().join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let env_file = run_dir.join("env.sh");
+
+    let src_env_id = Uuid::new_v4();
+    let fork_env_id = Uuid::new_v4();
+    let src_msg_ph =
+        codewire_access::CredentialPlaceholder::parse(&format!("cwp1_{}A", "M".repeat(42)))
+            .unwrap();
+    let src_gh_ph =
+        codewire_access::CredentialPlaceholder::parse(&format!("cwp1_{}A", "G".repeat(42)))
+            .unwrap();
+
+    let mut source_config = crate::Config {
+        listen_addr: "unused:0".into(),
+        workspace_root: temp.path().to_path_buf(),
+        home_root: temp.path().to_path_buf(),
+        mount_roots: Vec::new(),
+        file_roots: Vec::new(),
+        auth_token: DaemonAuthToken::new(OLD_TOKEN).unwrap(),
+        process_execution: crate::execution::ProcessExecution::Native,
+        credential_bridge: None,
+        managed_credential_clients: Default::default(),
+        host: None,
+        launch_projection: None,
+        session_working_dir: None,
+        sandbox_server_url: Some("https://codewire-dev.sh".into()),
+        cache_env: Vec::new(),
+        interception: Some(
+            codewire_access::Interception::new(None)
+                .with_hosted_ca_installed()
+                .with_github(
+                    src_gh_ph,
+                    codewire_daemon_proto::HOSTED_EGRESS_TRUST_BUNDLE_PATH,
+                )
+                .with_messaging(src_msg_ph),
+        ),
+    };
+    source_config.apply_hosted_projection(
+        src_env_id,
+        1,
+        [0x42; 32],
+        codewire_access::ManagedCredentialClients::from_profile_slots(["github", "messaging"])
+            .unwrap(),
+    );
+
+    let bridge = CredentialBridge::new(source_config.credential_bridge.clone()).intercepting(true);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (env_handle, env_future) = crate::env_sync::prepare_env_sync(
+        source_config.clone(),
+        env_file.clone(),
+        None,
+        bridge.shared_bridge(),
+        shutdown_rx,
+    );
+    bridge.set_env_sync(env_handle);
+    let env_task = tokio::spawn(env_future);
+
+    // Confirm parent env.sh starts with parent's messaging & GitHub placeholders.
+    let before = std::fs::read_to_string(&env_file).unwrap();
+    assert!(
+        before.contains("export CODEWIRE_MESSAGING_TOKEN="),
+        "{before}"
+    );
+    assert!(before.contains("export GH_TOKEN="), "{before}");
+
+    let inner_platform = FakeHibernatePlatform::new(
+        AskOutcome::Ok,
+        Ok(ReboundIdentity {
+            daemon_credential: DaemonAuthToken::new(NEW_TOKEN).unwrap(),
+            environment_id: fork_env_id,
+            operation_generation: 1,
+            projection: Some(ReboundHostedProjection {
+                selection_sha256: None,
+                managed_credential_clients: codewire_access::ManagedCredentialClients::default(),
+                interception: false,
+            }),
+        }),
+    );
+    let platform = Arc::new(CheckingPlatform {
+        inner: inner_platform.clone(),
+        env_file: env_file.clone(),
+        seen_at_serving: StdMutex::new(None),
+    });
+
+    let auth = DaemonAuth::new(DaemonAuthToken::new(OLD_TOKEN).unwrap());
+    let hibernate = Hibernate::new(platform.clone()).with_answer_lead(Duration::from_millis(5));
+    let rebind = tokio::spawn({
+        let auth = auth.clone();
+        let bridge = bridge.clone();
+        async move {
+            hibernate.rebind_from_snapshot_restore(&auth, &bridge).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    inner_platform.trigger_restore();
+    tokio::time::timeout(Duration::from_secs(2), rebind)
+        .await
+        .expect("rebind timed out")
+        .unwrap();
+
+    let at_serving = platform
+        .seen_at_serving
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("on_rebind_serving must have been called");
+    assert!(
+        at_serving.contains("unset CODEWIRE_MESSAGING_TOKEN\n"),
+        "{at_serving}"
+    );
+    assert!(at_serving.contains("unset GH_TOKEN\n"), "{at_serving}");
+    assert!(
+        !at_serving.contains("export CODEWIRE_MESSAGING_TOKEN="),
+        "{at_serving}"
+    );
+    assert!(!at_serving.contains("export GH_TOKEN="), "{at_serving}");
+    assert!(
+        at_serving.contains("export CODEWIRE_SANDBOX_SERVER_URL='https://codewire-dev.sh'\n"),
+        "{at_serving}"
+    );
+
+    let _ = shutdown_tx.send(true);
+    env_task.await.unwrap();
+}

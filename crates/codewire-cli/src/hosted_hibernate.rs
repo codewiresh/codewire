@@ -454,6 +454,9 @@ impl HostedHibernate {
                 .prepare(bound.binding.managed_credential_clients());
             codewire_daemon::ssh_known_hosts::SshKnownHosts::new(&self.config.home_root)
                 .prepare(bound.binding.managed_credential_clients());
+        } else {
+            codewire_daemon::gh_config::GhConfig::default()
+                .prepare(codewire_access::ManagedCredentialClients::default());
         }
         let recorded_host_key = if bound.host_key_recorded || from_inline {
             prepared

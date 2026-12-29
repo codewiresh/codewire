@@ -806,15 +806,15 @@ where
                 logins.codex_home.owner(),
             )
         });
-        Some(AbortOnDropHandle::new(tokio::spawn(
-            crate::env_sync::prepare_env_sync(
-                hotsync_config.clone(),
-                env_file_path,
-                env_owner,
-                bridge_owner.shared_bridge(),
-                shutdown_rx.clone(),
-            ),
-        )))
+        let (env_sync_handle, env_sync_future) = crate::env_sync::prepare_env_sync(
+            hotsync_config.clone(),
+            env_file_path,
+            env_owner,
+            bridge_owner.shared_bridge(),
+            shutdown_rx.clone(),
+        );
+        bridge_owner.set_env_sync(env_sync_handle);
+        Some(AbortOnDropHandle::new(tokio::spawn(env_sync_future)))
     });
     #[cfg(target_os = "linux")]
     let _login_hotsync = logins.and_then(|logins| {

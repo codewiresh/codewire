@@ -88,6 +88,10 @@ pub(crate) struct BridgeOwner {
     /// `rotate_identity_after_restore` across live forks, checkpoint restores,
     /// and hibernate restores (#6819).
     rebound: std::sync::Mutex<Option<ReboundBridgeState>>,
+    /// Handle to the `/codewire/run/env.sh` + `systemd --user` supervisor so
+    /// post-restore rebinds rotate the env file synchronously before readiness.
+    #[cfg(target_os = "linux")]
+    env_sync: std::sync::Mutex<Option<crate::env_sync::EnvSyncHandle>>,
 }
 
 impl BridgeOwner {
@@ -198,6 +202,8 @@ impl CredentialBridge {
                 shutdown: CancellationToken::new(),
                 open_epochs: std::sync::Mutex::new(Some(CancellationToken::new())),
                 rebound: std::sync::Mutex::new(None),
+                #[cfg(target_os = "linux")]
+                env_sync: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -411,6 +417,17 @@ impl CredentialBridge {
             .map_err(Clone::clone)?
             .clone()
             .ok_or_else(|| Status::failed_precondition("credential bridge is unavailable"))
+    }
+
+    /// Registers the `/codewire/run/env.sh` supervisor handle so post-restore
+    /// rebinds rotate projected environment variables before marking ready.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_env_sync(&self, handle: crate::env_sync::EnvSyncHandle) {
+        *self
+            .owner
+            .env_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
     }
 
     /// The shared bridge itself, for the agent login writers and a local
@@ -687,6 +704,24 @@ impl CredentialBridge {
             projection,
             bridge: dynamic_bridge,
         });
+        #[cfg(target_os = "linux")]
+        let env_sync = self
+            .owner
+            .env_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        #[cfg(target_os = "linux")]
+        if let Some(env_sync) = env_sync {
+            env_sync
+                .rotate_after_restore(
+                    environment_id,
+                    environment_generation,
+                    projection,
+                    self.shared_bridge(),
+                )
+                .await;
+        }
         self.release().await;
         Ok(())
     }

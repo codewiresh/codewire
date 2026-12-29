@@ -337,6 +337,7 @@ async fn boot_hotsync_and_refusal_converge_env_file_end_to_end() {
         SystemdEnvTarget::Disabled,
         Vec::new(),
         Some(bridge.clone()),
+        None,
         shutdown_rx,
     );
 
@@ -532,4 +533,186 @@ fn projected_sandbox_env_excludes_internal_secrets_and_preserves_user_ca_overrid
         projected.get("REQUESTS_CA_BUNDLE").map(String::as_str),
         Some(codewire_daemon_proto::HOSTED_EGRESS_TRUST_BUNDLE_PATH)
     );
+}
+
+#[tokio::test]
+async fn live_fork_rebind_rotates_env_file_for_zero_credential_and_credentialed_forks() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let workspace = temp.path().join("workspace");
+    let run_dir = temp.path().join("run");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&run_dir).unwrap();
+    let env_file = run_dir.join("env.sh");
+
+    let parent_env_id = uuid::Uuid::new_v4();
+    let mut config = test_hosted_config(home, workspace, parent_env_id);
+    let gh_ph = CredentialPlaceholder::parse(&valid_placeholder('G')).unwrap();
+    let parent_msg_ph = CredentialPlaceholder::parse(&valid_placeholder('M')).unwrap();
+    config.managed_credential_clients =
+        ManagedCredentialClients::from_profile_slots(["github", "messaging"]).unwrap();
+    config.interception = Some(
+        Interception::new(None)
+            .with_hosted_ca_installed()
+            .with_github(
+                gh_ph.clone(),
+                codewire_daemon_proto::HOSTED_EGRESS_TRUST_BUNDLE_PATH,
+            )
+            .with_messaging(parent_msg_ph.clone()),
+    );
+
+    let parent_bridge = CredentialBridge::new(parent_env_id, 1).unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (rebind_tx, rebind_rx) = tokio::sync::mpsc::channel(8);
+    let handle = EnvSyncHandle { tx: rebind_tx };
+    let supervisor = prepare_env_sync_with(
+        config,
+        env_file.clone(),
+        None,
+        SystemdEnvTarget::Disabled,
+        Vec::new(),
+        Some(parent_bridge),
+        Some(rebind_rx),
+        shutdown_rx,
+    );
+
+    let boot_contents = fs::read_to_string(&env_file).unwrap();
+    assert!(
+        boot_contents.contains(&format!(
+            "export CODEWIRE_MESSAGING_TOKEN='{}'\n",
+            parent_msg_ph.as_str()
+        )),
+        "{boot_contents}"
+    );
+    assert!(
+        boot_contents.contains(&format!("export GH_TOKEN='{}'\n", gh_ph.as_str())),
+        "{boot_contents}"
+    );
+    assert!(
+        boot_contents.contains("export GH_CONFIG_DIR="),
+        "{boot_contents}"
+    );
+    assert!(
+        boot_contents.contains("export NODE_EXTRA_CA_CERTS="),
+        "{boot_contents}"
+    );
+
+    let task = tokio::spawn(supervisor);
+
+    // 1. Live fork with no credentials: rotate_after_restore must synchronously
+    // rewrite env.sh before returning, unsetting all parent credential & CA vars.
+    let fork_a_id = uuid::Uuid::new_v4();
+    handle
+        .rotate_after_restore(
+            fork_a_id,
+            1,
+            Some(crate::hibernate::ReboundHostedProjection {
+                selection_sha256: None,
+                managed_credential_clients: ManagedCredentialClients::default(),
+                interception: false,
+            }),
+            None,
+        )
+        .await;
+
+    let fork_a_contents = fs::read_to_string(&env_file).unwrap();
+    assert_eq!(
+        fs::metadata(&env_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        fork_a_contents.contains("unset CODEWIRE_MESSAGING_TOKEN\n"),
+        "{fork_a_contents}"
+    );
+    assert!(
+        fork_a_contents.contains("unset GH_TOKEN\n"),
+        "{fork_a_contents}"
+    );
+    assert!(
+        fork_a_contents.contains("unset GH_CONFIG_DIR\n"),
+        "{fork_a_contents}"
+    );
+    assert!(
+        fork_a_contents.contains("unset NODE_EXTRA_CA_CERTS\n"),
+        "{fork_a_contents}"
+    );
+    assert!(
+        !fork_a_contents.contains("export CODEWIRE_MESSAGING_TOKEN="),
+        "{fork_a_contents}"
+    );
+    assert!(
+        !fork_a_contents.contains("export GH_TOKEN="),
+        "{fork_a_contents}"
+    );
+    assert!(
+        fork_a_contents.contains("export CODEWIRE_SANDBOX_SERVER_URL='https://codewire-dev.sh'\n"),
+        "{fork_a_contents}"
+    );
+
+    // 2. Subsequent rebind onto a credentialed fork with a fresh bridge must
+    // re-subscribe and project the fork's rotated placeholder when its epoch opens.
+    let fork_b_id = uuid::Uuid::new_v4();
+    let fork_b_bridge = CredentialBridge::new(fork_b_id, 1).unwrap();
+    handle
+        .rotate_after_restore(
+            fork_b_id,
+            1,
+            Some(crate::hibernate::ReboundHostedProjection {
+                selection_sha256: Some([0x77; 32]),
+                managed_credential_clients: ManagedCredentialClients::from_profile_slots([
+                    "messaging",
+                ])
+                .unwrap(),
+                interception: true,
+            }),
+            Some(fork_b_bridge.clone()),
+        )
+        .await;
+
+    let fork_b_msg_ph = CredentialPlaceholder::parse(&valid_placeholder('N')).unwrap();
+    let (prep, _out) = fork_b_bridge.prepare_connection().unwrap();
+    let (_tx, rx) = tokio::sync::mpsc::channel(4);
+    let conn = prep
+        .activate_with_projection(
+            ReceiverStream::new(rx),
+            &[],
+            EpochProjection {
+                placeholders: ProjectedPlaceholders::from_entries([(
+                    "messaging",
+                    fork_b_msg_ph.as_str(),
+                )])
+                .unwrap(),
+                managed_credential_clients: Some(
+                    ManagedCredentialClients::from_profile_slots(["messaging"]).unwrap(),
+                ),
+                projection_selection_sha256: Some([0x77; 32]),
+                registry_credentials: Vec::new(),
+                bound_credentials: Vec::new(),
+            },
+            EpochReplacement::Drain,
+        )
+        .await
+        .unwrap();
+    let driver = tokio::spawn(conn.run_until(std::future::pending()));
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(text) = fs::read_to_string(&env_file)
+                && text.contains(&format!(
+                    "export CODEWIRE_MESSAGING_TOKEN='{}'\n",
+                    fork_b_msg_ph.as_str()
+                ))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("env.sh should pick up epochs from the rebound bridge");
+
+    let _ = shutdown_tx.send(true);
+    task.await.unwrap();
+    driver.abort();
 }

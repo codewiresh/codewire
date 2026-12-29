@@ -328,37 +328,88 @@ impl EnvSyncer {
     }
 }
 
-/// Synchronously write the boot `/codewire/run/env.sh` and return the
-/// background supervisor future that keeps `systemd --user` and
-/// `/codewire/run/env.sh` synchronized across credential bridge epochs and
-/// refusals until `shutdown` turns true (#7833).
+/// Request to synchronously rotate `/codewire/run/env.sh` and rebind bridge
+/// subscriptions after a hibernate restore, checkpoint restore, or live fork.
+pub(crate) struct RebindEnvRequest {
+    pub environment_id: uuid::Uuid,
+    pub environment_generation: u64,
+    pub projection: Option<crate::hibernate::ReboundHostedProjection>,
+    pub bridge: Option<CredentialBridge>,
+    pub ack: tokio::sync::oneshot::Sender<()>,
+}
+
+/// Handle used by `CredentialBridge::rotate_identity_after_restore` to rotate
+/// `/codewire/run/env.sh` before the restored daemon marks itself ready.
+#[derive(Clone)]
+pub(crate) struct EnvSyncHandle {
+    tx: tokio::sync::mpsc::Sender<RebindEnvRequest>,
+}
+
+impl EnvSyncHandle {
+    pub(crate) async fn rotate_after_restore(
+        &self,
+        environment_id: uuid::Uuid,
+        environment_generation: u64,
+        projection: Option<crate::hibernate::ReboundHostedProjection>,
+        bridge: Option<CredentialBridge>,
+    ) {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        if self
+            .tx
+            .send(RebindEnvRequest {
+                environment_id,
+                environment_generation,
+                projection,
+                bridge,
+                ack: ack_tx,
+            })
+            .await
+            .is_ok()
+        {
+            let _ = ack_rx.await;
+        }
+    }
+}
+
+/// Synchronously write the boot `/codewire/run/env.sh` and return a rebind
+/// handle plus the background supervisor future that keeps `systemd --user`
+/// and `/codewire/run/env.sh` synchronized across credential bridge epochs,
+/// refusals, and post-restore rebinds until `shutdown` turns true (#7833).
 pub(crate) fn prepare_env_sync(
     base_config: Config,
     env_file_path: PathBuf,
     owner: Option<FileOwner>,
     bridge: Option<CredentialBridge>,
     shutdown: watch::Receiver<bool>,
-) -> impl std::future::Future<Output = ()> + Send + 'static {
+) -> (
+    EnvSyncHandle,
+    impl std::future::Future<Output = ()> + Send + 'static,
+) {
     let systemd = SystemdEnvTarget::for_config(&base_config);
     let daemon_env: Vec<(String, String)> = std::env::vars().collect();
-    prepare_env_sync_with(
+    let (rebind_tx, rebind_rx) = tokio::sync::mpsc::channel(8);
+    let future = prepare_env_sync_with(
         base_config,
         env_file_path,
         owner,
         systemd,
         daemon_env,
         bridge,
+        Some(rebind_rx),
         shutdown,
-    )
+    );
+    (EnvSyncHandle { tx: rebind_tx }, future)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_env_sync_with(
-    base_config: Config,
+    mut base_config: Config,
     env_file_path: PathBuf,
     owner: Option<FileOwner>,
     systemd: SystemdEnvTarget,
     daemon_env: Vec<(String, String)>,
     bridge: Option<CredentialBridge>,
+    mut rebind_rx: Option<tokio::sync::mpsc::Receiver<RebindEnvRequest>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
     let is_runc = matches!(systemd, SystemdEnvTarget::Runc { .. });
@@ -371,31 +422,35 @@ pub(crate) fn prepare_env_sync_with(
         }
         let mut initial_systemd = syncer.sync_systemd_current().await;
 
-        let Some(bridge) = bridge else {
+        let mut epochs = bridge.as_ref().map(CredentialBridge::subscribe_epochs);
+        let mut refusals = bridge.as_ref().map(CredentialBridge::subscribe_refusals);
+        let mut last_epoch = 0_u64;
+        let mut last_refusal = 0_u64;
+
+        if let Some(epochs_rx) = epochs.as_mut() {
+            let current_epoch = epochs_rx.borrow_and_update().clone();
+            if current_epoch.epoch > 0 {
+                last_epoch = current_epoch.epoch;
+                let effective = crate::credential_bridge::apply_epoch_projection(
+                    &base_config,
+                    &current_epoch.projection,
+                );
+                initial_systemd = syncer.sync_config(&effective).await;
+            }
+        }
+        if let Some(refusals_rx) = refusals.as_mut() {
+            let current_refusal = *refusals_rx.borrow_and_update();
+            if current_refusal != last_refusal {
+                last_refusal = current_refusal;
+                initial_systemd = syncer.sync_refusal(&base_config).await;
+            }
+        }
+
+        if epochs.is_none() && rebind_rx.is_none() {
             if is_runc && initial_systemd != SystemdSyncOutcome::Applied {
                 retry_runc_systemd_boot(&syncer, &mut shutdown).await;
             }
             return;
-        };
-
-        let mut epochs = bridge.subscribe_epochs();
-        let mut refusals = bridge.subscribe_refusals();
-        let mut last_epoch = 0_u64;
-        let mut last_refusal = 0_u64;
-
-        let current_epoch = epochs.borrow_and_update().clone();
-        if current_epoch.epoch > 0 {
-            last_epoch = current_epoch.epoch;
-            let effective = crate::credential_bridge::apply_epoch_projection(
-                &base_config,
-                &current_epoch.projection,
-            );
-            initial_systemd = syncer.sync_config(&effective).await;
-        }
-        let current_refusal = *refusals.borrow_and_update();
-        if current_refusal != last_refusal {
-            last_refusal = current_refusal;
-            initial_systemd = syncer.sync_refusal(&base_config).await;
         }
 
         // In local VMs, the guest daemon starts before the workspace container
@@ -420,11 +475,50 @@ pub(crate) fn prepare_env_sync_with(
             tokio::select! {
                 biased;
                 () = crate::agent_login::stopped(&mut shutdown) => break,
-                changed = refusals.changed() => {
-                    if changed.is_err() {
-                        break;
+                rebind = recv_rebind(&mut rebind_rx) => {
+                    let Some(req) = rebind else {
+                        rebind_rx = None;
+                        if epochs.is_none() {
+                            break;
+                        }
+                        continue;
+                    };
+                    apply_rebound_base_config(
+                        &mut base_config,
+                        req.environment_id,
+                        req.environment_generation,
+                        req.projection,
+                    );
+                    if syncer.sync_config(&base_config).await == SystemdSyncOutcome::Applied {
+                        boot_retry_deadline = None;
                     }
-                    let seq = *refusals.borrow_and_update();
+                    if let Some(new_bridge) = req.bridge {
+                        let mut next_epochs = new_bridge.subscribe_epochs();
+                        let mut next_refusals = new_bridge.subscribe_refusals();
+                        last_epoch = next_epochs.borrow_and_update().epoch;
+                        last_refusal = *next_refusals.borrow_and_update();
+                        epochs = Some(next_epochs);
+                        refusals = Some(next_refusals);
+                    } else {
+                        epochs = None;
+                        refusals = None;
+                        last_epoch = 0;
+                        last_refusal = 0;
+                    }
+                    let _ = req.ack.send(());
+                }
+                changed = watch_changed(&mut refusals) => {
+                    if changed.is_err() {
+                        refusals = None;
+                        if epochs.is_none() && rebind_rx.is_none() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let Some(refusals_rx) = refusals.as_mut() else {
+                        continue;
+                    };
+                    let seq = *refusals_rx.borrow_and_update();
                     if seq == last_refusal {
                         continue;
                     }
@@ -433,11 +527,18 @@ pub(crate) fn prepare_env_sync_with(
                         boot_retry_deadline = None;
                     }
                 }
-                changed = epochs.changed() => {
+                changed = watch_changed(&mut epochs) => {
                     if changed.is_err() {
-                        break;
+                        epochs = None;
+                        if refusals.is_none() && rebind_rx.is_none() {
+                            break;
+                        }
+                        continue;
                     }
-                    let snapshot = epochs.borrow_and_update().clone();
+                    let Some(epochs_rx) = epochs.as_mut() else {
+                        continue;
+                    };
+                    let snapshot = epochs_rx.borrow_and_update().clone();
                     if snapshot.epoch == 0 || snapshot.epoch == last_epoch {
                         continue;
                     }
@@ -458,6 +559,65 @@ pub(crate) fn prepare_env_sync_with(
                     }
                 }
             }
+        }
+    }
+}
+
+async fn recv_rebind(
+    rx: &mut Option<tokio::sync::mpsc::Receiver<RebindEnvRequest>>,
+) -> Option<RebindEnvRequest> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn watch_changed<T: Send + Sync>(
+    rx: &mut Option<watch::Receiver<T>>,
+) -> Result<(), watch::error::RecvError> {
+    match rx {
+        Some(rx) => rx.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn apply_rebound_base_config(
+    base_config: &mut Config,
+    environment_id: uuid::Uuid,
+    environment_generation: u64,
+    projection: Option<crate::hibernate::ReboundHostedProjection>,
+) {
+    match projection {
+        Some(projection) => {
+            if let Some(selection_sha256) = projection.selection_sha256 {
+                let ca_installed = base_config
+                    .interception
+                    .as_ref()
+                    .is_some_and(Interception::hosted_ca_installed)
+                    || Path::new(codewire_daemon_proto::HOSTED_EGRESS_TRUST_CA_PATH).is_file();
+                base_config.apply_hosted_projection(
+                    environment_id,
+                    environment_generation,
+                    selection_sha256,
+                    projection.managed_credential_clients,
+                );
+                base_config.interception = projection.interception.then(|| {
+                    let mut next = Interception::new(None);
+                    if ca_installed {
+                        next = next.with_hosted_ca_installed();
+                    }
+                    next
+                });
+            } else {
+                base_config.clear_hosted_projection();
+            }
+        }
+        None => {
+            if let Some(bridge_config) = base_config.credential_bridge.as_mut() {
+                bridge_config.environment_id = environment_id;
+                bridge_config.environment_generation = environment_generation;
+            }
+            *base_config = cleared_refusal_config(base_config);
         }
     }
 }
