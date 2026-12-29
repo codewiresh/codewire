@@ -57,6 +57,7 @@ fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
         oci_preseed: crate::hosted_guest_oci_preseed::OciPreseedState::new(
             crate::hosted_guest_oci_preseed::OciPreseedConfig::from_lookup(|_| None),
         ),
+        nvme_evictor: Mutex::new(None),
     }
 }
 

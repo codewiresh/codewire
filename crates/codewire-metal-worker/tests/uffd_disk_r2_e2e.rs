@@ -294,6 +294,7 @@ async fn snapshot_vm_indexes_sparse_memory_for_cross_node_peer_uffd_wake_and_nvm
     );
 
     // Local NVMe cache should have cached chunk 0 on miss.
+    nvme_cache.flush_pending_writes();
     let cache_after_first = target_mgr.nvme_cache_stats().expect("nvme stats");
     assert!(cache_after_first.writes >= 1);
     let peer_fetches_after_first = source_mgr.disk_snapshots().fetch_count();
@@ -558,6 +559,7 @@ async fn snapshot_r2_aead_upload_and_cold_wake_with_nvme_read_through() {
         .expect("bytes");
     assert_eq!(first_page, vec![0xA5_u8; 4096]);
     assert!(r2_state.get_calls.load(Ordering::Acquire) >= 1);
+    nvme_cache.flush_pending_writes();
     assert!(target_mgr.nvme_cache_stats().expect("nvme stats").writes >= 1);
 
     target_mgr

@@ -34,6 +34,7 @@ use crate::migration::{
 use crate::migration_tunnel::TargetReceiveTask;
 use crate::netns::{GUEST_DAEMON_PORT, GUEST_SSH_PORT, NetnsHandle, NetnsManager};
 use crate::nvme_cache::NvmeChunkCache;
+use crate::nvme_evictor::{NvmeEvictorMetrics, NvmePressureEvictor};
 use crate::overlay::{
     InMemoryOverlayDataplane, OverlayDataplane, OverlayRouteEntry, derive_tenant_vni,
 };
@@ -400,6 +401,8 @@ pub struct MetalVmManager {
     pub(crate) tap_ebpf: Arc<TapIsolationEnforcer>,
     pub(crate) telemetry_metrics: Arc<HostTelemetryMetrics>,
     pub(crate) warm_pool_metrics: Arc<crate::warm_pool_metrics::WarmPoolMetrics>,
+    pub(crate) nvme_evictor_metrics: Arc<NvmeEvictorMetrics>,
+    pub(crate) nvme_evictor: Option<Arc<NvmePressureEvictor>>,
     pub(crate) inline_binding_metrics: Arc<InlineBindingMetrics>,
     pub(crate) latest_telemetry: Mutex<HashMap<String, VmTelemetrySnapshot>>,
     pub(crate) shards: Vec<Arc<Mutex<HashMap<String, ShardSlot>>>>,
@@ -513,6 +516,7 @@ impl MetalVmManager {
         ))?);
         let telemetry_metrics = Arc::new(HostTelemetryMetrics::new()?);
         let warm_pool_metrics = Arc::new(crate::warm_pool_metrics::WarmPoolMetrics::new()?);
+        let nvme_evictor_metrics = Arc::new(NvmeEvictorMetrics::new()?);
         let inline_binding_metrics = Arc::new(InlineBindingMetrics::new()?);
         let disk_snapshots = Arc::new(SparseSnapshotStore::new(config.snapshot_root.clone()));
         let effective_total_memory_mib =
@@ -542,6 +546,8 @@ impl MetalVmManager {
             tap_ebpf,
             telemetry_metrics,
             warm_pool_metrics,
+            nvme_evictor_metrics,
+            nvme_evictor: None,
             inline_binding_metrics,
             latest_telemetry: Mutex::new(HashMap::new()),
             shards,
@@ -842,7 +848,22 @@ impl MetalVmManager {
         out.push_str(&warm_pool_metrics);
         let inline_binding_metrics = self.inline_binding_metrics.render_prometheus()?;
         out.push_str(&inline_binding_metrics);
+        let nvme_evictor_metrics = self.nvme_evictor_metrics.render_prometheus()?;
+        out.push_str(&nvme_evictor_metrics);
         Ok(out)
+    }
+
+    pub fn with_nvme_evictor(mut self, evictor: Arc<NvmePressureEvictor>) -> Self {
+        self.nvme_evictor = Some(evictor);
+        self
+    }
+
+    pub fn nvme_evictor(&self) -> Option<&Arc<NvmePressureEvictor>> {
+        self.nvme_evictor.as_ref()
+    }
+
+    pub fn nvme_evictor_metrics(&self) -> Arc<NvmeEvictorMetrics> {
+        Arc::clone(&self.nvme_evictor_metrics)
     }
 
     pub fn inline_binding_metrics(&self) -> &Arc<InlineBindingMetrics> {
@@ -1173,6 +1194,9 @@ impl MetalVmManager {
                 self.config.node_name
             )));
         }
+        if let Some(evictor) = &self.nvme_evictor {
+            let _ = evictor.check_and_evict_if_pressured("vm_create");
+        }
         let warm_credit_key = self.warm_credit_key_for(&req);
         let (prepared, guard) = match self
             .prepare_create_vm(req.clone(), |vm_id| ProvisioningGuard::new(self, vm_id))
@@ -1367,6 +1391,9 @@ impl MetalVmManager {
                 "node {} is cordoned for maintenance; refusing new VM placement",
                 self.config.node_name
             )));
+        }
+        if let Some(evictor) = &self.nvme_evictor {
+            let _ = evictor.check_and_evict_if_pressured("vm_create");
         }
         let warm_credit_key = self.warm_credit_key_for(&req);
         let warm_credit = self.reserve_capacity_with_warm_credit(
@@ -2397,6 +2424,9 @@ impl MetalVmManager {
         req: SnapshotVmRequest,
     ) -> Result<SnapshotVmResponse, WorkerError> {
         validate_vm_id(&req.snapshot_id).map_err(WorkerError::InvalidRequest)?;
+        if let Some(evictor) = &self.nvme_evictor {
+            let _ = evictor.check_and_evict_if_pressured("snapshot_capture");
+        }
         let target_dir = self.config.snapshot_root.join(&req.snapshot_id);
         if target_dir.exists() {
             return Err(WorkerError::AlreadyExists(format!(

@@ -307,6 +307,7 @@ async fn metal_driver_live_uffd_hibernate_and_cross_host_r2_wake_end_to_end() {
         "old stopped VM must be removed from source node after cross-host wake"
     );
     if wake_receipt.target_node == "metal-b" {
+        mgr_b.flush_nvme_cache_writes();
         let nvme_stats = mgr_b.nvme_cache_stats().expect("nvme stats on metal-b");
         assert!(nvme_stats.writes >= 1, "expected NVMe read-through writes");
     }

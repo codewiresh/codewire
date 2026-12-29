@@ -48,6 +48,7 @@ pub mod migration_tunnel;
 pub mod mtls;
 pub mod netns;
 pub mod nvme_cache;
+pub mod nvme_evictor;
 pub mod overlay;
 pub mod server;
 pub mod session;

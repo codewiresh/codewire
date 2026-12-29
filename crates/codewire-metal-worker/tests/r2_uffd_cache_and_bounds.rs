@@ -162,6 +162,7 @@ async fn r2_aead_on_demand_faults_nvme_read_through_and_background_prefetch() {
     );
     assert_eq!(r2_store.get_count(), 1);
     assert_eq!(r2_source.decrypted_chunks(), 1);
+    nvme_cache.flush_pending_writes();
     assert_eq!(nvme_cache.stats().writes, 1);
     assert_eq!(count_tmp_files(nvme_cache.cache_root()), 0);
 
@@ -192,6 +193,7 @@ async fn r2_aead_on_demand_faults_nvme_read_through_and_background_prefetch() {
     assert_eq!(r2_store.get_count(), present.len() as u64);
 
     // All 5 present chunks were written into a 3-chunk-capped NVMe cache -> at least 2 evictions.
+    nvme_cache.flush_pending_writes();
     let nvme_stats = nvme_cache.stats();
     assert!(nvme_stats.current_bytes <= nvme_stats.max_bytes);
     assert_eq!(nvme_stats.entry_count, 3);

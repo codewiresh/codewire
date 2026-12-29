@@ -19,6 +19,9 @@ use codewire_metal_worker::mtls::{
 };
 use codewire_metal_worker::netns::LinuxNetnsManager;
 use codewire_metal_worker::nvme_cache::NvmeChunkCache;
+use codewire_metal_worker::nvme_evictor::{
+    NvmeEvictorConfig, NvmePressureEvictor, UffdChunkEvictionTier,
+};
 use codewire_metal_worker::server::{
     ServerState, build_metrics_router, build_mtls_router, build_router, resolve_control_listen_addr,
 };
@@ -625,6 +628,7 @@ async fn async_main() -> anyhow::Result<()> {
             Arc::new(CloudHypervisorBackend::new(cloud_hypervisor_binary))
         }
     };
+    let state_root_for_evictor = config.state_root.clone();
     let mut manager =
         MetalVmManager::new_with_epoch_verifier(config, cgroups, netns, vmm, epoch_verifier)
             .context("initialize cw-metal-worker VM manager")?
@@ -646,6 +650,8 @@ async fn async_main() -> anyhow::Result<()> {
         manager = manager.with_r2_auth_token(r2_token);
     }
     let nvme_cache_max_bytes = uffd_storage.nvme_cache.as_ref().map(|(_, cap)| *cap);
+    let mut monitored_nvme_roots = vec![state_root_for_evictor];
+    let mut nvme_cache_arc: Option<Arc<NvmeChunkCache>> = None;
     if let Some((cache_dir, max_bytes)) = uffd_storage.nvme_cache {
         let cache = NvmeChunkCache::new(cache_dir.clone(), max_bytes).with_context(|| {
             format!(
@@ -653,8 +659,21 @@ async fn async_main() -> anyhow::Result<()> {
                 cache_dir.display()
             )
         })?;
-        manager = manager.with_nvme_cache(Arc::new(cache));
+        let cache = Arc::new(cache);
+        monitored_nvme_roots.push(cache_dir);
+        nvme_cache_arc = Some(Arc::clone(&cache));
+        manager = manager.with_nvme_cache(cache);
     }
+    let nvme_evictor_config = NvmeEvictorConfig::from_env();
+    let nvme_evictor = Arc::new(NvmePressureEvictor::new(
+        nvme_evictor_config,
+        monitored_nvme_roots,
+        manager.nvme_evictor_metrics(),
+    ));
+    if let Some(cache) = nvme_cache_arc {
+        nvme_evictor.register_tier(Arc::new(UffdChunkEvictionTier::new(cache)));
+    }
+    manager = manager.with_nvme_evictor(Arc::clone(&nvme_evictor));
     if let Some(peer_tls) = peer_tls_config {
         manager = manager.with_peer_tls(peer_tls);
     }
@@ -703,9 +722,27 @@ async fn async_main() -> anyhow::Result<()> {
         hosted.set_cgroup_manager(cgroups_for_hosted);
         hosted.set_memory_budget(manager.memory_budget());
         hosted.set_warm_pool_metrics(manager.warm_pool_metrics());
+        hosted.set_nvme_evictor(Arc::clone(&nvme_evictor));
+        hosted.register_nvme_eviction_tiers(&nvme_evictor);
         hosted.start_warm_pool();
     }
     let manager = Arc::new(manager);
+    {
+        let periodic_evictor = Arc::clone(&nvme_evictor);
+        let poll_interval = periodic_evictor.config().poll_interval;
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(poll_interval);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let evictor = Arc::clone(&periodic_evictor);
+                let _ = tokio::task::spawn_blocking(move || {
+                    evictor.check_and_evict_if_pressured("periodic")
+                })
+                .await;
+            }
+        });
+    }
     {
         let telemetry_manager = Arc::clone(&manager);
         tokio::spawn(async move {

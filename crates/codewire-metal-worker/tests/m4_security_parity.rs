@@ -378,15 +378,22 @@ async fn m4_r2_aead_and_nvme_cache_block_cross_tenant_and_snapshot_substitution(
         .await
         .expect("org-tenant-a valid fetch");
     assert_eq!(fetched_a, chunks_a[&0]);
+    nvme_cache.flush_pending_writes();
 
-    // Verify on-disk permissions: cache_root 0700, chunk file 0600.
+    // Verify on-disk permissions: cache_root 0700, content-addressed chunk file 0600.
     let root_mode = fs::metadata(&cache_root)
         .expect("root meta")
         .permissions()
         .mode()
         & 0o777;
     assert_eq!(root_mode, 0o700);
-    let chunk_mode = fs::metadata(&path_a)
+    let cas_path_a = nvme_cache
+        .chunk_path_by_hash(
+            "org-tenant-a",
+            &codewire_metal_worker::uffd::sha256_hex(&chunks_a[&0]),
+        )
+        .expect("cas path a");
+    let chunk_mode = fs::metadata(&cas_path_a)
         .expect("chunk meta")
         .permissions()
         .mode()

@@ -2,8 +2,10 @@
 //! and cached custom OCI image disks in [`crate::hosted_guest`].
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use codewire_local_vmm::pod_runtime::metal_guest::{
     SealedGoldenSnapshotHandle, verify_sealed_golden_snapshot_handle,
@@ -110,6 +112,31 @@ impl BoundedLruKeys {
         self.lru.retain(|k| k != key);
     }
 
+    /// Number of dynamic (non-pinned) keys currently tracked in the LRU.
+    pub(crate) fn len(&self) -> usize {
+        self.lru.len()
+    }
+
+    /// Seed the dynamic LRU from disk on startup in oldest-to-newest order,
+    /// preserving any already-pinned or already-tracked keys.
+    pub(crate) fn rehydrate_oldest_first(&mut self, keys: impl IntoIterator<Item = String>) {
+        for key in keys {
+            if self.pinned.contains(&key) || self.lru.iter().any(|existing| existing == &key) {
+                continue;
+            }
+            self.lru.push_back(key);
+        }
+    }
+
+    /// Evict the single oldest non-pinned, non-protected dynamic key,
+    /// returning it if one was available. Used by the NVMe watermark pressure
+    /// evictor to reclaim disk space progressively without touching active or
+    /// pinned entries.
+    pub(crate) fn evict_one_lru(&mut self, protected: &HashSet<String>) -> Option<String> {
+        let pos = self.lru.iter().position(|k| !protected.contains(k))?;
+        self.lru.remove(pos)
+    }
+
     /// Evict least-recently-used dynamic keys beyond `max_dynamic_entries`,
     /// skipping any key currently in `protected` (e.g. in-flight captures or
     /// pulls). Returns the evicted keys in eviction order.
@@ -206,6 +233,63 @@ impl SealedGoldenHandleCache {
     }
 }
 
+/// Scan `root` for non-symlink subdirectories satisfying `predicate`, returning
+/// `(key, mtime)` sorted oldest-first (LRU order) for startup cache rehydration.
+pub(crate) fn scan_rehydratable_cache_dirs<F>(root: &Path, mut predicate: F) -> Vec<String>
+where
+    F: FnMut(&str, &Path) -> bool,
+{
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(SystemTime, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(key) = name.to_str() else {
+            continue;
+        };
+        if key.is_empty() || key.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        if !predicate(key, &path) {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        found.push((mtime, key.to_owned()));
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, key)| key).collect()
+}
+
+/// Best-effort recursive regular-file byte sum for `dir`, never following
+/// symlinks. Used to report reclaimed bytes when evicting OCI image or golden
+/// snapshot directories under NVMe pressure.
+pub(crate) fn dir_disk_bytes_no_follow(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.file_type().is_dir() {
+            total = total.saturating_add(dir_disk_bytes_no_follow(&path));
+        }
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +331,26 @@ mod tests {
         lru.touch("oci-d");
         let evicted2 = lru.evict_excess(&HashSet::new());
         assert_eq!(evicted2, vec!["oci-b".to_owned()]);
+    }
+
+    #[test]
+    fn bounded_lru_rehydrates_oldest_first_and_evicts_single_unprotected_lru() {
+        let mut lru = BoundedLruKeys::new(4);
+        lru.pin("pinned-default".to_owned());
+        lru.rehydrate_oldest_first([
+            "pinned-default".to_owned(),
+            "old-1".to_owned(),
+            "mid-2".to_owned(),
+            "new-3".to_owned(),
+        ]);
+        assert_eq!(lru.len(), 3);
+
+        // Protect old-1: evict_one_lru must skip pinned and protected and pop mid-2.
+        let protected = HashSet::from(["old-1".to_owned()]);
+        assert_eq!(lru.evict_one_lru(&protected), Some("mid-2".to_owned()));
+        assert_eq!(lru.evict_one_lru(&protected), Some("new-3".to_owned()));
+        assert_eq!(lru.evict_one_lru(&protected), None);
+        assert_eq!(lru.len(), 1);
     }
 
     #[test]

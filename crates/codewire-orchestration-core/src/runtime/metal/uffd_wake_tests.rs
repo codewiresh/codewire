@@ -481,6 +481,7 @@ async fn metal_driver_end_to_end_r2_upload_and_cross_node_uffd_lazy_wake_with_nv
     );
 
     // Worker B's NVMe read-through cache recorded writes from the R2 fetches.
+    mgr_b.flush_nvme_cache_writes();
     let nvme_stats = mgr_b
         .nvme_cache_stats()
         .expect("worker B has NVMe cache enabled");

@@ -51,8 +51,9 @@ use crate::hosted_guest_golden::{
     CW_METAL_GOLDEN_SNAPSHOT_MAX_ENTRIES_ENV, CW_METAL_OCI_IMAGE_CACHE_MAX_ENTRIES_ENV,
     DEFAULT_GOLDEN_SNAPSHOT_MAX_ENTRIES, DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
     MAX_EROFS_CACHE_MAX_BYTES, MAX_GOLDEN_SNAPSHOT_MAX_ENTRIES, MAX_OCI_IMAGE_CACHE_MAX_ENTRIES,
-    MIN_EROFS_CACHE_MAX_BYTES, SealedGoldenHandleCache, parse_auto_golden_snapshot_enabled,
-    parse_bounded_cache_bytes, parse_bounded_cache_max,
+    MIN_EROFS_CACHE_MAX_BYTES, SealedGoldenHandleCache, dir_disk_bytes_no_follow,
+    parse_auto_golden_snapshot_enabled, parse_bounded_cache_bytes, parse_bounded_cache_max,
+    scan_rehydratable_cache_dirs,
 };
 use crate::hosted_guest_launcher::{
     SupervisorChild, finalize_standby_claim_uid_override, select_standby_activate_claim_uid,
@@ -77,6 +78,9 @@ use crate::hosted_guest_warm_pool::{
     UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB, UNIVERSAL_WARM_POOL_MAX_VCPUS, canonical_warm_pool_shape,
     collapse_universal_warm_pool_targets, is_universal_warm_pool_eligible,
     parse_warm_pool_refill_concurrency, resize_standby_for_claim, standby_shape_satisfies_request,
+};
+use crate::nvme_evictor::{
+    NvmeCacheEvictionTier, NvmeEvictionTier, NvmePressureEvictor, TierEvictionOutcome,
 };
 use crate::types::LaunchMode;
 use crate::uid_pool::DEFAULT_UID_BASE;
@@ -1064,7 +1068,7 @@ struct OciImageCacheState {
 
 impl OciImageCacheState {
     fn new(cache_root: PathBuf, staging_root: PathBuf, uid_base: u32, max_entries: usize) -> Self {
-        Self {
+        let state = Self {
             cache_root,
             staging_root,
             uid_base,
@@ -1073,6 +1077,97 @@ impl OciImageCacheState {
             erofs_max_entries: codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_ENTRIES,
             erofs_max_bytes: codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_BYTES,
             next_seq: AtomicU64::new(0),
+        };
+        let rehydrated = state.rehydrate_from_disk();
+        if rehydrated > 0 {
+            tracing::info!(
+                cache_root = %state.cache_root.display(),
+                rehydrated_entries = rehydrated,
+                "rehydrated OCI image cache LRU from disk"
+            );
+        }
+        state
+    }
+
+    fn rehydrate_from_disk(&self) -> usize {
+        let keys = scan_rehydratable_cache_dirs(&self.cache_root, |key, dir| {
+            key.len() == 64
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && codewire_local_vmm::image_disk::admit_custom(dir, None).is_ok()
+        });
+        let evicted = {
+            let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+            lru.rehydrate_oldest_first(keys);
+            lru.evict_excess(&HashSet::new())
+        };
+        for evicted_key in evicted {
+            let dir = self.dir_for_key(&evicted_key);
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        self.lru
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    fn evict_erofs_for_pressure(&self, target_reclaim_bytes: u64) -> TierEvictionOutcome {
+        let referenced = self.collect_referenced_erofs_layers();
+        let stats = codewire_local_vmm::erofs_cache::evict_erofs_layer_cache_bytes(
+            &self.erofs_layer_cache_dir(),
+            &referenced,
+            target_reclaim_bytes,
+        );
+        TierEvictionOutcome {
+            evicted_entries: stats.evicted_entries,
+            reclaimed_bytes: stats.evicted_bytes,
+        }
+    }
+
+    fn evict_oci_images_for_pressure(&self, target_reclaim_bytes: u64) -> TierEvictionOutcome {
+        let mut evicted_entries = 0usize;
+        let mut reclaimed_bytes = 0u64;
+        while reclaimed_bytes < target_reclaim_bytes {
+            let victim = {
+                let protected: HashSet<String> = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .keys()
+                    .cloned()
+                    .collect();
+                self.lru
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .evict_one_lru(&protected)
+            };
+            let Some(key) = victim else {
+                break;
+            };
+            let dir = self.dir_for_key(&key);
+            let bytes = dir_disk_bytes_no_follow(&dir);
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::remove_dir_all(&dir);
+            evicted_entries = evicted_entries.saturating_add(1);
+            reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+        }
+        if evicted_entries > 0 {
+            let referenced = self.collect_referenced_erofs_layers();
+            let remaining = target_reclaim_bytes.saturating_sub(reclaimed_bytes);
+            if remaining > 0 {
+                let erofs_stats = codewire_local_vmm::erofs_cache::evict_erofs_layer_cache_bytes(
+                    &self.erofs_layer_cache_dir(),
+                    &referenced,
+                    remaining,
+                );
+                reclaimed_bytes = reclaimed_bytes.saturating_add(erofs_stats.evicted_bytes);
+            }
+        }
+        TierEvictionOutcome {
+            evicted_entries,
+            reclaimed_bytes,
         }
     }
 
@@ -1374,7 +1469,7 @@ impl GoldenSnapshotState {
         uid_base: u32,
         max_dynamic_entries: usize,
     ) -> Self {
-        Self {
+        let state = Self {
             golden_root,
             staging_root,
             uid_base,
@@ -1384,7 +1479,56 @@ impl GoldenSnapshotState {
             lru: Mutex::new(BoundedLruKeys::new(max_dynamic_entries)),
             sealed_handles: SealedGoldenHandleCache::default(),
             capture_notify: Notify::new(),
+        };
+        let rehydrated = state.rehydrate_from_disk();
+        if rehydrated > 0 {
+            tracing::info!(
+                golden_root = %state.golden_root.display(),
+                rehydrated_entries = rehydrated,
+                "rehydrated golden snapshot LRU from disk"
+            );
         }
+        state
+    }
+
+    fn rehydrate_from_disk(&self) -> usize {
+        let keys = scan_rehydratable_cache_dirs(&self.golden_root, |_key, dir| {
+            dir.join(GOLDEN_MANIFEST_FILE).is_file()
+        });
+        let evicted = {
+            let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+            lru.rehydrate_oldest_first(keys);
+            lru.evict_excess(&HashSet::new())
+        };
+        for evicted_key in evicted {
+            let dir = self.snapshot_dir(&evicted_key);
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        self.lru
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    fn evict_one_for_pressure(&self) -> Option<(String, u64)> {
+        // Lock ordering invariant: `in_flight` before `lru`.
+        let key = {
+            let in_flight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.lru
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .evict_one_lru(&in_flight)?
+        };
+        self.sealed_handles.remove(&key);
+        let dir = self.snapshot_dir(&key);
+        let bytes = dir_disk_bytes_no_follow(&dir);
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&dir);
+        Some((key, bytes))
     }
 
     fn snapshot_dir(&self, key: &str) -> PathBuf {
@@ -1638,6 +1782,7 @@ pub struct HostedGuestVmmBackend {
     oci_image_cache: OciImageCacheState,
     warm_pull_vm: WarmPullVmState,
     oci_preseed: OciPreseedState,
+    nvme_evictor: Mutex<Option<Arc<NvmePressureEvictor>>>,
 }
 
 type HashMapEntry = HashMap<String, ActiveHostedVm>;
@@ -1925,6 +2070,7 @@ impl HostedGuestVmmBackend {
             oci_image_cache,
             warm_pull_vm,
             oci_preseed,
+            nvme_evictor: Mutex::new(None),
         }))
     }
 
@@ -1932,6 +2078,98 @@ impl HostedGuestVmmBackend {
     /// dedicated per-standby cgroup leaves and migrate cleanly on claim.
     pub fn set_cgroup_manager(&self, cgroups: Arc<dyn crate::cgroup::CgroupManager>) {
         *self.cgroups.lock().unwrap_or_else(PoisonError::into_inner) = Some(cgroups);
+    }
+
+    /// Attach the worker's NVMe watermark pressure evictor so OCI pulls and
+    /// golden snapshot captures trigger pre-admission eviction when above the
+    /// high watermark (#9039).
+    pub fn set_nvme_evictor(&self, evictor: Arc<NvmePressureEvictor>) {
+        *self
+            .nvme_evictor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(evictor);
+    }
+
+    /// Register this backend's EROFS layer cache (Tier 2), OCI image cache
+    /// (Tier 3), and golden snapshot cache (Tier 4) with `evictor`.
+    pub fn register_nvme_eviction_tiers(self: &Arc<Self>, evictor: &NvmePressureEvictor) {
+        struct HostedBackendTier {
+            backend: Arc<HostedGuestVmmBackend>,
+            tier: NvmeEvictionTier,
+        }
+        impl NvmeCacheEvictionTier for HostedBackendTier {
+            fn tier(&self) -> NvmeEvictionTier {
+                self.tier
+            }
+            fn evict_for_pressure(&self, target_reclaim_bytes: u64) -> TierEvictionOutcome {
+                match self.tier {
+                    NvmeEvictionTier::ErofsLayers => self
+                        .backend
+                        .oci_image_cache
+                        .evict_erofs_for_pressure(target_reclaim_bytes),
+                    NvmeEvictionTier::OciImages => self
+                        .backend
+                        .oci_image_cache
+                        .evict_oci_images_for_pressure(target_reclaim_bytes),
+                    NvmeEvictionTier::GoldenSnapshots => self
+                        .backend
+                        .evict_golden_snapshots_for_pressure(target_reclaim_bytes),
+                    NvmeEvictionTier::UffdChunks => TierEvictionOutcome::default(),
+                }
+            }
+        }
+        for tier in [
+            NvmeEvictionTier::ErofsLayers,
+            NvmeEvictionTier::OciImages,
+            NvmeEvictionTier::GoldenSnapshots,
+        ] {
+            evictor.register_tier(Arc::new(HostedBackendTier {
+                backend: Arc::clone(self),
+                tier,
+            }));
+        }
+    }
+
+    fn evict_golden_snapshots_for_pressure(
+        &self,
+        target_reclaim_bytes: u64,
+    ) -> TierEvictionOutcome {
+        let Some(golden) = &self.golden_snapshots else {
+            return TierEvictionOutcome::default();
+        };
+        let mut evicted_entries = 0usize;
+        let mut reclaimed_bytes = 0u64;
+        while reclaimed_bytes < target_reclaim_bytes {
+            let Some((key, bytes)) = golden.evict_one_for_pressure() else {
+                break;
+            };
+            if let Some(pool) = &self.dm_thin
+                && let Err(err) = pool.remove_golden_volume(&key)
+            {
+                tracing::warn!(
+                    key = %&key[..12.min(key.len())],
+                    error = %err,
+                    "remove pressure-evicted golden dm-thin LV failed"
+                );
+            }
+            evicted_entries = evicted_entries.saturating_add(1);
+            reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+        }
+        TierEvictionOutcome {
+            evicted_entries,
+            reclaimed_bytes,
+        }
+    }
+
+    fn check_nvme_pressure(&self, trigger: &'static str) {
+        let evictor = self
+            .nvme_evictor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(evictor) = evictor {
+            let _ = evictor.check_and_evict_if_pressured(trigger);
+        }
     }
 
     fn cgroup_manager(&self) -> Option<Arc<dyn crate::cgroup::CgroupManager>> {
@@ -2245,6 +2483,7 @@ impl HostedGuestVmmBackend {
         custom: Option<&CachedOciImage>,
         nested_kvm: bool,
     ) -> Result<(), WorkerError> {
+        self.check_nvme_pressure("golden_capture");
         let golden = self
             .golden_snapshots
             .as_ref()
@@ -3095,6 +3334,7 @@ impl HostedGuestVmmBackend {
                 "claim_uid {claim_uid:?} is not a valid UUID for OCI pull: {err}"
             ))
         })?;
+        self.check_nvme_pressure("oci_pull");
         fs::create_dir_all(&self.oci_image_cache.cache_root).map_err(|err| {
             WorkerError::Vmm(format!(
                 "create OCI image cache root {}: {err}",
@@ -6928,6 +7168,7 @@ mod tests {
             ),
             warm_pull_vm: WarmPullVmState::new(false),
             oci_preseed: OciPreseedState::new(OciPreseedConfig::from_lookup(|_| None)),
+            nvme_evictor: Mutex::new(None),
         };
 
         // Fresh VM on empty slot gets a unique per-incarnation path under
@@ -7127,6 +7368,7 @@ mod tests {
             ),
             warm_pull_vm: WarmPullVmState::new(false),
             oci_preseed: OciPreseedState::new(OciPreseedConfig::from_lookup(|_| None)),
+            nvme_evictor: Mutex::new(None),
         };
 
         let slot = crate::uid_pool::UidSlot {
@@ -7961,6 +8203,7 @@ mod tests {
             ),
             warm_pull_vm: WarmPullVmState::new(false),
             oci_preseed: OciPreseedState::new(OciPreseedConfig::from_lookup(|_| None)),
+            nvme_evictor: Mutex::new(None),
         };
         let conf_spec = VmmLaunchSpec {
             vm_id: "sbx-conf-1".to_owned(),
@@ -8088,6 +8331,104 @@ mod tests {
             .load_ready(&key, "docker.io/library/ubuntu:24.04")
             .expect("sealed 0o444 cache entry must load");
         assert_eq!(loaded.build_id, "0123456789abcdef0123456789abcdef");
+    }
+
+    #[test]
+    fn oci_and_golden_caches_rehydrate_on_restart_and_protect_in_flight_under_pressure() {
+        let dir = tempfile::tempdir().unwrap();
+        let oci_root = dir.path().join("oci-images");
+        let oci_staging = dir.path().join("oci-images-staging");
+        let golden_root = dir.path().join("golden");
+        let golden_staging = dir.path().join("golden-staging");
+        fs::create_dir_all(&oci_root).unwrap();
+        fs::create_dir_all(&golden_root).unwrap();
+
+        // Populate two valid sealed OCI image cache dirs before "restart".
+        let k_old = OciImageCacheState::key_for("docker.io/library/alpine:3.19");
+        let k_new = OciImageCacheState::key_for("docker.io/library/alpine:3.20");
+        for (key, img_ref) in [
+            (&k_old, "docker.io/library/alpine:3.19"),
+            (&k_new, "docker.io/library/alpine:3.20"),
+        ] {
+            let entry_dir = oci_root.join(key);
+            fs::create_dir_all(&entry_dir).unwrap();
+            let disk = entry_dir.join("image.raw");
+            fs::write(&disk, vec![0x22_u8; 4096]).unwrap();
+            let rec = CustomImageDiskRecord {
+                format_version: codewire_local_vmm::image_disk::IMAGE_DISK_FORMAT_VERSION,
+                image_reference: img_ref.to_owned(),
+                build_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                disk_bytes: 4096,
+                erofs_layers: Vec::new(),
+            };
+            fs::write(
+                entry_dir.join("record.json"),
+                serde_json::to_vec(&rec).unwrap(),
+            )
+            .unwrap();
+            fs::set_permissions(&disk, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        // Make k_old older than k_new.
+        let now = std::time::SystemTime::now();
+        fs::File::open(oci_root.join(&k_old))
+            .unwrap()
+            .set_modified(now - Duration::from_secs(300))
+            .unwrap();
+
+        // Rehydrate OCI cache on restart: both entries survive in LRU.
+        let oci_restarted = OciImageCacheState::new(oci_root.clone(), oci_staging, 230_000, 8);
+        assert_eq!(oci_restarted.lru.lock().unwrap().len(), 2);
+
+        // Protect k_old as in-flight: pressure eviction must skip k_old and evict k_new instead.
+        oci_restarted
+            .in_flight
+            .lock()
+            .unwrap()
+            .insert(k_old.clone(), Arc::new(Notify::new()));
+        let oci_outcome = oci_restarted.evict_oci_images_for_pressure(4096);
+        assert_eq!(oci_outcome.evicted_entries, 1);
+        assert!(oci_outcome.reclaimed_bytes >= 4096);
+        assert!(
+            oci_root.join(&k_old).exists(),
+            "in-flight OCI image must never be evicted"
+        );
+        assert!(
+            !oci_root.join(&k_new).exists(),
+            "unprotected OCI image must be evicted"
+        );
+
+        // Populate two dynamic golden snapshot dirs before "restart".
+        for (key, age_secs) in [("golden-old", 300_u64), ("golden-new", 60)] {
+            let gdir = golden_root.join(key);
+            fs::create_dir_all(&gdir).unwrap();
+            fs::write(gdir.join(GOLDEN_MANIFEST_FILE), vec![0x33_u8; 4096]).unwrap();
+            fs::File::open(&gdir)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age_secs))
+                .unwrap();
+        }
+
+        // Rehydrate golden cache on restart: surviving dynamic golden snapshots are retained
+        // in `keep_set` so `prune_stale_golden_snapshots` does not delete them!
+        let golden_restarted =
+            GoldenSnapshotState::new(golden_root.clone(), golden_staging, 220_000, 8);
+        let (_evicted, keep) = golden_restarted.evict_and_keep_set();
+        assert!(keep.contains("golden-old"));
+        assert!(keep.contains("golden-new"));
+
+        // Mark golden-old in-flight: pressure eviction must skip golden-old and evict golden-new.
+        golden_restarted
+            .in_flight
+            .lock()
+            .unwrap()
+            .insert("golden-old".to_owned());
+        let (evicted_key, reclaimed) = golden_restarted
+            .evict_one_for_pressure()
+            .expect("must evict unprotected golden-new");
+        assert_eq!(evicted_key, "golden-new");
+        assert!(reclaimed >= 4096);
+        assert!(golden_root.join("golden-old").exists());
+        assert!(!golden_root.join("golden-new").exists());
     }
 
     #[test]
@@ -8381,6 +8722,7 @@ mod tests {
             oci_image_cache,
             warm_pull_vm: WarmPullVmState::new(false),
             oci_preseed: crate::hosted_guest_oci_preseed::OciPreseedState::new(preseed_config),
+            nvme_evictor: Mutex::new(None),
         }
     }
 

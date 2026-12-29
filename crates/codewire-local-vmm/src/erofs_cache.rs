@@ -241,6 +241,67 @@ pub fn evict_erofs_layer_cache(
     }
 }
 
+/// Evict oldest-mtime unreferenced `.erofs` layer blobs from `cache_dir` until
+/// at least `target_reclaim_bytes` have been unlinked or no unreferenced blobs
+/// remain.
+///
+/// Layer digests in `protected_keys` (referenced by currently cached OCI images
+/// or in-flight pulls) are never evicted. Never follows symlinks or parses
+/// `.erofs` contents.
+pub fn evict_erofs_layer_cache_bytes(
+    cache_dir: &Path,
+    protected_keys: &BTreeSet<String>,
+    target_reclaim_bytes: u64,
+) -> ErofsEvictionStats {
+    let entries = scan_cached_erofs_entries(cache_dir);
+    let mut total_entries = entries.len();
+    let mut total_bytes: u64 = entries
+        .iter()
+        .fold(0_u64, |acc, e| acc.saturating_add(e.size_bytes));
+    if target_reclaim_bytes == 0 {
+        return ErofsEvictionStats {
+            evicted_entries: 0,
+            evicted_bytes: 0,
+            retained_entries: total_entries,
+            retained_bytes: total_bytes,
+        };
+    }
+
+    let mut evictable: Vec<CachedErofsEntry> = entries
+        .into_iter()
+        .filter(|e| !protected_keys.contains(&e.digest))
+        .collect();
+    evictable.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.digest.cmp(&b.digest)));
+
+    let mut evicted_entries = 0_usize;
+    let mut evicted_bytes = 0_u64;
+    for entry in evictable {
+        if evicted_bytes >= target_reclaim_bytes {
+            break;
+        }
+        match fs::remove_file(&entry.path) {
+            Ok(()) => {
+                total_entries = total_entries.saturating_sub(1);
+                total_bytes = total_bytes.saturating_sub(entry.size_bytes);
+                evicted_entries += 1;
+                evicted_bytes = evicted_bytes.saturating_add(entry.size_bytes);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                total_entries = total_entries.saturating_sub(1);
+                total_bytes = total_bytes.saturating_sub(entry.size_bytes);
+            }
+            Err(_) => {}
+        }
+    }
+
+    ErofsEvictionStats {
+        evicted_entries,
+        evicted_bytes,
+        retained_entries: total_entries,
+        retained_bytes: total_bytes,
+    }
+}
+
 /// Background host-side receiver for opaque `.erofs` layer blobs uploaded by a
 /// disposable Phase-1 KVM Pull VM over Cloud Hypervisor hybrid-vsock
 /// (`<vsock.sock>_7787`).
@@ -671,5 +732,28 @@ mod tests {
         assert_eq!(zero_cap.retained_entries, 1);
         assert!(cache.join(format!("{k_oldest_protected}.erofs")).is_file());
         assert!(!cache.join(format!("{k_new_orphan}.erofs")).exists());
+    }
+
+    #[test]
+    fn evict_erofs_layer_cache_bytes_reclaims_oldest_unreferenced_up_to_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("erofs-layer-cache");
+        fs::create_dir_all(&cache).unwrap();
+
+        let k_prot = write_sealed_opaque_layer(&cache, "prot-bytes", 2, 500); // 8 KiB
+        let k_old = write_sealed_opaque_layer(&cache, "old-bytes", 2, 400); // 8 KiB
+        let k_mid = write_sealed_opaque_layer(&cache, "mid-bytes", 2, 300); // 8 KiB
+        let k_new = write_sealed_opaque_layer(&cache, "new-bytes", 2, 100); // 8 KiB
+        let protected = BTreeSet::from([k_prot.clone()]);
+
+        // Reclaim 10 KiB: evicts k_old (8 KiB) + k_mid (8 KiB) = 16 KiB, preserving k_prot and k_new.
+        let stats = evict_erofs_layer_cache_bytes(&cache, &protected, 10 * 1024);
+        assert_eq!(stats.evicted_entries, 2);
+        assert_eq!(stats.evicted_bytes, 16 * 1024);
+        assert_eq!(stats.retained_entries, 2);
+        assert!(cache.join(format!("{k_prot}.erofs")).is_file());
+        assert!(!cache.join(format!("{k_old}.erofs")).exists());
+        assert!(!cache.join(format!("{k_mid}.erofs")).exists());
+        assert!(cache.join(format!("{k_new}.erofs")).is_file());
     }
 }

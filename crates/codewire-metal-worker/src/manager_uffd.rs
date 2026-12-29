@@ -124,6 +124,13 @@ impl MetalVmManager {
         self.nvme_cache.as_ref().map(|c| c.stats())
     }
 
+    /// Block until any queued async NVMe chunk cache writes have completed.
+    pub fn flush_nvme_cache_writes(&self) {
+        if let Some(cache) = &self.nvme_cache {
+            cache.flush_pending_writes();
+        }
+    }
+
     /// Register a verified sparse snapshot manifest and its present chunks on
     /// this worker so peer nodes can demand-page them over UFFD.
     pub fn register_snapshot_chunks(
@@ -267,9 +274,10 @@ impl MetalVmManager {
             };
 
         let upstream: Arc<dyn ChunkSource> = if let Some(cache) = &self.nvme_cache {
-            Arc::new(NvmeReadThroughChunkSource::new(
+            Arc::new(NvmeReadThroughChunkSource::with_manifest(
                 remote_source,
                 Arc::clone(cache),
+                manifest.clone(),
             )) as Arc<dyn ChunkSource>
         } else {
             remote_source
