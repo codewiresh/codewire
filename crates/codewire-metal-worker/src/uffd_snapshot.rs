@@ -29,6 +29,7 @@ use crate::uffd_r2::{
     encrypt_r2_chunk, r2_chunk_object_key, validate_org_id,
 };
 use crate::uffd_scheduler::build_reap_hot_chunks;
+use crate::uffd_subframe::encrypt_r2_chunk_v3;
 
 /// Default bounded concurrency for parallel R2 chunk uploads (#8539).
 pub const DEFAULT_R2_UPLOAD_CONCURRENCY: usize = 12;
@@ -687,8 +688,8 @@ impl ChunkSource for CombinedLocalChunkSource {
 }
 
 /// Stream every present chunk of `manifest` from `chunk_source`, seal each
-/// chunk independently with `CWUFD02\0` (zero-page-stripped, zstd level 1
-/// compressed, AES-256-GCM authenticated), and upload chunks in parallel with
+/// chunk independently with `CWUFD03\0` (64–256 KiB zstd+AEAD sub-frames with
+/// compact authenticated mini-index), and upload chunks in parallel with
 /// bounded concurrency ([`DEFAULT_R2_UPLOAD_CONCURRENCY`]).
 pub async fn upload_sparse_snapshot_to_r2(
     store: &dyn R2ObjectStore,
@@ -705,15 +706,15 @@ pub async fn upload_sparse_snapshot_to_r2(
         manifest,
         dek,
         base_nonce,
-        R2ChunkFormat::V2PackedZstd,
+        R2ChunkFormat::V3SubframeZstd,
         DEFAULT_R2_UPLOAD_CONCURRENCY,
     )
     .await
 }
 
 /// Parallel variant of [`upload_sparse_snapshot_to_r2`] allowing explicit
-/// selection of [`R2ChunkFormat`] (`CWUFD01\0` vs `CWUFD02\0`) and upload
-/// concurrency (clamped to `1..=MAX_R2_UPLOAD_CONCURRENCY`).
+/// selection of [`R2ChunkFormat`] (`CWUFD01\0`, `CWUFD02\0`, or `CWUFD03\0`)
+/// and upload concurrency (clamped to `1..=MAX_R2_UPLOAD_CONCURRENCY`).
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_sparse_snapshot_to_r2_with_options(
     store: &dyn R2ObjectStore,
@@ -750,6 +751,15 @@ pub async fn upload_sparse_snapshot_to_r2_with_options(
                     &plaintext,
                 )?,
                 R2ChunkFormat::V2PackedZstd => encrypt_r2_chunk_v2(
+                    dek,
+                    base_nonce,
+                    &manifest.organization_id,
+                    &manifest.snapshot_id,
+                    manifest.chunk_size_bytes,
+                    desc,
+                    &plaintext,
+                )?,
+                R2ChunkFormat::V3SubframeZstd => encrypt_r2_chunk_v3(
                     dek,
                     base_nonce,
                     &manifest.organization_id,

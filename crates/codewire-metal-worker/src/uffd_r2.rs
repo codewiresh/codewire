@@ -24,7 +24,7 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use async_trait::async_trait;
 use rand::RngCore as _;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RANGE};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -37,6 +37,13 @@ pub use crate::uffd_packed::{
     decompress_zstd_bounded, decrypt_r2_chunk_v2, encode_r2_chunk_aad_v2, encrypt_r2_chunk_v2,
     is_zero_page, pack_nonzero_pages, pack_sparse_page_entries, seal_packed_payload_v2,
     unpack_nonzero_pages,
+};
+pub use crate::uffd_subframe::{
+    CWUFD03_INDEX_PREFIX_FETCH_BYTES, Cwufd03Header, Cwufd03MiniIndex, DEFAULT_SUBFRAME_BYTES,
+    MAX_MINI_INDEX_PREFIX_BYTES, MAX_SUBFRAME_BYTES, MIN_SUBFRAME_BYTES, R2_CHUNK_MAGIC_V3,
+    R2_CHUNK_V3_HEADER_BYTES, SubframeIndexEntry, SubframeSlice, decrypt_mini_index_v3,
+    decrypt_r2_chunk_v3, decrypt_subframe_v3, encrypt_r2_chunk_v3,
+    encrypt_r2_chunk_v3_with_subframe_size, parse_cwufd03_header,
 };
 
 /// Fixed 8-byte binary header magic for AEAD-sealed UFFD R2 chunks.
@@ -53,8 +60,7 @@ pub const R2_CHUNK_HEADER_BYTES: usize = R2_CHUNK_MAGIC.len() + R2_BASE_NONCE_BY
 pub const DEFAULT_R2_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 
 const AAD_DOMAIN_PREFIX: &[u8] = b"cwuffd-r2-v1\0";
-const MAX_SEALED_CHUNK_HTTP_BYTES: usize =
-    MAX_PACKED_COMPRESSED_BYTES + R2_CHUNK_V2_HEADER_BYTES + R2_AEAD_TAG_BYTES + 16 * 1024;
+const MAX_SEALED_CHUNK_HTTP_BYTES: usize = MAX_PACKED_COMPRESSED_BYTES + 128 * 1024;
 const DEFAULT_HTTP_R2_POOL_MAX_IDLE_PER_HOST: usize = 16;
 const DEFAULT_HTTP_R2_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -397,6 +403,37 @@ pub fn decrypt_r2_chunk(
 pub trait R2ObjectStore: Send + Sync {
     async fn get_object(&self, object_key: &str) -> Result<Vec<u8>, WorkerError>;
     async fn put_object(&self, object_key: &str, data: Vec<u8>) -> Result<(), WorkerError>;
+
+    /// Fetch an inclusive byte range `[start..=end_inclusive]` via HTTP
+    /// `Range: bytes=start-end`. Clamps `end_inclusive` to EOF when it extends
+    /// past the end of the object (per RFC 9110 §14.1.2).
+    async fn get_object_range(
+        &self,
+        object_key: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<Vec<u8>, WorkerError> {
+        if start > end_inclusive {
+            return Err(WorkerError::InvalidRequest(format!(
+                "invalid R2 byte range {start}..={end_inclusive}"
+            )));
+        }
+        let full = self.get_object(object_key).await?;
+        let start_usize = usize::try_from(start)
+            .map_err(|_| WorkerError::InvalidRequest("R2 range start exceeds usize".into()))?;
+        if start_usize >= full.len() {
+            return Err(WorkerError::EpochFencingViolation(format!(
+                "R2 range start {start} out of bounds for object {object_key} ({} bytes)",
+                full.len()
+            )));
+        }
+        let end_exclusive = usize::try_from(end_inclusive)
+            .ok()
+            .and_then(|e| e.checked_add(1))
+            .unwrap_or(full.len())
+            .min(full.len());
+        Ok(full[start_usize..end_exclusive].to_vec())
+    }
 }
 
 /// In-memory R2 object store for deterministic tests and benchmarks.
@@ -404,6 +441,8 @@ pub trait R2ObjectStore: Send + Sync {
 pub struct InMemoryR2ObjectStore {
     objects: Mutex<HashMap<String, Vec<u8>>>,
     get_count: AtomicU64,
+    range_get_count: AtomicU64,
+    range_bytes_fetched: AtomicU64,
     put_count: AtomicU64,
 }
 
@@ -417,6 +456,10 @@ impl std::fmt::Debug for InMemoryR2ObjectStore {
         f.debug_struct("InMemoryR2ObjectStore")
             .field("object_count", &object_count)
             .field("get_count", &self.get_count.load(Ordering::Acquire))
+            .field(
+                "range_get_count",
+                &self.range_get_count.load(Ordering::Acquire),
+            )
             .field("put_count", &self.put_count.load(Ordering::Acquire))
             .finish()
     }
@@ -429,6 +472,14 @@ impl InMemoryR2ObjectStore {
 
     pub fn get_count(&self) -> u64 {
         self.get_count.load(Ordering::Acquire)
+    }
+
+    pub fn range_get_count(&self) -> u64 {
+        self.range_get_count.load(Ordering::Acquire)
+    }
+
+    pub fn range_bytes_fetched(&self) -> u64 {
+        self.range_bytes_fetched.load(Ordering::Acquire)
     }
 
     pub fn put_count(&self) -> u64 {
@@ -510,6 +561,41 @@ impl R2ObjectStore for InMemoryR2ObjectStore {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(object_key.to_owned(), data);
         Ok(())
+    }
+
+    async fn get_object_range(
+        &self,
+        object_key: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<Vec<u8>, WorkerError> {
+        if start > end_inclusive {
+            return Err(WorkerError::InvalidRequest(format!(
+                "invalid R2 byte range {start}..={end_inclusive}"
+            )));
+        }
+        self.range_get_count.fetch_add(1, Ordering::AcqRel);
+        let guard = self.objects.lock().unwrap_or_else(PoisonError::into_inner);
+        let obj = guard
+            .get(object_key)
+            .ok_or_else(|| WorkerError::NotFound(object_key.to_owned()))?;
+        let start_usize = usize::try_from(start)
+            .map_err(|_| WorkerError::InvalidRequest("R2 range start exceeds usize".into()))?;
+        if start_usize >= obj.len() {
+            return Err(WorkerError::EpochFencingViolation(format!(
+                "R2 range start {start} out of bounds for object {object_key} ({} bytes)",
+                obj.len()
+            )));
+        }
+        let end_exclusive = usize::try_from(end_inclusive)
+            .ok()
+            .and_then(|e| e.checked_add(1))
+            .unwrap_or(obj.len())
+            .min(obj.len());
+        let slice = obj[start_usize..end_exclusive].to_vec();
+        self.range_bytes_fetched
+            .fetch_add(slice.len() as u64, Ordering::AcqRel);
+        Ok(slice)
     }
 }
 
@@ -725,6 +811,123 @@ impl HttpR2ObjectStore {
         }
     }
 
+    async fn get_range_inner(
+        &self,
+        url: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<Vec<u8>, HttpFetchError> {
+        let max_len = end_inclusive
+            .checked_sub(start)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| {
+                HttpFetchError::permanent(WorkerError::InvalidRequest(format!(
+                    "invalid R2 byte range {start}..={end_inclusive}"
+                )))
+            })?;
+        if max_len > MAX_SEALED_CHUNK_HTTP_BYTES {
+            return Err(HttpFetchError::permanent(WorkerError::InvalidRequest(
+                format!(
+                    "R2 Range GET {url} length {max_len} exceeds maximum allowed {MAX_SEALED_CHUNK_HTTP_BYTES}"
+                ),
+            )));
+        }
+        let mut req = self
+            .client
+            .get(url)
+            .header(RANGE, format!("bytes={start}-{end_inclusive}"));
+        if let Some(auth) = self.auth_header_value()? {
+            req = req.header(AUTHORIZATION, auth);
+        }
+        let mut resp = req.send().await.map_err(|err| {
+            HttpFetchError::retryable(WorkerError::Uffd(format!("R2 Range GET {url}: {err}")))
+        })?;
+        let status = resp.status().as_u16();
+        match status {
+            206 => {
+                if let Some(cl) = resp.content_length()
+                    && cl > u64::try_from(max_len).unwrap_or(u64::MAX)
+                {
+                    return Err(HttpFetchError::permanent(
+                        WorkerError::EpochFencingViolation(format!(
+                            "R2 Range GET {url} returned Content-Length {cl} exceeding requested {max_len}"
+                        )),
+                    ));
+                }
+                let cap = resp
+                    .content_length()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .map(|n| n.min(max_len))
+                    .unwrap_or(0);
+                let mut body = Vec::with_capacity(cap);
+                while let Some(chunk) = resp.chunk().await.map_err(|err| {
+                    HttpFetchError::retryable(WorkerError::Uffd(format!(
+                        "read R2 Range GET body {url}: {err}"
+                    )))
+                })? {
+                    if body.len().saturating_add(chunk.len()) > max_len {
+                        return Err(HttpFetchError::permanent(
+                            WorkerError::EpochFencingViolation(format!(
+                                "R2 Range GET {url} body exceeded requested {max_len} bytes"
+                            )),
+                        ));
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(body)
+            }
+            200 => {
+                let mut body = Vec::new();
+                while let Some(chunk) = resp.chunk().await.map_err(|err| {
+                    HttpFetchError::retryable(WorkerError::Uffd(format!(
+                        "read R2 full fallback body {url}: {err}"
+                    )))
+                })? {
+                    if body.len().saturating_add(chunk.len()) > MAX_SEALED_CHUNK_HTTP_BYTES {
+                        return Err(HttpFetchError::permanent(WorkerError::Uffd(format!(
+                            "R2 GET {url} body exceeds maximum allowed {MAX_SEALED_CHUNK_HTTP_BYTES} bytes"
+                        ))));
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                let start_usize = usize::try_from(start).map_err(|_| {
+                    HttpFetchError::permanent(WorkerError::InvalidRequest(
+                        "R2 range start exceeds usize".into(),
+                    ))
+                })?;
+                if start_usize >= body.len() {
+                    return Err(HttpFetchError::permanent(
+                        WorkerError::EpochFencingViolation(format!(
+                            "R2 Range GET {url} start {start} exceeds object length {}",
+                            body.len()
+                        )),
+                    ));
+                }
+                let end_exclusive = start_usize.saturating_add(max_len).min(body.len());
+                Ok(body[start_usize..end_exclusive].to_vec())
+            }
+            401 => Err(HttpFetchError::permanent(WorkerError::Unauthorized)),
+            403 => Err(HttpFetchError::permanent(
+                WorkerError::EpochFencingViolation(format!("R2 gateway denied access to {url}")),
+            )),
+            404 => Err(HttpFetchError::permanent(WorkerError::NotFound(
+                url.to_owned(),
+            ))),
+            416 => Err(HttpFetchError::permanent(
+                WorkerError::EpochFencingViolation(format!(
+                    "R2 Range GET {url} bytes={start}-{end_inclusive} not satisfiable (HTTP 416)"
+                )),
+            )),
+            408 | 429 | 500..=599 => Err(HttpFetchError::retryable(WorkerError::Uffd(format!(
+                "R2 gateway returned transient Range GET HTTP {status} for {url}"
+            )))),
+            code => Err(HttpFetchError::permanent(WorkerError::Uffd(format!(
+                "R2 gateway returned Range GET HTTP {code} for {url}"
+            )))),
+        }
+    }
+
     async fn put_inner(&self, url: &str, data: &[u8]) -> Result<(), HttpFetchError> {
         let mut req = self
             .client
@@ -859,6 +1062,69 @@ impl R2ObjectStore for HttpR2ObjectStore {
             WorkerError::Uffd(format!("R2 object PUT {url} failed with no attempts"))
         }))
     }
+
+    async fn get_object_range(
+        &self,
+        object_key: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<Vec<u8>, WorkerError> {
+        if start > end_inclusive {
+            return Err(WorkerError::InvalidRequest(format!(
+                "invalid R2 byte range {start}..={end_inclusive}"
+            )));
+        }
+        let url = self.url_for(object_key)?;
+        let attempts = self.max_attempts.max(1);
+        let mut last_err = None;
+        for attempt in 1..=attempts {
+            let result = match tokio::time::timeout(
+                self.timeout,
+                self.get_range_inner(&url, start, end_inclusive),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(HttpFetchError::retryable(WorkerError::Uffd(format!(
+                    "R2 range fetch {url} timed out after {}s",
+                    self.timeout.as_secs()
+                )))),
+            };
+            match result {
+                Ok(body) => return Ok(body),
+                Err(fetch_err) => {
+                    if !fetch_err.retryable || attempt == attempts {
+                        return Err(fetch_err.err);
+                    }
+                    let shift = (attempt - 1).min(6);
+                    let backoff = self.base_retry_backoff.saturating_mul(1u32 << shift);
+                    tracing::warn!(
+                        url = %url,
+                        start,
+                        end_inclusive,
+                        attempt,
+                        max_attempts = attempts,
+                        backoff_ms = backoff.as_millis(),
+                        error = %fetch_err.err,
+                        "retrying transient R2 range fetch"
+                    );
+                    last_err = Some(fetch_err.err);
+                    if !backoff.is_zero() {
+                        tokio::time::sleep(backoff).await;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            WorkerError::Uffd(format!("R2 range fetch {url} failed with no attempts"))
+        }))
+    }
+}
+
+#[derive(Clone)]
+enum MiniIndexCacheEntry {
+    V3(Arc<Cwufd03MiniIndex>),
+    Legacy,
 }
 
 /// Chunked AEAD-encrypted R2 [`ChunkSource`] for cold UFFD wakes.
@@ -866,14 +1132,20 @@ impl R2ObjectStore for HttpR2ObjectStore {
 /// Fetches only requested chunks on demand (or during background prefetch),
 /// authenticating each chunk's AES-256-GCM tag against the pinned tenant/org
 /// AAD and verifying its plaintext SHA-256 digest before returning bytes.
+/// For `CWUFD03\0` objects, demand faults fetch only the faulting 64–256 KiB
+/// sub-frame via bounded HTTP `Range:` GET while background prefetch fetches
+/// whole objects.
 pub struct R2AeadChunkSource {
     store: Arc<dyn R2ObjectStore>,
     manifest: ChunkManifest,
     descriptors: HashMap<u32, ChunkDescriptor>,
     dek: Zeroizing<[u8; R2_AES_256_KEY_BYTES]>,
     key_prefix: String,
+    mini_indexes: Mutex<HashMap<u32, MiniIndexCacheEntry>>,
     decrypted_chunks: AtomicU64,
     decrypted_bytes: AtomicU64,
+    subframe_range_fetches: AtomicU64,
+    subframe_bytes_fetched: AtomicU64,
     aead_failures: AtomicU64,
 }
 
@@ -920,8 +1192,11 @@ impl R2AeadChunkSource {
             descriptors,
             dek,
             key_prefix,
+            mini_indexes: Mutex::new(HashMap::new()),
             decrypted_chunks: AtomicU64::new(0),
             decrypted_bytes: AtomicU64::new(0),
+            subframe_range_fetches: AtomicU64::new(0),
+            subframe_bytes_fetched: AtomicU64::new(0),
             aead_failures: AtomicU64::new(0),
         })
     }
@@ -936,6 +1211,14 @@ impl R2AeadChunkSource {
 
     pub fn decrypted_bytes(&self) -> u64 {
         self.decrypted_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn subframe_range_fetches(&self) -> u64 {
+        self.subframe_range_fetches.load(Ordering::Acquire)
+    }
+
+    pub fn subframe_bytes_fetched(&self) -> u64 {
+        self.subframe_bytes_fetched.load(Ordering::Acquire)
     }
 
     pub fn aead_failures(&self) -> u64 {
@@ -972,7 +1255,9 @@ impl ChunkSource for R2AeadChunkSource {
             let chunk_size_bytes = self.manifest.chunk_size_bytes;
             let desc = desc.clone();
             tokio::task::spawn_blocking(move || {
-                if sealed.starts_with(&R2_CHUNK_MAGIC_V2) {
+                if sealed.starts_with(&R2_CHUNK_MAGIC_V3) {
+                    decrypt_r2_chunk_v3(&dek, &org_id, &snap_id, chunk_size_bytes, &desc, &sealed)
+                } else if sealed.starts_with(&R2_CHUNK_MAGIC_V2) {
                     decrypt_r2_chunk_v2(&dek, &org_id, &snap_id, chunk_size_bytes, &desc, &sealed)
                 } else {
                     decrypt_r2_chunk(&dek, &org_id, &snap_id, &desc, &sealed)
@@ -980,6 +1265,15 @@ impl ChunkSource for R2AeadChunkSource {
             })
             .await
             .map_err(|err| WorkerError::Uffd(format!("R2 chunk decrypt task join failed: {err}")))?
+        } else if sealed.starts_with(&R2_CHUNK_MAGIC_V3) {
+            decrypt_r2_chunk_v3(
+                &self.dek,
+                organization_id,
+                snapshot_id,
+                self.manifest.chunk_size_bytes,
+                desc,
+                &sealed,
+            )
         } else if sealed.starts_with(&R2_CHUNK_MAGIC_V2) {
             decrypt_r2_chunk_v2(
                 &self.dek,
@@ -998,6 +1292,134 @@ impl ChunkSource for R2AeadChunkSource {
                 self.decrypted_bytes
                     .fetch_add(plaintext.len() as u64, Ordering::AcqRel);
                 Ok(plaintext)
+            }
+            Err(err) => {
+                self.aead_failures.fetch_add(1, Ordering::AcqRel);
+                Err(err)
+            }
+        }
+    }
+
+    async fn fetch_subframe(
+        &self,
+        organization_id: &str,
+        snapshot_id: &str,
+        chunk_index: u32,
+        offset_in_chunk: usize,
+    ) -> Result<Option<SubframeSlice>, WorkerError> {
+        if organization_id != self.manifest.organization_id
+            || snapshot_id != self.manifest.snapshot_id
+        {
+            self.aead_failures.fetch_add(1, Ordering::AcqRel);
+            return Err(WorkerError::EpochFencingViolation(format!(
+                "cross-tenant R2 sub-frame fetch denied for org={organization_id} snapshot={snapshot_id}"
+            )));
+        }
+        let desc = self
+            .descriptors
+            .get(&chunk_index)
+            .ok_or_else(|| WorkerError::NotFound(format!("{snapshot_id}:chunk:{chunk_index}")))?;
+        let key = r2_chunk_object_key(&self.key_prefix, organization_id, snapshot_id, chunk_index)?;
+
+        let cached_entry = self
+            .mini_indexes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&chunk_index)
+            .cloned();
+
+        let (mini_index, prefetched_prefix) = match cached_entry {
+            Some(MiniIndexCacheEntry::Legacy) => return Ok(None),
+            Some(MiniIndexCacheEntry::V3(idx)) => (idx, None),
+            None => {
+                let prefix = self
+                    .store
+                    .get_object_range(&key, 0, CWUFD03_INDEX_PREFIX_FETCH_BYTES - 1)
+                    .await?;
+                if !prefix.starts_with(&R2_CHUNK_MAGIC_V3) {
+                    self.mini_indexes
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(chunk_index, MiniIndexCacheEntry::Legacy);
+                    return Ok(None);
+                }
+                let parsed = match decrypt_mini_index_v3(
+                    &self.dek,
+                    organization_id,
+                    snapshot_id,
+                    desc,
+                    &prefix,
+                ) {
+                    Ok(idx) => Arc::new(idx),
+                    Err(err) => {
+                        self.aead_failures.fetch_add(1, Ordering::AcqRel);
+                        return Err(err);
+                    }
+                };
+                self.mini_indexes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(chunk_index, MiniIndexCacheEntry::V3(Arc::clone(&parsed)));
+                (parsed, Some(prefix))
+            }
+        };
+
+        let sf_idx = mini_index.subframe_index_for_offset(offset_in_chunk)?;
+        let (sf_off, sf_len) = mini_index.subframe_logical_range(sf_idx)?;
+        let entry = mini_index.entry(sf_idx).ok_or_else(|| {
+            WorkerError::Uffd(format!("CWUFD03 missing mini-index entry {sf_idx}"))
+        })?;
+        if entry.is_zero() {
+            return Ok(Some(SubframeSlice::Zero {
+                offset_in_chunk: sf_off,
+                subframe_size_bytes: mini_index.header.subframe_size_bytes,
+                subframe_index: sf_idx,
+                byte_len: sf_len,
+            }));
+        }
+
+        let (range_start, range_end) = entry.http_byte_range().ok_or_else(|| {
+            WorkerError::EpochFencingViolation("CWUFD03 non-zero sub-frame missing range".into())
+        })?;
+        let sealed_subframe = if let Some(prefix) = &prefetched_prefix
+            && usize::try_from(range_end)
+                .ok()
+                .and_then(|e| e.checked_add(1))
+                .is_some_and(|end_excl| end_excl <= prefix.len())
+        {
+            let start_usize = usize::try_from(range_start).unwrap_or(0);
+            let end_excl = usize::try_from(range_end).unwrap_or(0) + 1;
+            prefix[start_usize..end_excl].to_vec()
+        } else {
+            self.store
+                .get_object_range(&key, range_start, range_end)
+                .await?
+        };
+        let fetched_wire_bytes = sealed_subframe.len() as u64;
+
+        let decrypted = decrypt_subframe_v3(
+            &self.dek,
+            organization_id,
+            snapshot_id,
+            self.manifest.chunk_size_bytes,
+            desc,
+            &mini_index,
+            sf_idx,
+            &sealed_subframe,
+        );
+        match decrypted {
+            Ok(data) => {
+                self.subframe_range_fetches.fetch_add(1, Ordering::AcqRel);
+                self.subframe_bytes_fetched
+                    .fetch_add(fetched_wire_bytes, Ordering::AcqRel);
+                self.decrypted_bytes
+                    .fetch_add(data.len() as u64, Ordering::AcqRel);
+                Ok(Some(SubframeSlice::Data {
+                    offset_in_chunk: sf_off,
+                    subframe_size_bytes: mini_index.header.subframe_size_bytes,
+                    subframe_index: sf_idx,
+                    data,
+                }))
             }
             Err(err) => {
                 self.aead_failures.fetch_add(1, Ordering::AcqRel);

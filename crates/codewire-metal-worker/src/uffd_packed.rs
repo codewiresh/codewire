@@ -54,8 +54,10 @@ pub enum R2ChunkFormat {
     /// Legacy `CWUFD01\0` raw uncompressed AEAD chunk.
     V1Raw,
     /// `CWUFD02\0` 4 KiB zero-page-stripped, zstd level 1 compressed, AEAD chunk.
-    #[default]
     V2PackedZstd,
+    /// `CWUFD03\0` 64–256 KiB zstd+AEAD sub-frames with compact authenticated mini-index.
+    #[default]
+    V3SubframeZstd,
 }
 
 /// Fast word-aligned check for an all-zero 4 KiB page.

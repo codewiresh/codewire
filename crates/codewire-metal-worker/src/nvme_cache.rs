@@ -1111,6 +1111,34 @@ impl ChunkSource for NvmeReadThroughChunkSource {
         );
         Ok(data)
     }
+
+    async fn fetch_subframe(
+        &self,
+        organization_id: &str,
+        snapshot_id: &str,
+        chunk_index: u32,
+        offset_in_chunk: usize,
+    ) -> Result<Option<crate::uffd_subframe::SubframeSlice>, WorkerError> {
+        // When the full chunk is already warm on local NVMe, return `None` so
+        // the caller resolves the whole chunk locally without a network Range GET.
+        let expected_sha256 = self
+            .manifest
+            .as_ref()
+            .and_then(|m| m.descriptor(chunk_index))
+            .map(|d| d.sha256_hex.as_str());
+        let local_hit = if let Some(sha) = expected_sha256 {
+            self.cache.has_chunk_by_hash(organization_id, sha)?
+        } else {
+            self.cache
+                .has_chunk(organization_id, snapshot_id, chunk_index)?
+        };
+        if local_hit {
+            return Ok(None);
+        }
+        self.upstream
+            .fetch_subframe(organization_id, snapshot_id, chunk_index, offset_in_chunk)
+            .await
+    }
 }
 
 #[cfg(test)]

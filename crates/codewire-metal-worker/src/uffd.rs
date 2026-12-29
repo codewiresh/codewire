@@ -29,6 +29,7 @@ use tokio::sync::watch;
 use crate::error::WorkerError;
 use crate::types::validate_vm_id;
 use crate::uffd_scheduler::{DownloadScheduler, ReapAccessRecorder, compute_reap_prefetch_order};
+use crate::uffd_subframe::{SubframeCoverage, SubframeSlice};
 
 /// Standard Linux host page size (4 KiB).
 pub const HOST_PAGE_SIZE: usize = 4096;
@@ -999,6 +1000,19 @@ pub trait ChunkSource: Send + Sync {
         snapshot_id: &str,
         chunk_index: u32,
     ) -> Result<Vec<u8>, WorkerError>;
+
+    /// Optional bounded sub-frame demand-fault read (e.g. `CWUFD03\0` HTTP
+    /// `Range:` GET). Returns `Ok(None)` when unsupported so callers fall back
+    /// to whole-chunk [`Self::fetch_chunk`].
+    async fn fetch_subframe(
+        &self,
+        _organization_id: &str,
+        _snapshot_id: &str,
+        _chunk_index: u32,
+        _offset_in_chunk: usize,
+    ) -> Result<Option<SubframeSlice>, WorkerError> {
+        Ok(None)
+    }
 }
 
 struct StoredSnapshot {
@@ -1475,6 +1489,41 @@ impl CachedChunkSource {
         }
     }
 
+    /// Fetch one authenticated sub-frame for demand faults when supported by
+    /// the upstream source (e.g. `CWUFD03\0` over HTTP `Range:` GET).
+    pub async fn fetch_subframe_verified(
+        &self,
+        organization_id: &str,
+        snapshot_id: &str,
+        descriptor: &ChunkDescriptor,
+        offset_in_chunk: usize,
+    ) -> Result<Option<SubframeSlice>, WorkerError> {
+        match self
+            .upstream
+            .fetch_subframe(
+                organization_id,
+                snapshot_id,
+                descriptor.chunk_index,
+                offset_in_chunk,
+            )
+            .await
+        {
+            Ok(Some(slice)) => {
+                if let SubframeSlice::Data { ref data, .. } = slice {
+                    self.remote_fetches.fetch_add(1, Ordering::AcqRel);
+                    self.remote_bytes_fetched
+                        .fetch_add(data.len() as u64, Ordering::AcqRel);
+                }
+                Ok(Some(slice))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => {
+                self.integrity_failures.fetch_add(1, Ordering::AcqRel);
+                Err(err)
+            }
+        }
+    }
+
     pub fn cache_hits(&self) -> u64 {
         self.cache_hits.load(Ordering::Acquire)
     }
@@ -1563,6 +1612,8 @@ pub struct UffdPager {
     reap_recorder: ReapAccessRecorder,
     /// Per-chunk completion bitmap (`true` once resolved in guest RAM).
     resolved: Vec<AtomicBool>,
+    /// Per-chunk partial sub-frame coverage for `CWUFD03\0` demand faults.
+    partial_subframes: Mutex<HashMap<u32, SubframeCoverage>>,
     cancelled: AtomicBool,
     cancel_tx: watch::Sender<bool>,
     background_complete: AtomicBool,
@@ -1602,6 +1653,7 @@ impl UffdPager {
             scheduler: None,
             reap_recorder: ReapAccessRecorder::default(),
             resolved,
+            partial_subframes: Mutex::new(HashMap::new()),
             cancelled: AtomicBool::new(false),
             cancel_tx,
             background_complete: AtomicBool::new(false),
@@ -1658,6 +1710,56 @@ impl UffdPager {
         self.cancelled.load(Ordering::Acquire)
     }
 
+    fn copy_unresolved_chunk_runs(
+        &self,
+        chunk_index: u32,
+        chunk_offset: u64,
+        data: &[u8],
+    ) -> Result<(), WorkerError> {
+        let partial = self
+            .partial_subframes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&chunk_index);
+        if let Some(cov) = partial {
+            for (run_off, run_len) in cov.unresolved_byte_ranges(data.len()) {
+                self.resolver.copy_chunk(
+                    chunk_offset + run_off as u64,
+                    &data[run_off..run_off + run_len],
+                )?;
+            }
+            Ok(())
+        } else {
+            self.resolver.copy_chunk(chunk_offset, data)
+        }
+    }
+
+    fn record_subframe_resolved(
+        &self,
+        chunk_index: u32,
+        chunk_len: usize,
+        subframe_size_bytes: u32,
+        subframe_index: u16,
+    ) {
+        let all_done = {
+            let mut guard = self
+                .partial_subframes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let cov = guard
+                .entry(chunk_index)
+                .or_insert_with(|| SubframeCoverage::new(chunk_len, subframe_size_bytes));
+            let done = cov.mark_resolved(subframe_index);
+            if done {
+                guard.remove(&chunk_index);
+            }
+            done
+        };
+        if all_done && !self.resolved[chunk_index as usize].swap(true, Ordering::AcqRel) {
+            self.resolved_count.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
     /// Resolve a guest-RAM page fault at `guest_offset` with demand priority.
     pub async fn handle_demand_fault(
         &self,
@@ -1675,28 +1777,103 @@ impl UffdPager {
         }
 
         let (offset, len) = self.manifest.chunk_offset_and_len(chunk_index)?;
+        let offset_in_chunk = usize::try_from(guest_offset - offset)
+            .map_err(|_| WorkerError::Uffd("fault offset within chunk exceeds usize".into()))?;
+        if self
+            .partial_subframes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&chunk_index)
+            .is_some_and(|cov| cov.is_offset_resolved(offset_in_chunk))
+        {
+            return Ok(FaultResolution::AlreadyResolved { chunk_index });
+        }
+
         if let Some(desc) = self.descriptors.get(&chunk_index) {
             self.reap_recorder.record(chunk_index);
-            let data = if let Some(hit) = self.source.get_cached(
+            if let Some(hit) = self.source.get_cached(
                 &self.manifest.organization_id,
                 &self.manifest.snapshot_id,
                 chunk_index,
             ) {
-                hit
-            } else {
-                let _permit = match &self.scheduler {
-                    Some(scheduler) => Some(scheduler.acquire_demand(&self.vm_id).await),
-                    None => None,
-                };
-                self.source
-                    .fetch_verified(
-                        &self.manifest.organization_id,
-                        &self.manifest.snapshot_id,
-                        desc,
-                    )
-                    .await?
+                self.copy_unresolved_chunk_runs(chunk_index, offset, &hit)?;
+                if !self.resolved[idx].swap(true, Ordering::AcqRel) {
+                    self.resolved_count.fetch_add(1, Ordering::AcqRel);
+                }
+                self.demand_faults.fetch_add(1, Ordering::AcqRel);
+                return Ok(FaultResolution::CopiedChunk {
+                    chunk_index,
+                    byte_len: len,
+                });
+            }
+
+            let _permit = match &self.scheduler {
+                Some(scheduler) => Some(scheduler.acquire_demand(&self.vm_id).await),
+                None => None,
             };
-            self.resolver.copy_chunk(offset, &data)?;
+
+            if let Some(slice) = self
+                .source
+                .fetch_subframe_verified(
+                    &self.manifest.organization_id,
+                    &self.manifest.snapshot_id,
+                    desc,
+                    offset_in_chunk,
+                )
+                .await?
+            {
+                return match slice {
+                    SubframeSlice::Data {
+                        offset_in_chunk: sf_off,
+                        subframe_size_bytes,
+                        subframe_index,
+                        data,
+                    } => {
+                        let byte_len = data.len();
+                        self.resolver.copy_chunk(offset + sf_off as u64, &data)?;
+                        self.record_subframe_resolved(
+                            chunk_index,
+                            len,
+                            subframe_size_bytes,
+                            subframe_index,
+                        );
+                        self.demand_faults.fetch_add(1, Ordering::AcqRel);
+                        Ok(FaultResolution::CopiedChunk {
+                            chunk_index,
+                            byte_len,
+                        })
+                    }
+                    SubframeSlice::Zero {
+                        offset_in_chunk: sf_off,
+                        subframe_size_bytes,
+                        subframe_index,
+                        byte_len,
+                    } => {
+                        self.resolver.zero_chunk(offset + sf_off as u64, byte_len)?;
+                        self.record_subframe_resolved(
+                            chunk_index,
+                            len,
+                            subframe_size_bytes,
+                            subframe_index,
+                        );
+                        self.zero_page_faults.fetch_add(1, Ordering::AcqRel);
+                        Ok(FaultResolution::ZeroPage {
+                            chunk_index,
+                            byte_len,
+                        })
+                    }
+                };
+            }
+
+            let data = self
+                .source
+                .fetch_verified(
+                    &self.manifest.organization_id,
+                    &self.manifest.snapshot_id,
+                    desc,
+                )
+                .await?;
+            self.copy_unresolved_chunk_runs(chunk_index, offset, &data)?;
             if !self.resolved[idx].swap(true, Ordering::AcqRel) {
                 self.resolved_count.fetch_add(1, Ordering::AcqRel);
             }
@@ -1785,7 +1962,7 @@ impl UffdPager {
                 return Ok(());
             }
             if !self.resolved[idx].load(Ordering::Acquire) {
-                self.resolver.copy_chunk(offset, &data)?;
+                self.copy_unresolved_chunk_runs(chunk_index, offset, &data)?;
                 if !self.resolved[idx].swap(true, Ordering::AcqRel) {
                     self.resolved_count.fetch_add(1, Ordering::AcqRel);
                     self.prefetch_chunks.fetch_add(1, Ordering::AcqRel);
