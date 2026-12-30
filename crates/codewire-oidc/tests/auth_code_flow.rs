@@ -1354,3 +1354,162 @@ async fn authorize_skips_auth_request_writes_unless_interactive_login_required()
     assert_eq!(mem_login.0.lock().unwrap().seq, 1);
     assert!(mem_login.0.lock().unwrap().reqs.contains_key("r1"));
 }
+
+#[tokio::test]
+async fn userinfo_rejects_disabled_client() {
+    struct ToggleClients {
+        clients: Clients,
+        disabled: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl ClientStore for ToggleClients {
+        async fn get(&self, id: &str) -> StoreResult<Option<Client>> {
+            let mut found = self.clients.get(id).await?;
+            if let Some(c) = found.as_mut()
+                && c.id == "pub"
+                && self.disabled.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                c.disabled = true;
+            }
+            Ok(found)
+        }
+        async fn verify_secret(&self, id: &str, secret: &str) -> StoreResult<bool> {
+            self.clients.verify_secret(id, secret).await
+        }
+    }
+
+    let mem = Mem::default();
+    let disabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let clients = ToggleClients {
+        clients: Clients {
+            public: client("pub", AuthMethod::None, ApplicationType::UserAgent),
+            confidential: client("conf", AuthMethod::ClientSecretBasic, ApplicationType::Web),
+            code_only: client("codeonly", AuthMethod::None, ApplicationType::UserAgent),
+            confidential_secret: "s3cr3t".into(),
+        },
+        disabled: disabled.clone(),
+    };
+    let p = Provider::builder(ProviderConfig {
+        issuer: Issuer("https://idp.example".into()),
+        paths: Default::default(),
+        scopes_supported: vec!["openid".into(), "profile".into(), "email".into()],
+    })
+    .auth_requests(Arc::new(mem.clone()))
+    .tokens(Arc::new(mem))
+    .clients(Arc::new(clients))
+    .keys(Arc::new(Keys(signing_key())))
+    .authenticator(Arc::new(Auth::Ok("alice")))
+    .build()
+    .unwrap();
+
+    let tokens = issue_via_code(&p).await;
+    assert_eq!(p.userinfo(&tokens.access_token).await.unwrap().sub, "alice");
+
+    // Disabling the client immediately cuts off /userinfo for live tokens.
+    disabled.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = p.userinfo(&tokens.access_token).await.unwrap_err();
+    assert_eq!(err.code, codewire_oidc::ErrorCode::InvalidToken);
+}
+
+#[tokio::test]
+async fn userinfo_rejects_access_token_without_openid_scope() {
+    let (p, mem) = provider_and_store(Auth::Ok("alice"));
+    mem.store_access(
+        "api-only-token",
+        AccessGrant {
+            subject: Subject("alice".into()),
+            client_id: "pub".into(),
+            scopes: Scopes::parse("codewire.api"),
+            sign_in: None,
+        },
+        3600,
+    )
+    .await
+    .unwrap();
+
+    let err = p.userinfo("api-only-token").await.unwrap_err();
+    assert_eq!(err.code, codewire_oidc::ErrorCode::InsufficientScope);
+}
+
+#[tokio::test]
+async fn revoke_revokes_user_token_for_owning_client_only_and_preserves_sign_in() {
+    use codewire_oidc::{UserTokenGrant, UserTokenIssue, UserTokenStore};
+
+    #[derive(Default, Clone)]
+    struct MemUserTokens(Arc<Mutex<HashMap<String, UserTokenGrant>>>);
+
+    #[async_trait::async_trait]
+    impl UserTokenStore for MemUserTokens {
+        async fn store_user_token(
+            &self,
+            token: &str,
+            grant: UserTokenGrant,
+        ) -> StoreResult<UserTokenIssue> {
+            self.0.lock().unwrap().insert(token.to_owned(), grant);
+            Ok(UserTokenIssue::Issued)
+        }
+        async fn revoke_user_token(&self, token: &str, client_id: &str) -> StoreResult<bool> {
+            let mut map = self.0.lock().unwrap();
+            if map.get(token).is_some_and(|g| g.client_id == client_id) {
+                map.remove(token);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+    }
+
+    let mem = Mem::default();
+    let user_tokens = MemUserTokens::default();
+    let clients = Clients {
+        public: client("pub", AuthMethod::None, ApplicationType::UserAgent),
+        confidential: client("conf", AuthMethod::ClientSecretBasic, ApplicationType::Web),
+        code_only: client("codeonly", AuthMethod::None, ApplicationType::UserAgent),
+        confidential_secret: "s3cr3t".into(),
+    };
+    let p = Provider::builder(ProviderConfig {
+        issuer: Issuer("https://idp.example".into()),
+        paths: Default::default(),
+        scopes_supported: vec!["openid".into(), "profile".into(), "email".into()],
+    })
+    .auth_requests(Arc::new(mem.clone()))
+    .tokens(Arc::new(mem.clone()))
+    .user_tokens(Arc::new(user_tokens.clone()))
+    .clients(Arc::new(clients))
+    .keys(Arc::new(Keys(signing_key())))
+    .authenticator(Arc::new(Auth::Ok("alice")))
+    .build()
+    .unwrap();
+
+    let tokens = issue_via_code(&p).await;
+    user_tokens
+        .store_user_token(
+            "user-tok-1",
+            UserTokenGrant {
+                subject: Subject("alice".into()),
+                client_id: "pub".into(),
+                scopes: Scopes::parse("codewire.api"),
+                sign_in: "sign-in-1".into(),
+                expires_in_secs: Some(86_400),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Another client attempting to revoke "pub"'s user token is a no-op.
+    p.revoke("conf", Some("s3cr3t"), "user-tok-1", None)
+        .await
+        .unwrap();
+    assert!(user_tokens.0.lock().unwrap().contains_key("user-tok-1"));
+
+    // The owning client revokes the user token without touching its parent sign-in tokens.
+    p.revoke("pub", None, "user-tok-1", None).await.unwrap();
+    assert!(!user_tokens.0.lock().unwrap().contains_key("user-tok-1"));
+    assert!(
+        p.introspect("pub", None, &tokens.access_token, None)
+            .await
+            .unwrap()
+            .active
+    );
+}

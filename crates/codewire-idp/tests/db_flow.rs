@@ -8862,3 +8862,203 @@ async fn user_token_session_routes(pool: PgPool) {
         assert_eq!(status, 401, "{path} is a browser-session route");
     }
 }
+
+/// RFC 7009 `/api/oauth/revoke` must revoke `oidc_user_tokens` for the owning
+/// client without terminating the parent sign-in, and must not allow another
+/// client to revoke `codewire-cli`'s user token.
+#[tokio::test]
+async fn rfc7009_revoke_revokes_user_token_and_preserves_sign_in() {
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        eprintln!("DATABASE_URL unset — skipping RFC 7009 user token revocation test");
+        return;
+    };
+    in_own_database(
+        &url,
+        "cw_idp_rfc7009_user_token_revoke",
+        rfc7009_user_token_revoke,
+    )
+    .await;
+}
+
+async fn rfc7009_user_token_revoke(pool: PgPool) {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use codewire_oidc::UserTokenLifetime::Days;
+    use codewire_oidc::exchange::ACCESS_TOKEN_TYPE;
+    use tower::ServiceExt as _;
+
+    seed(&pool).await;
+    let p = user_token_provider(&pool).await;
+    let tokens = PgTokenStore::new(pool.clone());
+    cw_sign_in(&tokens, "rev", Some("sign-in-rev")).await;
+
+    let user_token = p
+        .exchange_token(
+            "codewire-cli",
+            None,
+            "rev-access",
+            Some(ACCESS_TOKEN_TYPE),
+            Days(7),
+        )
+        .await
+        .unwrap()
+        .access_token;
+    assert!(
+        bearer(&pool, &user_token).await.is_some(),
+        "exchanged user token must be live before revocation"
+    );
+
+    let app = codewire_oidc::transport::router(p.clone());
+
+    // A different OAuth client calling /api/oauth/revoke returns 200 OK per
+    // RFC 7009 but must not revoke codewire-cli's user token.
+    let other_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/oauth/revoke")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("client_id={CLIENT}&token={user_token}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other_resp.status(), StatusCode::OK);
+    assert!(
+        bearer(&pool, &user_token).await.is_some(),
+        "different client must not revoke another client's user token"
+    );
+
+    // Owning client revokes the user token via /api/oauth/revoke -> 200 OK.
+    let revoke_resp = app
+        .oneshot(
+            Request::post("/api/oauth/revoke")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "client_id=codewire-cli&token={user_token}"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+
+    // The user token is now rejected, while parent access & refresh tokens remain valid.
+    assert!(
+        bearer(&pool, &user_token).await.is_none(),
+        "revoked user token must be rejected"
+    );
+    assert!(
+        tokens.get_access("rev-access").await.unwrap().is_some(),
+        "parent access token must remain valid"
+    );
+    assert!(
+        tokens.get_refresh("rev-refresh").await.unwrap().is_some(),
+        "parent refresh token must remain valid"
+    );
+}
+
+/// Disabled OAuth clients must immediately lose `/api/oauth/userinfo` access
+/// (both at `PgTokenStore::get_access` and `Provider::userinfo`), and access
+/// tokens lacking the `openid` scope must be rejected by `/api/oauth/userinfo`.
+#[tokio::test]
+async fn userinfo_rejects_disabled_client_and_missing_openid_scope() {
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        eprintln!("DATABASE_URL unset — skipping userinfo disabled client test");
+        return;
+    };
+    in_own_database(
+        &url,
+        "cw_idp_userinfo_disabled_client",
+        userinfo_disabled_and_scope,
+    )
+    .await;
+}
+
+async fn userinfo_disabled_and_scope(pool: PgPool) {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use tower::ServiceExt as _;
+
+    seed(&pool).await;
+    let p = user_token_provider(&pool).await;
+    let tokens = PgTokenStore::new(pool.clone());
+    tokens
+        .store_access(
+            "ui-openid-token",
+            codewire_oidc::AccessGrant {
+                subject: codewire_oidc::Subject(USER.into()),
+                client_id: CLIENT.into(),
+                scopes: codewire_oidc::Scopes::parse("openid email profile"),
+                sign_in: None,
+            },
+            3600,
+        )
+        .await
+        .unwrap();
+    tokens
+        .store_access(
+            "ui-api-only-token",
+            codewire_oidc::AccessGrant {
+                subject: codewire_oidc::Subject(USER.into()),
+                client_id: CLIENT.into(),
+                scopes: codewire_oidc::Scopes::parse("codewire.api"),
+                sign_in: None,
+            },
+            3600,
+        )
+        .await
+        .unwrap();
+
+    let app = codewire_oidc::transport::router(p);
+
+    // Baseline: enabled client with openid scope succeeds.
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/oauth/userinfo")
+                .header(header::AUTHORIZATION, "Bearer ui-openid-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+
+    // Missing openid scope is rejected with 403 insufficient_scope.
+    let scope_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/oauth/userinfo")
+                .header(header::AUTHORIZATION, "Bearer ui-api-only-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scope_resp.status(), StatusCode::FORBIDDEN);
+
+    // Disabling the client immediately cuts off /api/oauth/userinfo with 401.
+    sqlx::query("UPDATE oidc_clients SET disabled = true WHERE id = $1")
+        .bind(CLIENT)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        tokens
+            .get_access("ui-openid-token")
+            .await
+            .unwrap()
+            .is_none(),
+        "PgTokenStore::get_access must reject tokens of disabled clients"
+    );
+    let disabled_resp = app
+        .oneshot(
+            Request::get("/api/oauth/userinfo")
+                .header(header::AUTHORIZATION, "Bearer ui-openid-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disabled_resp.status(), StatusCode::UNAUTHORIZED);
+}

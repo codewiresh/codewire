@@ -115,4 +115,15 @@ impl UserTokenStore for PgUserTokenStore {
         tx.commit().await.map_err(StoreError::new)?;
         Ok(UserTokenIssue::Issued)
     }
+
+    async fn revoke_user_token(&self, token: &str, client_id: &str) -> StoreResult<bool> {
+        let result =
+            sqlx::query("DELETE FROM oidc_user_tokens WHERE token_hash = $1 AND client_id = $2")
+                .bind(hash_oauth_token(token))
+                .bind(client_id)
+                .execute(&self.pool)
+                .await
+                .map_err(StoreError::new)?;
+        Ok(result.rows_affected() > 0)
+    }
 }

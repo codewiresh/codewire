@@ -71,6 +71,9 @@ pub enum ErrorCode {
     /// `invalid_token` (RFC 6750 — a bad/expired access token at a protected
     /// resource such as the userinfo endpoint)
     InvalidToken,
+    /// `insufficient_scope` (RFC 6750 — access token lacks a required scope
+    /// such as `openid` on the userinfo endpoint)
+    InsufficientScope,
     /// `unauthorized_client`
     UnauthorizedClient,
     /// `unsupported_grant_type`
@@ -111,6 +114,7 @@ impl ErrorCode {
             ErrorCode::InvalidClient => "invalid_client",
             ErrorCode::InvalidGrant => "invalid_grant",
             ErrorCode::InvalidToken => "invalid_token",
+            ErrorCode::InsufficientScope => "insufficient_scope",
             ErrorCode::UnauthorizedClient => "unauthorized_client",
             ErrorCode::UnsupportedGrantType => "unsupported_grant_type",
             ErrorCode::UnsupportedResponseType => "unsupported_response_type",

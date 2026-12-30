@@ -1167,4 +1167,174 @@ mod database_tests {
         .await;
         db.finish(result).await
     }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TEST_DATABASE_URL"]
+    async fn db_inbound_channels_enforces_sandbox_creator_ownership() -> anyhow::Result<()> {
+        use crate::api::assistant_channels::{
+            InboundChannelsConfig, get_environment_inbound_channels_core,
+            set_environment_inbound_channels_core,
+        };
+        use crate::test_database_support::TestDatabase;
+
+        let db = TestDatabase::create().await?;
+        let result = async {
+            let org_id = "org-inbound-authz";
+            let creator_id = "user-inbound-creator";
+            let member_id = "user-inbound-member";
+            let admin_id = "user-inbound-admin";
+            let private_env_id = "env-inbound-private";
+            let org_env_id = "env-inbound-org";
+
+            for (uid, email) in [
+                (creator_id, "creator@example.test"),
+                (member_id, "member@example.test"),
+                (admin_id, "admin@example.test"),
+            ] {
+                sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
+                    .bind(uid)
+                    .bind(email)
+                    .execute(&db.pool)
+                    .await?;
+            }
+            sqlx::query(
+                "INSERT INTO organizations (id, name, slug, created_by, assistant_channels_enabled) \
+                 VALUES ($1, 'Inbound Authz Org', 'inbound-authz-org', $2, TRUE)",
+            )
+            .bind(org_id)
+            .bind(admin_id)
+            .execute(&db.pool)
+            .await?;
+            for (uid, role) in [
+                (creator_id, "member"),
+                (member_id, "member"),
+                (admin_id, "admin"),
+            ] {
+                sqlx::query(
+                    "INSERT INTO org_members (id, org_id, user_id, role, created_at) \
+                     VALUES ($1, $2, $3, $4, NOW())",
+                )
+                .bind(format!("mem-{uid}"))
+                .bind(org_id)
+                .bind(uid)
+                .bind(role)
+                .execute(&db.pool)
+                .await?;
+            }
+            for (env_id, visibility) in [(private_env_id, "private"), (org_env_id, "organization")]
+            {
+                sqlx::query(
+                    "INSERT INTO environments (id, org_id, created_by, type, name, state, visibility, project_spec) \
+                     VALUES ($1, $2, $3, 'sandbox', $1, 'running', $4, '{}'::jsonb)",
+                )
+                .bind(env_id)
+                .bind(org_id)
+                .bind(creator_id)
+                .bind(visibility)
+                .execute(&db.pool)
+                .await?;
+            }
+            // Even an explicit `owner` grant on the private Sandbox must not allow
+            // configuring inbound webhooks that execute under `created_by`.
+            sqlx::query(
+                "INSERT INTO environment_access (id, environment_id, user_id, permission, granted_by) \
+                 VALUES ('grant-admin-owner', $1, $2, 'owner', $3)",
+            )
+            .bind(private_env_id)
+            .bind(admin_id)
+            .bind(creator_id)
+            .execute(&db.pool)
+            .await?;
+
+            let state = crate::api::test_state::offline(db.pool.clone()).await;
+            let auth = |uid: &str| AuthUser {
+                user_id: uid.to_owned(),
+                org_id: Some(org_id.to_owned()),
+                is_admin: false,
+                via_api_key: false,
+            };
+            let creator = auth(creator_id);
+            let member = auth(member_id);
+            let admin = auth(admin_id);
+
+            let mut attacker_cfg = InboundChannelsConfig::disabled_default(private_env_id.into());
+            attacker_cfg.enabled = true;
+            attacker_cfg.messaging_enabled = true;
+            attacker_cfg.messaging_allowed_senders = vec!["+15550009999".into()];
+
+            // Non-creator org member and org admin (even with explicit owner grant
+            // or organization visibility) are both denied read and write fail-closed.
+            for caller in [&member, &admin] {
+                for env_id in [private_env_id, org_env_id] {
+                    let get_err =
+                        get_environment_inbound_channels_core(&state, caller, org_id, env_id)
+                            .await
+                            .expect_err("non-creator must be denied inbound channel read");
+                    assert_eq!(get_err.status(), StatusCode::FORBIDDEN);
+
+                    let mut cfg = attacker_cfg.clone();
+                    cfg.environment_id = env_id.to_owned();
+                    let set_err = set_environment_inbound_channels_core(
+                        &state,
+                        caller,
+                        org_id,
+                        cfg,
+                        Some("attacker-secret"),
+                    )
+                    .await
+                    .expect_err("non-creator must be denied inbound channel write");
+                    assert_eq!(set_err.status(), StatusCode::FORBIDDEN);
+                }
+            }
+
+            let row_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM environment_inbound_channels WHERE organization_id = $1",
+            )
+            .bind(org_id)
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(row_count, 0, "failed writes must not create channel rows");
+
+            // Creator can configure and read their own Sandbox's inbound channels.
+            let mut creator_cfg = InboundChannelsConfig::disabled_default(private_env_id.into());
+            creator_cfg.enabled = true;
+            creator_cfg.messaging_enabled = true;
+            creator_cfg.messaging_allowed_senders = vec!["+15551234567".into()];
+            let saved = set_environment_inbound_channels_core(
+                &state,
+                &creator,
+                org_id,
+                creator_cfg,
+                Some("creator-secret"),
+            )
+            .await
+            .expect("creator must be allowed to configure inbound channels");
+            assert!(
+                saved
+                    .messaging_webhook_path
+                    .starts_with("/api/webhooks/channels/messaging/")
+            );
+            assert!(saved.messaging_webhook_secret_configured);
+
+            let fetched =
+                get_environment_inbound_channels_core(&state, &creator, org_id, private_env_id)
+                    .await
+                    .expect("creator must be allowed to read inbound channels");
+            assert_eq!(fetched.messaging_webhook_path, saved.messaging_webhook_path);
+
+            // Non-creators still cannot read the generated webhook path or overwrite it.
+            for caller in [&member, &admin] {
+                assert_eq!(
+                    get_environment_inbound_channels_core(&state, caller, org_id, private_env_id)
+                    .await
+                    .expect_err("non-creator must not read webhook path")
+                    .status(),
+                    StatusCode::FORBIDDEN
+                );
+            }
+            Ok(())
+        }
+        .await;
+        db.finish(result).await
+    }
 }

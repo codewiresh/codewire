@@ -102,7 +102,7 @@ impl Provider {
         })
     }
 
-    /// Revoke an opaque access or refresh token (RFC 7009).
+    /// Revoke an opaque access, refresh, or user token (RFC 7009).
     ///
     /// The caller is authenticated first. Per the RFC, revoking an unknown
     /// token is a success no-op; we additionally no-op (rather than error)
@@ -116,13 +116,22 @@ impl Provider {
     ) -> Result<(), OAuthError> {
         let client = self.authenticated_caller(client_id, client_secret).await?;
 
-        let owner = match self.resolve_token(token, token_type_hint).await? {
-            Some(Resolved::Access(g)) => g.client_id,
-            Some(Resolved::Refresh(g)) => g.client_id,
-            None => return Ok(()),
-        };
-        if owner == client.id {
-            self.tokens().revoke(token).await?;
+        match self.resolve_token(token, token_type_hint).await? {
+            Some(Resolved::Access(g)) => {
+                if g.client_id == client.id {
+                    self.tokens().revoke(token).await?;
+                }
+            }
+            Some(Resolved::Refresh(g)) => {
+                if g.client_id == client.id {
+                    self.tokens().revoke(token).await?;
+                }
+            }
+            None => {
+                if let Some(user_tokens) = self.user_tokens() {
+                    user_tokens.revoke_user_token(token, &client.id).await?;
+                }
+            }
         }
         Ok(())
     }

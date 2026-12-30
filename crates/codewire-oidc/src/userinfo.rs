@@ -25,11 +25,23 @@ impl Provider {
                 OAuthError::new(ErrorCode::InvalidToken, "invalid or expired access token")
             })?;
 
-        let client = self
-            .clients()
-            .get(&grant.client_id)
-            .await?
-            .ok_or_else(|| OAuthError::server_error("client not found"))?;
+        let client = match self.clients().get(&grant.client_id).await? {
+            Some(c) if !c.disabled => c,
+            Some(_) => {
+                return Err(OAuthError::new(
+                    ErrorCode::InvalidToken,
+                    "invalid or expired access token",
+                ));
+            }
+            None => return Err(OAuthError::server_error("client not found")),
+        };
+
+        if !grant.scopes.contains("openid") {
+            return Err(OAuthError::new(
+                ErrorCode::InsufficientScope,
+                "access token missing openid scope",
+            ));
+        }
 
         let extra = self
             .customizer()

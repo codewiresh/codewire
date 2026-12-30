@@ -453,3 +453,45 @@ async fn introspect_and_revoke_over_http() {
         .unwrap();
     assert_eq!(body_json(resp).await["active"], false);
 }
+
+#[tokio::test]
+async fn userinfo_returns_403_insufficient_scope_without_openid() {
+    use codewire_oidc::{AccessGrant, Scopes, Subject};
+
+    let p = test_provider();
+    p.tokens()
+        .store_access(
+            "no-openid-token",
+            AccessGrant {
+                subject: Subject("alice".into()),
+                client_id: "web-app".into(),
+                scopes: Scopes::parse("codewire.api"),
+                sign_in: None,
+            },
+            3600,
+        )
+        .await
+        .unwrap();
+
+    let app = codewire_oidc::transport::router(p);
+    let resp = app
+        .oneshot(
+            Request::get("/api/oauth/userinfo")
+                .header(header::AUTHORIZATION, "Bearer no-openid-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let challenge = resp
+        .headers()
+        .get(header::WWW_AUTHENTICATE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        challenge.contains("insufficient_scope"),
+        "expected insufficient_scope challenge, got {challenge}"
+    );
+}

@@ -292,6 +292,12 @@ pub trait UserTokenStore: Send + Sync {
         token: &str,
         grant: UserTokenGrant,
     ) -> StoreResult<UserTokenIssue>;
+
+    /// Revoke a single user token by its raw value if it belongs to
+    /// `client_id`. Returns `Ok(true)` if a matching token was deleted, or
+    /// `Ok(false)` if unknown or owned by a different client. Revoking a user
+    /// token must not end its parent sign-in.
+    async fn revoke_user_token(&self, token: &str, client_id: &str) -> StoreResult<bool>;
 }
 
 /// Lets the host inject deployment-specific claims into id_tokens and

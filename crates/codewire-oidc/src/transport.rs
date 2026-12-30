@@ -212,6 +212,9 @@ async fn userinfo(State(p): State<Provider>, headers: HeaderMap) -> Response {
         Err(e) if e.code == ErrorCode::InvalidToken => {
             bearer_challenge(StatusCode::UNAUTHORIZED, Some(&e))
         }
+        Err(e) if e.code == ErrorCode::InsufficientScope => {
+            bearer_challenge(StatusCode::FORBIDDEN, Some(&e))
+        }
         Err(e) => oauth_error(&e),
     }
 }

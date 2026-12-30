@@ -2,8 +2,9 @@
 //! webhook ingress for Assistant channels (#6875).
 //!
 //! Every control-plane read/write verifies organization membership and
-//! `organizations.assistant_channels_enabled = true`. Inbound channels default
-//! to `enabled = false` for every Sandbox.
+//! `organizations.assistant_channels_enabled = true`; per-Sandbox inbound
+//! channel configuration additionally requires Sandbox creator ownership.
+//! Inbound channels default to `enabled = false` for every Sandbox.
 
 use aes_gcm::{
     Aes256Gcm, Nonce,
@@ -19,7 +20,9 @@ use sha2::{Digest as _, Sha256};
 use sqlx::Row;
 
 use super::ApiState;
-use super::environments::coded;
+use super::environments::{coded, require_environment_access};
+
+const INBOUND_CHANNEL_ACCESS_DENIED: &str = "Sandbox not found or access denied";
 
 pub mod webhooks;
 
@@ -421,26 +424,39 @@ async fn require_org_feature(state: &ApiState, user: &AuthUser, org_id: &str) ->
     Ok(())
 }
 
-async fn require_org_access_and_feature(
+/// Enforces org membership, the assistant-channels feature flag, owner-level
+/// Sandbox access, and strict creator ownership (`environments.created_by`),
+/// because inbound webhooks dispatch agent actions under the creator's identity.
+async fn require_inbound_channel_owner(
     state: &ApiState,
     user: &AuthUser,
     org_id: &str,
     env_id: &str,
 ) -> AppResult<()> {
     require_org_feature(state, user, org_id).await?;
+    require_environment_access(
+        &state.pool,
+        user,
+        env_id,
+        org_id,
+        "owner",
+        INBOUND_CHANNEL_ACCESS_DENIED,
+    )
+    .await?;
 
-    let env_exists: Option<String> =
-        sqlx::query_scalar("SELECT id FROM environments WHERE id = $1 AND org_id = $2")
+    let creator_id: Option<String> =
+        sqlx::query_scalar("SELECT created_by FROM environments WHERE id = $1 AND org_id = $2")
             .bind(env_id)
             .bind(org_id)
             .fetch_optional(&state.pool)
-            .await?;
+            .await?
+            .flatten();
 
-    if env_exists.is_none() {
+    if creator_id.as_deref() != Some(user.user_id.as_str()) {
         return Err(coded(
-            StatusCode::NOT_FOUND,
-            "environment_not_found",
-            "Sandbox not found in organization",
+            StatusCode::FORBIDDEN,
+            "access_denied",
+            INBOUND_CHANNEL_ACCESS_DENIED,
         ));
     }
     Ok(())
@@ -488,7 +504,7 @@ pub async fn get_environment_inbound_channels_core(
     org_id: &str,
     env_id: &str,
 ) -> AppResult<InboundChannelsConfig> {
-    require_org_access_and_feature(state, user, org_id, env_id).await?;
+    require_inbound_channel_owner(state, user, org_id, env_id).await?;
     let verified_sender = resolve_verified_sendblue_sender(state, org_id, env_id).await?;
     let row = sqlx::query(
         "SELECT environment_id, enabled, agent, wake_on_event, gmail_enabled, gmail_filter, \
@@ -536,7 +552,7 @@ pub async fn set_environment_inbound_channels_core(
     messaging_webhook_secret: Option<&str>,
 ) -> AppResult<InboundChannelsConfig> {
     config = validate_config(config)?;
-    require_org_access_and_feature(state, user, org_id, &config.environment_id).await?;
+    require_inbound_channel_owner(state, user, org_id, &config.environment_id).await?;
 
     let existing: Option<(Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT messaging_webhook_id, messaging_webhook_secret_ciphertext \

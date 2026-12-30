@@ -359,9 +359,11 @@ impl TokenStore for PgTokenStore {
             SELECT token.client_id, token.user_id, token.scopes, token.sign_in_id
             FROM oidc_access_tokens AS token
             JOIN users AS user_account ON user_account.id = token.user_id
+            JOIN oidc_clients AS client ON client.id = token.client_id
             WHERE token.token_hash = $1
               AND token.expires_at > NOW()
               AND user_account.enabled
+              AND NOT client.disabled
             "#,
         )
         .bind(hash_oauth_token(token))
