@@ -121,11 +121,33 @@ printf '# notes\n' >"$repo/docs/notes.md"
 cat >"$work/bin/cargo" <<'SH'
 #!/usr/bin/env bash
 printf 'cargo %s\n' "$*" >>"${FIXTURE_WORK:?}/cargo-calls"
-[ "${1:-}" = metadata ] && printf '{"packages":[]}\n'
+if [ "${1:-}" = metadata ]; then
+  if [ -n "${FAKE_CARGO_METADATA_FILE:-}" ] && [ -f "$FAKE_CARGO_METADATA_FILE" ]; then
+    cat "$FAKE_CARGO_METADATA_FILE"
+  else
+    printf '{"packages":[]}\n'
+  fi
+  exit 0
+fi
 if [ -e "${FIXTURE_WORK}/fail-metal-worker-all-features" ] \
   && [[ " $* " == *" -p codewire-metal-worker "* ]] \
   && [[ " $* " == *" --all-features "* ]]; then
   echo 'error[E0308]: mismatched types under --all-features' >&2
+  exit 1
+fi
+if [ -e "${FIXTURE_WORK}/fail-musl-guest" ] \
+  && [[ " $* " == *" --target x86_64-unknown-linux-musl "* ]]; then
+  echo 'error[E0432]: unresolved import on musl target' >&2
+  exit 1
+fi
+if [ -e "${FIXTURE_WORK}/fail-credential-registry" ] \
+  && [[ " $* " == *" each_forms_hosts_are_pinned_and_match_its_registry_row "* ]]; then
+  echo 'test network::tests::each_forms_hosts_are_pinned_and_match_its_registry_row ... FAILED' >&2
+  exit 1
+fi
+if [ -e "${FIXTURE_WORK}/fail-downstream-tests" ] \
+  && [[ " $* " == *" check --locked --tests "* ]]; then
+  echo 'error[E0063]: missing field in downstream test fixture' >&2
   exit 1
 fi
 exit 0
@@ -526,4 +548,179 @@ CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
 grep -qx key-method-classes "$work/ran" ||
   fail 'method_classes.rs change did not run key-method-classes'
 
-printf '[test-push-check-policy-guards] kind-suite-rows, workspace-hack, select-verification, metal-worker --all-features clippy, darwin-cross, mirror-content, merge-clean, migration-integrity, and key-method-classes gate cleanly\n'
+# 12. Musl target guard (rust-musl-guest-check): checks musl-shipped guest
+#     crates when x86_64-unknown-linux-musl is installed, skips cleanly when
+#     unavailable, and fast-fails on error.
+mkdir -p "$repo/crates/codewire-vmm-guest-probe/src"
+cat >"$repo/crates/codewire-vmm-guest-probe/Cargo.toml" <<'EOF'
+[package]
+name = "codewire-vmm-guest-probe"
+version = "0.0.0"
+EOF
+printf 'pub fn probe() {}\n' >"$repo/crates/codewire-vmm-guest-probe/src/lib.rs"
+cat >"$repo/Cargo.toml" <<'EOF'
+[workspace]
+members = ["crates/demo", "crates/codewire-metal-worker", "crates/codewire-local-vmm", "crates/codewire-vmm-guest-probe"]
+EOF
+sed -i 's/rust_pkg_demo) want demo ;;/rust_pkg_demo) want demo ;;\n    rust_pkg_codewire_vmm_guest_probe) want codewire-vmm-guest-probe ;;/' \
+  "$repo/scripts/dev/kind/test-selected.sh"
+git_fixture checkout -q -b guards-branch "$base_sha"
+git_fixture add Cargo.toml crates/codewire-vmm-guest-probe scripts/dev/kind/test-selected.sh
+git_fixture commit -q -m 'add guest probe crate'
+
+musl_sysroot="$work/musl-sysroot"
+mkdir -p "$musl_sysroot/lib/rustlib"
+cat >"$work/bin/rustc" <<EOF
+#!/usr/bin/env bash
+if [ "\${1:-}" = --print ] && [ "\${2:-}" = sysroot ]; then
+  printf '%s\n' "$musl_sysroot"
+  exit 0
+fi
+printf 'rustc 1.0.0\n'
+EOF
+chmod +x "$work/bin/rustc"
+
+# Without musl stdlib in sysroot, skips cleanly.
+CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+  push_check crates/codewire-vmm-guest-probe/src/lib.rs ||
+  { cat "$work/out" >&2; fail 'guest-probe change without musl target did not skip cleanly'; }
+grep -Fq 'rust-musl-guest-check: skipped' "$work/out" ||
+  { cat "$work/out" >&2; fail 'guest-probe change without musl target did not log skip'; }
+if grep -qx rust-musl-guest-check "$work/ran"; then
+  fail 'guest-probe change ran rust-musl-guest-check without musl target'
+fi
+
+# With musl stdlib installed, runs cargo check --locked --target x86_64-unknown-linux-musl.
+mkdir -p "$musl_sysroot/lib/rustlib/x86_64-unknown-linux-musl"
+CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+  push_check crates/codewire-vmm-guest-probe/src/lib.rs ||
+  { cat "$work/out" >&2; fail 'guest-probe change with musl target failed'; }
+grep -qx rust-musl-guest-check "$work/ran" ||
+  { cat "$work/out" >&2; fail 'guest-probe change did not run rust-musl-guest-check'; }
+grep -Fxq 'cargo check --locked --target x86_64-unknown-linux-musl -p codewire-vmm-guest-probe' "$work/cargo-calls" ||
+  { cat "$work/cargo-calls" >&2; fail 'rust-musl-guest-check did not invoke musl cargo check'; }
+
+touch "$work/fail-musl-guest"
+if CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+  push_check crates/codewire-vmm-guest-probe/src/lib.rs; then
+  fail 'failing rust-musl-guest-check passed push check'
+fi
+grep -Fq 'push check rust-musl-guest-check FAILED' "$work/out" ||
+  { cat "$work/out" >&2; fail 'failing musl check did not report failure'; }
+rm -f "$work/fail-musl-guest"
+
+# Unrelated crate does not run rust-musl-guest-check.
+CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+  push_check crates/demo/src/lib.rs ||
+  { cat "$work/out" >&2; fail 'demo change failed with musl target installed'; }
+if grep -qx rust-musl-guest-check "$work/ran"; then
+  fail 'unrelated crate change ran rust-musl-guest-check'
+fi
+
+# 13. Credential-registry completeness guard runs targeted pinning tests in
+#     codewire-credential-broker, codewire-vmm-guest-probe, and codewire-dashboard-core.
+mkdir -p "$repo/crates/codewire-credential-registry/src" "$repo/crates/codewire-access/src"
+printf '[package]\nname = "codewire-credential-registry"\nversion = "0.0.0"\n' \
+  >"$repo/crates/codewire-credential-registry/Cargo.toml"
+printf 'pub const REGISTRY: usize = 1;\n' >"$repo/crates/codewire-credential-registry/src/lib.rs"
+printf '[package]\nname = "codewire-access"\nversion = "0.0.0"\n' \
+  >"$repo/crates/codewire-access/Cargo.toml"
+printf 'pub const CREDENTIAL_TYPES: usize = 1;\n' >"$repo/crates/codewire-access/src/credential_types.rs"
+sed -i 's/rust_pkg_demo) want demo ;;/rust_pkg_demo) want demo ;;\n    rust_pkg_codewire_credential_registry) want codewire-credential-registry ;;\n    rust_pkg_codewire_access) want codewire-access ;;/' \
+  "$repo/scripts/dev/kind/test-selected.sh"
+git_fixture add crates/codewire-credential-registry crates/codewire-access scripts/dev/kind/test-selected.sh
+git_fixture commit -q -m 'add credential registry fixture crates'
+
+for reg_path in crates/codewire-credential-registry/src/lib.rs crates/codewire-access/src/credential_types.rs; do
+  CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+    push_check "$reg_path" ||
+    { cat "$work/out" >&2; fail "$reg_path failed credential-registry guard"; }
+  grep -qx rust-credential-registry-completeness "$work/ran" ||
+    { cat "$work/out" >&2; fail "$reg_path did not run rust-credential-registry-completeness"; }
+  grep -Fxq 'cargo test --locked -p codewire-credential-broker --lib -- each_forms_hosts_are_pinned_and_match_its_registry_row guest_slot_and_route_values_become_closed_labels' "$work/cargo-calls" ||
+    { cat "$work/cargo-calls" >&2; fail "$reg_path did not run broker registry tests"; }
+  grep -Fxq 'cargo test --locked -p codewire-vmm-guest-probe --lib -- the_slots_and_codes_are_pinned_to_the_registry' "$work/cargo-calls" ||
+    { cat "$work/cargo-calls" >&2; fail "$reg_path did not run guest-probe registry test"; }
+  grep -Fxq 'cargo test --locked -p codewire-dashboard-core --lib -- each_registry_type_is_its_own_dashboard_form_and_label' "$work/cargo-calls" ||
+    { cat "$work/cargo-calls" >&2; fail "$reg_path did not run dashboard-core registry test"; }
+done
+
+touch "$work/fail-credential-registry"
+if CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+  push_check crates/codewire-credential-registry/src/lib.rs; then
+  fail 'failing credential-registry guard passed push check'
+fi
+grep -Fq 'push check rust-credential-registry-completeness FAILED' "$work/out" ||
+  { cat "$work/out" >&2; fail 'failing credential-registry guard did not report failure'; }
+rm -f "$work/fail-credential-registry"
+
+# 14. Downstream --tests compile check runs when a shared library crate's src/
+#     or Cargo.toml changes, skips test-only edits, leaf crates, and workspace-hack.
+mkdir -p "$repo/crates/demo/tests"
+printf '// test only\n' >"$repo/crates/demo/tests/only_test.rs"
+git_fixture add crates/demo/tests/only_test.rs
+git_fixture commit -q -m 'add demo integration test file'
+cat >"$work/fake-metadata.json" <<EOF
+{
+  "workspace_root": "$repo",
+  "workspace_members": ["id-demo", "id-metal", "id-vmm"],
+  "packages": [
+    {
+      "id": "id-demo",
+      "name": "demo",
+      "manifest_path": "$repo/crates/demo/Cargo.toml",
+      "dependencies": []
+    },
+    {
+      "id": "id-metal",
+      "name": "codewire-metal-worker",
+      "manifest_path": "$repo/crates/codewire-metal-worker/Cargo.toml",
+      "dependencies": [{"name": "demo", "path": "$repo/crates/demo"}]
+    },
+    {
+      "id": "id-vmm",
+      "name": "codewire-local-vmm",
+      "manifest_path": "$repo/crates/codewire-local-vmm/Cargo.toml",
+      "dependencies": [{"name": "demo", "path": "$repo/crates/demo"}]
+    }
+  ]
+}
+EOF
+
+FAKE_CARGO_METADATA_FILE="$work/fake-metadata.json" \
+  CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+  push_check crates/demo/src/lib.rs ||
+  { cat "$work/out" >&2; fail 'shared lib change failed downstream tests check'; }
+grep -qx rust-downstream-tests-check "$work/ran" ||
+  { cat "$work/out" >&2; fail 'shared lib change did not run rust-downstream-tests-check'; }
+grep -Fxq 'cargo check --locked --tests -p codewire-local-vmm -p codewire-metal-worker' "$work/cargo-calls" ||
+  { cat "$work/cargo-calls" >&2; fail 'rust-downstream-tests-check did not check direct dependents'; }
+
+touch "$work/fail-downstream-tests"
+if FAKE_CARGO_METADATA_FILE="$work/fake-metadata.json" \
+  CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+  push_check crates/demo/src/lib.rs; then
+  fail 'failing downstream --tests check passed push check'
+fi
+grep -Fq 'push check rust-downstream-tests-check FAILED' "$work/out" ||
+  { cat "$work/out" >&2; fail 'failing downstream --tests check did not report failure'; }
+rm -f "$work/fail-downstream-tests"
+
+# Test-only edits and leaf crates (no direct dependents) skip downstream check.
+FAKE_CARGO_METADATA_FILE="$work/fake-metadata.json" \
+  CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+  push_check crates/demo/tests/only_test.rs ||
+  { cat "$work/out" >&2; fail 'test-only change failed'; }
+if grep -qx rust-downstream-tests-check "$work/ran"; then
+  fail 'test-only edit ran rust-downstream-tests-check'
+fi
+
+FAKE_CARGO_METADATA_FILE="$work/fake-metadata.json" \
+  CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+  push_check crates/codewire-metal-worker/src/lib.rs ||
+  { cat "$work/out" >&2; fail 'leaf crate change failed'; }
+if grep -qx rust-downstream-tests-check "$work/ran"; then
+  fail 'leaf crate with no dependents ran rust-downstream-tests-check'
+fi
+
+printf '[test-push-check-policy-guards] kind-suite-rows, workspace-hack, select-verification, metal-worker --all-features clippy, darwin-cross, mirror-content, merge-clean, migration-integrity, key-method-classes, musl-guest, credential-registry, and downstream-tests guards gate cleanly\n'

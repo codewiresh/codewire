@@ -52,7 +52,7 @@ step() {
   shift
   CPU_SLOT_PREFIX=()
   case "$name" in
-    rust-clippy*|rust-unit-tests-*|desktop-check|darwin-cross-*)
+    rust-clippy*|rust-unit-tests-*|rust-musl-*|rust-credential-registry-completeness|rust-downstream-tests-check|desktop-check|darwin-cross-*)
       cpu_slot_prefix
       if [ "${#CPU_SLOT_PREFIX[@]}" -eq 0 ] && [ -z "${CODEWIRE_CPU_SLOT:-}" ]; then
         preflight_lock_acquire "push check $name" || exit 1
@@ -75,6 +75,8 @@ step() {
 }
 
 declare -A crate_dirs=()
+declare -A shared_lib_crate_dirs=()
+declare -A musl_guest_crates=()
 rust_workspace=false
 detached_desktop=false
 shell_files=()
@@ -96,6 +98,7 @@ kind_suite_rows_changed=false
 workspace_hack_changed=false
 select_verification_changed=false
 metal_worker_all_features_changed=false
+credential_registry_changed=false
 darwin_cli_changed=false
 darwin_transport_changed=false
 darwin_transport_cfg_changed=false
@@ -114,6 +117,13 @@ while IFS= read -r path; do
         detached_desktop=true
       elif [ -f "$dir/Cargo.toml" ] && grep -Fq "\"$dir\"" Cargo.toml; then
         crate_dirs["$dir"]=1
+        case "$path" in
+          "$dir"/src/* | "$dir"/Cargo.toml)
+            if [ "$dir" != crates/codewire-workspace-hack ]; then
+              shared_lib_crate_dirs["$dir"]=1
+            fi
+            ;;
+        esac
       elif [ -f "$dir/Cargo.toml" ] || [[ "$path" == *.rs ]]; then
         # A crate outside the workspace member list: compile the workspace.
         rust_workspace=true
@@ -183,6 +193,22 @@ while IFS= read -r path; do
       ;;
   esac
   case "$path" in
+    crates/codewire-vmm-guest-probe/*)
+      musl_guest_crates["codewire-vmm-guest-probe"]=1
+      ;;
+  esac
+  case "$path" in
+    crates/codewire-credential-registry/* | \
+    crates/codewire-access/src/credential_types.rs | \
+    crates/codewire-access/src/credential_types/* | \
+    crates/codewire-access/src/credential_name.rs | \
+    crates/codewire-access/src/registry.rs | \
+    crates/codewire-access/src/registry/* | \
+    crates/codewire-access/src/model.rs)
+      credential_registry_changed=true
+      ;;
+  esac
+  case "$path" in
     crates/codewire-cli/* | crates/codewire-cli-bin/*)
       darwin_cli_changed=true
       ;;
@@ -208,7 +234,8 @@ while IFS= read -r path; do
 done <"$CHANGED"
 
 rust_needed=false
-if [ "${#crate_dirs[@]}" -gt 0 ] || [ "$rust_workspace" = true ] || [ "$detached_desktop" = true ]; then
+if [ "${#crate_dirs[@]}" -gt 0 ] || [ "$rust_workspace" = true ] || [ "$detached_desktop" = true ] \
+  || [ "${#musl_guest_crates[@]}" -gt 0 ] || [ "$credential_registry_changed" = true ]; then
   rust_needed=true
 fi
 
@@ -279,6 +306,12 @@ if [ "${#transport_rs_files[@]}" -gt 0 ] \
   darwin_transport_cfg_changed=true
 fi
 
+musl_target_available() {
+  local sysroot
+  sysroot="$(rustc --print sysroot 2>/dev/null || true)"
+  [ -n "$sysroot" ] && [ -d "$sysroot/lib/rustlib/x86_64-unknown-linux-musl" ]
+}
+
 darwin_cross_toolchain_available() {
   [ "$(uname -s)" = Linux ] || return 1
   [ -x "$ROOT/scripts/ci/verify/check-darwin-cross.sh" ] || return 1
@@ -319,15 +352,23 @@ fi
 packages=()
 lib_packages=()
 bin_packages=()
+shared_lib_packages=()
 for dir in $(printf '%s\n' "${!crate_dirs[@]}" | LC_ALL=C sort); do
   package="$(sed -nE 's/^name = "([^"]+)"/\1/p' "$dir/Cargo.toml" | head -n 1)"
   [ -n "$package" ] || { echo "push-check: cannot read the package name of $dir" >&2; exit 1; }
   packages+=(-p "$package")
   if [ -f "$dir/src/lib.rs" ] || grep -q '^\[lib\]' "$dir/Cargo.toml"; then
     lib_packages+=(-p "$package")
+    if [ -n "${shared_lib_crate_dirs["$dir"]+x}" ]; then
+      shared_lib_packages+=("$package")
+    fi
   elif [ -f "$dir/src/main.rs" ] || [ -d "$dir/src/bin" ] || grep -q '^\[\[bin\]\]' "$dir/Cargo.toml"; then
     bin_packages+=(-p "$package")
   fi
+done
+musl_guest_packages=()
+for pkg in $(printf '%s\n' "${!musl_guest_crates[@]}" | LC_ALL=C sort); do
+  musl_guest_packages+=(-p "$pkg")
 done
 
 if [ "${#packages[@]}" -gt 0 ] || [ "$rust_workspace" = true ]; then
@@ -533,6 +574,75 @@ if [ "$darwin_transport_changed" = true ]; then
   else
     left_to_ci+=(darwin-cross-transport)
   fi
+fi
+
+if [ "${#musl_guest_packages[@]}" -gt 0 ]; then
+  if musl_target_available; then
+    step rust-musl-guest-check cargo check --locked --target x86_64-unknown-linux-musl "${musl_guest_packages[@]}"
+  else
+    log 'rust-musl-guest-check: skipped (x86_64-unknown-linux-musl target unavailable)'
+    left_to_ci+=(rust-musl-guest-check)
+  fi
+fi
+credential_registry_completeness_tests() {
+  cargo test --locked -p codewire-credential-broker --lib -- \
+    each_forms_hosts_are_pinned_and_match_its_registry_row \
+    guest_slot_and_route_values_become_closed_labels || return $?
+  cargo test --locked -p codewire-vmm-guest-probe --lib -- \
+    the_slots_and_codes_are_pinned_to_the_registry || return $?
+  cargo test --locked -p codewire-dashboard-core --lib -- \
+    each_registry_type_is_its_own_dashboard_form_and_label
+}
+if [ "$credential_registry_changed" = true ]; then
+  step rust-credential-registry-completeness credential_registry_completeness_tests
+fi
+downstream_test_packages=()
+if [ "${#shared_lib_packages[@]}" -gt 0 ]; then
+  downstream_list="$(
+    cargo metadata --locked --no-deps --format-version 1 2>/dev/null \
+    | python3 -I -c '
+import json, os, sys
+
+touched = set(sys.argv[1:])
+try:
+    metadata = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+root = metadata.get("workspace_root")
+members = set(metadata.get("workspace_members", []))
+if not root or not members:
+    sys.exit(0)
+dirs = {}
+for pkg in metadata.get("packages", []):
+    if pkg.get("id") in members:
+        dirs[pkg["name"]] = os.path.relpath(os.path.dirname(pkg["manifest_path"]), root)
+by_dir = {d: name for name, d in dirs.items()}
+dependents = set()
+for pkg in metadata.get("packages", []):
+    if pkg.get("id") not in members:
+        continue
+    name = pkg["name"]
+    if name in touched or name == "codewire-workspace-hack":
+        continue
+    for dep in pkg.get("dependencies", []):
+        dep_path = dep.get("path")
+        if not dep_path:
+            continue
+        dep_dir = os.path.relpath(dep_path, root)
+        if by_dir.get(dep_dir) in touched:
+            dependents.add(name)
+            break
+for name in sorted(dependents):
+    print(name)
+' "${shared_lib_packages[@]}"
+  )" || downstream_list=""
+  while IFS= read -r dep_pkg; do
+    [ -n "$dep_pkg" ] || continue
+    downstream_test_packages+=(-p "$dep_pkg")
+  done <<<"$downstream_list"
+fi
+if [ "${#downstream_test_packages[@]}" -gt 0 ]; then
+  step rust-downstream-tests-check cargo check --locked --tests "${downstream_test_packages[@]}"
 fi
 
 timed total pass "$waited_total" "$((SECONDS - waited_total))"

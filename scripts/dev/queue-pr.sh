@@ -160,7 +160,19 @@ if command -v flock >/dev/null; then
     flock 9
   fi
 fi
-[[ -d "$check_dir/.git" ]] || git clone -q --shared --no-checkout "$root" "$check_dir"
+# A bare-init scratch repo whose alternates point at the calling checkout's
+# common object store (never git clone --shared, which skips alternates when
+# $root has .git/shallow, causing checkout of the merge-tree commit created in
+# $root to fail with "fatal: unable to read tree"). Also heals any existing
+# cached check_dir created before alternates were written explicitly.
+root_git_common="$(git -C "$root" rev-parse --git-common-dir)"
+[[ "$root_git_common" == /* ]] || root_git_common="$root/$root_git_common"
+root_objects="$(cd "$root_git_common/objects" && pwd -P)"
+[[ -d "$check_dir/.git" ]] || git init -q "$check_dir"
+mkdir -p "$check_dir/.git/objects/info"
+if ! grep -qxF "$root_objects" "$check_dir/.git/objects/info/alternates" 2>/dev/null; then
+  printf '%s\n' "$root_objects" >>"$check_dir/.git/objects/info/alternates"
+fi
 git -C "$check_dir" checkout -q -f --detach "$merge"
 git -C "$check_dir" clean -q -fdx
 # Unreadable metadata stops here rather than checking nothing.

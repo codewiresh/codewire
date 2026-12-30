@@ -971,6 +971,37 @@ grep -qxF 'check --locked --all-targets --all-features -p demo' "$work/cargo.log
   fail "queue-pr.sh did not check the touched package: $(cat "$work/cargo.log")"
 grep -qP '\t44\t[0-9]+\t0\tdemo$' "$work/xdg/codewire-queue-pr/times.tsv" || fail 'queue-pr.sh did not record the check'
 [[ -z "$(ls -A "$work/queue-tmp")" ]] || fail "queue-pr.sh left main's copy behind: $(ls -A "$work/queue-tmp")"
+# Shallow canonical checkouts (.git/shallow present) must still check out the
+# merge-tree commit created in $root without "fatal: unable to read tree", both
+# on a fresh cache entry and when self-healing a pre-existing cache dir lacking
+# objects/info/alternates.
+shallow_repo="$work/merge-repo-shallow"
+git clone -q --depth=2 "file://$merge_origin" "$shallow_repo"
+git -C "$shallow_repo" config user.name 'Test Author'
+git -C "$shallow_repo" config user.email 'test@example.invalid'
+[[ -f "$shallow_repo/.git/shallow" ]] || fail 'shallow fixture did not create .git/shallow'
+: >"$work/cargo.log"
+rm -f "$MERGE_TEST_ARGS"
+XDG_CACHE_HOME="$work/xdg-shallow" CARGO_TARGET_DIR="$work/target" FAKE_CARGO_LOG="$work/cargo.log" \
+  TMPDIR="$work/queue-tmp" PATH="$work/merge-bin:$PATH" \
+  bash "$shallow_repo/scripts/dev/queue-pr.sh" 44 'feat: a demo crate' >"$work/queue-shallow.out" 2>&1 ||
+  fail "queue-pr.sh failed from a shallow checkout: $(cat "$work/queue-shallow.out")"
+grep -qF '#44 is queued as "feat: a demo crate (#44)"' "$work/queue-shallow.out" ||
+  fail "queue-pr.sh did not queue #44 from a shallow checkout: $(cat "$work/queue-shallow.out")"
+grep -qxF 'check --locked --all-targets --all-features -p demo' "$work/cargo.log" ||
+  fail "queue-pr.sh from shallow checkout did not check demo: $(cat "$work/cargo.log")"
+# Self-heal a pre-existing check_dir missing objects/info/alternates (as left by
+# git clone --shared from a shallow checkout).
+shallow_key="$(printf '%s' "$(cd "$shallow_repo" && pwd -P)" | sha256sum | cut -c1-16)"
+rm -f "$work/xdg-shallow/codewire-queue-pr/$shallow_key/.git/objects/info/alternates"
+: >"$work/cargo.log"
+rm -f "$MERGE_TEST_ARGS"
+XDG_CACHE_HOME="$work/xdg-shallow" CARGO_TARGET_DIR="$work/target" FAKE_CARGO_LOG="$work/cargo.log" \
+  TMPDIR="$work/queue-tmp" PATH="$work/merge-bin:$PATH" \
+  bash "$shallow_repo/scripts/dev/queue-pr.sh" 44 'feat: a demo crate' >"$work/queue-shallow-heal.out" 2>&1 ||
+  fail "queue-pr.sh did not self-heal missing alternates in cached check_dir: $(cat "$work/queue-shallow-heal.out")"
+grep -qF '#44 is queued as "feat: a demo crate (#44)"' "$work/queue-shallow-heal.out" ||
+  fail "queue-pr.sh did not queue #44 after healing alternates: $(cat "$work/queue-shallow-heal.out")"
 # QUEUE_PR_COPY is removed on exit, so a run refuses one that isn't its own
 # copy, a queue-pr.* directory directly under the temporary directory, and
 # leaves it alone.
