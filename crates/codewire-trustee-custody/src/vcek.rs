@@ -38,6 +38,7 @@ const OID_AMD_BL_SPL: &str = "1.3.6.1.4.1.3704.1.3.1";
 const OID_AMD_TEE_SPL: &str = "1.3.6.1.4.1.3704.1.3.2";
 const OID_AMD_SNP_SPL: &str = "1.3.6.1.4.1.3704.1.3.3";
 const OID_AMD_UCODE_SPL: &str = "1.3.6.1.4.1.3704.1.3.8";
+const OID_AMD_FMC_SPL: &str = "1.3.6.1.4.1.3704.1.3.9";
 
 #[derive(Clone, Copy, Debug)]
 struct ValidityWindow {
@@ -63,12 +64,13 @@ impl ValidityWindow {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct VcekTcbExtensions {
-    bl_spl: Option<u8>,
-    tee_spl: Option<u8>,
-    snp_spl: Option<u8>,
-    ucode_spl: Option<u8>,
+    fmc_spl: Option<u8>,
+    bl_spl: u8,
+    tee_spl: u8,
+    snp_spl: u8,
+    ucode_spl: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -342,10 +344,24 @@ fn extract_tcb_extensions(
     label: &str,
 ) -> Result<VcekTcbExtensions, PeerSyncError> {
     Ok(VcekTcbExtensions {
-        bl_spl: parse_optional_der_u8(cert, OID_AMD_BL_SPL, label, "blSPL")?,
-        tee_spl: parse_optional_der_u8(cert, OID_AMD_TEE_SPL, label, "teeSPL")?,
-        snp_spl: parse_optional_der_u8(cert, OID_AMD_SNP_SPL, label, "snpSPL")?,
-        ucode_spl: parse_optional_der_u8(cert, OID_AMD_UCODE_SPL, label, "ucodeSPL")?,
+        fmc_spl: parse_optional_der_u8(cert, OID_AMD_FMC_SPL, label, "fmcSPL")?,
+        bl_spl: parse_required_der_u8(cert, OID_AMD_BL_SPL, label, "blSPL")?,
+        tee_spl: parse_required_der_u8(cert, OID_AMD_TEE_SPL, label, "teeSPL")?,
+        snp_spl: parse_required_der_u8(cert, OID_AMD_SNP_SPL, label, "snpSPL")?,
+        ucode_spl: parse_required_der_u8(cert, OID_AMD_UCODE_SPL, label, "ucodeSPL")?,
+    })
+}
+
+fn parse_required_der_u8(
+    cert: &X509Certificate<'_>,
+    oid_str: &str,
+    label: &str,
+    field: &str,
+) -> Result<u8, PeerSyncError> {
+    parse_optional_der_u8(cert, oid_str, label, field)?.ok_or_else(|| {
+        PeerSyncError::VcekVerificationFailed(format!(
+            "{label} missing required AMD {field} extension ({oid_str})"
+        ))
     })
 }
 
@@ -373,36 +389,34 @@ fn verify_tcb_extensions(
     tcb: &VcekTcbExtensions,
     parsed: &SnpAttestationReport,
 ) -> Result<(), PeerSyncError> {
-    if let Some(bl) = tcb.bl_spl
-        && parsed.reported_tcb.bootloader != bl
-    {
+    if tcb.fmc_spl != parsed.reported_tcb.fmc {
         return Err(PeerSyncError::VcekVerificationFailed(format!(
-            "report bootloader TCB {} does not match VCEK blSPL {bl}",
-            parsed.reported_tcb.bootloader
+            "report FMC TCB {:?} does not match VCEK fmcSPL {:?}",
+            parsed.reported_tcb.fmc, tcb.fmc_spl
         )));
     }
-    if let Some(tee) = tcb.tee_spl
-        && parsed.reported_tcb.tee != tee
-    {
+    if parsed.reported_tcb.bootloader != tcb.bl_spl {
         return Err(PeerSyncError::VcekVerificationFailed(format!(
-            "report TEE TCB {} does not match VCEK teeSPL {tee}",
-            parsed.reported_tcb.tee
+            "report bootloader TCB {} does not match VCEK blSPL {}",
+            parsed.reported_tcb.bootloader, tcb.bl_spl
         )));
     }
-    if let Some(snp) = tcb.snp_spl
-        && parsed.reported_tcb.snp != snp
-    {
+    if parsed.reported_tcb.tee != tcb.tee_spl {
         return Err(PeerSyncError::VcekVerificationFailed(format!(
-            "report SNP TCB {} does not match VCEK snpSPL {snp}",
-            parsed.reported_tcb.snp
+            "report TEE TCB {} does not match VCEK teeSPL {}",
+            parsed.reported_tcb.tee, tcb.tee_spl
         )));
     }
-    if let Some(ucode) = tcb.ucode_spl
-        && parsed.reported_tcb.microcode != ucode
-    {
+    if parsed.reported_tcb.snp != tcb.snp_spl {
         return Err(PeerSyncError::VcekVerificationFailed(format!(
-            "report microcode TCB {} does not match VCEK ucodeSPL {ucode}",
-            parsed.reported_tcb.microcode
+            "report SNP TCB {} does not match VCEK snpSPL {}",
+            parsed.reported_tcb.snp, tcb.snp_spl
+        )));
+    }
+    if parsed.reported_tcb.microcode != tcb.ucode_spl {
+        return Err(PeerSyncError::VcekVerificationFailed(format!(
+            "report microcode TCB {} does not match VCEK ucodeSPL {}",
+            parsed.reported_tcb.microcode, tcb.ucode_spl
         )));
     }
     Ok(())
@@ -675,5 +689,220 @@ mod tests {
         let (ark, ask, _, _) = make_synthetic_chain(chip_id, tcb, 2030);
         let (_, _, rogue_vcek, _) = make_synthetic_chain(chip_id, tcb, 2030);
         assert!(OfflineStoreVcekVerifier::from_pems(&ark, &ask, &[rogue_vcek]).is_err());
+    }
+
+    fn make_custom_tcb_chain(
+        chip_id: [u8; 64],
+        fmc: Option<u8>,
+        bl: Option<u8>,
+        tee: Option<u8>,
+        snp: Option<u8>,
+        ucode: Option<u8>,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, EcdsaKeyPair) {
+        let mut ark_params = CertificateParams::default();
+        ark_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let mut ark_dn = DistinguishedName::new();
+        ark_dn.push(DnType::CommonName, "ARK-Test");
+        ark_params.distinguished_name = ark_dn;
+        ark_params.not_before = date_time_ymd(2025, 1, 1);
+        ark_params.not_after = date_time_ymd(2035, 1, 1);
+        let ark_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let ark_cert = ark_params.self_signed(&ark_key).unwrap();
+
+        let mut ask_params = CertificateParams::default();
+        ask_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let mut ask_dn = DistinguishedName::new();
+        ask_dn.push(DnType::CommonName, "ASK-Test");
+        ask_params.distinguished_name = ask_dn;
+        ask_params.not_before = date_time_ymd(2025, 1, 1);
+        ask_params.not_after = date_time_ymd(2035, 1, 1);
+        let ask_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let ask_cert = ask_params.signed_by(&ask_key, &ark_cert, &ark_key).unwrap();
+
+        let mut vcek_params = CertificateParams::default();
+        vcek_params.is_ca = IsCa::NoCa;
+        let mut vcek_dn = DistinguishedName::new();
+        vcek_dn.push(DnType::CommonName, "SEV-VCEK-Test");
+        vcek_params.distinguished_name = vcek_dn;
+        vcek_params.not_before = date_time_ymd(2025, 1, 1);
+        vcek_params.not_after = date_time_ymd(2030, 1, 1);
+        vcek_params
+            .custom_extensions
+            .push(CustomExtension::from_oid_content(
+                &[1, 3, 6, 1, 4, 1, 3704, 1, 4],
+                chip_id.to_vec(),
+            ));
+        if let Some(v) = fmc {
+            vcek_params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &[1, 3, 6, 1, 4, 1, 3704, 1, 3, 9],
+                    der_u8_int(v),
+                ));
+        }
+        if let Some(v) = bl {
+            vcek_params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &[1, 3, 6, 1, 4, 1, 3704, 1, 3, 1],
+                    der_u8_int(v),
+                ));
+        }
+        if let Some(v) = tee {
+            vcek_params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &[1, 3, 6, 1, 4, 1, 3704, 1, 3, 2],
+                    der_u8_int(v),
+                ));
+        }
+        if let Some(v) = snp {
+            vcek_params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &[1, 3, 6, 1, 4, 1, 3704, 1, 3, 3],
+                    der_u8_int(v),
+                ));
+        }
+        if let Some(v) = ucode {
+            vcek_params
+                .custom_extensions
+                .push(CustomExtension::from_oid_content(
+                    &[1, 3, 6, 1, 4, 1, 3704, 1, 3, 8],
+                    der_u8_int(v),
+                ));
+        }
+
+        let vcek_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let vcek_cert = vcek_params
+            .signed_by(&vcek_key, &ask_cert, &ask_key)
+            .unwrap();
+        let ring_vcek_key = EcdsaKeyPair::from_pkcs8(
+            &ECDSA_P384_SHA384_FIXED_SIGNING,
+            vcek_key.serialize_der().as_slice(),
+            &SystemRandom::new(),
+        )
+        .unwrap();
+
+        (
+            ark_cert.pem().into_bytes(),
+            ask_cert.pem().into_bytes(),
+            vcek_cert.pem().into_bytes(),
+            ring_vcek_key,
+        )
+    }
+
+    fn build_signed_turin_snp_report(
+        chip_id: [u8; 64],
+        fmc: u8,
+        tcb: (u8, u8, u8, u8),
+        vcek_key: &EcdsaKeyPair,
+    ) -> ([u8; SNP_REPORT_LEN], SnpAttestationReport) {
+        let mut raw = [0u8; SNP_REPORT_LEN];
+        raw[0x000..0x004].copy_from_slice(&3u32.to_le_bytes()); // version 3
+        raw[0x008..0x010].copy_from_slice(&0x30000u64.to_le_bytes()); // policy
+        raw[0x030..0x034].copy_from_slice(&0u32.to_le_bytes()); // vmpl 0
+        raw[0x034..0x038].copy_from_slice(&SNP_SIG_ALGO_ECDSA_P384_SHA384.to_le_bytes());
+        raw[0x090..0x0c0].copy_from_slice(&[0xab; 48]); // measurement
+        // reported_tcb (Turin layout: fmc=0, bl=1, tee=2, snp=3, ucode=7)
+        raw[0x180] = fmc;
+        raw[0x181] = tcb.0;
+        raw[0x182] = tcb.1;
+        raw[0x183] = tcb.2;
+        raw[0x187] = tcb.3;
+        raw[0x188] = 0x1a; // EPYC 9005 Turin family
+        raw[0x1a0..0x1e0].copy_from_slice(&chip_id);
+
+        let sig = vcek_key
+            .sign(&SystemRandom::new(), &raw[..SNP_REPORT_SIGNED_LEN])
+            .unwrap();
+        let sig_bytes = sig.as_ref();
+        for i in 0..48 {
+            raw[0x2a0 + i] = sig_bytes[47 - i];
+            raw[0x2e8 + i] = sig_bytes[95 - i];
+        }
+
+        let parsed = SnpAttestationReport::from_raw_bytes(&raw).unwrap();
+        assert_eq!(parsed.reported_tcb.fmc, Some(fmc));
+        (raw, parsed)
+    }
+
+    #[test]
+    fn rejects_vcek_missing_required_tcb_spl_extensions() {
+        let chip_id = [0x42; 64];
+        for (bl, tee, snp, ucode, expected_field) in [
+            (None, Some(0), Some(22), Some(219), "blSPL"),
+            (Some(4), None, Some(22), Some(219), "teeSPL"),
+            (Some(4), Some(0), None, Some(219), "snpSPL"),
+            (Some(4), Some(0), Some(22), None, "ucodeSPL"),
+        ] {
+            let (ark, ask, vcek, _) = make_custom_tcb_chain(chip_id, None, bl, tee, snp, ucode);
+            let err = OfflineStoreVcekVerifier::from_pems(&ark, &ask, &[vcek]).unwrap_err();
+            assert!(
+                matches!(&err, PeerSyncError::VcekVerificationFailed(msg) if msg.contains(expected_field)),
+                "missing {expected_field} must fail closed, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verifies_and_enforces_turin_fmc_spl() {
+        let chip_id = [0x77; 64];
+        let tcb = (4, 0, 22, 219);
+        let now = date_time_ymd(2026, 12, 22).unix_timestamp();
+
+        // 1. Turin report with matching VCEK fmcSPL=1 passes.
+        let (ark, ask, vcek, key) = make_custom_tcb_chain(
+            chip_id,
+            Some(1),
+            Some(tcb.0),
+            Some(tcb.1),
+            Some(tcb.2),
+            Some(tcb.3),
+        );
+        let verifier = OfflineStoreVcekVerifier::from_pems(&ark, &ask, &[vcek]).unwrap();
+        let (raw_ok, parsed_ok) = build_signed_turin_snp_report(chip_id, 1, tcb, &key);
+        verifier
+            .verify_vcek_signature_at(&raw_ok, &parsed_ok, now)
+            .unwrap();
+
+        // 2. Turin report with fmc=1 against VCEK fmcSPL=2 fails closed.
+        let (ark2, ask2, vcek2, key2) = make_custom_tcb_chain(
+            chip_id,
+            Some(2),
+            Some(tcb.0),
+            Some(tcb.1),
+            Some(tcb.2),
+            Some(tcb.3),
+        );
+        let verifier2 = OfflineStoreVcekVerifier::from_pems(&ark2, &ask2, &[vcek2]).unwrap();
+        let (raw_mismatch, parsed_mismatch) = build_signed_turin_snp_report(chip_id, 1, tcb, &key2);
+        let err = verifier2
+            .verify_vcek_signature_at(&raw_mismatch, &parsed_mismatch, now)
+            .unwrap_err();
+        assert!(matches!(err, PeerSyncError::VcekVerificationFailed(_)));
+
+        // 3. Turin report with fmc=1 against VCEK missing fmcSPL fails closed.
+        let (ark3, ask3, vcek3, key3) = make_custom_tcb_chain(
+            chip_id,
+            None,
+            Some(tcb.0),
+            Some(tcb.1),
+            Some(tcb.2),
+            Some(tcb.3),
+        );
+        let verifier3 = OfflineStoreVcekVerifier::from_pems(&ark3, &ask3, &[vcek3]).unwrap();
+        let (raw_missing, parsed_missing) = build_signed_turin_snp_report(chip_id, 1, tcb, &key3);
+        let err = verifier3
+            .verify_vcek_signature_at(&raw_missing, &parsed_missing, now)
+            .unwrap_err();
+        assert!(matches!(err, PeerSyncError::VcekVerificationFailed(_)));
+
+        // 4. Non-Turin report (fmc=None) against Turin VCEK carrying fmcSPL=1 fails closed.
+        let (raw_genoa, parsed_genoa) = build_signed_snp_report(chip_id, tcb, &key);
+        let err = verifier
+            .verify_vcek_signature_at(&raw_genoa, &parsed_genoa, now)
+            .unwrap_err();
+        assert!(matches!(err, PeerSyncError::VcekVerificationFailed(_)));
     }
 }

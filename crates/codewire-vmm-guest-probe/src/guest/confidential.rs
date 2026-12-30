@@ -57,7 +57,7 @@ use crate::confidential::{CONFIDENTIAL_WORKSPACE_DISK_SERIAL, INIT_DATA_DISK_SER
 use crate::hosted_control::HostedSettings;
 use crate::image_disk::{IMAGE_DISK_MOUNT, IMAGE_DISK_SERIAL};
 use crate::workspace_plan::WorkspacePlan;
-use crate::{GuestBootStage, Sha256Value};
+use crate::{GuestBootStage, Seed, Sha256Value};
 
 /// Exact kernel command-line marker selecting the confidential SEV-SNP boot path.
 pub(super) const CONFIDENTIAL_CMDLINE_TOKEN: &str = "codewire.confidential=1";
@@ -75,7 +75,27 @@ const DM_INTEGRITY_PROVIDED_SECTORS_OFFSET: usize = 16;
 /// (must match `codewire_daemon_proto::WORKSPACE_BINDING_TLS_ROOTS_FILE`).
 const MEASURED_BINDING_ROOTS_FILENAME: &str = "ca.crt";
 const WORKSPACE_BINDING_URL_ENV: &str = "CODEWIRE_WORKSPACE_BINDING_URL";
+#[cfg(test)]
 const SANDBOX_API_PROXY_ENV: &str = "CODEWIRE_SANDBOX_API_PROXY";
+
+/// Strict allowlist of untrusted host-delivered `HostedSettings.environment`
+/// keys permitted into a confidential AMD SEV-SNP guest daemon.
+///
+/// Only non-authoritative broker-mode routing and Pod identity hints pass
+/// through; security-critical keys (`CODEWIRE_INLINE_BINDING_PUBKEY`,
+/// `CODEWIRE_PREBOOT_STANDBY`, `CODEWIRE_WORKSPACE_SHIM_ADDR`,
+/// `CODEWIRE_TAILNET_HOST_TERMINATED`, `CODEWIRE_SANDBOX_API_PROXY`, `HOME`,
+/// `USER`, and any unknown key) are stripped before measured `init_data`
+/// anchors are inserted.
+const CONFIDENTIAL_ALLOWED_HOSTED_ENVIRONMENT_NAMES: [&str; 7] = [
+    "CODEWIRE_API_ADDR",
+    "CODEWIRE_CLUSTER_DNS_IP",
+    "CODEWIRE_DERP_ADDR",
+    "CODEWIRE_EGRESS_STREAM_ADDR",
+    "CODEWIRE_MESH_ADDR",
+    "CODEWIRE_POD_UID",
+    "CODEWIRE_WORKSPACE_BINDING_ADDR",
+];
 
 /// Returns `true` iff the kernel command line contains the exact token
 /// `codewire.confidential=1`.
@@ -240,13 +260,55 @@ impl KbsTransport for CliKbsTransport {
     }
 }
 
+/// Validates an unmeasured `CWSEED1` seed for confidential AMD SEV-SNP boot
+/// and returns a stripped framing-only [`Seed`] containing solely non-security
+/// host-guest vsock framing metadata (`vm_id`, `generation`,
+/// `daemon_vsock_port`, `auth_token`, `hosted`, `docker_data_disk`).
+///
+/// Fails closed if the untrusted host attempts to inject an egress CA root,
+/// managed credential client selection, or credential placeholders through
+/// unmeasured `CWSEED1`.
+pub fn validate_and_strip_confidential_seed(seed: &Seed) -> Result<Seed> {
+    ensure!(
+        seed.egress_ca().is_none(),
+        "unmeasured CWSEED1 egress_ca is forbidden in confidential SEV-SNP mode"
+    );
+    ensure!(
+        seed.managed_credential_clients() == codewire_access::ManagedCredentialClients::default(),
+        "unmeasured CWSEED1 managed_credential_clients are forbidden in confidential SEV-SNP mode"
+    );
+    ensure!(
+        seed.credential_placeholders().entries().is_empty(),
+        "unmeasured CWSEED1 credential_placeholders are forbidden in confidential SEV-SNP mode"
+    );
+    let mut framing = Seed::new(
+        seed.vm_id(),
+        seed.generation(),
+        seed.daemon_vsock_port(),
+        seed.auth_token(),
+    )
+    .context("construct confidential framing-only seed")?;
+    if seed.hosted() {
+        framing = framing.with_hosted();
+    }
+    if seed.docker_data_disk() {
+        framing = framing.with_docker_data_disk();
+    }
+    Ok(framing)
+}
+
 /// Enforces measured `init_data` trust anchors onto untrusted host-delivered
-/// [`HostedSettings`].
+/// [`HostedSettings`] using a strict allowlist.
 ///
 /// The untrusted host can never redirect `CODEWIRE_WORKSPACE_BINDING_URL`,
-/// inject additional TLS roots, enable host-terminated tailnet, or point the
-/// guest daemon at a host sandbox API proxy.
+/// inject additional TLS roots, enable host-terminated tailnet, point the
+/// guest daemon at a host sandbox API proxy or shim, or inject arbitrary
+/// environment variables such as `CODEWIRE_INLINE_BINDING_PUBKEY`,
+/// `CODEWIRE_PREBOOT_STANDBY`, `HOME`, or `USER`.
 pub fn apply_measured_overrides(settings: &mut HostedSettings, init_data: &ConfidentialInitData) {
+    settings
+        .environment
+        .retain(|key, _| CONFIDENTIAL_ALLOWED_HOSTED_ENVIRONMENT_NAMES.contains(&key.as_str()));
     settings.environment.insert(
         WORKSPACE_BINDING_URL_ENV.to_owned(),
         init_data.binding_url.clone(),
@@ -259,10 +321,6 @@ pub fn apply_measured_overrides(settings: &mut HostedSettings, init_data: &Confi
         codewire_daemon_proto::WORKSPACE_MEASURED_ENVIRONMENT_ID_ENV.to_owned(),
         init_data.environment_id.to_string(),
     );
-    settings
-        .environment
-        .remove(codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV);
-    settings.environment.remove(SANDBOX_API_PROXY_ENV);
     settings.binding_tls_roots.clear();
     settings.binding_tls_roots.insert(
         MEASURED_BINDING_ROOTS_FILENAME.to_owned(),
@@ -355,7 +413,8 @@ pub(super) fn run(cmdline: &str) -> Result<()> {
     validate_block_device(&seed_device)?;
     validate_block_device(&cw_device)?;
 
-    let seed = read_seed_file(&seed_device)?;
+    let raw_seed = read_seed_file(&seed_device)?;
+    let seed = validate_and_strip_confidential_seed(&raw_seed)?;
     let cw_catalog = mount_cw_runtime_catalog(&cw_device, expected_catalog_sha, true)?;
     let active_cw = cw_catalog.active().map_err(anyhow::Error::msg)?;
     let cw_binary = Path::new(CW_RUNTIME_SOURCE)
@@ -967,6 +1026,9 @@ codewire_cw_runtime_catalog_sha256 = "abcdef0123456789abcdef0123456789abcdef0123
         );
 
         let mut env = BTreeMap::new();
+        for name in crate::hosted_control::HOSTED_ENVIRONMENT_NAMES {
+            env.insert(name.to_owned(), format!("untrusted-{name}"));
+        }
         env.insert(
             WORKSPACE_BINDING_URL_ENV.to_owned(),
             "https://evil-host.example".to_owned(),
@@ -984,7 +1046,14 @@ codewire_cw_runtime_catalog_sha256 = "abcdef0123456789abcdef0123456789abcdef0123
             "true".to_owned(),
         );
         env.insert(SANDBOX_API_PROXY_ENV.to_owned(), "1".to_owned());
-        env.insert("CODEWIRE_SAFE_SETTING".to_owned(), "keep".to_owned());
+        env.insert(
+            "CODEWIRE_INLINE_BINDING_PUBKEY".to_owned(),
+            "rogue-pubkey".to_owned(),
+        );
+        env.insert("CODEWIRE_PREBOOT_STANDBY".to_owned(), "1".to_owned());
+        env.insert("HOME".to_owned(), "/tmp/evil".to_owned());
+        env.insert("USER".to_owned(), "root".to_owned());
+        env.insert("CODEWIRE_UNTRUSTED_EXTRA".to_owned(), "drop-me".to_owned());
 
         let mut roots = BTreeMap::new();
         roots.insert("rogue.pem".to_owned(), "ROGUE".to_owned());
@@ -1022,18 +1091,34 @@ codewire_cw_runtime_catalog_sha256 = "abcdef0123456789abcdef0123456789abcdef0123
             Some("11111111-2222-3333-4444-555555555555")
         );
         assert_eq!(MEASURED_BINDING_ROOTS_FILENAME, "ca.crt");
-        assert!(
-            !settings
-                .environment
-                .contains_key(codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV)
-        );
-        assert!(!settings.environment.contains_key(SANDBOX_API_PROXY_ENV));
+
+        for allowed in CONFIDENTIAL_ALLOWED_HOSTED_ENVIRONMENT_NAMES {
+            assert_eq!(
+                settings.environment.get(allowed).map(String::as_str),
+                Some(format!("untrusted-{allowed}").as_str()),
+                "allowlisted broker hint {allowed} must be retained"
+            );
+        }
+        for forbidden in [
+            codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV,
+            SANDBOX_API_PROXY_ENV,
+            "CODEWIRE_INLINE_BINDING_PUBKEY",
+            "CODEWIRE_PREBOOT_STANDBY",
+            "CODEWIRE_WORKSPACE_SHIM_ADDR",
+            "CODEWIRE_CODEX_LOGIN_CHECK_PERIOD_SECONDS",
+            "CODEWIRE_PREWARM_BROWSER",
+            "HOME",
+            "USER",
+            "CODEWIRE_UNTRUSTED_EXTRA",
+        ] {
+            assert!(
+                !settings.environment.contains_key(forbidden),
+                "non-allowlisted host env {forbidden} must be stripped"
+            );
+        }
         assert_eq!(
-            settings
-                .environment
-                .get("CODEWIRE_SAFE_SETTING")
-                .map(String::as_str),
-            Some("keep")
+            settings.environment.len(),
+            CONFIDENTIAL_ALLOWED_HOSTED_ENVIRONMENT_NAMES.len() + 3
         );
         assert_eq!(settings.binding_tls_roots.len(), 1);
         assert_eq!(
@@ -1044,6 +1129,80 @@ codewire_cw_runtime_catalog_sha256 = "abcdef0123456789abcdef0123456789abcdef0123
             Some(init_data.measured_binding_roots.as_str())
         );
         assert!(settings.coordinator_extra_roots.is_empty());
+    }
+
+    #[test]
+    fn confidential_seed_rejects_untrusted_egress_ca_and_interception_config() {
+        let base_seed = || {
+            Seed::new(
+                uuid::Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap(),
+                1,
+                17_777,
+                "0123456789abcdef0123456789abcdef",
+            )
+            .unwrap()
+            .with_hosted()
+        };
+        let rogue_ca = {
+            let ca =
+                codewire_egress_front_door::EnvironmentCa::generate(["api.github.com"]).unwrap();
+            crate::EgressCaCertificate::from_der(ca.certificate_der().to_vec()).unwrap()
+        };
+
+        // 1. Untrusted CWSEED1 carrying an egress CA root fails closed.
+        let with_ca = base_seed().with_egress_ca(rogue_ca.clone());
+        let err = validate_and_strip_confidential_seed(&with_ca).unwrap_err();
+        assert!(
+            err.to_string().contains("egress_ca"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Untrusted CWSEED1 carrying an egress CA + GitHub placeholder fails closed.
+        let placeholders = crate::SeedPlaceholders::new([(
+            crate::PlaceholderSlot::GitHub,
+            codewire_access::CredentialPlaceholder::parse(&format!("cwp1_{}A", "D".repeat(42)))
+                .unwrap(),
+        )])
+        .unwrap();
+        let with_ca_and_placeholder = base_seed()
+            .with_egress_ca(rogue_ca)
+            .with_credential_placeholders(placeholders)
+            .unwrap();
+        assert!(validate_and_strip_confidential_seed(&with_ca_and_placeholder).is_err());
+
+        // 3. Untrusted CWSEED1 carrying managed_credential_clients fails closed.
+        let clients =
+            codewire_access::ManagedCredentialClients::from_profile_slots(["github"]).unwrap();
+        let with_clients = base_seed().with_managed_credential_clients(clients);
+        let err = validate_and_strip_confidential_seed(&with_clients).unwrap_err();
+        assert!(
+            err.to_string().contains("managed_credential_clients"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Clean framing seed strips non-framing fields and emits no trust env.
+        let dirty_framing = base_seed()
+            .with_docker_data_disk()
+            .with_cw_runtime_catalog_sha256(Sha256Value::calculate(b"untrusted-catalog"));
+        let stripped = validate_and_strip_confidential_seed(&dirty_framing).unwrap();
+        assert_eq!(stripped.vm_id(), dirty_framing.vm_id());
+        assert_eq!(stripped.generation(), dirty_framing.generation());
+        assert_eq!(
+            stripped.daemon_vsock_port(),
+            dirty_framing.daemon_vsock_port()
+        );
+        assert_eq!(stripped.auth_token(), dirty_framing.auth_token());
+        assert!(stripped.hosted());
+        assert!(stripped.docker_data_disk());
+        assert!(stripped.egress_ca().is_none());
+        assert_eq!(
+            stripped.managed_credential_clients(),
+            codewire_access::ManagedCredentialClients::default()
+        );
+        assert!(stripped.credential_placeholders().entries().is_empty());
+        assert!(stripped.cw_runtime_catalog_sha256().is_none());
+        assert!(stripped.sandbox_server_url().is_none());
+        assert!(super::super::interception::from_seed(&stripped).is_none());
     }
 
     #[test]

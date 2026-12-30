@@ -236,6 +236,8 @@ pub struct UpgradeManifest {
     pub from_measurement: String,
     pub to_measurement: String,
     pub release_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_tcb_fmc: Option<u8>,
     pub min_tcb_bootloader: u8,
     pub min_tcb_tee: u8,
     pub min_tcb_snp: u8,
@@ -326,6 +328,13 @@ impl UpgradeTrustPolicy {
             ));
         }
         let tcb = peer_report.reported_tcb;
+        if let Some(min_fmc) = manifest.min_tcb_fmc
+            && tcb.fmc.is_none_or(|peer_fmc| peer_fmc < min_fmc)
+        {
+            return Err(PeerSyncError::UpgradeRejected(
+                "peer SEV-SNP reported fmcSPL is missing or below manifest minimum".to_owned(),
+            ));
+        }
         if tcb.bootloader < manifest.min_tcb_bootloader
             || tcb.tee < manifest.min_tcb_tee
             || tcb.snp < manifest.min_tcb_snp
@@ -827,6 +836,7 @@ mod tests {
             from_measurement: m_v1_hex.clone(),
             to_measurement: m_v2_hex.clone(),
             release_version: "v2.0.0".to_owned(),
+            min_tcb_fmc: None,
             min_tcb_bootloader: 4,
             min_tcb_tee: 2,
             min_tcb_snp: 12,
@@ -907,5 +917,78 @@ mod tests {
             .decrypt_tmwk_transfer(&transfer, &m_v1_hex, &m_v2_hex, &nonce)
             .unwrap();
         assert_eq!(received.as_bytes(), donor_tmwk.as_bytes());
+    }
+
+    #[test]
+    fn upgrade_trust_policy_enforces_turin_min_tcb_fmc() {
+        let m_v1 = [0x11u8; 48];
+        let m_v2 = [0x22u8; 48];
+        let m_v1_hex = hex_encode(&m_v1);
+        let m_v2_hex = hex_encode(&m_v2);
+
+        let k1 = SigningKey::from_bytes(&[1u8; 32]);
+        let mut pubkeys = BTreeMap::new();
+        pubkeys.insert("m1".to_owned(), k1.verifying_key().to_bytes());
+        let policy = UpgradeTrustPolicy {
+            maintainer_pubkeys: pubkeys,
+            threshold: 1,
+        };
+
+        let manifest = UpgradeManifest {
+            schema_version: 1,
+            from_measurement: m_v1_hex.clone(),
+            to_measurement: m_v2_hex,
+            release_version: "v2.1.0".to_owned(),
+            min_tcb_fmc: Some(2),
+            min_tcb_bootloader: 4,
+            min_tcb_tee: 2,
+            min_tcb_snp: 12,
+            min_tcb_microcode: 90,
+            issued_at_unix: 1_700_000_000,
+            expires_at_unix: 1_700_086_400,
+        };
+        let payload = manifest.canonical_bytes().unwrap();
+        let sig1 = MaintainerSignature {
+            key_id: "m1".to_owned(),
+            signature_b64: STANDARD.encode(k1.sign(&payload).to_bytes()),
+        };
+        let bundle = SignedUpgradeBundle {
+            manifest,
+            signatures: vec![sig1],
+        };
+
+        // 1. Non-Turin report (fmc = None) fails closed when min_tcb_fmc is set.
+        let genoa_raw = make_report_bytes(m_v2, [0u8; 64], 0x30000, [4, 2, 12, 99]);
+        let genoa_report = SnpAttestationReport::from_raw_bytes(&genoa_raw).unwrap();
+        assert!(matches!(
+            policy.verify_upgrade(&bundle, &m_v1_hex, &genoa_report, 1_700_000_100),
+            Err(PeerSyncError::UpgradeRejected(_))
+        ));
+
+        // 2. Turin report with fmc = 1 (< min_tcb_fmc = 2) fails closed.
+        let mut turin_low_raw = [0u8; SNP_REPORT_LEN];
+        turin_low_raw[0x000..0x004].copy_from_slice(&3u32.to_le_bytes());
+        turin_low_raw[0x008..0x010].copy_from_slice(&0x30000u64.to_le_bytes());
+        turin_low_raw[0x090..0x0c0].copy_from_slice(&m_v2);
+        turin_low_raw[0x180] = 1; // fmc
+        turin_low_raw[0x181] = 4; // bl
+        turin_low_raw[0x182] = 2; // tee
+        turin_low_raw[0x183] = 12; // snp
+        turin_low_raw[0x187] = 99; // ucode
+        turin_low_raw[0x188] = 0x1a; // Turin
+        let turin_low_report = SnpAttestationReport::from_raw_bytes(&turin_low_raw).unwrap();
+        assert_eq!(turin_low_report.reported_tcb.fmc, Some(1));
+        assert!(matches!(
+            policy.verify_upgrade(&bundle, &m_v1_hex, &turin_low_report, 1_700_000_100),
+            Err(PeerSyncError::UpgradeRejected(_))
+        ));
+
+        // 3. Turin report with fmc = 2 (>= min_tcb_fmc = 2) succeeds.
+        turin_low_raw[0x180] = 2;
+        let turin_ok_report = SnpAttestationReport::from_raw_bytes(&turin_low_raw).unwrap();
+        assert_eq!(turin_ok_report.reported_tcb.fmc, Some(2));
+        policy
+            .verify_upgrade(&bundle, &m_v1_hex, &turin_ok_report, 1_700_000_100)
+            .unwrap();
     }
 }

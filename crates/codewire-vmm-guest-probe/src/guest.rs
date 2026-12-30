@@ -1000,36 +1000,35 @@ fn finish_confidential_hosted_boot(
     hosted: Arc<hosted::HostedState>,
     network: GuestNetworkAgent,
 ) -> Result<()> {
-    let plan = with_boot_selection(plan, seed)?;
+    // Strip unmeasured CWSEED1 down to vsock framing metadata only and never
+    // apply untrusted CA roots, credential interception, or client projections
+    // in confidential SEV-SNP guests.
+    let framing_seed = confidential::validate_and_strip_confidential_seed(seed)?;
     create_dir(Path::new("/run/codewire"), 0o700)?;
     persist_active_workspace_plan(&plan)?;
     record_boot_stage("workspace-plan-ready")?;
     normalize_initial_persistent_ownership(&plan)?;
-    prepare_codex_projection(&plan, seed)?;
     record_boot_stage("ownership-ready")?;
     prepare_install_state()?;
-    let poweroff = prepare_container_control(seed, &plan.identity)?;
-    prepare_gh_projection(&plan.identity, seed)?;
-    prepare_docker_runtime(seed, &plan.identity)?;
+    let poweroff = prepare_container_control(&framing_seed, &plan.identity)?;
+    prepare_docker_runtime(&framing_seed, &plan.identity)?;
     record_boot_stage("container-control-ready")?;
     let docker_active = matches!(
-        decide_docker_activation(seed.docker_data_disk(), true, Path::new(root_lower_path())),
+        decide_docker_activation(
+            framing_seed.docker_data_disk(),
+            true,
+            Path::new(root_lower_path())
+        ),
         DockerActivation::Active
     );
     let allow_root = allow_workspace_root(docker_active, systemd_init::active());
     prepare_workspace_generation(&plan, allow_root)?;
     hosted_oci::ensure_hosted_passwd_group(Path::new(ROOT_MERGED_PATH), &plan.identity)?;
-    egress_trust::publish(seed, Path::new(ROOT_MERGED_PATH))?;
     record_boot_stage("root-generation-ready")?;
     if let Err(error) = expose_persistent_layout(&plan) {
         record_boot_stage("workspace-layout-failed")?;
         return Err(error);
     }
-    ssh_known_hosts::seed_ssh_known_hosts(
-        &plan.identity,
-        seed.managed_credential_clients(),
-        &plan.ssh_known_hosts,
-    );
     if docker_active && let Err(error) = prepare_docker_root(&plan) {
         record_boot_stage("workspace-docker-root-failed")?;
         return Err(error);
