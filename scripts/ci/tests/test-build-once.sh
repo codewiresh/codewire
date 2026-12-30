@@ -1433,18 +1433,17 @@ SHARED_MODE='' shared_legs_build || fail "a read-write pull request build failed
 grep -q "the job's shared compiler cache does not name its own bucket, prefix and trust" "$work/legs.log" ||
   fail "a pull request's shared cache without read-only was not refused"
 ! grep -q '^SCCACHE_BUCKET=' "$server_env" || fail "a pull request's read-write shared cache reached the leg"
-# On a warm untrusted build (pull request or mq/*), build-once keeps the
-# read-only R2 level behind local disk (disk,s3 + READ_ONLY) so PR and mq/*
-# builds hit main-compiled crates from R2 alongside warm Cargo targets (#3013).
-FAKE_SCCACHE_LEVELS="$shared_levels" LEGS_COLD=false shared_legs_build || fail "a warm pull request build failed: $(cat "$work/legs.log")"
+# On a warm untrusted build (pull request or mq/*), build-once drops the
+# read-only R2 level cleanly and keeps only the writable local disk cache so
+# sccache 0.17 does not mark the whole disk,s3 server ReadOnly.
+LEGS_COLD=false shared_legs_build || fail "a warm pull request build failed: $(cat "$work/legs.log")"
 ! grep -q "does not name its own bucket" "$work/legs.log" ||
-  fail "a warm pull request build warned on the read-only shared level: $(cat "$work/legs.log")"
-for kept in SCCACHE_BUCKET=protected-bucket SCCACHE_S3_RW_MODE=READ_ONLY SCCACHE_MULTILEVEL_CHAIN=disk,s3 \
-    CODEWIRE_R2_CACHE_TRUST=protected-read; do
-  grep -qxF "$kept" "$server_env" || fail "a warm pull request build lost $kept"
-done
-grep -q "^\[build-once\] leg archive: sccache hits=3 misses=1 hit_rate=75.0 .* location=Multi-level (2 levels)" "$work/legs.log" ||
-  fail "a warm pull request build did not keep disk,s3 multilevel sccache: $(cat "$work/legs.log")"
+  fail "a warm pull request build warned when dropping the read-only shared level: $(cat "$work/legs.log")"
+! grep -q '^SCCACHE_BUCKET=' "$server_env" || fail 'a warm pull request build kept the read-only S3 level'
+! grep -q '^SCCACHE_MULTILEVEL_CHAIN=' "$server_env" || fail 'a warm pull request build kept disk,s3 multilevel'
+grep -qx 'SCCACHE_CONF=/dev/null' "$server_env" || fail 'a warm pull request build left a remote sccache config'
+grep -q "^\[build-once\] leg archive: sccache hits=3 misses=1 hit_rate=75.0 .* location=Local disk: \"$work/legs-root/build/sccache\"" "$work/legs.log" ||
+  fail "a warm pull request build did not use writable local disk sccache: $(cat "$work/legs.log")"
 # A warm main push keeps the read-write disk,s3 shared level.
 FAKE_SCCACHE_LEVELS="$shared_levels" \
   CODEWIRE_BUILD_ONCE_SCCACHE=local BUILD_ONCE_SCCACHE_BIN="$work/legs-bin/fake-sccache" \

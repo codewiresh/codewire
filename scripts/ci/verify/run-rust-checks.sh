@@ -5,6 +5,8 @@
 # when its inputs are selected:
 # - always: compile-all-targets.sh, clippy with default and all features over
 #   every target, and the curated image workspaces;
+# - with |rust| or |transport|: cargo fmt --all --check (runs here in parallel
+#   with Build test archives instead of serially on rust-packages Shard 1/4);
 # - with |rust|: the feature graphs' lints, checks and dependency-graph
 #   checks;
 # - with BUILD_ONCE_LOCAL_VMM: the local-vmm shard's checks (the local VMM's
@@ -76,6 +78,10 @@ shard_checks() {
 }
 
 phase 'compile-all-targets' scripts/ci/verify/compile-all-targets.sh
+
+if selected rust || selected transport; then
+  phase 'rustfmt' cargo fmt --all --check
+fi
 
 if selected rust; then
   phase 'feature-graph checks' shard_checks rust-transport features \

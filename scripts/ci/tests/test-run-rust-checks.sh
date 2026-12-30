@@ -25,7 +25,7 @@ fail() {
 work="$(mktemp -d "${TMPDIR:-/tmp}/test-run-rust-checks.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
 src="$work/src"
-mkdir -p "$src/scripts/ci/verify" "$src/scripts/ci/release" "$work/state"
+mkdir -p "$src/scripts/ci/verify" "$src/scripts/ci/release" "$work/state" "$work/bin"
 cp "$SCRIPT" "$src/scripts/ci/verify/run-rust-checks.sh"
 
 # One stand-in for every check: it records its end, its target folders and
@@ -58,8 +58,8 @@ if [ "$name" = compile ]; then sleep "${COMPILE_SLEEP:-3}"; else sleep "${CHECK_
 # comparing times. The wait is a hang guard, not a speed expectation.
 if [ "$name" = compile ] && [ -n "${BARRIER:-}" ]; then
   for _ in $(seq 600); do
-    statuses=("$CHECK_STATE"/rust-checks.*/[1-4].status)
-    if [ "${#statuses[@]}" -eq 4 ] && [ -f "${statuses[0]}" ]; then
+    statuses=("$CHECK_STATE"/rust-checks.*/[1-5].status)
+    if [ "${#statuses[@]}" -eq 5 ] && [ -f "${statuses[0]}" ]; then
       for status in "${statuses[@]}"; do cp "$status" "$CHECK_STATE/seen-${status##*/}"; done
       break
     fi
@@ -111,9 +111,16 @@ cat > "$src/scripts/ci/release/package-sdk-rust.sh" <<STUB
 #!/bin/sh
 echo "sdk-package out=\$*" >> "\$CHECK_STATE/sdk-package"
 STUB
-chmod +x "$src/scripts/ci/verify/"*.sh "$src/scripts/ci/release/package-sdk-rust.sh"
+cat > "$work/bin/cargo" <<STUB
+#!/bin/sh
+[ "\$*" = 'fmt --all --check' ] || { echo "unexpected cargo \$*" >&2; exit 2; }
+sleep "\${STUB_DELAY:-0}"
+echo "rustfmt start \$(date +%s%N)" >> "\$CHECK_STATE/times"
+exec "$work/check" rustfmt
+STUB
+chmod +x "$work/bin/cargo" "$src/scripts/ci/verify/"*.sh "$src/scripts/ci/release/package-sdk-rust.sh"
 
-readonly ALL_CHECKS='compile-all-targets|feature-graph checks|local-vmm checks|desktop checks|cw Darwin cross-check'
+readonly ALL_CHECKS='compile-all-targets|rustfmt|feature-graph checks|local-vmm checks|desktop checks|cw Darwin cross-check'
 target="$work/targets"
 
 # checks SELECTION [ENV...]: one run; its output in $work/out, its status in rc.
@@ -123,7 +130,7 @@ checks() {
   shift
   rm -f "$work/state/times" "$work/state/env" "$work/state"/seen-*.status
   rc=0
-  env CHECK_STATE="$work/state" RUNNER_TEMP="$work/state" CARGO_TARGET_DIR="$target/clippy" \
+  env PATH="$work/bin:$PATH" CHECK_STATE="$work/state" RUNNER_TEMP="$work/state" CARGO_TARGET_DIR="$target/clippy" \
     RUST_CHECKS_FEATURES_TARGET_DIR="$target/clippy_features" \
     RUST_CHECKS_DARWIN_TARGET_DIR="$target/darwin" \
     RUST_CHECKS_CW_DARWIN_TARGET_DIR="$target/darwin_cw" \
@@ -141,10 +148,10 @@ printed() { sed -nE "s/^\[rust-checks\] (.*): start$/\1/p" "$work/out" | tr '\n'
 # busy runner can't make checks that ran at once look sequential (#3877,
 # #4051, #4192 widened time windows here; STARTS removes the window).
 checks '|rust|transport|' BUILD_ONCE_LOCAL_VMM=true DESKTOP_PACKAGE_SELECTED=true CW_PACKAGE_SELECTED=true \
-  BARRIER=1 STARTS=5
+  BARRIER=1 STARTS=6
 [ "$rc" -eq 0 ] || fail "every check passed but the script failed: $(cat "$work/out")"
-[ "$(ran)" = 'compile cw-darwin desktop features local-vmm ' ] || fail "not every check ran: $(ran)"
-for check in compile features local-vmm desktop cw-darwin; do
+[ "$(ran)" = 'compile cw-darwin desktop features local-vmm rustfmt ' ] || fail "not every check ran: $(ran)"
+for check in compile rustfmt features local-vmm desktop cw-darwin; do
   [ -n "$(at "$check" start)" ] && [ -n "$(at "$check" end)" ] || fail "the $check check did not run to its end"
 done
 last_start="$(grep -n ' start ' "$work/state/times" | tail -1 | cut -d: -f1)"
@@ -154,6 +161,7 @@ first_end="$(grep -n ' end ' "$work/state/times" | head -1 | cut -d: -f1)"
 # cargo-zigbuild wrapper folder.
 for expected in \
     "compile target=$target/clippy desktop= zigbuild= selection=|rust|transport|" \
+    "rustfmt target=$target/clippy desktop= zigbuild= selection=|rust|transport|" \
     "features target=$target/clippy_features desktop= zigbuild= selection=|rust|transport|" \
     "local-vmm target=$target/darwin desktop=$target/desktop zigbuild=$target/darwin selection=|rust|transport|" \
     "desktop target=$target/desktop desktop=$target/desktop zigbuild= selection=|valid:v3|rust_pkg_codewire_desktop|complete|" \
@@ -162,11 +170,11 @@ for expected in \
 done
 # One line names the checks started at once; then each check's log, in the
 # fixed order, between its start and its finish line.
-grep -qxF '[rust-checks] at once: compile-all-targets, feature-graph checks, local-vmm checks, desktop checks, cw Darwin cross-check' "$work/out" ||
+grep -qxF '[rust-checks] at once: compile-all-targets, rustfmt, feature-graph checks, local-vmm checks, desktop checks, cw Darwin cross-check' "$work/out" ||
   fail "the checks started at once were not named: $(cat "$work/out")"
 [ "$(printed)" = "$ALL_CHECKS|" ] || fail "the logs were not printed in the fixed order: $(printed)"
 expected_out="$(
-  for pair in 'compile-all-targets:compile' 'feature-graph checks:features' 'local-vmm checks:local-vmm' \
+  for pair in 'compile-all-targets:compile' 'rustfmt:rustfmt' 'feature-graph checks:features' 'local-vmm checks:local-vmm' \
       'desktop checks:desktop' 'cw Darwin cross-check:cw-darwin'; do
     echo "[rust-checks] ${pair%%:*}: start"
     echo "output of ${pair#*:}"
@@ -187,7 +195,7 @@ expected_out="$(
 elapsed() { sed -nE "s/^\[rust-checks\] $1: finish \(status=[0-9]+ elapsed_seconds=([0-9]+)\)$/\1/p" "$work/out"; }
 assert_own_times() {
   local pair reported took index=0 seen
-  for pair in 'compile-all-targets:compile' 'feature-graph checks:features' 'local-vmm checks:local-vmm' \
+  for pair in 'compile-all-targets:compile' 'rustfmt:rustfmt' 'feature-graph checks:features' 'local-vmm checks:local-vmm' \
       'desktop checks:desktop' 'cw Darwin cross-check:cw-darwin'; do
     reported="$(elapsed "${pair%%:*}")"
     took=$(( $(at "${pair#*:}" end) - $(at "${pair#*:}" start) ))
@@ -219,7 +227,7 @@ assert_own_times
 checks '|rust|transport|' BUILD_ONCE_LOCAL_VMM=true DESKTOP_PACKAGE_SELECTED=true CW_PACKAGE_SELECTED=true \
   FAIL_CHECK=features
 [ "$rc" -ne 0 ] || fail 'a failed check passed the script'
-for check in compile features local-vmm desktop cw-darwin; do
+for check in compile rustfmt features local-vmm desktop cw-darwin; do
   [ -n "$(at "$check" end)" ] || fail "the $check check was stopped by another check's failure"
   grep -qxF "output of $check" "$work/out" || fail "the $check check's log was not printed"
 done
@@ -230,7 +238,7 @@ grep -qE '^\[rust-checks\] feature-graph checks: finish \(status=101 elapsed_sec
 if ! { [ "$(grep -c '::error::' "$work/out")" -eq 1 ] && grep -qxF '::error::the feature-graph checks check failed' "$work/out"; }; then
   fail "the failure was not reported as exactly one error: $(grep '::error::' "$work/out")"
 fi
-[ "$(grep -c 'finish (status=0 ' "$work/out")" -eq 4 ] || fail 'the other checks did not all finish passing'
+[ "$(grep -c 'finish (status=0 ' "$work/out")" -eq 5 ] || fail 'the other checks did not all finish passing'
 
 # The selection gates each check as it did before they ran at once.
 # selection_case SELECTION EXPECTED_CHECKS [ENV...]
@@ -242,25 +250,25 @@ selection_case() {
   [ "$(printed)" = "$expected" ] || fail "selection '$selection' $*: ran $(printed), wanted $expected"
 }
 selection_case '' 'compile-all-targets|'
-selection_case '|rust|' 'compile-all-targets|feature-graph checks|'
-selection_case '|transport|' 'compile-all-targets|'
-selection_case '|transport|' 'compile-all-targets|local-vmm checks|' BUILD_ONCE_LOCAL_VMM=true
-selection_case '|rust|' 'compile-all-targets|feature-graph checks|local-vmm checks|' BUILD_ONCE_LOCAL_VMM=true
-selection_case '|rust|rust_pkg_codewire_desktop|' 'compile-all-targets|feature-graph checks|local-vmm checks|' \
+selection_case '|rust|' 'compile-all-targets|rustfmt|feature-graph checks|'
+selection_case '|transport|' 'compile-all-targets|rustfmt|'
+selection_case '|transport|' 'compile-all-targets|rustfmt|local-vmm checks|' BUILD_ONCE_LOCAL_VMM=true
+selection_case '|rust|' 'compile-all-targets|rustfmt|feature-graph checks|local-vmm checks|' BUILD_ONCE_LOCAL_VMM=true
+selection_case '|rust|rust_pkg_codewire_desktop|' 'compile-all-targets|rustfmt|feature-graph checks|local-vmm checks|' \
   BUILD_ONCE_LOCAL_VMM=true DESKTOP_PACKAGE_SELECTED=true
 selection_case '' 'compile-all-targets|desktop checks|' BUILD_ONCE_LOCAL_VMM=true DESKTOP_PACKAGE_SELECTED=true
-selection_case '|rust|transport|' 'compile-all-targets|feature-graph checks|' DESKTOP_PACKAGE_SELECTED=true
+selection_case '|rust|transport|' 'compile-all-targets|rustfmt|feature-graph checks|' DESKTOP_PACKAGE_SELECTED=true
 selection_case '' 'compile-all-targets|cw Darwin cross-check|' CW_PACKAGE_SELECTED=true
 selection_case '' 'compile-all-targets|' CW_PACKAGE_SELECTED=false BUILD_ONCE_LOCAL_VMM=false
 # The Rust SDK packages in its own CI job (infra#1534), never here, whatever
 # the selection.
 for selection in '|rust|rust_pkg_codewire|' '|rust|rust_pkg_codewire_proto|'; do
   rm -f "$work/state/sdk-package"
-  selection_case "$selection" 'compile-all-targets|feature-graph checks|'
+  selection_case "$selection" 'compile-all-targets|rustfmt|feature-graph checks|'
   [ ! -e "$work/state/sdk-package" ] || fail "the Rust checks packaged the SDK: $(cat "$work/state/sdk-package")"
 done
 rm -f "$work/state/sdk-package"
-selection_case '|rust|rust_workspace|' 'compile-all-targets|feature-graph checks|orchestration stack frames|'
+selection_case '|rust|rust_workspace|' 'compile-all-targets|rustfmt|feature-graph checks|orchestration stack frames|'
 [ ! -e "$work/state/sdk-package" ] || fail "the Rust checks packaged the SDK: $(cat "$work/state/sdk-package")"
 
 # Orchestration stack-frame gate runs in its own target folder whenever
@@ -271,14 +279,14 @@ for selection in \
     '|rust|rust_pkg_codewire_orchestration_worker|' \
     '|rust|rust_pkg_codewire_server_core|' \
     '|rust|contracts_proto|'; do
-  selection_case "$selection" 'compile-all-targets|feature-graph checks|orchestration stack frames|'
+  selection_case "$selection" 'compile-all-targets|rustfmt|feature-graph checks|orchestration stack frames|'
   grep -qxF "orchestration-stack target=$target/orchestration_stack desktop= zigbuild= selection=$selection" "$work/state/env" ||
     fail "orchestration stack check ran in wrong folder for $selection: $(cat "$work/state/env")"
 done
 
 # When ci.yaml dispatches the dedicated rust-stack-frames job, rust-checks skips
 # the inline stack-frame check so it does not contend on the xlarge build VM.
-selection_case '|rust|rust_pkg_codewire_orchestration|' 'compile-all-targets|feature-graph checks|' \
+selection_case '|rust|rust_pkg_codewire_orchestration|' 'compile-all-targets|rustfmt|feature-graph checks|' \
   RUST_CHECKS_SKIP_ORCHESTRATION_STACK_FRAMES=true
 
 echo 'test-run-rust-checks: the checks start at once in their own folders, print in a fixed order, fail on any failure without stopping the others, and keep their selection'

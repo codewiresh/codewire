@@ -1232,9 +1232,12 @@ jobs:
 
       # The shared compiler cache the test jobs use (#5146; owner,
       # 2026-11-17): a main push reads and writes the protected R2 prefix, and
-      # untrusted builds (pull request or merge-queue, cold or warm) read it
-      # with the read-only token so they hit main-compiled crates from R2
-      # alongside the build disk's local sccache.
+      # a cold untrusted build (pull request or merge-queue) reads it with the
+      # read-only token so third-party crates can warm a fresh build disk.
+      # Warm untrusted builds skip the read-only R2 level and use the build
+      # disk's writable local sccache directly: in sccache 0.17, a read-only
+      # S3 level in disk,s3 puts the entire multi-level server into ReadOnly
+      # mode and drops all local disk writes.
       - name: Select best-effort shared Rust cache
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
         env:
@@ -1242,6 +1245,8 @@ jobs:
         run: |
           if [ "${CODEWIRE_BUILD_ONCE_SCCACHE:-off}" != local ]; then
             echo 'This runner keeps no compiler cache for the build legs; no shared cache is selected.'
+          elif [ "${GITHUB_EVENT_NAME:-}|${GITHUB_REF:-}" != 'push|refs/heads/main' ] && [ "${BUILD_ONCE_COLD:-false}" != true ]; then
+            echo 'Warm untrusted build folder: using writable local disk sccache without the read-only R2 level.'
           else
             scripts/ci/setup/select-untrusted-rust-cache.sh "$RUNNER_TEMP/codewire-sccache-r2.aws"
           fi
@@ -1618,7 +1623,9 @@ jobs:
         env:
           VERIFICATION_SELECTION: ${{ needs.verification-selection.outputs.selection }}
           RUST_TRANSPORT_SHARD: packages
-          RUST_SKIP_FORMAT_CHECK: ${{ matrix.shard.slug != '1' && 'true' || '' }}
+          # Rust checks runs cargo fmt --all --check in parallel with Build test
+          # archives so Shard 1/4 does not pay the formatting check serially.
+          RUST_SKIP_FORMAT_CHECK: 'true'
           RUST_TEST_ARCHIVE: ${{ steps.test-archive.outputs.ready == 'true' && format('{0}/tests', runner.temp) || '' }}
           RUST_TEST_NEXTEST: ${{ runner.temp }}/nextest/cargo-nextest
           # When Build test archives emitted pre-sliced per-shard archives
