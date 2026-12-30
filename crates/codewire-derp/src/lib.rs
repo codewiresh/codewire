@@ -34,7 +34,7 @@ use std::io::{Error as IoError, ErrorKind};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -48,11 +48,11 @@ use rustls_pki_types::PrivateKeyDer;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket, lookup_host};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
-use tokio_tungstenite::tungstenite::protocol::{Message, Role};
+use tokio_tungstenite::tungstenite::protocol::{Message, Role, WebSocketConfig};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -110,11 +110,26 @@ const PEER_PRESENT_IS_REGULAR: u8 = 1 << 0;
 /// that stalls or trickles bytes, or whose key no coordinator registers,
 /// cannot keep its connection.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Tighter HTTP request-head deadline used when `DERP_TRUST_PROXY_HEADERS` is
+/// enabled, because per-IP limits cannot be applied until the head is read.
+const PROXY_HTTP_HEAD_TIMEOUT: Duration = Duration::from_secs(3);
+/// Maximum time a single outbound DERP frame write may stall before the
+/// relay disconnects the slow peer and reclaims its slot.
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Outbound frame queue depth for regular DERP clients.
+const PEER_SEND_QUEUE: usize = 64;
+/// Outbound frame queue depth for mesh links carrying both forwarded packets
+/// and `PeerPresent`/`PeerGone` control notifications.
+const MESH_SEND_QUEUE: usize = 1024;
 /// Connections one relay serves at once across its listeners. A connection
 /// holds its slot from TCP accept until it closes, and one past the cap is
 /// closed at once. Every registered peer belongs to a live connection, so
 /// this also bounds the peer table.
 const MAX_CONNECTIONS: usize = 10_000;
+/// Default cap on concurrent pre-HTTP-head connections when
+/// `DERP_TRUST_PROXY_HEADERS` is enabled so a pre-head slowloris flood cannot
+/// exhaust `MAX_CONNECTIONS`.
+pub const DEFAULT_MAX_PROXY_PRE_HEAD: usize = 256;
 /// Default cap on concurrent connections held by a single client IP so one
 /// host cannot exhaust the relay's global connection limit.
 pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 64;
@@ -123,6 +138,14 @@ pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 64;
 pub const DEFAULT_MAX_PRE_AUTH_PER_IP: usize = 16;
 /// Largest HTTP request head the relay reads before the upgrade.
 const MAX_HTTP_HEAD_BYTES: usize = 8_192;
+/// Maximum size of a single WebSocket frame/message and write buffer on `/derp`
+/// so unauthenticated clients cannot trigger large allocations before
+/// `ClientInfo` authentication.
+const MAX_WS_MESSAGE_SIZE: usize = MAX_PACKET_SIZE + 1024;
+/// Maximum size of an unauthenticated `ClientInfo` frame body.
+const MAX_CLIENT_INFO_FRAME_LEN: usize = 8 * 1024;
+/// Maximum post-auth DERP frame body size accepted by `read_frame`.
+const MAX_FRAME_LEN: usize = (1 << 20) + 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeshKey([u8; MESH_KEY_LEN]);
@@ -175,8 +198,11 @@ pub struct Relay {
     mesh_key: Option<MeshKey>,
     mesh_mtls_only: bool,
     trust_proxy_headers: bool,
+    write_timeout: Duration,
+    proxy_head_timeout: Duration,
     inner: Arc<RelayInner>,
     connections: Arc<Semaphore>,
+    proxy_pre_head: Arc<Semaphore>,
     ip_limiter: Arc<IpLimiter>,
     admission: Option<Arc<ClientAdmission>>,
 }
@@ -277,6 +303,7 @@ pub(crate) struct ConnectionSlot {
     _global: OwnedSemaphorePermit,
     _ip: Option<IpSlotGuard>,
     pre_auth: Option<PreAuthGuard>,
+    proxy_pre_head: Option<OwnedSemaphorePermit>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -289,10 +316,24 @@ enum MeshPolicy {
 
 #[derive(Default)]
 struct RelayInner {
-    peers: Mutex<HashMap<NodePublic, mpsc::Sender<OutboundFrame>>>,
+    peers: Mutex<HashMap<NodePublic, PeerConn>>,
     forwarders: Mutex<HashMap<NodePublic, MeshForwarder>>,
-    watchers: Mutex<HashMap<usize, mpsc::Sender<OutboundFrame>>>,
+    watchers: Mutex<HashMap<usize, WatcherConn>>,
     next_id: AtomicUsize,
+    dropped_packets: AtomicU64,
+}
+
+#[derive(Clone)]
+struct PeerConn {
+    id: usize,
+    tx: mpsc::Sender<OutboundFrame>,
+    cancel: watch::Sender<bool>,
+}
+
+#[derive(Clone)]
+struct WatcherConn {
+    tx: mpsc::Sender<OutboundFrame>,
+    cancel: watch::Sender<bool>,
 }
 
 #[derive(Debug)]
@@ -332,8 +373,11 @@ impl Relay {
             mesh_key: None,
             mesh_mtls_only: false,
             trust_proxy_headers: false,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+            proxy_head_timeout: PROXY_HTTP_HEAD_TIMEOUT,
             inner: Arc::new(RelayInner::default()),
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            proxy_pre_head: Arc::new(Semaphore::new(DEFAULT_MAX_PROXY_PRE_HEAD)),
             ip_limiter: Arc::new(IpLimiter::new(
                 DEFAULT_MAX_CONNECTIONS_PER_IP,
                 DEFAULT_MAX_PRE_AUTH_PER_IP,
@@ -350,8 +394,11 @@ impl Relay {
             mesh_key: Some(mesh_key),
             mesh_mtls_only: false,
             trust_proxy_headers: false,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+            proxy_head_timeout: PROXY_HTTP_HEAD_TIMEOUT,
             inner: Arc::new(RelayInner::default()),
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            proxy_pre_head: Arc::new(Semaphore::new(DEFAULT_MAX_PROXY_PRE_HEAD)),
             ip_limiter: Arc::new(IpLimiter::new(
                 DEFAULT_MAX_CONNECTIONS_PER_IP,
                 DEFAULT_MAX_PRE_AUTH_PER_IP,
@@ -393,6 +440,25 @@ impl Relay {
         self
     }
 
+    /// Sets the concurrent pre-HTTP-head cap when `trust_proxy_headers` is
+    /// enabled (must be >= 1).
+    pub fn with_max_proxy_pre_head(mut self, max_proxy_pre_head: usize) -> Self {
+        self.proxy_pre_head = Arc::new(Semaphore::new(max_proxy_pre_head.max(1)));
+        self
+    }
+
+    /// Sets the per-frame outbound write timeout for stalled peers.
+    pub fn with_write_timeout(mut self, timeout: Duration) -> Self {
+        self.write_timeout = timeout;
+        self
+    }
+
+    /// Returns the total number of best-effort packets dropped due to full peer
+    /// or mesh outbound queues.
+    pub fn dropped_packets(&self) -> u64 {
+        self.inner.dropped_packets.load(Ordering::Relaxed)
+    }
+
     /// Serve only clients whose node key `verifier` knows (#2844). Mesh
     /// peers, which prove the mesh key, are not checked.
     pub fn with_client_verifier(mut self, verifier: Arc<dyn KeyVerifier>) -> Self {
@@ -428,12 +494,11 @@ impl Relay {
             _global: global,
             _ip: Some(ip_slot),
             pre_auth: Some(pre_auth),
+            proxy_pre_head: None,
         })
     }
 
-    /// A global-only connection slot for trusted mTLS mesh peers or proxied
-    /// plain-HTTP connections whose client IP is enforced after reading the
-    /// HTTP head.
+    /// A global-only connection slot for trusted mTLS mesh peers.
     pub(crate) fn admit_global_only(&self, peer_addr: SocketAddr) -> Option<ConnectionSlot> {
         let global = match self.connections.clone().try_acquire_owned() {
             Ok(slot) => slot,
@@ -446,6 +511,32 @@ impl Relay {
             _global: global,
             _ip: None,
             pre_auth: None,
+            proxy_pre_head: None,
+        })
+    }
+
+    /// A connection slot for proxied plain-HTTP connections that bounds
+    /// pre-HTTP-head concurrency until the client IP header is read.
+    fn admit_proxy_pre_head(&self, peer_addr: SocketAddr) -> Option<ConnectionSlot> {
+        let global = match self.connections.clone().try_acquire_owned() {
+            Ok(slot) => slot,
+            Err(_) => {
+                tracing::warn!(%peer_addr, "derp connection refused: relay at capacity");
+                return None;
+            }
+        };
+        let proxy_pre_head = match self.proxy_pre_head.clone().try_acquire_owned() {
+            Ok(slot) => slot,
+            Err(_) => {
+                tracing::warn!(%peer_addr, "derp connection refused: proxy pre-head limit reached");
+                return None;
+            }
+        };
+        Some(ConnectionSlot {
+            _global: global,
+            _ip: None,
+            pre_auth: None,
+            proxy_pre_head: Some(proxy_pre_head),
         })
     }
 
@@ -509,32 +600,70 @@ impl Relay {
         drop(pre_auth);
         let peer = handshake.peer;
         let registered = !handshake.is_mesh;
-        let (tx, rx) = mpsc::channel(64);
+        let queue_capacity = if handshake.is_mesh {
+            MESH_SEND_QUEUE
+        } else {
+            PEER_SEND_QUEUE
+        };
+        let (tx, rx) = mpsc::channel(queue_capacity);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         // Clients may send as soon as they read ServerInfo, so regular peers
         // must be routable before that frame is visible on the wire.
-        if registered {
-            self.inner.register(peer.clone(), tx.clone()).await;
-        }
-        if let Err(err) =
-            write_frame(&mut stream, FrameType::ServerInfo, &handshake.server_info).await
-        {
-            if registered {
-                self.inner.unregister(&peer).await;
+        let conn_id = if registered {
+            Some(
+                self.inner
+                    .register(peer.clone(), tx.clone(), cancel_tx.clone())
+                    .await,
+            )
+        } else {
+            None
+        };
+        let server_info_write = tokio::time::timeout(
+            self.write_timeout,
+            write_frame(&mut stream, FrameType::ServerInfo, &handshake.server_info),
+        )
+        .await;
+        match server_info_write {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if let Some(conn_id) = conn_id {
+                    self.inner.unregister_conn(&peer, conn_id).await;
+                }
+                return Err(err);
             }
-            return Err(err);
+            Err(_) => {
+                if let Some(conn_id) = conn_id {
+                    self.inner.unregister_conn(&peer, conn_id).await;
+                }
+                return Err(Error::Limit("derp write timed out"));
+            }
         }
 
         let (reader, writer) = tokio::io::split(stream);
-        let writer_task = tokio::spawn(write_loop(writer, rx));
+        let writer_task = tokio::spawn(write_loop(
+            writer,
+            rx,
+            self.write_timeout,
+            cancel_rx.clone(),
+            cancel_tx.clone(),
+        ));
         let read_result = self
-            .read_loop(reader, peer.clone(), tx, handshake.is_mesh)
+            .read_loop(
+                reader,
+                peer.clone(),
+                tx,
+                handshake.is_mesh,
+                cancel_tx.clone(),
+                cancel_rx,
+            )
             .await;
 
-        if registered {
-            self.inner.unregister(&peer).await;
+        let _ = cancel_tx.send(true);
+        if let Some(conn_id) = conn_id {
+            self.inner.unregister_conn(&peer, conn_id).await;
         }
-        writer_task.await??;
-        read_result
+        let write_result = writer_task.await?;
+        read_result.and(write_result)
     }
 
     async fn handshake<S>(&self, stream: &mut S, allow_mesh: bool) -> Result<Handshake>
@@ -546,7 +675,7 @@ impl Relay {
         server_key.extend_from_slice(self.public.as_bytes());
         write_frame(stream, FrameType::ServerKey, &server_key).await?;
 
-        let (typ, body) = read_frame(stream).await?;
+        let (typ, body) = read_frame_with_limit(stream, MAX_CLIENT_INFO_FRAME_LEN).await?;
         if typ != FrameType::ClientInfo {
             return Err(Error::Protocol("expected client info"));
         }
@@ -604,19 +733,27 @@ impl Relay {
         payload.extend_from_slice(&sealed);
         write_frame(&mut stream, FrameType::ClientInfo, &payload).await?;
 
-        let (tx, rx) = mpsc::channel(64);
+        let (tx, rx) = mpsc::channel(MESH_SEND_QUEUE);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         write_frame(&mut stream, FrameType::WatchConns, &[]).await?;
 
         let forwarder_id = self.inner.next_id();
         let (reader, writer) = tokio::io::split(stream);
-        let writer_task = tokio::spawn(write_loop(writer, rx));
+        let writer_task = tokio::spawn(write_loop(
+            writer,
+            rx,
+            self.write_timeout,
+            cancel_rx.clone(),
+            cancel_tx.clone(),
+        ));
         let read_result = self
-            .mesh_read_loop(reader, forwarder_id, tx.clone(), server_key)
+            .mesh_read_loop(reader, forwarder_id, tx.clone(), server_key, cancel_rx)
             .await;
+        let _ = cancel_tx.send(true);
         self.inner.unregister_forwarder_id(forwarder_id).await;
         drop(tx);
-        writer_task.await??;
-        read_result
+        let write_result = writer_task.await?;
+        read_result.and(write_result)
     }
 
     async fn mesh_read_loop<R>(
@@ -625,15 +762,20 @@ impl Relay {
         forwarder_id: usize,
         tx: mpsc::Sender<OutboundFrame>,
         server_key: NodePublic,
+        mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<()>
     where
         R: AsyncRead + Unpin,
     {
         loop {
-            let frame = match read_frame(&mut reader).await {
-                Ok(frame) => frame,
-                Err(Error::Io(err)) if err.kind() == ErrorKind::UnexpectedEof => return Ok(()),
-                Err(err) => return Err(err),
+            let frame = tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel_rx) => return Ok(()),
+                res = read_frame(&mut reader) => match res {
+                    Ok(frame) => frame,
+                    Err(Error::Io(err)) if err.kind() == ErrorKind::UnexpectedEof => return Ok(()),
+                    Err(err) => return Err(err),
+                },
             };
 
             match frame {
@@ -664,12 +806,10 @@ impl Relay {
                     }
                     let mut pong = [0u8; 8];
                     pong.copy_from_slice(&body[..8]);
-                    let _ = tx
-                        .send(OutboundFrame {
-                            typ: FrameType::Pong,
-                            payload: pong.to_vec(),
-                        })
-                        .await;
+                    let _ = tx.try_send(OutboundFrame {
+                        typ: FrameType::Pong,
+                        payload: pong.to_vec(),
+                    });
                 }
                 (FrameType::KeepAlive, _) | (FrameType::Pong, _) | (FrameType::Health, _) => {}
                 _ => {}
@@ -683,16 +823,22 @@ impl Relay {
         peer: NodePublic,
         own_tx: mpsc::Sender<OutboundFrame>,
         is_mesh: bool,
+        cancel_tx: watch::Sender<bool>,
+        mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<()>
     where
         R: AsyncRead + Unpin,
     {
         let mut watcher_id = None;
         let result = loop {
-            let frame = match read_frame(&mut reader).await {
-                Ok(frame) => frame,
-                Err(Error::Io(err)) if err.kind() == ErrorKind::UnexpectedEof => break Ok(()),
-                Err(err) => break Err(err),
+            let frame = tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel_rx) => break Ok(()),
+                res = read_frame(&mut reader) => match res {
+                    Ok(frame) => frame,
+                    Err(Error::Io(err)) if err.kind() == ErrorKind::UnexpectedEof => break Ok(()),
+                    Err(err) => break Err(err),
+                },
             };
 
             match frame {
@@ -712,7 +858,14 @@ impl Relay {
                         break Err(Error::Protocol("watch conns body must be empty"));
                     }
                     if peer != self.public && watcher_id.is_none() {
-                        watcher_id = Some(self.inner.register_watcher(own_tx.clone()).await);
+                        match self
+                            .inner
+                            .register_watcher(own_tx.clone(), cancel_tx.clone())
+                            .await
+                        {
+                            Some(id) => watcher_id = Some(id),
+                            None => break Ok(()),
+                        }
                     }
                 }
                 (FrameType::WatchConns, _) => {
@@ -720,7 +873,7 @@ impl Relay {
                 }
                 (FrameType::ClosePeer, body) if is_mesh => {
                     let target = parse_close_peer(&body)?;
-                    self.inner.unregister(&target).await;
+                    self.inner.close_peer(&target).await;
                 }
                 (FrameType::ClosePeer, _) => {
                     break Err(Error::Protocol("insufficient permissions"));
@@ -731,12 +884,10 @@ impl Relay {
                     }
                     let mut pong = [0u8; 8];
                     pong.copy_from_slice(&body[..8]);
-                    let _ = own_tx
-                        .send(OutboundFrame {
-                            typ: FrameType::Pong,
-                            payload: pong.to_vec(),
-                        })
-                        .await;
+                    let _ = own_tx.try_send(OutboundFrame {
+                        typ: FrameType::Pong,
+                        payload: pong.to_vec(),
+                    });
                 }
                 (FrameType::NotePreferred, _)
                 | (FrameType::KeepAlive, _)
@@ -756,7 +907,7 @@ pub async fn serve_plain(listener: TcpListener, relay: Relay) -> Result<()> {
     loop {
         let (stream, peer_addr) = listener.accept().await?;
         let Some(mut slot) = (if relay.trust_proxy_headers {
-            relay.admit_global_only(peer_addr)
+            relay.admit_proxy_pre_head(peer_addr)
         } else {
             relay.admit(peer_addr)
         }) else {
@@ -768,8 +919,11 @@ pub async fn serve_plain(listener: TcpListener, relay: Relay) -> Result<()> {
         let relay = relay.clone();
         tokio::spawn(async move {
             let pre_auth = slot.pre_auth.take();
+            let proxy_pre_head = slot.proxy_pre_head.take();
             let _slot = slot;
-            if let Err(err) = accept_http_io(relay, stream, peer_addr, pre_auth, true).await {
+            if let Err(err) =
+                accept_http_io(relay, stream, peer_addr, pre_auth, proxy_pre_head, true).await
+            {
                 log_connection_error(&err, peer_addr, "derp connection failed");
             }
         });
@@ -796,7 +950,7 @@ pub async fn serve_tls(listener: TcpListener, relay: Relay, config: ServerConfig
                     .await
                     .map_err(|_| Error::Limit("tls handshake timed out"))?
                     .map_err(|err| Error::Tls(err.to_string()))?;
-                accept_http_io(relay, stream, peer_addr, pre_auth, false).await
+                accept_http_io(relay, stream, peer_addr, pre_auth, None, false).await
             }
             .await;
             if let Err(err) = result {
@@ -1038,12 +1192,12 @@ fn stun_fingerprint(packet_without_fingerprint: &[u8]) -> u32 {
 }
 
 fn extract_proxy_client_ip(head: &HttpHead, fallback: IpAddr) -> IpAddr {
-    if let Some(raw) = head.header("x-envoy-external-address")
-        && let Ok(ip) = raw.trim().parse::<IpAddr>()
-    {
-        return ip;
+    for raw in head.headers("x-envoy-external-address").rev() {
+        if let Ok(ip) = raw.trim().parse::<IpAddr>() {
+            return ip;
+        }
     }
-    if let Some(raw) = head.header("x-forwarded-for") {
+    for raw in head.headers("x-forwarded-for").rev() {
         for part in raw.rsplit(',') {
             if let Ok(ip) = part.trim().parse::<IpAddr>() {
                 return ip;
@@ -1053,17 +1207,32 @@ fn extract_proxy_client_ip(head: &HttpHead, fallback: IpAddr) -> IpAddr {
     fallback
 }
 
+fn derp_websocket_config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .write_buffer_size(0)
+        .max_write_buffer_size(MAX_WS_MESSAGE_SIZE)
+        .max_message_size(Some(MAX_WS_MESSAGE_SIZE))
+        .max_frame_size(Some(MAX_WS_MESSAGE_SIZE))
+}
+
 async fn accept_http_io<S>(
     relay: Relay,
     mut stream: S,
     peer_addr: SocketAddr,
     mut pre_auth: Option<PreAuthGuard>,
+    proxy_pre_head: Option<OwnedSemaphorePermit>,
     allow_proxy_headers: bool,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let head = read_http_head(&mut stream).await?;
+    let head_timeout = if allow_proxy_headers && relay.trust_proxy_headers {
+        relay.proxy_head_timeout
+    } else {
+        HANDSHAKE_TIMEOUT
+    };
+    let head = read_http_head_with_timeout(&mut stream, head_timeout).await?;
+    drop(proxy_pre_head);
     if head.method != "GET" {
         write_http_response(&mut stream, 405, "Method Not Allowed").await?;
         return Ok(());
@@ -1103,7 +1272,12 @@ where
                 stream.write_all(response.as_bytes()).await?;
                 stream.flush().await?;
                 tracing::debug!(%peer_addr, "accepted derp websocket upgrade");
-                let ws = WebSocketStream::from_raw_socket(stream, Role::Server, None).await;
+                let ws = WebSocketStream::from_raw_socket(
+                    stream,
+                    Role::Server,
+                    Some(derp_websocket_config()),
+                )
+                .await;
                 relay
                     .accept_with_policy_and_pre_auth(
                         WebSocketIo::new(ws),
@@ -1230,9 +1404,16 @@ impl HttpHead {
     }
 
     fn header(&self, name: &str) -> Option<&str> {
+        self.headers(name).next()
+    }
+
+    fn headers<'a, 'b>(
+        &'a self,
+        name: &'b str,
+    ) -> impl DoubleEndedIterator<Item = &'a str> + use<'a, 'b> {
         self.headers
             .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .filter(move |(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     }
 }
@@ -1241,9 +1422,16 @@ async fn read_http_head<S>(stream: &mut S) -> Result<HttpHead>
 where
     S: AsyncRead + Unpin,
 {
+    read_http_head_with_timeout(stream, HANDSHAKE_TIMEOUT).await
+}
+
+async fn read_http_head_with_timeout<S>(stream: &mut S, timeout: Duration) -> Result<HttpHead>
+where
+    S: AsyncRead + Unpin,
+{
     // Byte by byte, so nothing after the head is consumed before the
     // upgrade; the deadline stops a client that trickles it.
-    let head = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    let head = tokio::time::timeout(timeout, async {
         let mut head = Vec::with_capacity(256);
         let mut byte = [0u8; 1];
         loop {
@@ -1358,12 +1546,23 @@ where
                 };
                 buf.put_slice(&[byte]);
             }
+            if self.read_buf.is_empty() && self.read_buf.capacity() > 16 * 1024 {
+                self.read_buf.shrink_to_fit();
+            }
             if !buf.filled().is_empty() {
                 return Poll::Ready(Ok(()));
             }
 
             match futures_util::ready!(Pin::new(&mut self.ws).poll_next(cx)) {
                 Some(Ok(Message::Binary(data))) => {
+                    if data.len() > MAX_WS_MESSAGE_SIZE
+                        || self.read_buf.len().saturating_add(data.len()) > MAX_WS_MESSAGE_SIZE
+                    {
+                        return Poll::Ready(Err(IoError::new(
+                            ErrorKind::InvalidData,
+                            "websocket message too large",
+                        )));
+                    }
                     self.read_buf.extend(data);
                 }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
@@ -1420,14 +1619,48 @@ impl RelayInner {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    async fn register(&self, peer: NodePublic, tx: mpsc::Sender<OutboundFrame>) {
-        self.peers.lock().await.insert(peer.clone(), tx);
-        self.broadcast_peer_present(peer).await;
+    fn record_dropped_packet(&self) {
+        self.dropped_packets.fetch_add(1, Ordering::Relaxed);
     }
 
-    async fn unregister(&self, peer: &NodePublic) {
-        let removed = self.peers.lock().await.remove(peer).is_some();
+    async fn register(
+        &self,
+        peer: NodePublic,
+        tx: mpsc::Sender<OutboundFrame>,
+        cancel: watch::Sender<bool>,
+    ) -> usize {
+        let id = self.next_id();
+        let replaced = self
+            .peers
+            .lock()
+            .await
+            .insert(peer.clone(), PeerConn { id, tx, cancel });
+        if let Some(old) = replaced {
+            let _ = old.cancel.send(true);
+        }
+        self.broadcast_peer_present(peer).await;
+        id
+    }
+
+    async fn unregister_conn(&self, peer: &NodePublic, conn_id: usize) {
+        let removed = {
+            let mut peers = self.peers.lock().await;
+            if peers.get(peer).is_some_and(|conn| conn.id == conn_id) {
+                peers.remove(peer);
+                true
+            } else {
+                false
+            }
+        };
         if removed {
+            self.broadcast_peer_gone(peer.clone()).await;
+        }
+    }
+
+    async fn close_peer(&self, peer: &NodePublic) {
+        let removed = self.peers.lock().await.remove(peer);
+        if let Some(conn) = removed {
+            let _ = conn.cancel.send(true);
             self.broadcast_peer_gone(peer.clone()).await;
         }
     }
@@ -1453,19 +1686,38 @@ impl RelayInner {
             .retain(|_, forwarder| forwarder.id != forwarder_id);
     }
 
-    async fn register_watcher(&self, tx: mpsc::Sender<OutboundFrame>) -> usize {
+    async fn register_watcher(
+        &self,
+        tx: mpsc::Sender<OutboundFrame>,
+        cancel: watch::Sender<bool>,
+    ) -> Option<usize> {
         let id = self.next_id();
-        self.watchers.lock().await.insert(id, tx.clone());
+        self.watchers.lock().await.insert(
+            id,
+            WatcherConn {
+                tx: tx.clone(),
+                cancel: cancel.clone(),
+            },
+        );
         let peers: Vec<_> = self.peers.lock().await.keys().cloned().collect();
         for peer in peers {
-            let _ = tx
-                .send(OutboundFrame {
+            if tx
+                .try_send(OutboundFrame {
                     typ: FrameType::PeerPresent,
                     payload: peer_present_payload(&peer),
                 })
-                .await;
+                .is_err()
+            {
+                self.watchers.lock().await.remove(&id);
+                let _ = cancel.send(true);
+                tracing::warn!(
+                    watcher_id = id,
+                    "derp evicted slow mesh watcher during initial sync"
+                );
+                return None;
+            }
         }
-        id
+        Some(id)
     }
 
     async fn unregister_watcher(&self, id: usize) {
@@ -1491,22 +1743,27 @@ impl RelayInner {
             .lock()
             .await
             .iter()
-            .map(|(id, tx)| (*id, tx.clone()))
+            .map(|(id, conn)| (*id, conn.clone()))
             .collect();
         let mut stale = Vec::new();
-        for (id, tx) in watchers {
-            if tx
-                .send(OutboundFrame {
+        for (id, conn) in watchers {
+            if conn
+                .tx
+                .try_send(OutboundFrame {
                     typ,
                     payload: payload.clone(),
                 })
-                .await
                 .is_err()
             {
+                let _ = conn.cancel.send(true);
                 stale.push(id);
             }
         }
         if !stale.is_empty() {
+            tracing::warn!(
+                count = stale.len(),
+                "derp evicted slow or closed mesh watchers"
+            );
             self.watchers
                 .lock()
                 .await
@@ -1519,27 +1776,45 @@ impl RelayInner {
             return Err(Error::Protocol("packet too big"));
         }
 
-        let tx = { self.peers.lock().await.get(&dst).cloned() };
+        let tx = {
+            self.peers
+                .lock()
+                .await
+                .get(&dst)
+                .map(|conn| conn.tx.clone())
+        };
         if let Some(tx) = tx {
             let mut payload = Vec::with_capacity(KEY_LEN + pkt.len());
             payload.extend_from_slice(src.as_bytes());
             payload.extend_from_slice(pkt);
-            let _ = tx
-                .send(OutboundFrame {
-                    typ: FrameType::RecvPacket,
-                    payload,
-                })
-                .await;
+            match tx.try_send(OutboundFrame {
+                typ: FrameType::RecvPacket,
+                payload,
+            }) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.record_dropped_packet();
+                    tracing::debug!("derp dropped packet for slow peer");
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
         } else {
             let forwarder = { self.forwarders.lock().await.get(&dst).cloned() };
             if let Some(forwarder) = forwarder {
-                let _ = forwarder
-                    .tx
-                    .send(OutboundFrame {
-                        typ: FrameType::ForwardPacket,
-                        payload: forward_packet_payload(src, &dst, pkt),
-                    })
-                    .await;
+                match forwarder.tx.try_send(OutboundFrame {
+                    typ: FrameType::ForwardPacket,
+                    payload: forward_packet_payload(src, &dst, pkt),
+                }) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        self.record_dropped_packet();
+                        tracing::debug!(
+                            forwarder_id = forwarder.id,
+                            "derp dropped forwarded packet for slow mesh link"
+                        );
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+                }
             }
         }
         Ok(())
@@ -1554,17 +1829,28 @@ impl RelayInner {
         if pkt.len() > MAX_PACKET_SIZE {
             return Err(Error::Protocol("packet too big"));
         }
-        let tx = { self.peers.lock().await.get(&dst).cloned() };
+        let tx = {
+            self.peers
+                .lock()
+                .await
+                .get(&dst)
+                .map(|conn| conn.tx.clone())
+        };
         if let Some(tx) = tx {
             let mut payload = Vec::with_capacity(KEY_LEN + pkt.len());
             payload.extend_from_slice(src.as_bytes());
             payload.extend_from_slice(pkt);
-            let _ = tx
-                .send(OutboundFrame {
-                    typ: FrameType::RecvPacket,
-                    payload,
-                })
-                .await;
+            match tx.try_send(OutboundFrame {
+                typ: FrameType::RecvPacket,
+                payload,
+            }) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    self.record_dropped_packet();
+                    tracing::debug!("derp dropped forwarded packet for slow peer");
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
         }
         Ok(())
     }
@@ -1662,17 +1948,49 @@ where
     NodePublic::from_slice(&payload[MAGIC.len()..MAGIC.len() + KEY_LEN]).map_err(Error::from)
 }
 
+async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
+    let _ = cancel_rx.wait_for(|cancelled| *cancelled).await;
+}
+
 async fn write_loop<W>(
     mut writer: tokio::io::WriteHalf<W>,
     mut rx: mpsc::Receiver<OutboundFrame>,
+    write_timeout: Duration,
+    mut cancel_rx: watch::Receiver<bool>,
+    cancel_tx: watch::Sender<bool>,
 ) -> Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    while let Some(frame) = rx.recv().await {
-        write_frame(&mut writer, frame.typ, &frame.payload).await?;
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => return Ok(()),
+            frame = rx.recv() => match frame {
+                Some(frame) => frame,
+                None => return Ok(()),
+            },
+        };
+        let write_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => return Ok(()),
+            res = tokio::time::timeout(
+                write_timeout,
+                write_frame(&mut writer, frame.typ, &frame.payload),
+            ) => res,
+        };
+        match write_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let _ = cancel_tx.send(true);
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = cancel_tx.send(true);
+                return Err(Error::Limit("derp write timed out"));
+            }
+        }
     }
-    Ok(())
 }
 
 async fn write_frame<W>(writer: &mut W, typ: FrameType, payload: &[u8]) -> Result<()>
@@ -1689,10 +2007,17 @@ async fn read_frame<R>(reader: &mut R) -> Result<(FrameType, Vec<u8>)>
 where
     R: AsyncRead + Unpin,
 {
+    read_frame_with_limit(reader, MAX_FRAME_LEN).await
+}
+
+async fn read_frame_with_limit<R>(reader: &mut R, max_len: usize) -> Result<(FrameType, Vec<u8>)>
+where
+    R: AsyncRead + Unpin,
+{
     let mut hdr = [0u8; FRAME_HEADER_LEN];
     reader.read_exact(&mut hdr).await?;
     let (typ, len) = frame::decode_header(&hdr)?;
-    if len as usize > (1 << 20) + 64 {
+    if len as usize > max_len {
         return Err(Error::Protocol("frame too large"));
     }
     let mut body = vec![0u8; len as usize];
@@ -2604,5 +2929,458 @@ mod tests {
         })
         .await
         .expect("a closed connection returns its slot");
+    }
+
+    #[tokio::test]
+    async fn stalled_peer_does_not_block_cross_region_mesh_or_other_peers() {
+        let mesh_key =
+            MeshKey::parse("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                .expect("mesh key");
+        let relay_a = Relay::new_with_mesh_key(NodePrivate::generate(&mut OsRng), mesh_key);
+        let relay_b = Relay::new_with_mesh_key(NodePrivate::generate(&mut OsRng), mesh_key);
+
+        let (a_client_io, a_server_io) = tokio::io::duplex(64 * 1024);
+        // Tiny duplex buffer so stalled Peer B immediately exerts backpressure on write_loop.
+        let (b_client_io, b_server_io) = tokio::io::duplex(256);
+        let (c_client_io, c_server_io) = tokio::io::duplex(64 * 1024);
+
+        let a_relay_task = {
+            let relay = relay_a.clone();
+            tokio::spawn(async move { relay.accept(a_server_io).await })
+        };
+        let b_relay_task = {
+            let relay = relay_b.clone();
+            tokio::spawn(async move { relay.accept(b_server_io).await })
+        };
+        let c_relay_task = {
+            let relay = relay_b.clone();
+            tokio::spawn(async move { relay.accept(c_server_io).await })
+        };
+
+        let a_priv = NodePrivate::generate(&mut OsRng);
+        let b_priv = NodePrivate::generate(&mut OsRng);
+        let c_priv = NodePrivate::generate(&mut OsRng);
+        let a_pub = a_priv.public();
+        let b_pub = b_priv.public();
+        let c_pub = c_priv.public();
+
+        let mut a = Client::handshake(a_client_io, a_priv, &mut OsRng)
+            .await
+            .expect("A handshake");
+        let mut b = Client::handshake(b_client_io, b_priv, &mut OsRng)
+            .await
+            .expect("B handshake");
+        let mut c = Client::handshake(c_client_io, c_priv, &mut OsRng)
+            .await
+            .expect("C handshake");
+        drain_server_info(&mut a).await;
+        drain_server_info(&mut b).await;
+        drain_server_info(&mut c).await;
+
+        let (mesh_client_io, mesh_server_io) = tokio::io::duplex(64 * 1024);
+        let mesh_server_task = {
+            let relay = relay_b.clone();
+            tokio::spawn(async move { relay.accept(mesh_server_io).await })
+        };
+        let mesh_client_task = {
+            let relay = relay_a.clone();
+            tokio::spawn(async move { relay.connect_mesh_io(mesh_client_io).await })
+        };
+        wait_for_forwarder(&relay_a, &b_pub).await;
+        wait_for_forwarder(&relay_a, &c_pub).await;
+
+        // Flood stalled Peer B with >128 frames while B never reads.
+        let payload = vec![0x42u8; 1024];
+        for _ in 0..160 {
+            a.send(&b_pub, &payload).await.expect("send to stalled B");
+        }
+
+        // Healthy cross-region traffic A -> C must not be blocked by stalled B.
+        a.send(&c_pub, b"healthy-cross-region")
+            .await
+            .expect("send to healthy C");
+        let (source, data) = tokio::time::timeout(Duration::from_millis(500), next_packet(&mut c))
+            .await
+            .expect("healthy peer C must receive packet without HOL blocking");
+        assert_eq!(source.as_bytes(), a_pub.as_bytes());
+        assert_eq!(data, b"healthy-cross-region");
+        assert!(
+            relay_b.dropped_packets() > 0,
+            "stalled peer queue overflow must drop best-effort frames instead of blocking"
+        );
+
+        // Disconnecting stalled Peer B must release its server task immediately without waiting on write_loop.
+        drop(b);
+        tokio::time::timeout(Duration::from_millis(500), b_relay_task)
+            .await
+            .expect("stalled peer task must exit immediately on disconnect")
+            .expect("B task join")
+            .expect("B task result");
+
+        drop(a);
+        drop(c);
+        a_relay_task.await.expect("A join").expect("A result");
+        c_relay_task.await.expect("C join").expect("C result");
+        mesh_client_task.abort();
+        mesh_server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_peer_write_timeout_disconnects_and_frees_slot() {
+        let relay = Relay::new(NodePrivate::generate(&mut OsRng))
+            .with_write_timeout(Duration::from_millis(200));
+        let (addr, server_task) = spawn_plain_relay(relay.clone()).await;
+
+        let a_priv = NodePrivate::generate(&mut OsRng);
+        let b_priv = NodePrivate::generate(&mut OsRng);
+        let b_pub = b_priv.public();
+
+        let mut a = connect_client(addr, a_priv).await;
+        let mut b = connect_client(addr, b_priv).await;
+        drain_server_info(&mut a).await;
+        drain_server_info(&mut b).await;
+        wait_for_slots(&relay, 2).await;
+
+        // Keep B open without reading while A floods large frames to fill B's socket buffer.
+        let chunk = vec![0xABu8; 32 * 1024];
+        for _ in 0..256 {
+            a.send(&b_pub, &chunk).await.expect("send chunk");
+        }
+
+        // Write timeout must evict stalled B and reclaim its connection slot while A stays healthy.
+        wait_for_slots(&relay, 1).await;
+        assert!(!relay.inner.peers.lock().await.contains_key(&b_pub));
+
+        let ping = *b"keepaliv";
+        a.send_ping(ping).await.expect("ping from healthy A");
+        match tokio::time::timeout(Duration::from_secs(1), a.recv())
+            .await
+            .expect("pong timeout")
+            .expect("pong recv")
+        {
+            ReceivedMessage::Pong(got) => assert_eq!(got, ping),
+            other => panic!("expected pong, got {other:?}"),
+        }
+
+        drop(b);
+        drop(a);
+        wait_for_free_slots(&relay).await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_mesh_watcher_is_evicted_without_blocking_peer_registration() {
+        let mesh_key = MeshKey::parse(&"cd".repeat(32)).expect("mesh key");
+        let relay = Relay::new_with_mesh_key(NodePrivate::generate(&mut OsRng), mesh_key);
+
+        let (mesh_client_io, mesh_server_io) = tokio::io::duplex(128);
+        let mesh_server_task = {
+            let relay = relay.clone();
+            tokio::spawn(async move { relay.accept(mesh_server_io).await })
+        };
+
+        // Complete mesh handshake and send WatchConns, then stop reading completely.
+        let mut mesh_stream = mesh_client_io;
+        let server_key = read_server_key(&mut mesh_stream).await.expect("server key");
+        let mesh_priv = NodePrivate::generate(&mut OsRng);
+        let info = serde_json::to_vec(&ClientInfo {
+            version: frame::PROTOCOL_VERSION,
+            _can_ack_pings: true,
+            mesh_key: Some(mesh_key.as_hex()),
+        })
+        .unwrap();
+        let sealed = mesh_priv
+            .seal_to(&server_key, &info, &mut OsRng)
+            .expect("seal");
+        let mut payload = Vec::with_capacity(KEY_LEN + sealed.len());
+        payload.extend_from_slice(mesh_priv.public().as_bytes());
+        payload.extend_from_slice(&sealed);
+        write_frame(&mut mesh_stream, FrameType::ClientInfo, &payload)
+            .await
+            .expect("client info");
+        write_frame(&mut mesh_stream, FrameType::WatchConns, &[])
+            .await
+            .expect("watch conns");
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while relay.inner.watchers.lock().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("watcher registered");
+
+        // Broadcast enough PeerPresent events to overflow the stalled watcher's queue.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            for _ in 0..(MESH_SEND_QUEUE + 64) {
+                let peer = NodePrivate::generate(&mut OsRng).public();
+                relay.inner.broadcast_peer_present(peer).await;
+            }
+        })
+        .await
+        .expect("broadcasting to a stalled watcher must never block");
+
+        assert!(
+            relay.inner.watchers.lock().await.is_empty(),
+            "overflowed mesh watcher must be evicted"
+        );
+        tokio::time::timeout(Duration::from_secs(1), mesh_server_task)
+            .await
+            .expect("evicted watcher task must exit")
+            .expect("watcher join")
+            .expect("watcher result");
+        drop(mesh_stream);
+    }
+
+    #[tokio::test]
+    async fn duplicate_node_key_evicts_old_connection_and_preserves_new_session() {
+        let relay = Relay::new(NodePrivate::generate(&mut OsRng));
+        let (addr, server_task) = spawn_plain_relay(relay.clone()).await;
+
+        let a_priv = NodePrivate::generate(&mut OsRng);
+        let k_priv = NodePrivate::generate(&mut OsRng);
+        let a_pub = a_priv.public();
+        let k_pub = k_priv.public();
+
+        let mut a = connect_client(addr, a_priv).await;
+        let mut k1 = connect_client(addr, k_priv.clone()).await;
+        drain_server_info(&mut a).await;
+        drain_server_info(&mut k1).await;
+        wait_for_slots(&relay, 2).await;
+
+        // Reconnect with the same node key.
+        let mut k2 = connect_client(addr, k_priv).await;
+        drain_server_info(&mut k2).await;
+
+        // Replaced K1 must be closed by the relay and release its connection slot.
+        let k1_closed = tokio::time::timeout(Duration::from_secs(1), k1.recv())
+            .await
+            .expect("replaced connection K1 must close promptly");
+        assert!(
+            k1_closed.is_err(),
+            "expected K1 to close, got {k1_closed:?}"
+        );
+        drop(k1);
+        wait_for_slots(&relay, 2).await;
+
+        // K2 must remain registered and continue receiving packets.
+        a.send(&k_pub, b"still-live-on-k2").await.expect("send");
+        let (source, data) = tokio::time::timeout(Duration::from_secs(1), next_packet(&mut k2))
+            .await
+            .expect("K2 must receive packet after K1 closes");
+        assert_eq!(source.as_bytes(), a_pub.as_bytes());
+        assert_eq!(data, b"still-live-on-k2");
+
+        drop(a);
+        drop(k2);
+        wait_for_free_slots(&relay).await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn mesh_close_peer_terminates_target_tcp_connection_and_frees_slot() {
+        let mesh_key = MeshKey::parse(&"ef".repeat(32)).expect("mesh key");
+        let relay = Relay::new_with_mesh_key(NodePrivate::generate(&mut OsRng), mesh_key);
+        let (addr, server_task) = spawn_plain_relay(relay.clone()).await;
+
+        let target_priv = NodePrivate::generate(&mut OsRng);
+        let target_pub = target_priv.public();
+        let mut target = connect_client(addr, target_priv).await;
+        drain_server_info(&mut target).await;
+        wait_for_slots(&relay, 1).await;
+
+        // Open a mesh peer connection and send ClosePeer(target_pub).
+        let mut mesh_sock = TcpStream::connect(addr).await.expect("mesh connect");
+        write_http_upgrade(&mut mesh_sock, "127.0.0.1")
+            .await
+            .expect("mesh upgrade");
+        let server_key = read_server_key(&mut mesh_sock).await.expect("server key");
+        let mesh_priv = NodePrivate::generate(&mut OsRng);
+        let info = serde_json::to_vec(&ClientInfo {
+            version: frame::PROTOCOL_VERSION,
+            _can_ack_pings: true,
+            mesh_key: Some(mesh_key.as_hex()),
+        })
+        .unwrap();
+        let sealed = mesh_priv
+            .seal_to(&server_key, &info, &mut OsRng)
+            .expect("seal");
+        let mut payload = Vec::with_capacity(KEY_LEN + sealed.len());
+        payload.extend_from_slice(mesh_priv.public().as_bytes());
+        payload.extend_from_slice(&sealed);
+        write_frame(&mut mesh_sock, FrameType::ClientInfo, &payload)
+            .await
+            .expect("client info");
+        let (typ, _) = read_frame(&mut mesh_sock).await.expect("server info");
+        assert_eq!(typ, FrameType::ServerInfo);
+
+        write_frame(&mut mesh_sock, FrameType::ClosePeer, target_pub.as_bytes())
+            .await
+            .expect("close peer");
+
+        let closed = tokio::time::timeout(Duration::from_secs(1), target.recv())
+            .await
+            .expect("target must be disconnected promptly by ClosePeer");
+        assert!(closed.is_err(), "expected target close, got {closed:?}");
+        assert!(!relay.inner.peers.lock().await.contains_key(&target_pub));
+        drop(target);
+        wait_for_slots(&relay, 1).await;
+
+        drop(mesh_sock);
+        wait_for_free_slots(&relay).await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_oversized_websocket_frame_is_rejected_and_disconnected() {
+        use futures_util::{SinkExt, StreamExt};
+
+        let relay = Relay::new(NodePrivate::generate(&mut OsRng));
+        let (addr, server_task) = spawn_plain_relay(relay.clone()).await;
+
+        let mut request = format!("ws://{addr}/derp")
+            .into_client_request()
+            .expect("ws request");
+        request
+            .headers_mut()
+            .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("derp"));
+        let (mut ws, response) = connect_async(request).await.expect("ws connect");
+        assert_eq!(response.status().as_u16(), 101);
+
+        // Read initial ServerKey message, then send an unauthenticated 2 MiB binary WS message.
+        let _ = tokio::time::timeout(Duration::from_secs(1), ws.next())
+            .await
+            .expect("server key frame");
+        let oversized = vec![0u8; 2 * 1024 * 1024];
+        let _ = ws.send(Message::binary(oversized)).await;
+
+        // Server must reject and close the connection promptly.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("oversized unauthenticated websocket frame must disconnect");
+
+        drop(ws);
+        wait_for_free_slots(&relay).await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_oversized_client_info_frame_is_rejected() {
+        let relay = Relay::new(NodePrivate::generate(&mut OsRng));
+        let (addr, server_task) = spawn_plain_relay(relay.clone()).await;
+
+        let mut sock = TcpStream::connect(addr).await.expect("connect");
+        write_http_upgrade(&mut sock, "127.0.0.1")
+            .await
+            .expect("upgrade");
+        let _ = read_server_key(&mut sock).await.expect("server key");
+
+        // Send only a ClientInfo header declaring > MAX_CLIENT_INFO_FRAME_LEN bytes.
+        let mut hdr = [0u8; FRAME_HEADER_LEN];
+        hdr[0] = frame::encode_frame(FrameType::ClientInfo, &[])[0];
+        hdr[1..5].copy_from_slice(&((MAX_CLIENT_INFO_FRAME_LEN as u32) + 1).to_be_bytes());
+        sock.write_all(&hdr).await.expect("write oversized header");
+        sock.flush().await.expect("flush");
+
+        let started = tokio::time::Instant::now();
+        assert!(read_until_closed(&mut sock).await.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "oversized ClientInfo header must be rejected immediately before reading body"
+        );
+
+        drop(sock);
+        wait_for_free_slots(&relay).await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_header_multi_xff_uses_last_header_and_blocks_spoofed_first_header() {
+        let relay = Relay::new(NodePrivate::generate(&mut OsRng))
+            .with_max_connections_per_ip(1)
+            .with_max_pre_auth_per_ip(1)
+            .with_trust_proxy_headers(true);
+        let (addr, server_task) = spawn_plain_relay(relay.clone()).await;
+
+        let mut client1 = TcpStream::connect(addr).await.expect("connect 1");
+        client1
+            .write_all(
+                b"GET /derp HTTP/1.1\r\nHost: x\r\nUpgrade: DERP\r\nConnection: Upgrade\r\nX-Forwarded-For: 198.51.100.1\r\nX-Forwarded-For: 203.0.113.55\r\n\r\n",
+            )
+            .await
+            .expect("client1 req");
+        let mut head1 = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head1.ends_with(b"\r\n\r\n") {
+            client1.read_exact(&mut byte).await.expect("client1 head");
+            head1.push(byte[0]);
+        }
+        assert!(head1.starts_with(b"HTTP/1.1 101 "));
+
+        // Different spoofed first X-Forwarded-For header, identical proxy-appended second header.
+        let mut client2 = TcpStream::connect(addr).await.expect("connect 2");
+        client2
+            .write_all(
+                b"GET /derp HTTP/1.1\r\nHost: x\r\nUpgrade: DERP\r\nConnection: Upgrade\r\nX-Forwarded-For: 198.51.100.2\r\nX-Forwarded-For: 203.0.113.55\r\n\r\n",
+            )
+            .await
+            .expect("client2 req");
+        let response2 = read_until_closed(&mut client2).await;
+        assert!(
+            response2.starts_with(b"HTTP/1.1 429 "),
+            "spoofed first X-Forwarded-For must not bypass per-IP cap, got: {}",
+            String::from_utf8_lossy(&response2)
+        );
+
+        drop(client1);
+        wait_for_free_slots(&relay).await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_header_pre_head_slowloris_is_bounded_and_times_out_faster() {
+        let relay = Relay::new(NodePrivate::generate(&mut OsRng))
+            .with_trust_proxy_headers(true)
+            .with_max_proxy_pre_head(2);
+        let (addr, server_task) = spawn_plain_relay(relay.clone()).await;
+
+        let mut hold1 = TcpStream::connect(addr).await.expect("hold1");
+        let mut hold2 = TcpStream::connect(addr).await.expect("hold2");
+        hold1
+            .write_all(b"GET /derp HTTP/1.1\r\nHost: x\r\n")
+            .await
+            .expect("partial 1");
+        hold2
+            .write_all(b"GET /derp HTTP/1.1\r\nHost: x\r\n")
+            .await
+            .expect("partial 2");
+        wait_for_slots(&relay, 2).await;
+
+        // Third pre-head connection exceeds max_proxy_pre_head and must be refused immediately.
+        let mut refused = TcpStream::connect(addr).await.expect("refused");
+        let refused_start = tokio::time::Instant::now();
+        assert!(read_until_closed(&mut refused).await.is_empty());
+        assert!(
+            refused_start.elapsed() < Duration::from_secs(1),
+            "excess proxy pre-head connection must be refused immediately"
+        );
+
+        // The two stalled pre-head connections must time out at PROXY_HTTP_HEAD_TIMEOUT (< HANDSHAKE_TIMEOUT).
+        let timeout_start = tokio::time::Instant::now();
+        assert!(read_until_closed(&mut hold1).await.is_empty());
+        assert!(read_until_closed(&mut hold2).await.is_empty());
+        assert!(
+            timeout_start.elapsed() < HANDSHAKE_TIMEOUT - Duration::from_secs(2),
+            "proxy pre-head slowloris must expire at tighter proxy timeout"
+        );
+
+        wait_for_free_slots(&relay).await;
+        server_task.abort();
     }
 }
