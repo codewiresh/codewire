@@ -31,7 +31,7 @@ use codewire_vmm_guest_probe::erofs_writer::{ErofsBuildError, ErofsLayerBuilder}
 use codewire_vmm_guest_probe::image_disk::BuildId;
 use codewire_vmm_guest_probe::oci_unpack::{OciUnpackError, publish_erofs_image_metadata};
 use codewire_vmm_guest_probe::{LayerEncoding, SetupArchitecture, Sha256Value};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::pipeline::{StagedLayer, StagedReadError, download_selected_layers};
 use super::{
@@ -254,107 +254,201 @@ async fn run_erofs_pipeline(
     let unpack_limits = client.limits.unpack_limits;
     let (upload_tx, mut upload_rx) =
         mpsc::channel::<(String, TempErofsFile)>(UPLOAD_PIPELINE_DEPTH);
+    // Cancel all stages on the first error while joining `build_fut` to
+    // completion so any in-flight `spawn_blocking` task finishes before
+    // `TempErofsFile` drops and `run_erofs_pipeline` returns.
+    let (cancel_tx, cancel_rx) = watch::channel(false);
 
-    let download_fut = async {
-        download_selected_layers(client, plan, upstream, download_indices, download_senders)
-            .await
-            .map_err(ErofsStageError::Pull)
+    let download_cancel = cancel_tx.clone();
+    let mut download_cancel_rx = cancel_rx.clone();
+    let download_fut = async move {
+        let res = tokio::select! {
+            biased;
+            _ = download_cancel_rx.wait_for(|&cancelled| cancelled) => Ok(()),
+            res = download_selected_layers(client, plan, upstream, download_indices, download_senders) => {
+                res.map_err(ErofsStageError::Pull)
+            }
+        };
+        if res.is_err() {
+            let _ = download_cancel.send(true);
+        }
+        res
     };
 
+    let build_cancel = cancel_tx.clone();
+    let mut build_cancel_rx = cancel_rx.clone();
     let build_fut = async move {
-        let mut total_uncompressed: u64 = 0;
-        for group in uncached_groups {
-            let temp_file = TempErofsFile::new(image_dir, group.group_idx);
-            let build_path = temp_file.path().to_owned();
-            let preserve_lower_whiteouts = group.preserve_lower_whiteouts;
-            let mut builder = tokio::task::spawn_blocking(move || {
-                ErofsLayerBuilder::create(
-                    &build_path,
-                    preserve_lower_whiteouts,
-                    unpack_limits.max_layer_uncompressed_bytes,
-                    unpack_limits.max_image_uncompressed_bytes,
-                    unpack_limits.max_image_entries,
-                )
-            })
-            .await
-            .map_err(|_| {
-                ErofsStageError::Pull(StreamingPullError::Io(io::Error::other(
-                    "EROFS create task terminated",
-                )))
-            })?
-            .map_err(map_erofs_stage_error)?;
-
-            for spec in group.layers {
-                let staged = spec.rx.await.map_err(|_| {
-                    ErofsStageError::Pull(StreamingPullError::Io(io::Error::other(
-                        "layer download channel closed",
-                    )))
-                })?;
-                let (returned_builder, unpacked) = tokio::task::spawn_blocking(move || {
-                    let unpacked = staged
-                        .read_with(|reader| {
-                            builder.apply_verified_layer_reader(
-                                reader,
-                                spec.expected_size,
-                                spec.compressed_sha,
-                                spec.diff_sha,
-                                spec.encoding,
-                            )
-                        })
-                        .map_err(|err| match err {
-                            StagedReadError::Stream(e) => ErofsStageError::Pull(e),
-                            StagedReadError::Consumer(e) => map_erofs_stage_error(e),
-                        })?;
-                    Ok::<(ErofsLayerBuilder, u64), ErofsStageError>((builder, unpacked))
+        let res = async {
+            let mut total_uncompressed: u64 = 0;
+            for group in uncached_groups {
+                if *build_cancel_rx.borrow() {
+                    return Ok(total_uncompressed);
+                }
+                let temp_file = TempErofsFile::new(image_dir, group.group_idx);
+                let build_path = temp_file.path().to_owned();
+                let preserve_lower_whiteouts = group.preserve_lower_whiteouts;
+                let create_cancel_rx = build_cancel_rx.clone();
+                let create_res = tokio::task::spawn_blocking(move || {
+                    if *create_cancel_rx.borrow() {
+                        return Ok(None);
+                    }
+                    ErofsLayerBuilder::create(
+                        &build_path,
+                        preserve_lower_whiteouts,
+                        unpack_limits.max_layer_uncompressed_bytes,
+                        unpack_limits.max_image_uncompressed_bytes,
+                        unpack_limits.max_image_entries,
+                    )
+                    .map(Some)
                 })
                 .await
                 .map_err(|_| {
                     ErofsStageError::Pull(StreamingPullError::Io(io::Error::other(
-                        "EROFS layer build task terminated",
-                    )))
-                })??;
-                builder = returned_builder;
-                total_uncompressed = total_uncompressed.saturating_add(unpacked);
-            }
-
-            tokio::task::spawn_blocking(move || builder.finish())
-                .await
-                .map_err(|_| {
-                    ErofsStageError::Pull(StreamingPullError::Io(io::Error::other(
-                        "EROFS finish task terminated",
+                        "EROFS create task terminated",
                     )))
                 })?
-                .map_err(map_erofs_stage_error)?;
+                .map_err(map_erofs_stage_error);
+                let mut builder = match create_res {
+                    Ok(Some(builder)) => builder,
+                    Ok(None) => return Ok(total_uncompressed),
+                    Err(_) if *build_cancel_rx.borrow() => return Ok(total_uncompressed),
+                    Err(err) => return Err(err),
+                };
 
-            upload_tx
-                .send((group.group_key, temp_file))
-                .await
-                .map_err(|_| {
-                    ErofsStageError::Pull(StreamingPullError::Io(io::Error::other(
-                        "EROFS upload pipeline closed",
-                    )))
-                })?;
+                for spec in group.layers {
+                    let staged = tokio::select! {
+                        biased;
+                        _ = build_cancel_rx.wait_for(|&c| c) => return Ok(total_uncompressed),
+                        staged = spec.rx => staged,
+                    };
+                    let staged = match staged {
+                        Ok(staged) => staged,
+                        Err(_) => {
+                            if *build_cancel_rx.borrow() {
+                                return Ok(total_uncompressed);
+                            }
+                            return Err(ErofsStageError::Pull(StreamingPullError::Io(
+                                io::Error::other("layer download channel closed"),
+                            )));
+                        }
+                    };
+                    let apply_res = tokio::task::spawn_blocking(move || {
+                        let unpacked = staged
+                            .read_with(|reader| {
+                                builder.apply_verified_layer_reader(
+                                    reader,
+                                    spec.expected_size,
+                                    spec.compressed_sha,
+                                    spec.diff_sha,
+                                    spec.encoding,
+                                )
+                            })
+                            .map_err(|err| match err {
+                                StagedReadError::Stream(e) => ErofsStageError::Pull(e),
+                                StagedReadError::Consumer(e) => map_erofs_stage_error(e),
+                            })?;
+                        Ok::<(ErofsLayerBuilder, u64), ErofsStageError>((builder, unpacked))
+                    })
+                    .await
+                    .map_err(|_| {
+                        ErofsStageError::Pull(StreamingPullError::Io(io::Error::other(
+                            "EROFS layer build task terminated",
+                        )))
+                    })?;
+                    match apply_res {
+                        Ok((returned_builder, unpacked)) => {
+                            builder = returned_builder;
+                            total_uncompressed = total_uncompressed.saturating_add(unpacked);
+                        }
+                        Err(_) if *build_cancel_rx.borrow() => return Ok(total_uncompressed),
+                        Err(err) => return Err(err),
+                    }
+                }
+
+                if *build_cancel_rx.borrow() {
+                    return Ok(total_uncompressed);
+                }
+
+                let finish_res = tokio::task::spawn_blocking(move || builder.finish())
+                    .await
+                    .map_err(|_| {
+                        ErofsStageError::Pull(StreamingPullError::Io(io::Error::other(
+                            "EROFS finish task terminated",
+                        )))
+                    })?
+                    .map_err(map_erofs_stage_error);
+                match finish_res {
+                    Ok(_) => {}
+                    Err(_) if *build_cancel_rx.borrow() => return Ok(total_uncompressed),
+                    Err(err) => return Err(err),
+                }
+
+                let send_res = tokio::select! {
+                    biased;
+                    _ = build_cancel_rx.wait_for(|&c| c) => return Ok(total_uncompressed),
+                    send_res = upload_tx.send((group.group_key, temp_file)) => send_res,
+                };
+                if send_res.is_err() {
+                    if *build_cancel_rx.borrow() {
+                        return Ok(total_uncompressed);
+                    }
+                    return Err(ErofsStageError::Pull(StreamingPullError::Io(
+                        io::Error::other("EROFS upload pipeline closed"),
+                    )));
+                }
+            }
+            drop(upload_tx);
+            Ok::<u64, ErofsStageError>(total_uncompressed)
         }
-        drop(upload_tx);
-        Ok::<u64, ErofsStageError>(total_uncompressed)
+        .await;
+        if res.is_err() {
+            let _ = build_cancel.send(true);
+        }
+        res
     };
 
+    let upload_cancel = cancel_tx;
+    let mut upload_cancel_rx = cancel_rx;
     let upload_fut = async move {
-        while let Some((group_key, temp_file)) = upload_rx.recv().await {
-            upload_layer_file(
-                &options.target,
-                &options.upload_key,
-                &group_key,
-                temp_file.path(),
-            )
-            .await
-            .map_err(ErofsStageError::Pull)?;
-            drop(temp_file);
+        let res = async {
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = upload_cancel_rx.wait_for(|&cancelled| cancelled) => break,
+                    next = upload_rx.recv() => next,
+                };
+                let Some((group_key, temp_file)) = next else {
+                    break;
+                };
+                let upload_res = tokio::select! {
+                    biased;
+                    _ = upload_cancel_rx.wait_for(|&cancelled| cancelled) => {
+                        drop(temp_file);
+                        break;
+                    }
+                    res = upload_layer_file(
+                        &options.target,
+                        &options.upload_key,
+                        &group_key,
+                        temp_file.path(),
+                    ) => res,
+                };
+                drop(temp_file);
+                upload_res.map_err(ErofsStageError::Pull)?;
+            }
+            Ok::<(), ErofsStageError>(())
         }
-        Ok::<(), ErofsStageError>(())
+        .await;
+        if res.is_err() {
+            let _ = upload_cancel.send(true);
+        }
+        res
     };
 
-    let ((), total_uncompressed, ()) = tokio::try_join!(download_fut, build_fut, upload_fut)?;
+    let (download_res, build_res, upload_res) = tokio::join!(download_fut, build_fut, upload_fut);
+    download_res?;
+    let total_uncompressed = build_res?;
+    upload_res?;
     Ok(total_uncompressed)
 }
 
