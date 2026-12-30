@@ -248,6 +248,10 @@ def verify_routes(site_root: Path, output_root: Path) -> tuple[list[dict[str, st
                 fail(f"external browser resource in {route['output']}: {tag} {resource}")
             if not parsed_resource.scheme and not resource.startswith(("/docs/", "data:")):
                 fail(f"resource escapes the documentation origin in {route['output']}: {resource}")
+            if not parsed_resource.scheme and parsed_resource.path.startswith("/docs/"):
+                rel_asset = parsed_resource.path.removeprefix("/docs/")
+                if not (output_root / rel_asset).is_file():
+                    fail(f"missing built resource in {route['output']}: {tag} {resource}")
         parsed[route["canonical"]] = parser
 
     if "docs-card-grid" not in combined_html or "docs-aside" not in combined_html:
@@ -679,6 +683,41 @@ def verify_og_cards(site_root: Path, output_root: Path, routes: list[dict[str, s
         )
 
 
+def verify_brand_logo(output_root: Path, parsed: dict[str, DocumentParser]) -> None:
+    """Ensure the docs brand wordmark and any <img>-loaded SVGs are visible in both themes.
+
+    External SVGs loaded via <img> do not inherit CSS `color` from the host
+    document; `currentColor` evaluates to black (#000000), which disappears on
+    the dark header and inverts to white on the light header.
+    """
+    wordmark_path = output_root / "codewire-wordmark.svg"
+    if not wordmark_path.is_file():
+        fail("built docs output is missing codewire-wordmark.svg")
+    wordmark_svg = wordmark_path.read_text(encoding="utf-8")
+    if "currentColor" in wordmark_svg:
+        fail("codewire-wordmark.svg must not use currentColor when loaded via <img>")
+    if 'stroke="#FFFFFF"' not in wordmark_svg or 'fill="#FFFFFF"' not in wordmark_svg:
+        fail("codewire-wordmark.svg must use explicit #FFFFFF stroke and fill for dark/light theme parity")
+
+    checked_svg_imgs: set[str] = set()
+    for route, parser in parsed.items():
+        img_paths = [
+            urlparse(resource).path
+            for tag, resource in parser.resources
+            if tag == "img" and not resource.startswith("data:")
+        ]
+        if "/docs/codewire-wordmark.svg" not in img_paths:
+            fail(f"docs page {route} is missing the /docs/codewire-wordmark.svg header logo")
+        for img_path in img_paths:
+            if img_path.startswith("/docs/") and img_path.endswith(".svg") and img_path not in checked_svg_imgs:
+                checked_svg_imgs.add(img_path)
+                asset = output_root / img_path.removeprefix("/docs/")
+                if not asset.is_file():
+                    fail(f"missing built SVG image asset {img_path} referenced on {route}")
+                if "currentColor" in asset.read_text(encoding="utf-8"):
+                    fail(f"<img>-referenced SVG {img_path} uses currentColor, which resolves to black in external images")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--site-root", type=Path, required=True)
@@ -699,7 +738,8 @@ def main() -> int:
     output_root = args.output.resolve()
 
     verify_code_fences(site_root)
-    routes, _ = verify_routes(site_root, output_root)
+    routes, parsed = verify_routes(site_root, output_root)
+    verify_brand_logo(output_root, parsed)
     verify_og_cards(site_root, output_root, routes)
     verify_markdown(routes, site_root, output_root)
     verify_sdk_examples(site_root, output_root)

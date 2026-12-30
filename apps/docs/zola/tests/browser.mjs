@@ -71,9 +71,61 @@ try {
     return color;
   }, token);
 
+  const verifyBrandWordmarkVisible = async (page, mode) => {
+    const metrics = await page.evaluate(() => {
+      const img = document.querySelector(".docs-brand img");
+      const topbar = document.querySelector(".docs-topbar");
+      if (!img || !topbar) return { error: "missing .docs-brand img or .docs-topbar" };
+      const rect = img.getBoundingClientRect();
+      if (!img.complete || img.naturalWidth === 0 || img.naturalHeight === 0) {
+        return { error: `wordmark image failed to load (complete=${img.complete}, natural=${img.naturalWidth}x${img.naturalHeight})` };
+      }
+      if (rect.width < 100 || rect.height < 20) {
+        return { error: `wordmark rendered size too small (${rect.width}x${rect.height})` };
+      }
+      const bgMatch = getComputedStyle(topbar).backgroundColor.match(/\d+/g);
+      const bg = bgMatch ? bgMatch.slice(0, 3).map(Number) : [0, 0, 0];
+      const bgLuma = 0.2126 * bg[0] + 0.7152 * bg[1] + 0.0722 * bg[2];
+
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(rect.width));
+      canvas.height = Math.max(1, Math.round(rect.height));
+      const ctx = canvas.getContext("2d");
+      const filter = getComputedStyle(img).filter;
+      if (filter && filter !== "none") ctx.filter = filter;
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      let opaquePixels = 0;
+      let lumaSum = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i + 3] > 128) {
+          opaquePixels += 1;
+          lumaSum += 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+        }
+      }
+      const avgLuma = opaquePixels > 0 ? lumaSum / opaquePixels : bgLuma;
+      return {
+        opaquePixels,
+        avgLuma,
+        bgLuma,
+        contrastDiff: Math.abs(avgLuma - bgLuma),
+      };
+    });
+    ensure(!metrics.error, `${mode} docs wordmark check failed: ${metrics.error}`);
+    ensure(
+      metrics.opaquePixels > 100,
+      `${mode} docs wordmark rendered too few opaque pixels (${metrics.opaquePixels})`,
+    );
+    ensure(
+      metrics.contrastDiff >= 120,
+      `${mode} docs wordmark has insufficient contrast against topbar (logo luma=${metrics.avgLuma.toFixed(1)}, bg luma=${metrics.bgLuma.toFixed(1)})`,
+    );
+  };
+
   const darkBg = await desktop.locator("body").evaluate((body) => getComputedStyle(body).backgroundColor);
   const expectedDarkBg = await resolvedTokenColor(desktop, "--dark-bg-base");
   ensure(expectedDarkBg && darkBg === expectedDarkBg, `The design-system background token is not active (${darkBg} !== ${expectedDarkBg})`);
+  await verifyBrandWordmarkVisible(desktop, "dark");
   const monoLoaded = await desktop.evaluate(async () => {
     await document.fonts.ready;
     return [...document.fonts].some((font) => font.family.replace(/["']/g, "") === "Geist Mono" && font.status === "loaded");
@@ -136,6 +188,7 @@ try {
   }));
   ensure(lightLogoFilter !== "" && lightLogoFilter !== "none", `the light logo filter token leaves the white wordmark white: ${lightLogoFilter || "unset"}`);
   ensure(wordmarkFilter === lightLogoFilter, `light docs wordmark filter ${wordmarkFilter} is not the light logo filter token ${lightLogoFilter}`);
+  await verifyBrandWordmarkVisible(light, "light");
   ensure(await light.locator("pre.z-code").first().evaluate((pre) => getComputedStyle(pre).color) === "rgb(36, 41, 46)", "light docs code does not use the light syntax theme");
   await light.screenshot({ path: resolve(screenshotDirectory, "docs-light-1440x900.png") });
   await lightContext.close();

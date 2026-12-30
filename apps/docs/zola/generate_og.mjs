@@ -539,7 +539,8 @@ async function main() {
 
   let wordmarkSvg = readFileSync(WORDMARK_PATH, "utf-8")
     .replace(/<\?xml[^>]*\?>\s*/g, "")
-    .replace(/fill="#[^"]*"/g, 'fill="currentColor"');
+    .replace(/fill="#[^"]*"/g, 'fill="currentColor"')
+    .replace(/stroke="#[^"]*"/g, 'stroke="currentColor"');
   if (!wordmarkSvg.includes('fill="currentColor"')) {
     wordmarkSvg = wordmarkSvg.replace("<path ", '<path fill="currentColor" ');
   }
