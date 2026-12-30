@@ -55,6 +55,7 @@ pub mod migration_disk;
 pub mod migration_disk_diff;
 pub mod migration_tunnel;
 pub mod mtls;
+pub mod net_egress;
 pub mod netns;
 pub mod nvme_cache;
 pub mod nvme_evictor;

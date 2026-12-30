@@ -644,6 +644,21 @@ async fn async_main() -> anyhow::Result<()> {
         .map(Arc::new);
     let disk_io_limits = codewire_metal_worker::dm_thin::parse_disk_io_limits_from_env()
         .context("configure per-VM disk IO limits")?;
+    let net_egress_config =
+        codewire_metal_worker::net_egress::parse_network_egress_config_from_env()
+            .context("configure per-VM network egress shaping")?;
+    let net_egress = Arc::new(
+        codewire_metal_worker::net_egress::NetworkEgressShaper::new_linux(net_egress_config)
+            .context("initialize per-VM network egress shaper")?,
+    );
+    tracing::info!(
+        rate_mbps = net_egress_config.limits.rate_mbps,
+        ceiling_mbps = net_egress_config.limits.ceiling_mbps,
+        burst_bytes = net_egress_config.limits.burst_bytes,
+        latency_ms = net_egress_config.limits.latency_ms,
+        fail_closed = net_egress_config.fail_closed,
+        "configured per-VM TC network egress bandwidth shaping"
+    );
 
     let mut tap_config = TapIsolationConfig::for_node(&config.node_name);
     tap_config.node_ip = tap_node_ip;
@@ -759,6 +774,7 @@ async fn async_main() -> anyhow::Result<()> {
             .with_disk_io_limits(disk_io_limits)
             .context("configure per-VM disk IO limits")?
             .with_tap_isolation(Arc::clone(&tap_ebpf))
+            .with_net_egress_shaper(Arc::clone(&net_egress))
             .with_peer_auth_token(peer_auth_token.clone())
             .with_migration_tunnel_addrs(migration_bind_ip, migration_advertise_ip)
             .with_migration_tunnel_port_range(migration_port_start, migration_port_end);

@@ -503,6 +503,7 @@ impl MetalVmManager {
         // Permanently fence this epoch on the source node BEFORE returning
         // the fence receipt so source cannot replay or attest post-cutover.
         self.tap_ebpf.detach_vm(vm_id);
+        self.net_egress.detach_vm(vm_id);
         self.remove_control_manifest(vm_id);
         // Verify cgroup teardown before releasing the UID/GID slot; quarantine
         // on failure so no surviving process can collide with a future tenant.

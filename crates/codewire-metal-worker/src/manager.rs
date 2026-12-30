@@ -34,6 +34,7 @@ use crate::migration::{
     SyncOverlayRouteRequest,
 };
 use crate::migration_tunnel::TargetReceiveTask;
+use crate::net_egress::{NetworkEgressConfig, NetworkEgressLimits, NetworkEgressShaper};
 use crate::netns::{GUEST_DAEMON_PORT, GUEST_SSH_PORT, NetnsHandle, NetnsManager};
 use crate::nvme_cache::NvmeChunkCache;
 use crate::nvme_evictor::{NvmeEvictorMetrics, NvmePressureEvictor};
@@ -308,6 +309,7 @@ pub(crate) struct ProvisioningGuard<M: std::borrow::Borrow<MetalVmManager>> {
     pub(crate) netns: Option<NetnsHandle>,
     pub(crate) uffd_session: Option<Arc<ActiveUffdSession>>,
     pub(crate) tap_attached: bool,
+    pub(crate) net_egress_attached: bool,
     pub(crate) dm_thin_vm_id: Option<String>,
     pub(crate) volumes_attached: bool,
 }
@@ -327,6 +329,7 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
             netns: None,
             uffd_session: None,
             tap_attached: false,
+            net_egress_attached: false,
             dm_thin_vm_id: None,
             volumes_attached: false,
         }
@@ -347,6 +350,7 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
         self.netns = None;
         self.uffd_session = None;
         self.tap_attached = false;
+        self.net_egress_attached = false;
         self.dm_thin_vm_id = None;
         self.volumes_attached = false;
     }
@@ -360,6 +364,9 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
         }
         if self.tap_attached {
             manager.tap_ebpf.detach_vm(&self.vm_id);
+        }
+        if self.net_egress_attached {
+            manager.net_egress.detach_vm(&self.vm_id);
         }
         if self.volumes_attached {
             manager.volumes.detach_all_for_vm(&self.vm_id);
@@ -444,6 +451,7 @@ pub struct MetalVmManager {
     pub(crate) vmm: Arc<dyn VmmBackend>,
     pub(crate) admission: Arc<VmAdmissionGate>,
     pub(crate) tap_ebpf: Arc<TapIsolationEnforcer>,
+    pub(crate) net_egress: Arc<NetworkEgressShaper>,
     pub(crate) telemetry_metrics: Arc<HostTelemetryMetrics>,
     pub(crate) warm_pool_metrics: Arc<crate::warm_pool_metrics::WarmPoolMetrics>,
     pub(crate) memory_budget_metrics: Arc<MemoryBudgetMetrics>,
@@ -601,6 +609,9 @@ impl MetalVmManager {
         let tap_ebpf = Arc::new(TapIsolationEnforcer::new(TapIsolationConfig::for_node(
             &config.node_name,
         ))?);
+        let net_egress = Arc::new(NetworkEgressShaper::new_in_memory(
+            NetworkEgressConfig::default(),
+        )?);
         let telemetry_metrics = Arc::new(HostTelemetryMetrics::new()?);
         let warm_pool_metrics = Arc::new(crate::warm_pool_metrics::WarmPoolMetrics::new()?);
         let memory_budget_metrics = Arc::new(MemoryBudgetMetrics::new()?);
@@ -644,6 +655,7 @@ impl MetalVmManager {
             vmm,
             admission,
             tap_ebpf,
+            net_egress,
             telemetry_metrics,
             warm_pool_metrics,
             memory_budget_metrics,
@@ -1304,6 +1316,30 @@ impl MetalVmManager {
         &self.tap_ebpf
     }
 
+    /// Override the per-VM TC network egress shaper.
+    pub fn with_net_egress_shaper(mut self, net_egress: Arc<NetworkEgressShaper>) -> Self {
+        self.net_egress = net_egress;
+        self
+    }
+
+    /// Configure baseline per-VM network egress bandwidth shaping limits
+    /// using an in-memory TC backend (matching [`Self::with_disk_io_limits`]).
+    pub fn with_net_egress_limits(
+        mut self,
+        limits: NetworkEgressLimits,
+    ) -> Result<Self, WorkerError> {
+        let cfg = NetworkEgressConfig {
+            limits,
+            ..self.net_egress.config()
+        };
+        self.net_egress = Arc::new(NetworkEgressShaper::new_in_memory(cfg)?);
+        Ok(self)
+    }
+
+    pub fn net_egress_shaper(&self) -> &Arc<NetworkEgressShaper> {
+        &self.net_egress
+    }
+
     /// Encode Prometheus telemetry registered on this worker (admission gate,
     /// TAP eBPF isolation counters/conntrack gauges, host-side VM cgroup
     /// v2/PSI/vm.counters aggregates, and warm-pool standby readiness metrics).
@@ -1311,6 +1347,8 @@ impl MetalVmManager {
         let mut out = self.admission.metrics().render_prometheus()?;
         let tap_metrics = self.tap_ebpf.metrics().render_prometheus()?;
         out.push_str(&tap_metrics);
+        let net_egress_metrics = self.net_egress.metrics().render_prometheus()?;
+        out.push_str(&net_egress_metrics);
         let host_metrics = self.telemetry_metrics.render_prometheus()?;
         out.push_str(&host_metrics);
         let warm_pool_metrics = self.warm_pool_metrics.render_prometheus()?;
@@ -2348,6 +2386,8 @@ impl MetalVmManager {
             virtual_ip,
         )?;
         guard.tap_attached = true;
+        self.net_egress.attach_vm(&req.vm_id, effective_resources)?;
+        guard.net_egress_attached = true;
 
         let migration_epoch = req.migration_epoch.unwrap_or(INITIAL_MIGRATION_EPOCH);
         let daemon_addr = if req.virtual_ip.is_some() {
@@ -3317,6 +3357,7 @@ impl MetalVmManager {
             task.abort();
         }
         self.tap_ebpf.detach_vm(vm_id);
+        self.net_egress.detach_vm(vm_id);
         self.remove_control_manifest(vm_id);
         self.latest_telemetry
             .lock()

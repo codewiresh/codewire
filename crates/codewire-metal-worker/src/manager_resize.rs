@@ -301,6 +301,16 @@ impl MetalVmManager {
             let weight = new_resources.vcpus.saturating_mul(100).clamp(1, 10_000);
             let _ = self.cgroups.set_cpu_weight(&final_cgroup, weight);
         }
+        if effective_resources.vcpus != old_effective_vcpus
+            && let Err(err) = self.net_egress.update_vm(vm_id, effective_resources)
+        {
+            tracing::warn!(
+                vm_id = %vm_id,
+                vcpus = effective_resources.vcpus,
+                error = %err,
+                "failed to update per-VM TC network egress shaping after live resize"
+            );
+        }
 
         let record = {
             let mut shard = self
