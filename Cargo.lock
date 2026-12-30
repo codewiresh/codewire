@@ -2437,6 +2437,7 @@ dependencies = [
  "codewire-daemon",
  "codewire-daemon-proto",
  "codewire-local-vmm",
+ "codewire-metal-holder",
  "codewire-proto",
  "codewire-tailnet",
  "codewire-tls",

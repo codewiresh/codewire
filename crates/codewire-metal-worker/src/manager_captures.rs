@@ -1554,22 +1554,35 @@ impl MetalVmManager {
             &credentials,
             confidential.is_some(),
         );
-        let direct_udp = self.activate_vm_direct_udp(
-            crate::manager::DirectUdpActivation {
-                vm_id: &vm_id,
-                pod_uid: record.pod_uid(),
-                vm_state_dir: &vm_state_dir,
-                uid_slot: &uid_slot,
-                credentials: &credentials,
-                is_confidential: confidential.is_some(),
-            },
-            direct_udp_lease,
-        );
+        let direct_udp = self
+            .activate_vm_direct_udp_async(
+                crate::manager::DirectUdpActivation {
+                    vm_id: &vm_id,
+                    pod_uid: record.pod_uid(),
+                    vm_state_dir: &vm_state_dir,
+                    uid_slot: &uid_slot,
+                    credentials: &credentials,
+                    is_confidential: confidential.is_some(),
+                },
+                direct_udp_lease,
+            )
+            .await;
         if direct_udp.is_none() {
             record.direct_udp_endpoint = None;
         }
 
         let baseline_cpu_quota_us = cgroup.cpu_quota_us;
+        let holder_meta = self.vmm.holder_vm_metadata(&vm_id);
+        let supervisor_pid = holder_meta
+            .as_ref()
+            .map(|m| m.supervisor_pid)
+            .or_else(|| self.vmm.supervisor_pid(&vm_id));
+        let launcher_pid = holder_meta.as_ref().and_then(|m| m.launcher_pid);
+        let holder_vm_token = holder_meta.as_ref().map(|m| m.holder_vm_token.clone());
+        let ch_start_ticks = holder_meta
+            .as_ref()
+            .map(|m| m.supervisor_start_ticks)
+            .or_else(|| crate::control_manifest::read_proc_start_ticks(vmm_handle.pid));
         let managed = ManagedVm {
             record: record.clone(),
             uid_slot,
@@ -1595,6 +1608,12 @@ impl MetalVmManager {
             balloon_target_mib: 0,
             last_fstrim_at: None,
             last_fstrim_io_sample: None,
+            holder_vm_token,
+            supervisor_pid,
+            launcher_pid,
+            ch_start_ticks,
+            #[cfg(target_os = "linux")]
+            adopted_log_fds: None,
         };
 
         let manifest = self.snapshot_control_manifest(&managed);

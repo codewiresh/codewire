@@ -244,6 +244,20 @@ pub(crate) struct ManagedVm {
     /// Previous `(timestamp, block_write_bytes)` virtio-blk counter sample
     /// used to skip active-I/O VMs during periodic idle `fstrim` (#9109).
     pub(crate) last_fstrim_io_sample: Option<(std::time::Instant, u64)>,
+    /// Opaque token assigned by `cw-metal-holder` when this VM is holder-owned.
+    pub(crate) holder_vm_token: Option<String>,
+    /// Supervisor PID reported by `cw-metal-holder` or `VmmBackend`.
+    pub(crate) supervisor_pid: Option<u32>,
+    /// Launcher PID reported by `cw-metal-holder` when present.
+    pub(crate) launcher_pid: Option<u32>,
+    /// `/proc/<pid>/stat` field 22 start ticks recorded at launch/adoption to
+    /// defeat PID reuse across `cw-metal-worker` restarts.
+    pub(crate) ch_start_ticks: Option<u64>,
+    /// Live supervisor log pipe FDs re-attached via `ReattachFds` (`SCM_RIGHTS`).
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub(crate) adopted_log_fds:
+        Option<(Option<std::os::fd::OwnedFd>, Option<std::os::fd::OwnedFd>)>,
 }
 
 pub(crate) struct LaunchingVm {
@@ -489,7 +503,7 @@ pub struct MetalVmManager {
     /// Fail-closed memory overcommit ratio for standard VMs (strictly clamped
     /// to `1.0` for AMD SEV-SNP confidential VMs and under RSS/PSI pressure).
     pub(crate) overcommit_ratio: MemoryOvercommitRatio,
-    active_vms: AtomicU32,
+    pub(crate) active_vms: AtomicU32,
     pub(crate) used_vcpus: AtomicU32,
     pub(crate) used_memory_mib: Arc<AtomicU32>,
     /// In-flight warm-standby claim credits held between `reserve_compute` and
@@ -540,6 +554,14 @@ pub struct MetalVmManager {
     /// Optional content-addressed `<sha256>` runtime artifact bundle staged
     /// under `<state_root>/runtime-cache/<sha256>/` for newly launched VMs.
     pub(crate) runtime_artifact_sha256: Option<String>,
+    /// Optional `cw-metal-holder` client bridge (`CW_METAL_HOLDER_SOCKET`) for
+    /// zero-disruption worker upgrades (#8109).
+    pub(crate) holder: Option<Arc<crate::holder_client::HolderBridge>>,
+    /// Digest-matching warm standbys adopted from `cw-metal-holder` at startup.
+    pub(crate) adopted_standbys: Mutex<Vec<crate::manager_adopt::AdoptedStandby>>,
+    /// Set to `true` when `SIGTERM`/graceful shutdown begins so `/v1/readyz`
+    /// immediately returns `503 Service Unavailable`.
+    pub(crate) shutting_down: std::sync::atomic::AtomicBool,
 }
 
 impl MetalVmManager {
@@ -683,6 +705,9 @@ impl MetalVmManager {
             shutdown_tx: tokio::sync::watch::channel(0_u64).0,
             control_manifests,
             runtime_artifact_sha256: None,
+            holder: None,
+            adopted_standbys: Mutex::new(Vec::new()),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -691,6 +716,18 @@ impl MetalVmManager {
     pub fn with_runtime_artifact_sha256(mut self, sha256: String) -> Self {
         self.runtime_artifact_sha256 = Some(sha256);
         self
+    }
+
+    /// Attach a [`crate::holder_client::HolderBridge`] for zero-disruption
+    /// `cw-metal-holder` delegation and startup re-adoption (#8109).
+    pub fn with_holder(mut self, holder: Arc<crate::holder_client::HolderBridge>) -> Self {
+        self.holder = Some(holder);
+        self
+    }
+
+    /// Return the configured `cw-metal-holder` client bridge, if enabled.
+    pub fn holder(&self) -> Option<&Arc<crate::holder_client::HolderBridge>> {
+        self.holder.as_ref()
     }
 
     /// Return the worker-only persisted control manifest store.
@@ -756,10 +793,17 @@ impl MetalVmManager {
         self.shutdown_tx.subscribe()
     }
 
-    /// Signal graceful shutdown to all currently open watch streams.
+    /// Signal graceful shutdown to all currently open watch streams and flip
+    /// `/v1/readyz` to `503 Service Unavailable`.
     pub fn signal_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
         self.shutdown_tx
             .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    /// Returns `true` once graceful shutdown has been signaled.
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 
     /// Evict all entries from the host-wide shared UFFD RAM cache.
@@ -812,7 +856,60 @@ impl MetalVmManager {
         let Some(pool) = self.direct_udp_pool.as_ref() else {
             return Ok(None);
         };
-        pool.allocate().map(Some)
+        if self.holder.is_some() {
+            pool.allocate_port_only().map(Some)
+        } else {
+            pool.allocate().map(Some)
+        }
+    }
+
+    pub(crate) async fn activate_vm_direct_udp_async(
+        &self,
+        activation: DirectUdpActivation<'_>,
+        lease: Option<crate::direct_udp::DirectUdpLease>,
+    ) -> Option<crate::direct_udp::MetalDirectUdpHandle> {
+        if activation.is_confidential {
+            return None;
+        }
+        let lease = lease?;
+        #[cfg(feature = "hosted-guest")]
+        if let Some(tailnet_cfg) = self.direct_udp_tailnet.as_ref()
+            && self.holder.is_some()
+            && let Ok(daemon_token) = activation.credentials.read_daemon_token()
+        {
+            let vsock_target = self.resolve_vm_vsock_target(
+                activation.vm_id,
+                activation.vm_state_dir,
+                activation.uid_slot.uid,
+            );
+            let spec = crate::direct_udp::SupervisorDirectUdpSpec {
+                vm_id: activation.vm_id.to_owned(),
+                pod_uid: activation.pod_uid.to_owned(),
+                bind_addr: lease.bind_addr(),
+                vsock_root_dir: vsock_target.root_dir,
+                expected_vsock_uid: vsock_target.expected_uid,
+                daemon_token: (*daemon_token).clone(),
+                tailnet: tailnet_cfg.to_supervisor_config(),
+            };
+            match self
+                .vmm
+                .start_supervisor_direct_udp(activation.vm_id, spec)
+                .await
+            {
+                Ok(true) => {
+                    return Some(crate::direct_udp::MetalDirectUdpHandle::from_lease(lease));
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        vm_id = %activation.vm_id,
+                        error = %err,
+                        "failed delegating direct-UDP tailnet to hosted supervisor; falling back to in-worker tailnet"
+                    );
+                }
+            }
+        }
+        self.activate_vm_direct_udp(activation, Some(lease))
     }
 
     pub(crate) fn activate_vm_direct_udp(
@@ -1264,7 +1361,11 @@ impl MetalVmManager {
     }
 
     pub fn warm_pool_readiness(&self) -> crate::warm_pool_metrics::WarmPoolReadiness {
-        self.warm_pool_metrics.readiness()
+        let mut readiness = self.warm_pool_metrics.readiness();
+        if self.is_shutting_down() {
+            readiness.ready = false;
+        }
+        readiness
     }
 
     /// Record this worker's pod/host IPv4 address on created [`VmRecord`]s so
@@ -3248,11 +3349,12 @@ impl MetalVmManager {
         let Some(mut managed) = self.take_vm_for_destroy(vm_id)? else {
             return Ok(());
         };
-        let is_confidential = managed.confidential.is_some();
+        let is_confidential = managed.record.confidential || managed.confidential.is_some();
+        let holder_owned = managed.holder_vm_token.is_some();
         self.disarm_vm_in_memory(vm_id, &mut managed);
         managed.credentials.wipe();
         let vmm_destroyed = if let Some(handle) = managed.vmm.take() {
-            match self.vmm.destroy(vm_id, &handle).await {
+            let backend_ok = match self.vmm.destroy(vm_id, &handle).await {
                 Ok(()) => true,
                 Err(err) => {
                     tracing::error!(
@@ -3263,7 +3365,29 @@ impl MetalVmManager {
                     );
                     false
                 }
-            }
+            };
+            let holder_ok = if holder_owned && let Some(holder) = self.holder.as_ref() {
+                match holder.teardown_vm_async(vm_id.to_owned(), None).await {
+                    Ok(_) => true,
+                    Err(err) => {
+                        tracing::error!(
+                            vm_id = %vm_id,
+                            uid = managed.uid_slot.uid,
+                            error = %err,
+                            "holder TeardownVm failed during destroy_vm; quarantining UID slot"
+                        );
+                        false
+                    }
+                }
+            } else {
+                true
+            };
+            backend_ok && holder_ok
+        } else if holder_owned && let Some(holder) = self.holder.as_ref() {
+            holder
+                .teardown_vm_async(vm_id.to_owned(), None)
+                .await
+                .is_ok()
         } else {
             true
         };

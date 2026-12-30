@@ -17,6 +17,7 @@ pub mod erofs_peer;
 pub mod error;
 #[cfg(target_os = "linux")]
 pub(crate) mod fs_guard;
+pub mod holder_client;
 #[cfg(feature = "hosted-guest")]
 pub mod hosted_guest;
 #[cfg(feature = "hosted-guest")]
@@ -40,6 +41,7 @@ pub(crate) mod hosted_guest_volumes;
 #[cfg(feature = "hosted-guest")]
 pub(crate) mod hosted_guest_warm_pool;
 pub mod manager;
+pub mod manager_adopt;
 mod manager_captures;
 mod manager_containment;
 mod manager_migration;

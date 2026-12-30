@@ -187,6 +187,7 @@ pub struct MetalApiProxyHandle {
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     socket_path: PathBuf,
+    remove_socket_on_drop: bool,
 }
 
 impl MetalApiProxyHandle {
@@ -194,11 +195,21 @@ impl MetalApiProxyHandle {
         &self.socket_path
     }
 
-    pub fn shutdown(self) {
+    pub fn shutdown(mut self) {
+        self.remove_socket_on_drop = true;
         let _ = self.shutdown.send(true);
         self.task.abort();
         // Best-effort cleanup of the per-VM hybrid-vsock listener path.
         let _ = fs::remove_file(&self.socket_path);
+    }
+
+    /// Stop serving requests without unlinking the underlying Unix socket path
+    /// so a holder-owned listening FD (`cw-metal-holder`) remains intact for
+    /// the replacement `cw-metal-worker` to re-attach via `ReattachFds`.
+    pub fn detach(mut self) {
+        self.remove_socket_on_drop = false;
+        let _ = self.shutdown.send(true);
+        self.task.abort();
     }
 }
 
@@ -206,8 +217,10 @@ impl Drop for MetalApiProxyHandle {
     fn drop(&mut self) {
         let _ = self.shutdown.send(true);
         self.task.abort();
-        // Best-effort cleanup of the per-VM hybrid-vsock listener path.
-        let _ = fs::remove_file(&self.socket_path);
+        if self.remove_socket_on_drop {
+            // Best-effort cleanup of the per-VM hybrid-vsock listener path.
+            let _ = fs::remove_file(&self.socket_path);
+        }
     }
 }
 
@@ -251,8 +264,22 @@ pub fn spawn_vm_api_proxy(
     owner_gid: u32,
     host_token: Zeroizing<String>,
 ) -> Result<MetalApiProxyHandle> {
-    let source = config.build_source(vm_id, host_token)?;
     let (listener, socket_path) = bind_host_api_proxy_listener(vsock_socket, owner_uid, owner_gid)?;
+    spawn_vm_api_proxy_from_listener(config, vm_id, listener, socket_path, host_token, true)
+}
+
+/// Spawns the per-VM host-side `<vsock_socket>_7785` Sandbox API proxy task on
+/// an already-bound [`UnixListener`] (such as one re-attached from
+/// `cw-metal-holder` via `ReattachFds` `SCM_RIGHTS` FD passing).
+pub fn spawn_vm_api_proxy_from_listener(
+    config: &MetalApiProxyConfig,
+    vm_id: &str,
+    listener: UnixListener,
+    socket_path: PathBuf,
+    host_token: Zeroizing<String>,
+    remove_socket_on_drop: bool,
+) -> Result<MetalApiProxyHandle> {
+    let source = config.build_source(vm_id, host_token)?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let api_addr = config.api_addr;
     let extra_roots_pem = config.extra_roots_pem.clone();
@@ -272,6 +299,7 @@ pub fn spawn_vm_api_proxy(
         shutdown: shutdown_tx,
         task,
         socket_path,
+        remove_socket_on_drop,
     })
 }
 

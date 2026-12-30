@@ -111,6 +111,41 @@ impl UidPool {
         })
     }
 
+    /// Re-reserve a specific `(slot_index, uid, gid)` owned by an adopted live
+    /// VM at startup before opening `:9443`, preventing cross-tenant UID
+    /// collisions across `cw-metal-worker` restarts (#8109).
+    pub fn reserve_slot(&self, slot: UidSlot) -> Result<UidSlot, WorkerError> {
+        if slot.slot_index >= self.capacity {
+            return Err(WorkerError::InvalidRequest(format!(
+                "adopted uid_slot {} exceeds pool capacity {}",
+                slot.slot_index, self.capacity
+            )));
+        }
+        let expected_id = self.base + slot.slot_index;
+        if slot.uid != expected_id || slot.gid != expected_id {
+            return Err(WorkerError::InvalidRequest(format!(
+                "adopted uid_slot {} has uid/gid ({}, {}), expected ({expected_id}, {expected_id})",
+                slot.slot_index, slot.uid, slot.gid
+            )));
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.quarantined.contains(&slot.slot_index) {
+            return Err(WorkerError::InvalidRequest(format!(
+                "adopted uid_slot {} is quarantined",
+                slot.slot_index
+            )));
+        }
+        if !guard.in_use.insert(slot.slot_index) {
+            return Err(WorkerError::InvalidRequest(format!(
+                "adopted uid_slot {} is already in use",
+                slot.slot_index
+            )));
+        }
+        guard.free.retain(|&idx| idx != slot.slot_index);
+        guard.cooling.retain(|&(idx, _)| idx != slot.slot_index);
+        Ok(slot)
+    }
+
     /// Release a slot whose cgroup and VMM processes have been verified dead.
     /// Places the slot at the back of the FIFO queue (after cooldown if set).
     pub fn release(&self, slot: UidSlot) {

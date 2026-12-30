@@ -205,7 +205,7 @@ impl DirectUdpPortPool {
                         port,
                         bind_addr,
                         advertise_endpoint,
-                        socket,
+                        socket: Some(socket),
                     });
                 }
                 Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
@@ -228,6 +228,74 @@ impl DirectUdpPortPool {
         )))
     }
 
+    /// Reserves an unused port from `[port_start..=port_end]` without binding
+    /// a socket in `cw-metal-worker`, so `__metal-hosted-supervisor` inside
+    /// `cw-metal-holder` can bind the exclusive UDP socket in its own process
+    /// and survive worker restarts with zero dropped packets (#8109).
+    pub fn allocate_port_only(self: &Arc<Self>) -> Result<DirectUdpLease, WorkerError> {
+        let span = usize::from(self.config.port_end - self.config.port_start) + 1;
+        let candidate = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut chosen = None;
+            for _ in 0..span {
+                let port = state.cursor;
+                state.cursor = if port == self.config.port_end {
+                    self.config.port_start
+                } else {
+                    port + 1
+                };
+                if state.in_use.insert(port) {
+                    chosen = Some(port);
+                    break;
+                }
+            }
+            chosen
+        };
+        let Some(port) = candidate else {
+            return Err(WorkerError::CapacityExhausted(format!(
+                "direct-UDP port pool exhausted ({}..={})",
+                self.config.port_start, self.config.port_end
+            )));
+        };
+        let bind_addr = SocketAddrV4::new(self.config.bind_ip, port);
+        let advertise_endpoint = SocketAddr::new(self.config.advertise_ip, port).to_string();
+        Ok(DirectUdpLease {
+            pool: Arc::clone(self),
+            port,
+            bind_addr,
+            advertise_endpoint,
+            socket: None,
+        })
+    }
+
+    /// Re-reserves a specific `port` already bound by an adopted live VM inside
+    /// `cw-metal-holder` so newly created VMs cannot collide with it (#8109).
+    pub fn reserve_adopted(self: &Arc<Self>, port: u16) -> Result<DirectUdpLease, WorkerError> {
+        if port < self.config.port_start || port > self.config.port_end {
+            return Err(WorkerError::InvalidRequest(format!(
+                "adopted direct-UDP port {port} outside configured range {}..={}",
+                self.config.port_start, self.config.port_end
+            )));
+        }
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !state.in_use.insert(port) {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "adopted direct-UDP port {port} is already reserved"
+                )));
+            }
+        }
+        let bind_addr = SocketAddrV4::new(self.config.bind_ip, port);
+        let advertise_endpoint = SocketAddr::new(self.config.advertise_ip, port).to_string();
+        Ok(DirectUdpLease {
+            pool: Arc::clone(self),
+            port,
+            bind_addr,
+            advertise_endpoint,
+            socket: None,
+        })
+    }
+
     fn release(&self, port: u16) {
         self.state
             .lock()
@@ -244,7 +312,7 @@ pub struct DirectUdpLease {
     port: u16,
     bind_addr: SocketAddrV4,
     advertise_endpoint: String,
-    socket: Arc<UdpSocket>,
+    socket: Option<Arc<UdpSocket>>,
 }
 
 impl DirectUdpLease {
@@ -260,8 +328,8 @@ impl DirectUdpLease {
         &self.advertise_endpoint
     }
 
-    pub fn socket(&self) -> Arc<UdpSocket> {
-        Arc::clone(&self.socket)
+    pub fn socket(&self) -> Option<Arc<UdpSocket>> {
+        self.socket.as_ref().map(Arc::clone)
     }
 }
 
@@ -420,6 +488,7 @@ mod host_tailnet {
     use connectrpc::{ConnectError, ErrorCode};
     use http::HeaderValue;
     use http::header::AUTHORIZATION;
+    use serde::{Deserialize, Serialize};
     use tokio::sync::{Semaphore, watch};
     use uuid::Uuid;
     use zeroize::Zeroizing;
@@ -438,6 +507,87 @@ mod host_tailnet {
         }
     }
 
+    /// Serializable broker endpoint snapshot passed over stdin JSON into
+    /// `__metal-hosted-supervisor` so the per-VM WireGuard peer runs inside
+    /// `cw-metal-holder` and survives `cw-metal-worker` restarts (#8109).
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SupervisorBrokerConfig {
+        pub binding: SocketAddr,
+        pub coordinator: SocketAddr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub mesh: Option<SocketAddr>,
+        pub derp_host: String,
+        pub derp_addr: SocketAddr,
+    }
+
+    /// Serializable tailnet configuration passed over stdin JSON into
+    /// `__metal-hosted-supervisor` (#8109).
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SupervisorTailnetConfig {
+        pub binding_url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub binding_addr: Option<SocketAddr>,
+        pub binding_tls_roots_dir: PathBuf,
+        pub coordinator_extra_roots_dir: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub broker: Option<SupervisorBrokerConfig>,
+    }
+
+    /// Per-VM Direct-UDP WireGuard peer specification executed inside
+    /// `__metal-hosted-supervisor` (in `cw-metal-holder`'s Pod netns).
+    /// Passed strictly over stdin JSON (never argv/env) and never set for
+    /// confidential AMD SEV-SNP VMs.
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct SupervisorDirectUdpSpec {
+        pub vm_id: String,
+        pub pod_uid: String,
+        pub bind_addr: std::net::SocketAddrV4,
+        pub vsock_root_dir: PathBuf,
+        pub expected_vsock_uid: u32,
+        pub daemon_token: String,
+        pub tailnet: SupervisorTailnetConfig,
+    }
+
+    impl std::fmt::Debug for SupervisorDirectUdpSpec {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("SupervisorDirectUdpSpec")
+                .field("vm_id", &self.vm_id)
+                .field("pod_uid", &self.pod_uid)
+                .field("bind_addr", &self.bind_addr)
+                .field("vsock_root_dir", &self.vsock_root_dir)
+                .field("expected_vsock_uid", &self.expected_vsock_uid)
+                .field("daemon_token", &"[REDACTED]")
+                .field("tailnet", &self.tailnet)
+                .finish()
+        }
+    }
+
+    /// Handle for a Direct-UDP WireGuard peer running inside
+    /// `__metal-hosted-supervisor`.
+    pub struct SupervisorDirectUdpHandle {
+        bind_addr: std::net::SocketAddrV4,
+        shutdown: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl SupervisorDirectUdpHandle {
+        pub fn bind_addr(&self) -> std::net::SocketAddrV4 {
+            self.bind_addr
+        }
+
+        pub fn shutdown(self) {
+            self.shutdown.send_replace(true);
+            self.task.abort();
+        }
+    }
+
+    impl Drop for SupervisorDirectUdpHandle {
+        fn drop(&mut self) {
+            self.shutdown.send_replace(true);
+            self.task.abort();
+        }
+    }
+
     /// Worker-wide configuration for spawning per-VM host-terminated tailnet
     /// peers on `cw-metal-worker`.
     #[derive(Clone)]
@@ -450,6 +600,23 @@ mod host_tailnet {
     }
 
     impl MetalTailnetConfig {
+        /// Convert into a serializable [`SupervisorTailnetConfig`] for
+        /// hosting the per-VM WireGuard peer inside `__metal-hosted-supervisor`.
+        pub fn to_supervisor_config(&self) -> SupervisorTailnetConfig {
+            SupervisorTailnetConfig {
+                binding_url: self.binding_url.clone(),
+                binding_addr: self.binding_addr,
+                binding_tls_roots_dir: self.binding_tls_roots_dir.clone(),
+                coordinator_extra_roots_dir: self.coordinator_extra_roots_dir.clone(),
+                broker: self.broker.as_ref().map(|b| SupervisorBrokerConfig {
+                    binding: SocketAddr::from(b.binding()),
+                    coordinator: SocketAddr::from(b.coordinator()),
+                    mesh: b.mesh().map(SocketAddr::from),
+                    derp_host: b.derp().host().to_owned(),
+                    derp_addr: SocketAddr::from(b.derp().address()),
+                }),
+            }
+        }
         pub fn from_env() -> anyhow::Result<Option<Self>> {
             Self::from_env_lookup(|key| std::env::var(key).ok())
         }
@@ -509,14 +676,14 @@ mod host_tailnet {
     }
 
     impl MetalBindingPlane {
-        fn new(cfg: &MetalTailnetConfig, daemon_token: Zeroizing<String>) -> anyhow::Result<Self> {
-            let roots_file = cfg.binding_tls_roots_dir.join("ca.crt");
-            let origin = cfg.binding_url.trim_end_matches('/');
-            let route = cfg
-                .broker
-                .as_ref()
-                .map(|b| (SocketAddr::from(b.binding()), direct_ipv4_dial()))
-                .or_else(|| cfg.binding_addr.map(|addr| (addr, direct_ipv4_dial())));
+        fn new_from_parts(
+            binding_url: &str,
+            binding_tls_roots_dir: &std::path::Path,
+            route_addr: Option<SocketAddr>,
+            daemon_token: Zeroizing<String>,
+        ) -> anyhow::Result<Self> {
+            let roots_file = binding_tls_roots_dir.join("ca.crt");
+            let origin = binding_url.trim_end_matches('/');
             let mut transport = ConnectOriginTransport::for_origin(origin, &roots_file)
                 .with_context(|| {
                     format!(
@@ -525,8 +692,8 @@ mod host_tailnet {
                     )
                 })?
                 .http1_only();
-            if let Some((peer, dial)) = route {
-                transport = transport.dialing_through(peer, dial);
+            if let Some(peer) = route_addr {
+                transport = transport.dialing_through(peer, direct_ipv4_dial());
             }
             let client_cfg =
                 ClientConfig::new(origin.parse()?).with_default_timeout(BIND_RPC_TIMEOUT);
@@ -535,6 +702,20 @@ mod host_tailnet {
                 daemon_token,
                 in_flight: tokio::sync::Mutex::new(()),
             })
+        }
+
+        fn new(cfg: &MetalTailnetConfig, daemon_token: Zeroizing<String>) -> anyhow::Result<Self> {
+            let route_addr = cfg
+                .broker
+                .as_ref()
+                .map(|b| SocketAddr::from(b.binding()))
+                .or(cfg.binding_addr);
+            Self::new_from_parts(
+                &cfg.binding_url,
+                &cfg.binding_tls_roots_dir,
+                route_addr,
+                daemon_token,
+            )
         }
 
         fn call_options(&self) -> Result<CallOptions, ControlPlaneError> {
@@ -808,7 +989,12 @@ mod host_tailnet {
         });
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let udp_listen_addr = SocketAddr::V4(lease.bind_addr());
-        let udp_socket = lease.socket();
+        let udp_socket = match lease.socket() {
+            Some(socket) => socket,
+            None => super::bind_exclusive_udp_at(lease.bind_addr()).with_context(|| {
+                format!("bind exclusive direct-UDP socket on {udp_listen_addr}")
+            })?,
+        };
         let vm_id_owned = vm_id.to_owned();
         let pod_uid_owned = pod_uid.to_owned();
         let coordinator_extra_roots_dir = cfg.coordinator_extra_roots_dir.clone();
@@ -838,6 +1024,87 @@ mod host_tailnet {
             lease,
             shutdown: Some(shutdown_tx),
             task: Some(task),
+        })
+    }
+
+    /// Spawns the per-VM Direct-UDP WireGuard peer inside
+    /// `__metal-hosted-supervisor` (running in `cw-metal-holder`'s Pod netns)
+    /// so active `cw shell` sessions survive `cw-metal-worker` restarts with
+    /// zero dropped packets and zero WireGuard re-handshakes (#8109).
+    pub fn spawn_supervisor_direct_udp_tailnet(
+        spec: SupervisorDirectUdpSpec,
+        vsock_socket: PathBuf,
+    ) -> anyhow::Result<SupervisorDirectUdpHandle> {
+        let daemon_token = Zeroizing::new(spec.daemon_token);
+        let route_addr = spec
+            .tailnet
+            .broker
+            .as_ref()
+            .map(|b| b.binding)
+            .or(spec.tailnet.binding_addr);
+        let plane = Arc::new(MetalBindingPlane::new_from_parts(
+            &spec.tailnet.binding_url,
+            &spec.tailnet.binding_tls_roots_dir,
+            route_addr,
+            daemon_token,
+        )?);
+        let extra_roots_path = spec.tailnet.coordinator_extra_roots_dir.join("ca.crt");
+        let derp_extra_roots = match std::fs::read(&extra_roots_path) {
+            Ok(bytes) => codewire_tls::roots_from_pem(&bytes)
+                .with_context(|| format!("parse extra roots {}", extra_roots_path.display()))?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("read extra roots {}", extra_roots_path.display()));
+            }
+        };
+        let platform = spec.tailnet.broker.as_ref().map(|broker| DaemonPlatform {
+            coordinator: broker.coordinator,
+            mesh: broker.mesh,
+            derp_host: broker.derp_host.clone(),
+            derp: broker.derp_addr,
+            derp_extra_roots,
+            dial: direct_ipv4_dial(),
+            refusal: codewire_daemon::platform_refusal::PlatformRefusal::default(),
+        });
+        let udp_socket = super::bind_exclusive_udp_at(spec.bind_addr)
+            .with_context(|| format!("bind exclusive direct-UDP socket on {}", spec.bind_addr))?;
+        let udp_listen_addr = SocketAddr::V4(spec.bind_addr);
+        let vsock_target = crate::manager::VmVsockTarget {
+            root_dir: spec.vsock_root_dir,
+            socket_path: vsock_socket,
+            expected_uid: spec.expected_vsock_uid,
+        };
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let vm_id_owned = spec.vm_id;
+        let pod_uid_owned = spec.pod_uid;
+        let coordinator_extra_roots_dir = spec.tailnet.coordinator_extra_roots_dir;
+
+        let task = tokio::spawn(async move {
+            if let Err(err) = run_vm_tailnet(
+                plane,
+                platform,
+                coordinator_extra_roots_dir,
+                pod_uid_owned,
+                vsock_target,
+                udp_listen_addr,
+                udp_socket,
+                shutdown_rx,
+            )
+            .await
+            {
+                tracing::error!(
+                    vm_id = %vm_id_owned,
+                    error = %format!("{err:#}"),
+                    "supervisor direct-UDP tailnet exited with error"
+                );
+            }
+        });
+
+        Ok(SupervisorDirectUdpHandle {
+            bind_addr: spec.bind_addr,
+            shutdown: shutdown_tx,
+            task,
         })
     }
 
@@ -911,7 +1178,10 @@ mod host_tailnet {
 }
 
 #[cfg(feature = "hosted-guest")]
-pub use host_tailnet::{MetalTailnetConfig, spawn_vm_direct_udp_tailnet};
+pub use host_tailnet::{
+    MetalTailnetConfig, SupervisorBrokerConfig, SupervisorDirectUdpHandle, SupervisorDirectUdpSpec,
+    SupervisorTailnetConfig, spawn_supervisor_direct_udp_tailnet, spawn_vm_direct_udp_tailnet,
+};
 
 #[cfg(test)]
 mod tests {

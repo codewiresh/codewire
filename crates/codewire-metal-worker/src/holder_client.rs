@@ -1,0 +1,636 @@
+//! Client bridge and [`VmmBackend`] adapter for `cw-metal-holder` over
+//! `holder.sock` (#8109).
+//!
+//! When `CW_METAL_HOLDER_SOCKET` is configured, `cw-metal-worker` delegates
+//! VMM+supervisor process spawning and teardown to the thin unchanging
+//! `cw-metal-vmm-holder` daemon so worker upgrades restart in `<2 s` with zero
+//! VM restarts and zero dropped guest connections. When unset, existing direct
+//! spawn paths remain 100% untouched.
+
+use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use async_trait::async_trait;
+use codewire_metal_holder::error::HolderError;
+use codewire_metal_holder::protocol::{
+    AdoptInventoryResponse, CgroupLimits, ErrorCode, HealthResponse, ProcessSpec,
+    ReattachFdsResponse, SignalVmResponse, SpawnVmRequest, SpawnVmResponse, TeardownVmResponse,
+    VmRole, VmSignal,
+};
+
+use crate::api_proxy::host_api_proxy_socket_path;
+use crate::cgroup::{DEFAULT_CPU_PERIOD_US, DEFAULT_VMM_PIDS_MAX, cgroup_memory_max_bytes};
+use crate::ch_api::{
+    self, DEFAULT_CH_API_TIMEOUT, DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl,
+};
+use crate::error::WorkerError;
+use crate::vmm::{
+    CloudHypervisorArgs, DiskIoLimits, MigrationTransferStats, VmmBackend, VmmHandle, VmmLaunchSpec,
+};
+
+/// Environment variable pointing `cw-metal-worker` at `cw-metal-holder`'s
+/// `holder.sock` Unix domain socket. Unset keeps direct-spawn mode active.
+pub const CW_METAL_HOLDER_SOCKET_ENV: &str = "CW_METAL_HOLDER_SOCKET";
+
+/// Default graceful teardown timeout (ms) passed to `TeardownVm`.
+const DEFAULT_HOLDER_TEARDOWN_GRACE_MS: u64 = 2_000;
+
+/// Metadata captured when `cw-metal-holder` spawns a VM process group, stored
+/// in `control/vms/<vm_id>.json` for anti-PID-reuse verification on re-adoption.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HolderVmMetadata {
+    pub holder_vm_token: String,
+    pub supervisor_pid: u32,
+    pub supervisor_start_ticks: u64,
+    pub launcher_pid: Option<u32>,
+    pub launcher_start_ticks: Option<u64>,
+    pub cgroup_path: Option<PathBuf>,
+}
+
+/// Live file descriptors re-attached from `cw-metal-holder` via `ReattachFds`
+/// (`SCM_RIGHTS` FD passing).
+#[derive(Debug)]
+pub struct ReattachedVmFds {
+    pub response: ReattachFdsResponse,
+    #[cfg(target_os = "linux")]
+    pub supervisor_stdout: Option<OwnedFd>,
+    #[cfg(target_os = "linux")]
+    pub supervisor_stderr: Option<OwnedFd>,
+    #[cfg(target_os = "linux")]
+    pub vsock_api_listener: Option<OwnedFd>,
+}
+
+/// Thread-safe client bridge to `cw-metal-holder` over `holder.sock`.
+pub struct HolderBridge {
+    socket_path: PathBuf,
+    #[cfg(target_os = "linux")]
+    client: Mutex<Option<codewire_metal_holder::client::linux::HolderClient>>,
+}
+
+impl std::fmt::Debug for HolderBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HolderBridge")
+            .field("socket_path", &self.socket_path)
+            .finish()
+    }
+}
+
+impl HolderBridge {
+    /// Connect to `holder.sock` and verify readiness via `Ping`.
+    pub fn connect(socket_path: PathBuf) -> Result<Self, WorkerError> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut client = codewire_metal_holder::client::linux::HolderClient::connect(
+                &socket_path,
+            )
+            .map_err(|err| {
+                WorkerError::Vmm(format!(
+                    "connect cw-metal-holder at {}: {err}",
+                    socket_path.display()
+                ))
+            })?;
+            let health = client.ping().map_err(|err| {
+                WorkerError::Vmm(format!(
+                    "ping cw-metal-holder at {}: {err}",
+                    socket_path.display()
+                ))
+            })?;
+            if !health.ready {
+                return Err(WorkerError::Vmm(format!(
+                    "cw-metal-holder at {} reported ready=false",
+                    socket_path.display()
+                )));
+            }
+            Ok(Self {
+                socket_path,
+                client: Mutex::new(Some(client)),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = socket_path;
+            Err(WorkerError::Vmm(
+                "cw-metal-holder is only supported on Linux".to_owned(),
+            ))
+        }
+    }
+
+    /// Connect to `CW_METAL_HOLDER_SOCKET` if set and non-empty.
+    pub fn from_env() -> Result<Option<Self>, WorkerError> {
+        let Ok(raw) = std::env::var(CW_METAL_HOLDER_SOCKET_ENV) else {
+            return Ok(None);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        Self::connect(PathBuf::from(trimmed)).map(Some)
+    }
+
+    /// Path of the connected `holder.sock`.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Close the client connection to `holder.sock` cleanly WITHOUT signaling
+    /// or tearing down any holder-owned VMs (used during graceful `SIGTERM`
+    /// worker detach).
+    pub fn close(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let mut guard = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = guard.take();
+        }
+    }
+
+    /// RPC 1: `Ping`.
+    pub fn ping(&self) -> Result<HealthResponse, WorkerError> {
+        self.with_client_retry(|client| client.ping())
+    }
+
+    /// RPC 2: `SpawnVm`.
+    pub fn spawn_vm(&self, req: SpawnVmRequest) -> Result<SpawnVmResponse, WorkerError> {
+        self.with_client_once(|client| client.spawn_vm(req))
+    }
+
+    /// RPC 3: `AdoptInventory`.
+    pub fn adopt_inventory(&self) -> Result<AdoptInventoryResponse, WorkerError> {
+        self.with_client_retry(|client| client.adopt_inventory())
+    }
+
+    /// RPC 4: `ReattachFds` (`SCM_RIGHTS`).
+    pub fn reattach_fds(&self, vm_id: &str) -> Result<ReattachedVmFds, WorkerError> {
+        #[cfg(target_os = "linux")]
+        {
+            use codewire_metal_holder::protocol::FdDescriptor;
+
+            let (response, fds) = self.with_client_retry(|client| client.reattach_fds(vm_id))?;
+            let mut supervisor_stdout = None;
+            let mut supervisor_stderr = None;
+            let mut vsock_api_listener = None;
+            for (desc, fd) in response.fds.iter().zip(fds) {
+                match desc {
+                    FdDescriptor::SupervisorStdout => supervisor_stdout = Some(fd),
+                    FdDescriptor::SupervisorStderr => supervisor_stderr = Some(fd),
+                    FdDescriptor::VsockApiListener => vsock_api_listener = Some(fd),
+                }
+            }
+            Ok(ReattachedVmFds {
+                response,
+                supervisor_stdout,
+                supervisor_stderr,
+                vsock_api_listener,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = vm_id;
+            Err(WorkerError::Vmm(
+                "cw-metal-holder ReattachFds is only supported on Linux".to_owned(),
+            ))
+        }
+    }
+
+    /// RPC 5: `SignalVm`.
+    pub fn signal_vm(
+        &self,
+        vm_id: &str,
+        signal: VmSignal,
+    ) -> Result<SignalVmResponse, WorkerError> {
+        self.with_client_once(|client| client.signal_vm(vm_id, signal))
+    }
+
+    /// RPC 6: `TeardownVm`. Returns `Ok(None)` when the holder reports
+    /// `NotFound` (idempotent teardown).
+    pub fn teardown_vm(
+        &self,
+        vm_id: &str,
+        grace_timeout_ms: Option<u64>,
+    ) -> Result<Option<TeardownVmResponse>, WorkerError> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut guard = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+            let client = self.ensure_connected_locked(&mut guard)?;
+            match client.teardown_vm(vm_id, grace_timeout_ms) {
+                Ok(resp) => Ok(Some(resp)),
+                Err(HolderError::Remote {
+                    code: ErrorCode::NotFound,
+                    ..
+                }) => Ok(None),
+                Err(err) => {
+                    if is_transport_error(&err) {
+                        *guard = None;
+                    }
+                    Err(map_holder_error("TeardownVm", err))
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (vm_id, grace_timeout_ms);
+            Err(WorkerError::Vmm(
+                "cw-metal-holder TeardownVm is only supported on Linux".to_owned(),
+            ))
+        }
+    }
+
+    /// Async wrapper for [`Self::spawn_vm`] running off the Tokio reactor.
+    pub async fn spawn_vm_async(
+        self: &Arc<Self>,
+        req: SpawnVmRequest,
+    ) -> Result<SpawnVmResponse, WorkerError> {
+        let bridge = Arc::clone(self);
+        tokio::task::spawn_blocking(move || bridge.spawn_vm(req))
+            .await
+            .map_err(|err| WorkerError::Vmm(format!("holder SpawnVm task panicked: {err}")))?
+    }
+
+    /// Async wrapper for [`Self::adopt_inventory`] running off the Tokio reactor.
+    pub async fn adopt_inventory_async(
+        self: &Arc<Self>,
+    ) -> Result<AdoptInventoryResponse, WorkerError> {
+        let bridge = Arc::clone(self);
+        tokio::task::spawn_blocking(move || bridge.adopt_inventory())
+            .await
+            .map_err(|err| {
+                WorkerError::Vmm(format!("holder AdoptInventory task panicked: {err}"))
+            })?
+    }
+
+    /// Async wrapper for [`Self::reattach_fds`] running off the Tokio reactor.
+    pub async fn reattach_fds_async(
+        self: &Arc<Self>,
+        vm_id: String,
+    ) -> Result<ReattachedVmFds, WorkerError> {
+        let bridge = Arc::clone(self);
+        tokio::task::spawn_blocking(move || bridge.reattach_fds(&vm_id))
+            .await
+            .map_err(|err| WorkerError::Vmm(format!("holder ReattachFds task panicked: {err}")))?
+    }
+
+    /// Async wrapper for [`Self::teardown_vm`] running off the Tokio reactor.
+    pub async fn teardown_vm_async(
+        self: &Arc<Self>,
+        vm_id: String,
+        grace_timeout_ms: Option<u64>,
+    ) -> Result<Option<TeardownVmResponse>, WorkerError> {
+        let bridge = Arc::clone(self);
+        tokio::task::spawn_blocking(move || bridge.teardown_vm(&vm_id, grace_timeout_ms))
+            .await
+            .map_err(|err| WorkerError::Vmm(format!("holder TeardownVm task panicked: {err}")))?
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_connected_locked<'a>(
+        &self,
+        guard: &'a mut Option<codewire_metal_holder::client::linux::HolderClient>,
+    ) -> Result<&'a mut codewire_metal_holder::client::linux::HolderClient, WorkerError> {
+        if guard.is_none() {
+            let client =
+                codewire_metal_holder::client::linux::HolderClient::connect(&self.socket_path)
+                    .map_err(|err| {
+                        WorkerError::Vmm(format!(
+                            "reconnect cw-metal-holder at {}: {err}",
+                            self.socket_path.display()
+                        ))
+                    })?;
+            *guard = Some(client);
+        }
+        guard
+            .as_mut()
+            .ok_or_else(|| WorkerError::Vmm("holder client unexpectedly absent".to_owned()))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_client_once<T>(
+        &self,
+        f: impl FnOnce(
+            &mut codewire_metal_holder::client::linux::HolderClient,
+        ) -> Result<T, HolderError>,
+    ) -> Result<T, WorkerError> {
+        let mut guard = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+        let client = self.ensure_connected_locked(&mut guard)?;
+        match f(client) {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                if is_transport_error(&err) {
+                    *guard = None;
+                }
+                Err(map_holder_error("holder RPC", err))
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_client_retry<T>(
+        &self,
+        mut f: impl FnMut(
+            &mut codewire_metal_holder::client::linux::HolderClient,
+        ) -> Result<T, HolderError>,
+    ) -> Result<T, WorkerError> {
+        let mut guard = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+        for attempt in 0..2 {
+            let client = self.ensure_connected_locked(&mut guard)?;
+            match f(client) {
+                Ok(val) => return Ok(val),
+                Err(err) if attempt == 0 && is_transport_error(&err) => {
+                    *guard = None;
+                    continue;
+                }
+                Err(err) => {
+                    if is_transport_error(&err) {
+                        *guard = None;
+                    }
+                    return Err(map_holder_error("holder RPC", err));
+                }
+            }
+        }
+        Err(WorkerError::Vmm(
+            "holder RPC retry loop exhausted".to_owned(),
+        ))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn with_client_once<T>(
+        &self,
+        _f: impl FnOnce(&mut ()) -> Result<T, HolderError>,
+    ) -> Result<T, WorkerError> {
+        Err(WorkerError::Vmm(
+            "cw-metal-holder is only supported on Linux".to_owned(),
+        ))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn with_client_retry<T>(
+        &self,
+        _f: impl FnMut(&mut ()) -> Result<T, HolderError>,
+    ) -> Result<T, WorkerError> {
+        Err(WorkerError::Vmm(
+            "cw-metal-holder is only supported on Linux".to_owned(),
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_transport_error(err: &HolderError) -> bool {
+    matches!(err, HolderError::Io(_) | HolderError::Protocol(_))
+}
+
+fn map_holder_error(op: &str, err: HolderError) -> WorkerError {
+    match err {
+        HolderError::Remote {
+            code: ErrorCode::InvalidRequest,
+            message,
+        } => WorkerError::InvalidRequest(format!("{op}: {message}")),
+        HolderError::Remote {
+            code: ErrorCode::AlreadyExists,
+            message,
+        } => WorkerError::AlreadyExists(message),
+        HolderError::Remote {
+            code: ErrorCode::NotFound,
+            message,
+        } => WorkerError::NotFound(message),
+        HolderError::Remote {
+            code: ErrorCode::CgroupFailed,
+            message,
+        } => WorkerError::Cgroup(format!("{op}: {message}")),
+        other => WorkerError::Vmm(format!("{op}: {other}")),
+    }
+}
+
+/// [`VmmBackend`] implementation that delegates Cloud Hypervisor process
+/// spawning and teardown to `cw-metal-holder` over `holder.sock` while
+/// speaking directly to each VM's `ch.sock` for runtime control RPCs.
+pub struct HolderVmmBackend {
+    holder: Arc<HolderBridge>,
+    cloud_hypervisor_binary: PathBuf,
+    io_limits: DiskIoLimits,
+    runtime_artifact_sha256: Option<String>,
+    require_existing_artifacts: bool,
+    spawned: Mutex<HashMap<String, HolderVmMetadata>>,
+}
+
+impl HolderVmmBackend {
+    pub fn new(holder: Arc<HolderBridge>, cloud_hypervisor_binary: PathBuf) -> Self {
+        Self {
+            holder,
+            cloud_hypervisor_binary,
+            io_limits: DiskIoLimits::default(),
+            runtime_artifact_sha256: None,
+            require_existing_artifacts: true,
+            spawned: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_disk_io_limits(mut self, limits: DiskIoLimits) -> Self {
+        self.io_limits = limits;
+        self
+    }
+
+    pub fn with_runtime_artifact_sha256(mut self, sha256: Option<String>) -> Self {
+        self.runtime_artifact_sha256 = sha256;
+        self
+    }
+
+    pub fn with_require_existing_artifacts(mut self, require: bool) -> Self {
+        self.require_existing_artifacts = require;
+        self
+    }
+
+    /// Look up holder metadata recorded when `vm_id` was spawned via this backend.
+    pub fn metadata_for(&self, vm_id: &str) -> Option<HolderVmMetadata> {
+        self.spawned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .cloned()
+    }
+
+    /// Record holder metadata for an adopted VM so subsequent manifest flushes
+    /// preserve `holder_vm_token` and process identity.
+    pub fn record_adopted_metadata(&self, vm_id: String, metadata: HolderVmMetadata) {
+        self.spawned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(vm_id, metadata);
+    }
+}
+
+#[async_trait]
+impl VmmBackend for HolderVmmBackend {
+    async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+        let ch_args = CloudHypervisorArgs::build_with_io_limits(
+            &self.cloud_hypervisor_binary,
+            spec,
+            self.io_limits.tier_scaled(spec.resources),
+        )?;
+        let cgroup_limits = CgroupLimits {
+            cpu_quota_us: u64::from(spec.resources.vcpus).saturating_mul(DEFAULT_CPU_PERIOD_US),
+            cpu_period_us: DEFAULT_CPU_PERIOD_US,
+            memory_max_bytes: cgroup_memory_max_bytes(spec.resources.memory_mib),
+            pids_max: DEFAULT_VMM_PIDS_MAX,
+            io_weight: None,
+        };
+        let vsock_api_socket_path = if spec.confidential.is_some() {
+            None
+        } else {
+            Some(host_api_proxy_socket_path(
+                &spec.vm_state_dir.join("vsock.sock"),
+            ))
+        };
+        let req = SpawnVmRequest {
+            vm_id: spec.vm_id.clone(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: ch_args.binary,
+                args: ch_args.args,
+                env: Vec::new(),
+                working_dir: spec.vm_state_dir.clone(),
+                uid: Some(spec.uid_slot.uid),
+                gid: Some(spec.uid_slot.gid),
+            },
+            launcher: None,
+            cgroup_limits: Some(cgroup_limits),
+            direct_udp_port: None,
+            vsock_api_socket_path,
+            capture_stdio: true,
+            runtime_artifact_sha256: self.runtime_artifact_sha256.clone(),
+            image_disk_build_id: None,
+        };
+
+        let resp = self.holder.spawn_vm_async(req).await?;
+        let metadata = HolderVmMetadata {
+            holder_vm_token: resp.holder_vm_token,
+            supervisor_pid: resp.supervisor_pid,
+            supervisor_start_ticks: resp.supervisor_start_ticks,
+            launcher_pid: resp.launcher_pid,
+            launcher_start_ticks: resp.launcher_start_ticks,
+            cgroup_path: resp.cgroup_path,
+        };
+        self.spawned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(spec.vm_id.clone(), metadata);
+
+        Ok(VmmHandle {
+            pid: resp.supervisor_pid,
+            api_socket: ch_args.api_socket,
+        })
+    }
+
+    async fn pause(&self, _vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
+        ch_api::vm_pause(&handle.api_socket).await
+    }
+
+    async fn resume(&self, _vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
+        ch_api::vm_resume(&handle.api_socket).await
+    }
+
+    async fn snapshot(
+        &self,
+        _vm_id: &str,
+        handle: &VmmHandle,
+        destination_dir: &Path,
+    ) -> Result<(), WorkerError> {
+        ch_api::vm_snapshot(&handle.api_socket, destination_dir, DEFAULT_CH_API_TIMEOUT).await
+    }
+
+    async fn receive_migration(
+        &self,
+        _vm_id: &str,
+        handle: &VmmHandle,
+        receiver_url: &MigrationTransportUrl,
+    ) -> Result<(), WorkerError> {
+        ch_api::vm_receive_migration(
+            &handle.api_socket,
+            receiver_url,
+            DEFAULT_CH_MIGRATION_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn send_migration(
+        &self,
+        _vm_id: &str,
+        handle: &VmmHandle,
+        destination_url: &MigrationTransportUrl,
+    ) -> Result<MigrationTransferStats, WorkerError> {
+        let start = std::time::Instant::now();
+        ch_api::vm_send_migration(
+            &handle.api_socket,
+            destination_url,
+            false,
+            DEFAULT_CH_MIGRATION_TIMEOUT,
+        )
+        .await?;
+        Ok(MigrationTransferStats {
+            bytes_transferred: 0,
+            transfer_duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            sparse_pagemap_enabled: true,
+        })
+    }
+
+    async fn stop(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
+        if handle.api_socket.exists() {
+            // Best-effort graceful Cloud Hypervisor shutdown before holder teardown.
+            let _ = ch_api::vm_shutdown(&handle.api_socket).await;
+            let _ = ch_api::vmm_shutdown(&handle.api_socket).await;
+        }
+        self.holder
+            .teardown_vm_async(vm_id.to_owned(), Some(DEFAULT_HOLDER_TEARDOWN_GRACE_MS))
+            .await?;
+        self.spawned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(vm_id);
+        Ok(())
+    }
+
+    async fn destroy(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
+        self.stop(vm_id, handle).await
+    }
+
+    async fn counters(
+        &self,
+        _vm_id: &str,
+        handle: &VmmHandle,
+    ) -> Result<ch_api::VmCounters, WorkerError> {
+        ch_api::vm_counters(&handle.api_socket).await
+    }
+
+    fn is_vmm_exited(&self, _vm_id: &str, handle: &VmmHandle) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", handle.pid)) else {
+                return true;
+            };
+            let Some(rparen) = stat.rfind(')') else {
+                return false;
+            };
+            let state = stat
+                .get(rparen + 1..)
+                .and_then(|rest| rest.split_whitespace().next());
+            matches!(state, Some("Z" | "X" | "x"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = handle;
+            false
+        }
+    }
+
+    fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+        Ok(true)
+    }
+
+    fn requires_existing_artifact_paths(&self) -> bool {
+        self.require_existing_artifacts
+    }
+
+    fn holder_vm_metadata(&self, vm_id: &str) -> Option<HolderVmMetadata> {
+        self.metadata_for(vm_id)
+    }
+}

@@ -32,6 +32,7 @@ axum = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true }
 codewire-confinement = { workspace = true }
+codewire-metal-holder = { path = "../codewire-metal-holder" }
 codewire-daemon = { workspace = true, optional = true }
 codewire-daemon-proto = { workspace = true, optional = true }
 codewire-local-vmm = { path = "../codewire-local-vmm", optional = true }

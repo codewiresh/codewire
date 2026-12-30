@@ -318,6 +318,9 @@ pub(crate) enum HostedSupervisorReply {
     FilesystemsTrimmed,
     StateFilesystemResized,
     ResourcesUpdated,
+    DirectUdpStarted {
+        port: u16,
+    },
     Error {
         message: String,
     },
@@ -546,13 +549,24 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
 
     let mut armed_notified = false;
     let mut discard_guest_state = false;
+    let mut direct_udp_handle: Option<crate::direct_udp::SupervisorDirectUdpHandle> = None;
+    let survive_stdin_eof = std::env::var("CW_METAL_SUPERVISOR_SURVIVE_STDIN_EOF")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    let mut stdin_open = true;
     let mut live_line = String::new();
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     loop {
         tokio::select! {
-            res = stdin.read_line(&mut live_line) => {
+            res = stdin.read_line(&mut live_line), if stdin_open => {
                 match res {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => {
+                        if survive_stdin_eof {
+                            stdin_open = false;
+                        } else {
+                            break;
+                        }
+                    }
                     Ok(_) => {
                         let trimmed = live_line.trim();
                         if !trimmed.is_empty()
@@ -629,6 +643,31 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                                         &HostedSupervisorReply::ResourcesUpdated,
                                     );
                                 }
+                                HostedSupervisorLiveCommand::StartDirectUdp { spec } => {
+                                    let port = spec.bind_addr.port();
+                                    match crate::direct_udp::spawn_supervisor_direct_udp_tailnet(
+                                        *spec,
+                                        vm.vsock_socket().to_path_buf(),
+                                    ) {
+                                        Ok(handle) => {
+                                            if let Some(prev) = direct_udp_handle.replace(handle) {
+                                                prev.shutdown();
+                                            }
+                                            let _ = write_supervisor_reply(
+                                                &HostedSupervisorReply::DirectUdpStarted { port },
+                                            );
+                                        }
+                                        Err(err) => {
+                                            let _ = write_supervisor_reply(
+                                                &HostedSupervisorReply::Error {
+                                                    message: format!(
+                                                        "start supervisor direct-UDP tailnet: {err:#}"
+                                                    ),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
                                 HostedSupervisorLiveCommand::Destroy => {
                                     discard_guest_state = true;
                                     break;
@@ -660,6 +699,9 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
         }
     }
 
+    if let Some(handle) = direct_udp_handle.take() {
+        handle.shutdown();
+    }
     if discard_guest_state {
         let _ = vm.stop_discarding_guest_state().await;
     } else {
@@ -6972,6 +7014,24 @@ impl VmmBackend for HostedGuestVmmBackend {
             .get(vm_id)
             .and_then(|active| active.child.id())
             .or_else(|| self.bare_uffd_vms.pid(vm_id))
+    }
+
+    async fn start_supervisor_direct_udp(
+        &self,
+        vm_id: &str,
+        spec: crate::direct_udp::SupervisorDirectUdpSpec,
+    ) -> Result<bool, WorkerError> {
+        let live = self
+            .vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .map(|active| Arc::clone(&active.live));
+        let Some(live) = live else {
+            return Ok(false);
+        };
+        live.start_direct_udp(spec).await?;
+        Ok(true)
     }
 
     fn auxiliary_supervisor_pids(&self, vm_id: &str) -> Vec<u32> {

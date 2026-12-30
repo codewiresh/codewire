@@ -956,6 +956,25 @@ pub trait VmmBackend: Send + Sync {
     fn supervisor_pid(&self, _vm_id: &str) -> Option<u32> {
         None
     }
+    /// Optional holder metadata recorded when this backend spawned `vm_id`
+    /// through `cw-metal-holder`, persisted in `control/vms/<vm_id>.json` for
+    /// startup re-adoption (#8109).
+    fn holder_vm_metadata(&self, _vm_id: &str) -> Option<crate::holder_client::HolderVmMetadata> {
+        None
+    }
+    /// Delegate a non-confidential VM's Direct-UDP WireGuard peer into its
+    /// `__metal-hosted-supervisor` process so active `cw shell` sessions
+    /// survive `cw-metal-worker` restarts (#8109). Returns `Ok(true)` if the
+    /// supervisor started the peer, or `Ok(false)` when this backend does not
+    /// host a supervisor process (caller falls back to in-worker direct UDP).
+    #[cfg(feature = "hosted-guest")]
+    async fn start_supervisor_direct_udp(
+        &self,
+        _vm_id: &str,
+        _spec: crate::direct_udp::SupervisorDirectUdpSpec,
+    ) -> Result<bool, WorkerError> {
+        Ok(false)
+    }
     /// Optional auxiliary per-VM supervisor PIDs (e.g. the companion
     /// `__metal-vmm-launcher` process running in the VM's isolated netns) that
     /// are not descendants of [`Self::supervisor_pid`] and must also be

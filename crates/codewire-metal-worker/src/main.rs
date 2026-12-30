@@ -183,6 +183,11 @@ struct Cli {
     /// (`CW_METAL_DIRECT_UDP_PORT_END`, defaults to `60999`).
     #[arg(long)]
     direct_udp_port_end: Option<u16>,
+
+    /// Optional Unix domain socket path for `cw-metal-holder`
+    /// (`CW_METAL_HOLDER_SOCKET`) enabling zero-disruption worker upgrades.
+    #[arg(long)]
+    holder_socket: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Cli {
@@ -231,6 +236,7 @@ impl std::fmt::Debug for Cli {
             .field("direct_udp_bind_ip", &self.direct_udp_bind_ip)
             .field("direct_udp_port_start", &self.direct_udp_port_start)
             .field("direct_udp_port_end", &self.direct_udp_port_end)
+            .field("holder_socket", &self.holder_socket)
             .finish()
     }
 }
@@ -672,6 +678,25 @@ async fn async_main() -> anyhow::Result<()> {
     )
     .context("scrub orphaned runtime and trash directories on startup")?;
 
+    let holder_socket = opt_env_path(
+        cli.holder_socket,
+        codewire_metal_worker::holder_client::CW_METAL_HOLDER_SOCKET_ENV,
+    );
+    let holder_bridge = match holder_socket {
+        Some(path) => {
+            let bridge = Arc::new(
+                codewire_metal_worker::holder_client::HolderBridge::connect(path.clone())
+                    .with_context(|| format!("connect cw-metal-holder at {}", path.display()))?,
+            );
+            tracing::info!(
+                holder_socket = %path.display(),
+                "connected to cw-metal-holder for zero-disruption VM supervision"
+            );
+            Some(bridge)
+        }
+        None => None,
+    };
+
     let cgroups = Arc::new(LinuxCgroupV2Manager::new(cgroup_root));
     #[cfg(feature = "hosted-guest")]
     let cgroups_for_hosted: Arc<dyn codewire_metal_worker::cgroup::CgroupManager> =
@@ -694,13 +719,31 @@ async fn async_main() -> anyhow::Result<()> {
                 hosted_backend = Some(Arc::clone(&hosted));
                 tracing::info!("cw-metal-worker hosted-guest VMM backend enabled");
                 hosted
+            } else if let Some(holder) = holder_bridge.as_ref() {
+                Arc::new(
+                    codewire_metal_worker::holder_client::HolderVmmBackend::new(
+                        Arc::clone(holder),
+                        cloud_hypervisor_binary,
+                    )
+                    .with_disk_io_limits(disk_io_limits),
+                )
             } else {
                 Arc::new(CloudHypervisorBackend::new(cloud_hypervisor_binary))
             }
         }
         #[cfg(not(feature = "hosted-guest"))]
         {
-            Arc::new(CloudHypervisorBackend::new(cloud_hypervisor_binary))
+            if let Some(holder) = holder_bridge.as_ref() {
+                Arc::new(
+                    codewire_metal_worker::holder_client::HolderVmmBackend::new(
+                        Arc::clone(holder),
+                        cloud_hypervisor_binary,
+                    )
+                    .with_disk_io_limits(disk_io_limits),
+                )
+            } else {
+                Arc::new(CloudHypervisorBackend::new(cloud_hypervisor_binary))
+            }
         }
     };
     let state_root_for_evictor = config.state_root.clone();
@@ -868,7 +911,24 @@ async fn async_main() -> anyhow::Result<()> {
         hosted.register_nvme_eviction_tiers(&nvme_evictor);
         hosted.start_warm_pool();
     }
+    if let Some(holder) = holder_bridge.as_ref() {
+        manager = manager.with_holder(Arc::clone(holder));
+    }
     let manager = Arc::new(manager);
+    if manager.holder().is_some() {
+        let report = manager
+            .adopt_from_holder()
+            .await
+            .context("adopt live VMs from cw-metal-holder before binding control API")?;
+        tracing::info!(
+            adopted_vms = report.adopted_vms.len(),
+            adopted_standbys = report.adopted_standbys.len(),
+            draining_mismatched_standbys = report.draining_mismatched_standbys.len(),
+            skipped_manifests = report.skipped_manifests.len(),
+            orphan_holder_vms = report.orphan_holder_vms.len(),
+            "completed cw-metal-holder startup adoption"
+        );
+    }
     {
         let periodic_evictor = Arc::clone(&nvme_evictor);
         let periodic_manager = Arc::clone(&manager);
@@ -1024,6 +1084,7 @@ async fn async_main() -> anyhow::Result<()> {
             .context("serve cw-metal-worker Prometheus metrics")
     };
 
+    let detach_manager = Arc::clone(&state.manager);
     let mut control_shutdown = shutdown_rx;
     let control_fut = async move {
         let shutdown = async move {
@@ -1069,6 +1130,12 @@ async fn async_main() -> anyhow::Result<()> {
     };
 
     let serve_result = tokio::try_join!(control_fut, metrics_fut).map(|_| ());
+    let flushed_manifests = detach_manager.graceful_detach_from_holder();
+    tracing::info!(
+        flushed_manifests,
+        holder_enabled = detach_manager.holder().is_some(),
+        "graceful cw-metal-worker detach complete"
+    );
     #[cfg(feature = "hosted-guest")]
     if let Some(hosted) = hosted_backend.as_ref() {
         hosted.shutdown_warm_pull_vm().await;
@@ -1216,7 +1283,7 @@ where
     }
 
     drop(listener);
-    graceful.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), graceful.shutdown()).await;
     Ok(())
 }
 

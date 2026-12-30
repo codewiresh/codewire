@@ -115,7 +115,9 @@ impl VmControlManifest {
         runtime_artifact_sha256: Option<String>,
     ) -> Self {
         let ch_pid = vm.vmm.as_ref().map(|h| h.pid);
-        let ch_start_ticks = ch_pid.and_then(read_proc_start_ticks);
+        let ch_start_ticks = vm
+            .ch_start_ticks
+            .or_else(|| ch_pid.and_then(read_proc_start_ticks));
         let ch_api_socket = vm.vmm.as_ref().map(|h| h.api_socket.clone());
         let vsock_socket = Some(vm.vm_state_dir.join("vsock.sock"));
         let disk_path = Some(vm.vm_state_dir.join("workspace.raw"));
@@ -145,9 +147,9 @@ impl VmControlManifest {
             nested_kvm: vm.record.nested_kvm,
             migration_epoch: vm.record.migration_epoch,
             created_at: vm.record.created_at,
-            holder_vm_token: None,
-            supervisor_pid: None,
-            launcher_pid: None,
+            holder_vm_token: vm.holder_vm_token.clone(),
+            supervisor_pid: vm.supervisor_pid,
+            launcher_pid: vm.launcher_pid,
             ch_pid,
             ch_start_ticks,
             uid_slot: vm.uid_slot.slot_index,

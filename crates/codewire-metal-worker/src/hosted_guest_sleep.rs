@@ -49,6 +49,12 @@ pub(crate) enum HostedSupervisorLiveCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         memory_mib: Option<u32>,
     },
+    /// Start a per-VM host-terminated Direct-UDP WireGuard peer inside
+    /// `__metal-hosted-supervisor` so active `cw shell` sessions survive
+    /// `cw-metal-worker` restarts with zero dropped packets (#8109).
+    StartDirectUdp {
+        spec: Box<crate::direct_udp::SupervisorDirectUdpSpec>,
+    },
     /// Permanently destroy the VM, skipping guest ACPI poweroff and
     /// hibernation so Cloud Hypervisor exits cleanly via `vmm.shutdown` /
     /// `SIGTERM` without waiting on guest poweroff or getting `SIGKILL`ed.
@@ -351,6 +357,7 @@ pub(crate) struct SupervisorLiveBridge {
     trim_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
     resize_fs_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
     resources_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
+    direct_udp_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
     may_be_paused: Arc<AtomicBool>,
     hibernate_armed: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
@@ -372,6 +379,8 @@ impl SupervisorLiveBridge {
             Arc::new(Mutex::new(VecDeque::new()));
         let resources_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> =
             Arc::new(Mutex::new(VecDeque::new()));
+        let direct_udp_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
         let may_be_paused = Arc::new(AtomicBool::new(false));
         let hibernate_armed = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
@@ -381,6 +390,7 @@ impl SupervisorLiveBridge {
         let trim_bg = Arc::clone(&trim_waiters);
         let resize_fs_bg = Arc::clone(&resize_fs_waiters);
         let resources_bg = Arc::clone(&resources_waiters);
+        let direct_udp_bg = Arc::clone(&direct_udp_waiters);
         let paused_bg = Arc::clone(&may_be_paused);
         let armed_bg = Arc::clone(&hibernate_armed);
         let exited_bg = Arc::clone(&exited);
@@ -460,6 +470,17 @@ impl SupervisorLiveBridge {
                                     let _ = tx.send(Ok(()));
                                 }
                             }
+                            Ok(super::hosted_guest::HostedSupervisorReply::DirectUdpStarted {
+                                ..
+                            }) => {
+                                if let Some(tx) = direct_udp_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .pop_front()
+                                {
+                                    let _ = tx.send(Ok(()));
+                                }
+                            }
                             Ok(super::hosted_guest::HostedSupervisorReply::Error { message }) => {
                                 if let Some(tx) = waiters_bg
                                     .lock()
@@ -486,6 +507,12 @@ impl SupervisorLiveBridge {
                                 {
                                     let _ = tx.send(Err(message));
                                 } else if let Some(tx) = resources_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .pop_front()
+                                {
+                                    let _ = tx.send(Err(message));
+                                } else if let Some(tx) = direct_udp_bg
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
                                     .pop_front()
@@ -519,6 +546,11 @@ impl SupervisorLiveBridge {
             while let Some(tx) = pending_resources.pop_front() {
                 let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
             }
+            let mut pending_direct_udp =
+                direct_udp_bg.lock().unwrap_or_else(PoisonError::into_inner);
+            while let Some(tx) = pending_direct_udp.pop_front() {
+                let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
+            }
         });
 
         Arc::new(Self {
@@ -528,6 +560,7 @@ impl SupervisorLiveBridge {
             trim_waiters,
             resize_fs_waiters,
             resources_waiters,
+            direct_udp_waiters,
             may_be_paused,
             hibernate_armed,
             exited,
@@ -791,6 +824,65 @@ impl SupervisorLiveBridge {
             )),
             Err(_) => Err(WorkerError::Vmm(
                 "timed out waiting for supervisor resize_state_filesystem".to_owned(),
+            )),
+        }
+    }
+
+    /// Starts the per-VM Direct-UDP WireGuard peer inside
+    /// `__metal-hosted-supervisor` so active `cw shell` sessions survive
+    /// `cw-metal-worker` restarts (#8109).
+    pub(crate) async fn start_direct_udp(
+        &self,
+        spec: crate::direct_udp::SupervisorDirectUdpSpec,
+    ) -> Result<(), WorkerError> {
+        if self.exited.load(Ordering::Acquire) {
+            return Err(WorkerError::Vmm(
+                "hosted supervisor already exited before start_direct_udp".to_owned(),
+            ));
+        }
+        let mut payload = serde_json::to_string(&HostedSupervisorLiveCommand::StartDirectUdp {
+            spec: Box::new(spec),
+        })
+        .map_err(|err| WorkerError::Vmm(format!("serialize start_direct_udp: {err}")))?;
+        payload.push('\n');
+        let (tx, rx) = oneshot::channel();
+        self.direct_udp_waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(tx);
+        {
+            let mut stdin = self.stdin.lock().await;
+            if let Err(err) = stdin.write_all(payload.as_bytes()).await {
+                let _ = self
+                    .direct_udp_waiters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_back();
+                return Err(WorkerError::Vmm(format!(
+                    "write supervisor start_direct_udp: {err}"
+                )));
+            }
+            if let Err(err) = stdin.flush().await {
+                let _ = self
+                    .direct_udp_waiters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_back();
+                return Err(WorkerError::Vmm(format!(
+                    "flush supervisor start_direct_udp: {err}"
+                )));
+            }
+        }
+        match tokio::time::timeout(UPDATE_RESOURCES_TIMEOUT, rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(message))) => Err(WorkerError::Vmm(format!(
+                "supervisor start_direct_udp failed: {message}"
+            ))),
+            Ok(Err(_)) => Err(WorkerError::Vmm(
+                "supervisor start_direct_udp reply channel closed".to_owned(),
+            )),
+            Err(_) => Err(WorkerError::Vmm(
+                "timed out waiting for supervisor start_direct_udp".to_owned(),
             )),
         }
     }
