@@ -16,6 +16,7 @@ class CredentialAuthenticationKind(int, metaclass=_enum_type_wrapper.EnumTypeWra
     CREDENTIAL_AUTHENTICATION_KIND_GITHUB_APP: _ClassVar[CredentialAuthenticationKind]
     CREDENTIAL_AUTHENTICATION_KIND_SSH_KEY: _ClassVar[CredentialAuthenticationKind]
     CREDENTIAL_AUTHENTICATION_KIND_CLAUDE_SIGN_IN: _ClassVar[CredentialAuthenticationKind]
+    CREDENTIAL_AUTHENTICATION_KIND_AWS_ACCESS_KEY: _ClassVar[CredentialAuthenticationKind]
 
 class CredentialStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -54,6 +55,7 @@ CREDENTIAL_AUTHENTICATION_KIND_ACCESS_TOKEN: CredentialAuthenticationKind
 CREDENTIAL_AUTHENTICATION_KIND_GITHUB_APP: CredentialAuthenticationKind
 CREDENTIAL_AUTHENTICATION_KIND_SSH_KEY: CredentialAuthenticationKind
 CREDENTIAL_AUTHENTICATION_KIND_CLAUDE_SIGN_IN: CredentialAuthenticationKind
+CREDENTIAL_AUTHENTICATION_KIND_AWS_ACCESS_KEY: CredentialAuthenticationKind
 CREDENTIAL_STATUS_UNSPECIFIED: CredentialStatus
 CREDENTIAL_STATUS_ACTIVE: CredentialStatus
 CREDENTIAL_STATUS_REVOKED: CredentialStatus
@@ -303,6 +305,26 @@ class AddApiKeyCredentialRequest(_message.Message):
     def __init__(self, provider: _Optional[str] = ..., name: _Optional[str] = ..., value: _Optional[bytes] = ..., expires_at_unix: _Optional[int] = ...) -> None: ...
 
 class AddApiKeyCredentialResponse(_message.Message):
+    __slots__ = ("credential",)
+    CREDENTIAL_FIELD_NUMBER: _ClassVar[int]
+    credential: Credential
+    def __init__(self, credential: _Optional[_Union[Credential, _Mapping]] = ...) -> None: ...
+
+class AddBedrockCredentialRequest(_message.Message):
+    __slots__ = ("name", "region", "access_key_id", "secret_access_key", "expires_at_unix")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    REGION_FIELD_NUMBER: _ClassVar[int]
+    ACCESS_KEY_ID_FIELD_NUMBER: _ClassVar[int]
+    SECRET_ACCESS_KEY_FIELD_NUMBER: _ClassVar[int]
+    EXPIRES_AT_UNIX_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    region: str
+    access_key_id: str
+    secret_access_key: bytes
+    expires_at_unix: int
+    def __init__(self, name: _Optional[str] = ..., region: _Optional[str] = ..., access_key_id: _Optional[str] = ..., secret_access_key: _Optional[bytes] = ..., expires_at_unix: _Optional[int] = ...) -> None: ...
+
+class AddBedrockCredentialResponse(_message.Message):
     __slots__ = ("credential",)
     CREDENTIAL_FIELD_NUMBER: _ClassVar[int]
     credential: Credential

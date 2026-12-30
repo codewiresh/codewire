@@ -749,6 +749,7 @@ fn claude_subscription_tokens_are_personal_anthropic_oauth_only() {
         grant.permissions,
         BTreeSet::from([
             permission("messages", "anthropic-api"),
+            permission("invoke", "bedrock-api"),
             permission("claude-login", "claude-login"),
         ])
     );

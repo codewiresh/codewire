@@ -116,6 +116,7 @@ class CredentialFixture:
     enroll_github = unsupported_mutation
     complete_github_app_authorization = unsupported_mutation
     add_api_key_credential = unsupported_mutation
+    add_bedrock_credential = unsupported_mutation
     add_claude_subscription_token_credential = unsupported_mutation
     start_claude_sign_in = unsupported_mutation
     complete_claude_sign_in = unsupported_mutation

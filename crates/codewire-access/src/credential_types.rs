@@ -6,11 +6,11 @@
 //! tests, and tests check each against these rows.
 
 use crate::{
-    AMP_API_HOST, ANTHROPIC_API_HOST, ANTIGRAVITY_HOSTS, ANTIGRAVITY_OAUTH_HOST, BLOOIO_API_HOST,
-    CHATGPT_HOST, CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST, CredentialAuthKind, GEMINI_API_HOST,
-    GITHUB_HOSTS, GMAIL_API_HOST, GMAIL_CALENDAR_HOST, GOOGLE_DOCS_API_HOST,
-    GOOGLE_SHEETS_API_HOST, HttpProvider, KIMI_HOSTS, LINQ_API_HOST, NOTION_API_HOST,
-    OPENAI_API_HOST, SENDBLUE_API_HOST, SLACK_API_HOST, ZAI_HOSTS,
+    AMP_API_HOST, ANTHROPIC_API_HOST, ANTIGRAVITY_HOSTS, ANTIGRAVITY_OAUTH_HOST,
+    BEDROCK_RUNTIME_HOSTS, BLOOIO_API_HOST, CHATGPT_HOST, CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST,
+    CredentialAuthKind, GEMINI_API_HOST, GITHUB_HOSTS, GMAIL_API_HOST, GMAIL_CALENDAR_HOST,
+    GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST, HttpProvider, KIMI_HOSTS, LINQ_API_HOST,
+    NOTION_API_HOST, OPENAI_API_HOST, SENDBLUE_API_HOST, SLACK_API_HOST, ZAI_HOSTS,
 };
 
 /// What choosing a type runs.
@@ -29,6 +29,9 @@ pub enum CredentialFlow {
     /// A generic host-bound credential (`header` or `basic`) bound to exact
     /// HTTPS hosts and pasted at a hidden prompt or read from stdin (#5043).
     Bound,
+    /// AWS Bedrock IAM access keys (`region`, `access_key_id`,
+    /// `secret_access_key`) signed with SigV4 at the TLS front door.
+    Bedrock,
 }
 
 /// The `cw credentials` subcommand whose flow runs a type. `add` and
@@ -87,7 +90,7 @@ pub struct CredentialType {
 }
 
 /// Every type, in picker order.
-pub const CREDENTIAL_TYPES: [CredentialType; 20] = [
+pub const CREDENTIAL_TYPES: [CredentialType; 21] = [
     CredentialType {
         word: "codex",
         label: "Codex",
@@ -162,6 +165,21 @@ pub const CREDENTIAL_TYPES: [CredentialType; 20] = [
         hosts: &[ANTHROPIC_API_HOST],
         detail: "paste a key from console.anthropic.com",
         how: "API key from stdin",
+    },
+    CredentialType {
+        word: "bedrock",
+        label: "AWS Bedrock",
+        short: "Bedrock",
+        provider: "anthropic",
+        form: CredentialAuthKind::AwsAccessKey,
+        slots: &["anthropic"],
+        verb: CredentialVerb::Add,
+        flow: CredentialFlow::Bedrock,
+        http: Some(HttpProvider::AnthropicBedrock),
+        agent: AgentHolds::Placeholder("ANTHROPIC_CUSTOM_HEADERS"),
+        hosts: &BEDROCK_RUNTIME_HOSTS,
+        detail: "AWS IAM access keys + region for Claude on Amazon Bedrock",
+        how: "AWS Bedrock: commercial region and IAM access key pair from stdin",
     },
     CredentialType {
         word: "openai",

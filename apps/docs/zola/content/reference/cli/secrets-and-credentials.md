@@ -1,7 +1,7 @@
 ---
 title: Secrets and credentials
 description: cw secrets for application secrets and cw credentials for provider credentials and profiles.
-updated: 2026-12-19
+updated: 2026-12-29
 weight: 5
 aliases: ["/cli/secrets-and-credentials"]
 ---
@@ -118,7 +118,9 @@ terminal it needs `--key-file`. A flag the type doesn't take, such as
 | `github` | Device-code sign-in to the Codewire GitHub App; prints the installation link |
 | `claude` | Claude (sign-in): your Claude subscription; browser sign-in, paste the code shown |
 | `claude-token` | Claude (token): your Claude subscription; the token from `claude setup-token`, from a hidden prompt or stdin; one-year expiry recorded |
-| `anthropic`, `openai`, `gemini`, `amp`, `kimi`, `zai` | API key from stdin |
+| `anthropic` | API key from stdin |
+| `bedrock` | AWS Bedrock: commercial region and IAM access key pair from stdin |
+| `openai`, `gemini`, `amp`, `kimi`, `zai` | API key from stdin |
 | `antigravity` | Antigravity: Google browser sign-in; paste the callback URL or code shown |
 | `ssh` | an Ed25519 key `cw` generates (public key printed), or an imported OpenSSH key file |
 | `registry` | Docker Hub, GHCR, or private registry host, username, and password or token from stdin |

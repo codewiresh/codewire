@@ -438,6 +438,7 @@ One test fails when:
 | `claude` | Claude (sign-in) | anthropic | Claude sign-in | anthropic | sign-in | a placeholder in the delivered login |
 | `claude-token` | Claude (token) | anthropic | OAuth | anthropic | paste | the `CLAUDE_CODE_OAUTH_TOKEN` placeholder |
 | `anthropic` | Anthropic API key | anthropic | API key | anthropic | paste | the `ANTHROPIC_AUTH_TOKEN` placeholder |
+| `bedrock` | AWS Bedrock | anthropic | AWS access key | anthropic | region + key pair | `CLAUDE_CODE_USE_BEDROCK=1`, `AWS_REGION`, `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1`, and `ANTHROPIC_CUSTOM_HEADERS` (`x-codewire-bedrock-auth: <placeholder>`) |
 | `openai` | OpenAI API key | openai | API key | codex, openai | paste | the `OPENAI_API_KEY` placeholder |
 | `gemini` | Gemini API key | google | API key | gemini | paste | the `GEMINI_API_KEY` placeholder |
 | `amp` | Amp API key | amp | API key | amp | paste | the `AMP_API_KEY` placeholder |
@@ -445,6 +446,46 @@ One test fails when:
 | `zai` | Z.ai / GLM API key | zai | API key | zai | paste | the `ZAI_API_KEY` and `ZHIPU_API_KEY` placeholders |
 | `antigravity` | Antigravity | google | OAuth | antigravity | sign-in | a placeholder in the delivered login |
 | `ssh` | SSH key | ssh | SSH key | ssh | generate or import | the SSH agent socket |
+
+#### AWS Bedrock (Phase 1)
+
+An AWS Bedrock credential (`word: bedrock`, `provider: anthropic`,
+`authentication_kind: aws_access_key`) fills the `anthropic` profile slot
+(mutually exclusive with an Anthropic API key, Claude subscription token, or
+Claude sign-in) so Claude Code and stock Bedrock clients inside hosted
+Sandboxes and local VMs can invoke Amazon Bedrock without ever holding real AWS
+access keys or session tokens inside the guest:
+
+- **Enrollment:** `cw credentials --cloud|--local add bedrock --name NAME --region REGION`
+  validates `REGION` against the static commercial Bedrock region allowlist
+  (`us-east-1`, `us-east-2`, `us-west-2`, `eu-west-1`, `eu-west-2`,
+  `eu-west-3`, `eu-central-1`, `eu-north-1`, `ap-northeast-1`,
+  `ap-southeast-1`, `ap-southeast-2`, `ap-south-1`, `ca-central-1`,
+  `sa-east-1`) and stores the AWS IAM key pair (`access_key_id`,
+  `secret_access_key`) encrypted in the protected store while recording the
+  validated region in `account_hint`.
+- **Guest projection (front-door-only):** Projects
+  `CLAUDE_CODE_USE_BEDROCK=1`, `AWS_REGION=<region>`,
+  `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1`, and
+  `ANTHROPIC_CUSTOM_HEADERS="x-codewire-bedrock-auth: <placeholder>"`. Never
+  projects `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
+  `ANTHROPIC_BASE_URL`, or `ANTHROPIC_BEDROCK_BASE_URL`.
+- **Front-door swap and SigV4 signing:** The TLS front door intercepts
+  `bedrock-runtime.<region>.amazonaws.com`. Requests carrying this
+  environment's placeholder in `x-codewire-bedrock-auth` (with no conflicting
+  auth header) have all guest auth headers, `x-codewire-bedrock-auth`, and
+  `x-amz-*` headers stripped, are restricted to `POST` on Bedrock runtime
+  inference paths (`/model/{modelId}/(invoke|invoke-with-response-stream|converse|converse-stream|count-tokens)`)
+  with no query string and exact region match, and are signed with AWS
+  Signature V4 (`service="bedrock"`, real SHA-256 `SignableBody::Bytes` via
+  `x-amz-content-sha256`, double-encoded `{modelId}`). Requests carrying no
+  placeholder (e.g. a user's own AWS SigV4 credentials) are forwarded untouched
+  according to network policy; conflicting credential headers return `400`.
+- **EventStream streaming and redaction:** Binary
+  `application/vnd.amazon.eventstream` responses stream through
+  `StreamingRedactor` with `accept-encoding: identity` forced. Unreflected
+  frames pass through untouched with framing and CRC32 intact; any reflected
+  AWS key material is redacted.
 
 The first profile `set` creates the profile if absent. Enrollment does not
 silently select an identity. Profiles retain immutable revisions and current

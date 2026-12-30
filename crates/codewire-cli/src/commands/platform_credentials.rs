@@ -147,6 +147,46 @@ async fn handle_with_receipt(
             if args.provider.as_deref().and_then(add_kind) == Some(AddKind::Bound) {
                 return bound::add_bound(client, &args, execution).await;
             }
+            if args.provider.as_deref().and_then(add_kind) == Some(AddKind::Bedrock) {
+                let name = args
+                    .name
+                    .as_deref()
+                    .context("credential name is required")?
+                    .trim()
+                    .to_owned();
+                anyhow::ensure!(!name.is_empty(), "credential name is required");
+                admit_cloud_name(client, "anthropic", &name, None).await?;
+                let input = super::credential_input::read_bedrock_credentials(
+                    args.registry.region.as_deref(),
+                )?;
+                let added = client
+                    .add_bedrock_credential(rpc::AddBedrockCredentialRequest {
+                        name: name.clone(),
+                        region: input.region.to_owned(),
+                        access_key_id: input.access_key_id,
+                        secret_access_key: input.secret_access_key.as_bytes().to_vec(),
+                        expires_at_unix: args.expires_at,
+                        ..Default::default()
+                    })
+                    .await;
+                let response = cloud_written(
+                    client,
+                    added,
+                    "anthropic",
+                    &name,
+                    None,
+                    "add the cloud AWS Bedrock credential; inspect by name before retrying an uncertain acknowledgement",
+                )
+                .await?;
+                return print(
+                    &[response
+                        .credential
+                        .into_option()
+                        .inspect(|record| remember_platform(record, execution))
+                        .context("Codewire omitted the credential's details")?],
+                    OutputFormat::Text,
+                );
+            }
             if args.provider.as_deref() == Some(CLAUDE_SUBSCRIPTION) {
                 return super::credential_input::connect::connect(
                     &mut CloudConnectStore { client },

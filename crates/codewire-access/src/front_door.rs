@@ -6,7 +6,9 @@
 //! docs/dev/SECRETS-AND-CREDENTIALS.md, "A host is proxied when something
 //! selected names it").
 
-use crate::{ManagedCredentialClient, ManagedCredentialClients};
+use crate::{
+    BEDROCK_RUNTIME_HOSTS, ManagedCredentialClient, ManagedCredentialClients, bedrock_runtime_host,
+};
 
 /// The only port interception binds: the front door serves TLS.
 pub const INTERCEPT_PORT: u16 = 443;
@@ -202,13 +204,31 @@ pub const FRONT_DOOR_HOSTS: [FrontDoorHost; 5] = [
 /// but Codex's suffix. Every other host, an unselected provider's included,
 /// is reached as it would be without a front door.
 pub fn front_door_hosts(clients: ManagedCredentialClients) -> Vec<FrontDoorHost> {
+    front_door_hosts_with_bedrock_region(clients, None)
+}
+
+/// [`front_door_hosts`], narrowing Bedrock interception to the single
+/// `bedrock-runtime.<region>.amazonaws.com` host when `bedrock_region` is
+/// known. When `bedrock_region` is `None` and `clients.anthropic_bedrock()` is
+/// set, every allowlisted commercial Bedrock runtime host is returned.
+pub fn front_door_hosts_with_bedrock_region(
+    clients: ManagedCredentialClients,
+    bedrock_region: Option<&str>,
+) -> Vec<FrontDoorHost> {
     let exact = |host| FrontDoorHost {
         host,
         suffix: false,
     };
     let mut hosts = Vec::new();
     if clients.contains(ManagedCredentialClient::Anthropic) {
-        hosts.push(exact(ANTHROPIC_API_HOST));
+        if clients.anthropic_bedrock() {
+            match bedrock_region.and_then(bedrock_runtime_host) {
+                Some(host) => hosts.push(exact(host)),
+                None => hosts.extend(BEDROCK_RUNTIME_HOSTS.map(exact)),
+            }
+        } else {
+            hosts.push(exact(ANTHROPIC_API_HOST));
+        }
     }
     if clients.contains(ManagedCredentialClient::OpenAi) {
         hosts.push(exact(OPENAI_API_HOST));
@@ -380,6 +400,7 @@ mod tests {
                 Some(base),
                 base.with_anthropic_subscription_token().ok(),
                 base.with_anthropic_sign_in().ok(),
+                base.with_anthropic_bedrock().ok(),
             ];
             for selection in forms.into_iter().flatten() {
                 selections.push((chosen.clone(), selection));

@@ -39,12 +39,13 @@ use std::task::{Context, Poll};
 use axum::body::Body;
 use bytes::Bytes;
 use codewire_access::{
-    AMP_API_HOST, ANTHROPIC_API_HOST, ANTIGRAVITY_HOSTS, BIGMODEL_API_HOST, BLOOIO_API_HOST,
-    CHATGPT_HOST, CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST, GEMINI_API_HOST, GITHUB_HOSTS,
-    GMAIL_API_HOST, GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST, KIMI_API_HOST, KIMI_CN_API_HOST,
-    KIMI_CODING_HOST, LINQ_API_HOST, MANAGED_ANTHROPIC_API_PREFIX, MANAGED_ANTHROPIC_OAUTH_PREFIX,
-    ManagedCredentialClients, NOTION_API_HOST, OPENAI_API_HOST, Refusal, SENDBLUE_API_HOST,
-    SLACK_API_HOST, Unforwarded, UpstreamFailure, ZAI_API_HOST, one_label_under,
+    AMP_API_HOST, ANTHROPIC_API_HOST, ANTIGRAVITY_HOSTS, BEDROCK_RUNTIME_HOSTS, BIGMODEL_API_HOST,
+    BLOOIO_API_HOST, CHATGPT_HOST, CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST, GEMINI_API_HOST,
+    GITHUB_HOSTS, GMAIL_API_HOST, GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST, KIMI_API_HOST,
+    KIMI_CN_API_HOST, KIMI_CODING_HOST, LINQ_API_HOST, MANAGED_ANTHROPIC_API_PREFIX,
+    MANAGED_ANTHROPIC_OAUTH_PREFIX, ManagedCredentialClients, NOTION_API_HOST, OPENAI_API_HOST,
+    Refusal, SENDBLUE_API_HOST, SLACK_API_HOST, Unforwarded, UpstreamFailure, ZAI_API_HOST,
+    one_label_under,
 };
 use codewire_credential_bridge::{
     BoundSecretRoute, CredentialBridge, FrontDoorRequestId, MANAGED_GITHUB_GIT_PREFIX,
@@ -66,7 +67,7 @@ use hyper::body::{Body as HttpBody, Frame, SizeHint};
 
 /// The most entries one route table holds; never more than a front door's
 /// CA binds hosts.
-pub const MAX_ROUTES: usize = 32;
+pub const MAX_ROUTES: usize = 64;
 
 /// The path prefix of the Codex route. The bridge's classifier spells it
 /// as a literal, so a test feeds it through the classifier to catch drift.
@@ -154,7 +155,7 @@ impl HostRoute {
 /// Why a route table was refused. Carries no input, so it may be logged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum RouteTableError {
-    #[error("a route table holds 1 to 32 entries")]
+    #[error("a route table holds 1 to 64 entries")]
     Count,
     #[error("a route host must be an exact canonical DNS name of at least two labels")]
     Host,
@@ -371,6 +372,10 @@ impl RouteTable {
             })
             .into_iter()
             .flatten();
+        let bedrock = assistant_channels
+            .then(|| BEDROCK_RUNTIME_HOSTS.map(HostRoute::by_host))
+            .into_iter()
+            .flatten();
         Self::new(
             [HostRoute::new(
                 ANTHROPIC_API_HOST,
@@ -386,6 +391,7 @@ impl RouteTable {
             ])
             .chain(github)
             .chain(gemini)
+            .chain(bedrock)
             .chain(antigravity)
             .chain(channels),
         )

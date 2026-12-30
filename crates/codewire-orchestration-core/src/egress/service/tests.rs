@@ -2629,7 +2629,7 @@ fn a_pods_recorded_bound_hosts_are_bound_beside_its_credentials() {
     // Only a credential-free selection: the bound hosts alone are bound.
     let none = codewire_access::ManagedCredentialClients::default().encode();
     assert_eq!(binding_intercepts(true, &none, &bound).unwrap().len(), 2);
-    let too_many: Vec<String> = (0..40).map(|index| format!("h{index}.fancy.com")).collect();
+    let too_many: Vec<String> = (0..70).map(|index| format!("h{index}.fancy.com")).collect();
     assert!(binding_intercepts(true, &clients, &too_many).is_err());
     assert!(binding_intercepts(true, &clients, &["API.FANCY.COM".to_owned()]).is_err());
 }

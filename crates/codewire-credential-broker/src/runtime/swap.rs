@@ -42,6 +42,7 @@ use super::{
 use crate::BrokerCredentialLease as _;
 use crate::amp::ValidatedAmpRequest;
 use crate::anthropic::ValidatedAnthropicRequest;
+use crate::bedrock::ValidatedBedrockRequest;
 use crate::gemini::ValidatedGeminiRequest;
 use crate::kimi::ValidatedKimiRequest;
 use crate::network::RouteHost;
@@ -551,6 +552,130 @@ where
             body_stream,
             None,
             crate::gemini::MAX_RESPONSE_BYTES,
+        )
+        .await
+    }
+
+    /// A front-door AWS Bedrock request to
+    /// `bedrock-runtime.<region>.amazonaws.com` under the swap rule:
+    /// `x-codewire-bedrock-auth: <cwp1_...>` triggers a SigV4-signed call
+    /// using the leased Bedrock IAM credentials; requests without a
+    /// placeholder (such as a user's own AWS SigV4 credentials) are forwarded
+    /// untouched according to network policy; a placeholder beside another
+    /// credential header (`Authorization`, `x-amz-security-token`, etc.) is
+    /// refused with `400 credential_conflict`.
+    pub(super) async fn execute_bedrock_swap(
+        &self,
+        intercepted_host: &'static str,
+        request: ValidatedGuestRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        if query_carries_placeholder_tag(request.query.as_deref()) {
+            return Err(BrokerRequestError::InvalidRequest);
+        }
+        let presented = match Presented::of_for(&request.headers, SwapCarrier::Bedrock) {
+            Presented::DisallowedPlaceholder => return Err(BrokerRequestError::InvalidRequest),
+            Presented::Conflict => return Ok(credential_conflict_response()),
+            Presented::Foreign => None,
+            Presented::Placeholder(placeholder) => Some(placeholder),
+        };
+        let validated = self
+            .bedrock_adapter
+            .validate_request(
+                intercepted_host,
+                &request.method,
+                &request.path,
+                request.query.as_deref(),
+                request.headers,
+                request.body,
+            )
+            .map_err(map_adapter_error)?;
+        let Some(presented) = presented else {
+            return self.forward_bedrock(validated).await;
+        };
+        if self.placeholders.known_foreign(&request.slot, &presented) {
+            return self.forward_bedrock(validated).await;
+        }
+        let operation = BrokerOperationId::parse(crate::bedrock::OPERATION)
+            .map_err(|_| BrokerRequestError::InvalidRequest)?;
+        let lease = self
+            .leases
+            .lease_operation(
+                request.request_id,
+                request.slot.clone(),
+                operation.clone(),
+                request.route.clone(),
+            )
+            .await
+            .map_err(map_lease_error)?;
+        validate_http_lease_coordinates(&lease, &request.slot, &operation, &request.route)?;
+        if lease.placeholder_failed() {
+            drop(lease);
+            return Err(BrokerRequestError::AuthorityUnavailable);
+        }
+        self.placeholders
+            .remember(&request.slot, lease.placeholder());
+        if !lease
+            .placeholder()
+            .is_some_and(|ours| ours.ct_eq(&presented))
+        {
+            drop(lease);
+            return self.forward_bedrock(validated).await;
+        }
+        self.serve_bedrock(lease, validated).await
+    }
+
+    async fn serve_bedrock(
+        &self,
+        lease: P::Lease,
+        validated: ValidatedBedrockRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        let prepared = self
+            .bedrock_adapter
+            .prepare_validated(lease, validated)
+            .map_err(map_adapter_error)?;
+        let (method, target, headers, body, policy) = prepared.into_parts();
+        let response = timing::timed(
+            Phase::Provider,
+            self.upstream.execute(BrokerUpstreamRequest {
+                method,
+                target,
+                headers,
+                body,
+                body_stream: None,
+                pinned: None,
+            }),
+        )
+        .await
+        .map_err(map_upstream_error)?;
+        let (status, headers, body) = response.into_parts();
+        if status.is_informational() {
+            return Err(BrokerRequestError::UpstreamFailed);
+        }
+        let (headers, redactor) = policy.begin(&headers).map_err(map_adapter_error)?;
+        Ok(BrokerHttpResponse::new(
+            status,
+            headers,
+            Box::pin(BrokerRedactedBody {
+                upstream: body,
+                redactor: Some(ProviderStreamingResponse::Bedrock(redactor)),
+                finished: false,
+            }),
+        ))
+    }
+
+    async fn forward_bedrock(
+        &self,
+        validated: ValidatedBedrockRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        let (method, target, headers, body) =
+            validated.into_forwarded().map_err(map_adapter_error)?;
+        self.forward(
+            method,
+            target,
+            &headers,
+            body,
+            None,
+            crate::bedrock::MAX_RESPONSE_BYTES,
         )
         .await
     }
@@ -1382,10 +1507,12 @@ pub(super) fn credential_conflict_response() -> BrokerHttpResponse {
 /// Headers that carry a credential. Each route's [`SwapCarrier`] selects which
 /// headers may trigger a swap; every other header in this list counts toward
 /// conflicts and fails closed when carrying a placeholder on a disallowed route.
-pub(super) const CREDENTIAL_HEADERS: [HeaderName; 5] = [
+pub(super) const CREDENTIAL_HEADERS: [HeaderName; 7] = [
     header::AUTHORIZATION,
     HeaderName::from_static("x-api-key"),
     HeaderName::from_static("x-goog-api-key"),
+    HeaderName::from_static(codewire_access::BEDROCK_AUTH_HEADER),
+    HeaderName::from_static("x-amz-security-token"),
     header::PROXY_AUTHORIZATION,
     header::COOKIE,
 ];
@@ -1397,6 +1524,8 @@ pub(super) enum SwapCarrier {
     /// accepting `sk-ant-oat01-cwp1_…`, `sk-ant-api03-cwp1_…`, and the bare
     /// `cwp1_…` form during the one-release changeover (#5159).
     Anthropic,
+    /// `x-codewire-bedrock-auth` only (`bedrock-runtime.<region>.amazonaws.com`).
+    Bedrock,
     /// `authorization` and `x-api-key` (Codex, GitHub, assistant channels).
     Standard,
     /// `x-goog-api-key` only (`generativelanguage.googleapis.com`).
@@ -1462,10 +1591,14 @@ fn disallowed_placeholder_for(carrier: SwapCarrier, name: &HeaderName, value: &[
         // Non-Gemini routes never accept `x-goog-api-key` as a swap trigger and
         // refuse a `cwp1_` placeholder placed there.
         SwapCarrier::Anthropic => {
-            name.as_str() == "x-goog-api-key" && contains_placeholder_tag(value)
+            (name.as_str() == "x-goog-api-key"
+                || name.as_str() == codewire_access::BEDROCK_AUTH_HEADER)
+                && contains_placeholder_tag(value)
         }
         SwapCarrier::Standard => {
-            (name.as_str() == "x-goog-api-key" && contains_placeholder_tag(value))
+            ((name.as_str() == "x-goog-api-key"
+                || name.as_str() == codewire_access::BEDROCK_AUTH_HEADER)
+                && contains_placeholder_tag(value))
                 || std::str::from_utf8(value)
                     .ok()
                     .and_then(|text| standard_swap_candidate(name, text))
@@ -1473,10 +1606,9 @@ fn disallowed_placeholder_for(carrier: SwapCarrier, name: &HeaderName, value: &[
                         CredentialPlaceholder::looks_like_anthropic_prefixed(&candidate)
                     })
         }
-        // On Gemini and Antigravity, any `cwp1_` placeholder in any disallowed
-        // credential header (or non-admitted Authorization form, including
-        // Basic-decoded) fails closed (`400`).
-        SwapCarrier::GeminiApiKey | SwapCarrier::AntigravityBearer => {
+        // On Bedrock, Gemini, and Antigravity, any `cwp1_` placeholder in any
+        // disallowed credential header fails closed (`400`).
+        SwapCarrier::Bedrock | SwapCarrier::GeminiApiKey | SwapCarrier::AntigravityBearer => {
             if contains_placeholder_tag(value) {
                 return true;
             }
@@ -1553,6 +1685,14 @@ fn swap_shape_for(
             let candidate = standard_swap_candidate(name, value)?;
             CredentialPlaceholder::looks_like_anthropic(&candidate)
                 .then(|| CredentialPlaceholder::parse_anthropic(&candidate).ok())
+                .flatten()
+        }
+        SwapCarrier::Bedrock => {
+            if name.as_str() != codewire_access::BEDROCK_AUTH_HEADER {
+                return None;
+            }
+            CredentialPlaceholder::looks_like(value)
+                .then(|| CredentialPlaceholder::parse(value).ok())
                 .flatten()
         }
         SwapCarrier::GeminiApiKey => {

@@ -34,6 +34,7 @@ use crate::anthropic::{
 };
 use crate::antigravity::{AntigravityApiAdapter, AntigravityStreamingResponse};
 use crate::antigravity_oauth::{AntigravityOAuthCredential, CanonicalAntigravityOAuthBundle};
+use crate::bedrock::{BedrockAdapter, BedrockStreamingResponse};
 use crate::claude_oauth::{
     CLAUDE_LOGIN_MINIMUM_VALIDITY_SECONDS, CanonicalClaudeOAuthBundle, ClaudeOAuthCredential,
 };
@@ -886,6 +887,7 @@ pub struct OpenAiBroker<P, U> {
     api_key_adapter: OpenAiApiKeyAdapter,
     oauth_adapter: OpenAiChatGptOAuthAdapter,
     anthropic_adapter: AnthropicApiKeyAdapter,
+    bedrock_adapter: BedrockAdapter,
     anthropic_subscription_adapter: AnthropicSubscriptionTokenAdapter,
     anthropic_sign_in_adapter: AnthropicClaudeSignInAdapter,
     gemini_adapter: GeminiApiKeyAdapter,
@@ -1110,6 +1112,7 @@ where
             api_key_adapter: OpenAiApiKeyAdapter::new().map_err(map_adapter_error)?,
             oauth_adapter: OpenAiChatGptOAuthAdapter::new().map_err(map_adapter_error)?,
             anthropic_adapter: AnthropicApiKeyAdapter::new().map_err(map_adapter_error)?,
+            bedrock_adapter: BedrockAdapter::new(),
             anthropic_subscription_adapter: AnthropicSubscriptionTokenAdapter::new()
                 .map_err(map_adapter_error)?,
             anthropic_sign_in_adapter: AnthropicClaudeSignInAdapter::new()
@@ -1940,6 +1943,7 @@ fn validate_http_lease_coordinates(
 enum ProviderStreamingResponse {
     OpenAi(OpenAiStreamingResponse),
     Anthropic(AnthropicStreamingResponse),
+    Bedrock(BedrockStreamingResponse),
     Gemini(GeminiStreamingResponse),
     Amp(AmpStreamingResponse),
     Kimi(KimiStreamingResponse),
@@ -1951,6 +1955,7 @@ impl ProviderStreamingResponse {
         match self {
             Self::OpenAi(redactor) => redactor.push(chunk),
             Self::Anthropic(redactor) => redactor.push(chunk),
+            Self::Bedrock(redactor) => redactor.push(chunk),
             Self::Gemini(redactor) => redactor.push(chunk),
             Self::Amp(redactor) => redactor.push(chunk),
             Self::Kimi(redactor) => redactor.push(chunk),
@@ -1962,6 +1967,7 @@ impl ProviderStreamingResponse {
         match self {
             Self::OpenAi(redactor) => redactor.finish(),
             Self::Anthropic(redactor) => redactor.finish(),
+            Self::Bedrock(redactor) => redactor.finish(),
             Self::Gemini(redactor) => redactor.finish(),
             Self::Amp(redactor) => redactor.finish(),
             Self::Kimi(redactor) => redactor.finish(),

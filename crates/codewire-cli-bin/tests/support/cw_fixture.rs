@@ -10,7 +10,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 #[cfg(target_os = "linux")]
-const MAX_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_EXECUTABLE_BYTES: u64 = 384 * 1024 * 1024;
 
 /// A hang guard for stripping the copy, not a speed expectation
 /// (docs/dev/AGENT-WORKFLOW.md "Failure convergence"). The strip takes about

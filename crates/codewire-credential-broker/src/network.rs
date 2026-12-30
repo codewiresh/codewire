@@ -22,6 +22,7 @@ use codewire_access::{
     KIMI_CN_API_HOST, KIMI_CODING_HOST, LINQ_API_HOST, NOTION_API_HOST, SENDBLUE_API_HOST,
     SLACK_API_HOST, ZAI_API_HOST,
 };
+use codewire_access::{BEDROCK_RUNTIME_HOSTS, bedrock_region_from_host, bedrock_runtime_host};
 use codewire_egress_policy::intercept::InterceptBinding;
 use futures::StreamExt as _;
 use http::{HeaderMap, Method};
@@ -767,6 +768,9 @@ fn provider_host(target: &url::Url) -> &'static str {
         Some(ANTIGRAVITY_PROD_HOST) => ANTIGRAVITY_PROD_HOST,
         Some(ANTIGRAVITY_OAUTH_HOST) => ANTIGRAVITY_OAUTH_HOST,
         Some(ANTIGRAVITY_USERINFO_HOST) => ANTIGRAVITY_USERINFO_HOST,
+        Some(host) if bedrock_region_from_host(host).is_some() => bedrock_region_from_host(host)
+            .and_then(bedrock_runtime_host)
+            .unwrap_or("other"),
         Some(host) if routed_host(host) => "chatgpt-routed-origin",
         _ => "other",
     }
@@ -808,6 +812,7 @@ pub(crate) enum RouteHost {
     KimiCnApi,
     ZaiApi,
     BigModelApi,
+    BedrockRuntime(&'static str),
 }
 
 impl RouteHost {
@@ -840,6 +845,7 @@ impl RouteHost {
             Self::KimiCnApi => KIMI_CN_API_HOST,
             Self::ZaiApi => ZAI_API_HOST,
             Self::BigModelApi => BIGMODEL_API_HOST,
+            Self::BedrockRuntime(host) => host,
         }
     }
 
@@ -852,6 +858,22 @@ impl RouteHost {
             ("openai", "openai-api") => &[Self::OpenAiApi],
             ("anthropic", "anthropic-api") => &[Self::AnthropicApi],
             ("anthropic", "claude-oauth-token") => &[Self::ClaudeToken],
+            ("anthropic", "bedrock-api") => &[
+                Self::BedrockRuntime(BEDROCK_RUNTIME_HOSTS[0]),
+                Self::BedrockRuntime(BEDROCK_RUNTIME_HOSTS[1]),
+                Self::BedrockRuntime(BEDROCK_RUNTIME_HOSTS[2]),
+                Self::BedrockRuntime(BEDROCK_RUNTIME_HOSTS[3]),
+                Self::BedrockRuntime(BEDROCK_RUNTIME_HOSTS[4]),
+                Self::BedrockRuntime(BEDROCK_RUNTIME_HOSTS[5]),
+                Self::BedrockRuntime(BEDROCK_RUNTIME_HOSTS[6]),
+                Self::BedrockRuntime(BEDROCK_RUNTIME_HOSTS[7]),
+                Self::BedrockRuntime(BEDROCK_RUNTIME_HOSTS[8]),
+                Self::BedrockRuntime(BEDROCK_RUNTIME_HOSTS[9]),
+                Self::BedrockRuntime(BEDROCK_RUNTIME_HOSTS[10]),
+                Self::BedrockRuntime(BEDROCK_RUNTIME_HOSTS[11]),
+                Self::BedrockRuntime(BEDROCK_RUNTIME_HOSTS[12]),
+                Self::BedrockRuntime(BEDROCK_RUNTIME_HOSTS[13]),
+            ],
             ("github", "github-api") => &[Self::GitHubApi],
             ("github", "github-https") => &[Self::GitHub],
             ("gemini", "gemini-api") => &[Self::GeminiApi],
@@ -982,6 +1004,7 @@ fn selected_hosts(
             }
             // The route, and the token endpoint for the broker's refresh.
             HttpProvider::AnthropicClaudeSignIn => &[ANTHROPIC_HOST, CLAUDE_TOKEN_HOST][..],
+            HttpProvider::AnthropicBedrock => &BEDROCK_RUNTIME_HOSTS[..],
             // The code exchange and the one OAuth profile read.
             HttpProvider::ClaudeSignInEnrollment => &[ANTHROPIC_HOST, CLAUDE_TOKEN_HOST][..],
             HttpProvider::GeminiApiKey => &[GEMINI_API_HOST][..],
@@ -1089,6 +1112,9 @@ fn validate_target(
         }
         Some(ZAI_API_HOST | BIGMODEL_API_HOST) => {
             selected.contains(&HttpProvider::ZaiApiKey) && transparent_method(method)
+        }
+        Some(host) if bedrock_region_from_host(host).is_some() => {
+            selected.contains(&HttpProvider::AnthropicBedrock) && transparent_method(method)
         }
         Some(ANTIGRAVITY_DAILY_HOST | ANTIGRAVITY_PROD_HOST) => {
             selected.contains(&HttpProvider::AntigravityOAuth) && transparent_method(method)

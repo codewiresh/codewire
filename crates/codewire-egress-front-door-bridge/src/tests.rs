@@ -1288,7 +1288,7 @@ fn route_tables_are_validated() {
     let invalid: Vec<(Vec<HostRoute>, RouteTableError)> = vec![
         (vec![], RouteTableError::Count),
         (
-            (0..33)
+            (0..=MAX_ROUTES)
                 .map(|index| route(&format!("h{index}.example.com"), "/", CODEX_PREFIX))
                 .collect(),
             RouteTableError::Count,

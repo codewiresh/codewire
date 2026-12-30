@@ -296,6 +296,14 @@ const ANTHROPIC_SUBSCRIPTION_TOKEN_BIT: u16 = 32;
 /// The Anthropic client's sign-in form, under the same rule, and never with
 /// the subscription-token form.
 const ANTHROPIC_SIGN_IN_BIT: u16 = 64;
+/// Mask over the 2-bit Anthropic form field:
+/// - `0` -> API key
+/// - `32` -> Claude subscription token
+/// - `64` -> Claude sign-in
+/// - `96` (`32 | 64`) -> AWS Bedrock
+const ANTHROPIC_FORM_MASK: u16 = ANTHROPIC_SUBSCRIPTION_TOKEN_BIT | ANTHROPIC_SIGN_IN_BIT;
+/// The Anthropic client's AWS Bedrock form: both Anthropic form bits set.
+const ANTHROPIC_BEDROCK_BITS: u16 = ANTHROPIC_FORM_MASK;
 
 mod binding_clients;
 mod v3_tables;
@@ -385,7 +393,10 @@ impl ManagedCredentialClients {
     /// whose kind never changes; it is client configuration, not authority.
     /// Selections without the Anthropic client are rejected.
     pub fn with_anthropic_subscription_token(self) -> Result<Self, ProjectionError> {
-        if !self.contains(ManagedCredentialClient::Anthropic) || self.anthropic_sign_in() {
+        if !self.contains(ManagedCredentialClient::Anthropic)
+            || self.anthropic_sign_in()
+            || self.anthropic_bedrock()
+        {
             return Err(ProjectionError::InvalidManagedClientSelection);
         }
         Ok(Self(self.0 | ANTHROPIC_SUBSCRIPTION_TOKEN_BIT))
@@ -393,7 +404,7 @@ impl ManagedCredentialClients {
 
     /// Whether the Anthropic client uses its subscription-token form.
     pub fn anthropic_subscription_token(self) -> bool {
-        self.0 & ANTHROPIC_SUBSCRIPTION_TOKEN_BIT != 0
+        (self.0 & ANTHROPIC_FORM_MASK) == ANTHROPIC_SUBSCRIPTION_TOKEN_BIT
     }
 
     /// The same selection with its Anthropic client in the sign-in form: the
@@ -403,7 +414,9 @@ impl ManagedCredentialClients {
     /// [`Self::with_anthropic_subscription_token`], and never combined with
     /// it.
     pub fn with_anthropic_sign_in(self) -> Result<Self, ProjectionError> {
-        if !self.contains(ManagedCredentialClient::Anthropic) || self.anthropic_subscription_token()
+        if !self.contains(ManagedCredentialClient::Anthropic)
+            || self.anthropic_subscription_token()
+            || self.anthropic_bedrock()
         {
             return Err(ProjectionError::InvalidManagedClientSelection);
         }
@@ -412,18 +425,39 @@ impl ManagedCredentialClients {
 
     /// Whether the Anthropic client uses its sign-in form.
     pub fn anthropic_sign_in(self) -> bool {
-        self.0 & ANTHROPIC_SIGN_IN_BIT != 0
+        (self.0 & ANTHROPIC_FORM_MASK) == ANTHROPIC_SIGN_IN_BIT
+    }
+
+    /// The same selection with its Anthropic client in the AWS Bedrock form:
+    /// the bound profile revision's Anthropic slot holds static AWS IAM keys
+    /// for Amazon Bedrock. Front-door-only; never combined with other
+    /// Anthropic forms.
+    pub fn with_anthropic_bedrock(self) -> Result<Self, ProjectionError> {
+        if !self.contains(ManagedCredentialClient::Anthropic)
+            || self.anthropic_subscription_token()
+            || self.anthropic_sign_in()
+        {
+            return Err(ProjectionError::InvalidManagedClientSelection);
+        }
+        Ok(Self(self.0 | ANTHROPIC_BEDROCK_BITS))
+    }
+
+    /// Whether the Anthropic client uses its AWS Bedrock form.
+    pub fn anthropic_bedrock(self) -> bool {
+        (self.0 & ANTHROPIC_FORM_MASK) == ANTHROPIC_BEDROCK_BITS
     }
 
     /// The same selection with its Anthropic client in the form the Anthropic
     /// slot's credential kind fixes: an API key keeps the default, a Claude
     /// subscription token (the provider's OAuth kind) its token form, a
-    /// Claude sign-in its sign-in form. Any other kind cannot fill the slot.
+    /// Claude sign-in its sign-in form, and an AWS access key its Bedrock form.
+    /// Any other kind cannot fill the slot.
     pub fn with_anthropic_kind(self, kind: CredentialAuthKind) -> Result<Self, ProjectionError> {
         match kind {
             CredentialAuthKind::ApiKey => Ok(self),
             CredentialAuthKind::OAuth => self.with_anthropic_subscription_token(),
             CredentialAuthKind::ClaudeSignIn => self.with_anthropic_sign_in(),
+            CredentialAuthKind::AwsAccessKey => self.with_anthropic_bedrock(),
             CredentialAuthKind::AccessToken
             | CredentialAuthKind::GitHubApp
             | CredentialAuthKind::SshKey => Err(ProjectionError::InvalidManagedClientSelection),
@@ -432,14 +466,14 @@ impl ManagedCredentialClients {
 
     /// Canonical token for private bootstrap metadata. Selections using only
     /// v1/v2/v3 bits keep their exact historic bytes; selections with assistant
-    /// channel bits (`>= 0x0200`) use the fixed-width `v4:<4-hex>` bitset.
+    /// channel bits (`>= 0x0200`) or the AWS Bedrock Anthropic form use the
+    /// fixed-width `v4:<4-hex>` bitset.
     pub fn encode(self) -> String {
         debug_assert!(
-            (!(self.anthropic_subscription_token() || self.anthropic_sign_in())
-                || self.contains(ManagedCredentialClient::Anthropic))
-                && !(self.anthropic_subscription_token() && self.anthropic_sign_in())
+            ((self.0 & ANTHROPIC_FORM_MASK) == 0)
+                || self.contains(ManagedCredentialClient::Anthropic)
         );
-        if self.0 > 0x01ff {
+        if self.0 > 0x01ff || self.anthropic_bedrock() {
             return format!("v4:{:04x}", self.0);
         }
         let gemini = self.contains(ManagedCredentialClient::Gemini);
@@ -496,16 +530,13 @@ impl ManagedCredentialClients {
             }
             let bits = u16::from_str_radix(hex, 16)
                 .map_err(|_| ProjectionError::InvalidManagedClientSelection)?;
-            if bits <= 0x01ff {
+            let selection = Self(bits);
+            if bits <= 0x01ff && !selection.anthropic_bedrock() {
                 return Err(ProjectionError::InvalidManagedClientSelection);
             }
-            let selection = Self(bits);
-            if (selection.anthropic_subscription_token() || selection.anthropic_sign_in())
+            if (bits & ANTHROPIC_FORM_MASK) != 0
                 && !selection.contains(ManagedCredentialClient::Anthropic)
             {
-                return Err(ProjectionError::InvalidManagedClientSelection);
-            }
-            if selection.anthropic_subscription_token() && selection.anthropic_sign_in() {
                 return Err(ProjectionError::InvalidManagedClientSelection);
             }
             return Ok(selection);
@@ -808,7 +839,7 @@ impl ManagedCredentialClients {
             );
             environment.insert("OPENAI_API_KEY".into(), OPENAI_API_KEY_STAND_IN.into());
         }
-        if self.contains(ManagedCredentialClient::Anthropic) {
+        if self.contains(ManagedCredentialClient::Anthropic) && !self.anthropic_bedrock() {
             environment.insert(
                 "ANTHROPIC_BASE_URL".into(),
                 format!("{origin}{MANAGED_ANTHROPIC_API_PREFIX}"),
@@ -906,6 +937,7 @@ pub struct ManagedCredentialClientProjection {
 #[derive(Clone, Debug)]
 pub struct Interception {
     anthropic: Option<CredentialPlaceholder>,
+    bedrock_region: Option<&'static str>,
     openai: Option<CredentialPlaceholder>,
     github: Option<GitHubInterception>,
     gemini: Option<CredentialPlaceholder>,
@@ -935,6 +967,7 @@ impl Interception {
     pub fn new(anthropic: Option<CredentialPlaceholder>) -> Self {
         Self {
             anthropic,
+            bedrock_region: None,
             openai: None,
             github: None,
             gemini: None,
@@ -961,6 +994,7 @@ impl Interception {
     pub fn with_anthropic(&self, anthropic: Option<CredentialPlaceholder>) -> Self {
         Self {
             anthropic,
+            bedrock_region: self.bedrock_region,
             openai: self.openai.clone(),
             github: self.github.clone(),
             gemini: self.gemini.clone(),
@@ -986,6 +1020,17 @@ impl Interception {
 
     pub fn openai(&self) -> Option<&CredentialPlaceholder> {
         self.openai.as_ref()
+    }
+
+    /// The same interception with the validated AWS Bedrock region for the
+    /// `anthropic` slot's Bedrock credential.
+    pub fn with_bedrock_region(mut self, region: &'static str) -> Self {
+        self.bedrock_region = Some(region);
+        self
+    }
+
+    pub fn bedrock_region(&self) -> Option<&'static str> {
+        self.bedrock_region
     }
 
     /// Attach generic host-bound `header` env entries and `basic` per-host Git
@@ -1133,6 +1178,7 @@ impl Interception {
 impl PartialEq for Interception {
     fn eq(&self, other: &Self) -> bool {
         self.hosted_ca_installed == other.hosted_ca_installed
+            && self.bedrock_region == other.bedrock_region
             && same_placeholder(self.anthropic(), other.anthropic())
             && same_placeholder(self.openai(), other.openai())
             && same_placeholder(self.github(), other.github())
@@ -1178,6 +1224,11 @@ impl ManagedCredentialClients {
         };
         let projection = projection
             .intercepted(self, interception.anthropic())
+            .intercepted_bedrock(
+                self,
+                interception.anthropic(),
+                interception.bedrock_region(),
+            )
             .intercepted_openai(self, interception.openai());
         let projection = match &interception.github {
             Some(github) => {
@@ -1283,7 +1334,44 @@ impl ManagedCredentialClientProjection {
         self
     }
 
-    /// [`Self::intercepted`] for the OpenAI API-key client and Codex's managed
+    /// [`Self::intercepted`] for the Anthropic slot's AWS Bedrock form:
+    /// projects `CLAUDE_CODE_USE_BEDROCK=1`, `AWS_REGION=<region>`,
+    /// `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1`, and
+    /// `ANTHROPIC_CUSTOM_HEADERS="x-codewire-bedrock-auth: <placeholder>"`.
+    /// Never projects `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+    /// `AWS_SESSION_TOKEN`, `ANTHROPIC_BASE_URL`, or
+    /// `ANTHROPIC_BEDROCK_BASE_URL`.
+    pub fn intercepted_bedrock(
+        mut self,
+        clients: ManagedCredentialClients,
+        anthropic: Option<&CredentialPlaceholder>,
+        region: Option<&'static str>,
+    ) -> Self {
+        if !clients.contains(ManagedCredentialClient::Anthropic) || !clients.anthropic_bedrock() {
+            return self;
+        }
+        for name in [
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_BEDROCK_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
+            self.environment.remove(name);
+        }
+        if let (Some(placeholder), Some(region)) = (anthropic, region) {
+            self.environment
+                .insert("CLAUDE_CODE_USE_BEDROCK".into(), "1".into());
+            self.environment.insert("AWS_REGION".into(), region.into());
+            self.environment
+                .insert("CLAUDE_CODE_SKIP_BEDROCK_AUTH".into(), "1".into());
+            self.environment.insert(
+                "ANTHROPIC_CUSTOM_HEADERS".into(),
+                format!("{}: {}", crate::BEDROCK_AUTH_HEADER, placeholder.as_str()),
+            );
+        }
+        self
+    }
     /// provider (#4002): removes `OPENAI_BASE_URL` so OpenAI SDKs and Codex
     /// talk directly to `api.openai.com` through the TLS front door, and sets
     /// `OPENAI_API_KEY` to `openai`, this environment's placeholder for the

@@ -307,13 +307,21 @@ pub(crate) fn apply_epoch_interception(
         && clients.anthropic_subscription_token()
             == config
                 .managed_credential_clients
-                .anthropic_subscription_token();
+                .anthropic_subscription_token()
+        && clients.anthropic_bedrock() == config.managed_credential_clients.anthropic_bedrock();
     let anthropic = placeholders.anthropic().cloned().or_else(|| {
         (local && same_anthropic_form)
             .then(|| base.anthropic().cloned())
             .flatten()
     });
     let mut interception = codewire_access::Interception::new(anthropic);
+    if let Some(region) = placeholders.bedrock_region().or_else(|| {
+        (local && same_anthropic_form && clients.anthropic_bedrock())
+            .then(|| base.bedrock_region())
+            .flatten()
+    }) {
+        interception = interception.with_bedrock_region(region);
+    }
     if base.hosted_ca_installed() {
         interception = interception.with_hosted_ca_installed();
     }

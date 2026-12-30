@@ -393,6 +393,7 @@ pub(crate) fn route_label(route: &str) -> &'static str {
     match route {
         "openai-api" => "openai-api",
         "anthropic-api" => "anthropic-api",
+        "bedrock-api" => "bedrock-api",
         "claude-oauth-token" => "claude-oauth-token",
         "github-api" => "github-api",
         "github-https" => "github-https",

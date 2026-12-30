@@ -179,6 +179,9 @@ pub fn intercepted_host_route(host: &str) -> Option<(&'static str, &'static str)
         AMP_API_HOST => Some(("amp", "amp-api")),
         KIMI_API_HOST | KIMI_CODING_HOST | KIMI_CN_API_HOST => Some(("kimi", "kimi-api")),
         ZAI_API_HOST | BIGMODEL_API_HOST => Some(("zai", "zai-api")),
+        host if codewire_access::is_bedrock_runtime_host(host) => {
+            Some(("anthropic", "bedrock-api"))
+        }
         _ => None,
     }
 }

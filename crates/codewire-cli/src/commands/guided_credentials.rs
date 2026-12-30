@@ -949,6 +949,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 ("anthropic", "Anthropic API key"),
+                ("bedrock", "AWS Bedrock"),
                 ("openai", "OpenAI API key"),
                 ("gemini", "Gemini API key"),
                 ("amp", "Amp API key"),
@@ -1098,11 +1099,15 @@ mod tests {
                     "Anthropic API key",
                     "paste a key from console.anthropic.com"
                 ),
+                (
+                    "AWS Bedrock",
+                    "AWS IAM access keys + region for Claude on Amazon Bedrock"
+                ),
             ]
         );
         assert_eq!(
             set_slot_detail("anthropic"),
-            "Claude (token) or Anthropic API key"
+            "Claude (token) or Anthropic API key or AWS Bedrock"
         );
     }
 

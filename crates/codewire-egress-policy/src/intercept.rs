@@ -15,7 +15,7 @@ use thiserror::Error;
 
 use crate::hostname::{canonical_hostname, protected_name};
 
-pub const MAX_INTERCEPT_BINDINGS: usize = 32;
+pub const MAX_INTERCEPT_BINDINGS: usize = 64;
 pub const MAX_INTERCEPT_SUFFIXES: usize = 8;
 /// The most other bound names an intercepted dial's address carries to the
 /// receiver, beside the one it is attributed to (#3999).

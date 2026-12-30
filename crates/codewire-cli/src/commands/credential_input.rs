@@ -779,6 +779,7 @@ pub(super) enum AddKind {
     SshKey,
     Registry,
     Bound,
+    Bedrock,
 }
 
 /// The types `add`'s own flow runs, the same in both placements, each with
@@ -798,6 +799,7 @@ pub(super) fn add_providers() -> Vec<(&'static str, AddKind, &'static str)> {
                 CredentialFlow::SshKey => AddKind::SshKey,
                 CredentialFlow::Registry => AddKind::Registry,
                 CredentialFlow::Bound => AddKind::Bound,
+                CredentialFlow::Bedrock => AddKind::Bedrock,
                 CredentialFlow::Paste | CredentialFlow::SignIn => AddKind::ApiKey,
             };
             (row.word, kind, row.label)
@@ -817,11 +819,12 @@ pub(super) fn add_kind(provider: &str) -> Option<AddKind> {
 /// every word some command takes, the hidden alias, and words none takes.
 /// The picker tests check each placement's acceptance over these (#5446).
 #[cfg(test)]
-pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 18] = [
+pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 19] = [
     "codex",
     "openai",
     "github",
     "anthropic",
+    "bedrock",
     "ssh",
     "registry",
     "bound",
@@ -840,6 +843,105 @@ pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 18] = [
 
 /// How a credentials command names one credential.
 pub(super) const SELECTOR_HELP: &str = "Credential name, PROVIDER/NAME (anthropic, openai, github, ssh, google, amp, kimi, zai, registry or bound), name:NAME or id:UUID";
+
+pub(super) struct BedrockCredentialsInput {
+    pub(super) region: &'static str,
+    pub(super) access_key_id: String,
+    pub(super) secret_access_key: Zeroizing<String>,
+}
+
+/// Read the AWS Bedrock region and IAM key pair from flags / TTY prompts or
+/// stdin (JSON `{"access_key_id":"...","secret_access_key":"..."}` or two
+/// newline-separated lines).
+pub(super) fn read_bedrock_credentials(
+    region_arg: Option<&str>,
+) -> anyhow::Result<BedrockCredentialsInput> {
+    let raw_region = region_arg
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "--region is required for AWS Bedrock (supported regions: {})",
+                codewire_access::BEDROCK_REGIONS.join(", ")
+            )
+        })?;
+    let region = codewire_access::validate_bedrock_region(raw_region).map_err(|_| {
+        anyhow::anyhow!(
+            "unsupported AWS Bedrock region {raw_region:?}; supported commercial regions: {}",
+            codewire_access::BEDROCK_REGIONS.join(", ")
+        )
+    })?;
+
+    let (access_key_id, secret_access_key) = if std::io::stdin().is_terminal() {
+        let akid = prompt_named_material("AWS access key ID")?;
+        let secret = prompt_named_material("AWS secret access key")?;
+        let akid = std::str::from_utf8(akid.expose_secret())
+            .context("AWS access key ID must be valid UTF-8")?
+            .trim()
+            .to_owned();
+        let secret = Zeroizing::new(
+            std::str::from_utf8(secret.expose_secret())
+                .context("AWS secret access key must be valid UTF-8")?
+                .trim()
+                .to_owned(),
+        );
+        (akid, secret)
+    } else {
+        let mut buf = Zeroizing::new(Vec::new());
+        std::io::stdin()
+            .take(8192)
+            .read_to_end(&mut buf)
+            .context("read AWS Bedrock credentials from stdin")?;
+        parse_bedrock_stdin(&buf)?
+    };
+
+    codewire_access::validate_aws_access_key_id(&access_key_id).map_err(|_| {
+        anyhow::anyhow!("AWS access key ID must be 16 to 128 ASCII alphanumeric characters")
+    })?;
+    codewire_access::validate_aws_secret_access_key(&secret_access_key).map_err(|_| {
+        anyhow::anyhow!(
+            "AWS secret access key must be 16 to 256 printable ASCII characters without whitespace"
+        )
+    })?;
+
+    Ok(BedrockCredentialsInput {
+        region,
+        access_key_id,
+        secret_access_key,
+    })
+}
+
+fn parse_bedrock_stdin(bytes: &[u8]) -> anyhow::Result<(String, Zeroizing<String>)> {
+    let text = std::str::from_utf8(bytes)
+        .context("AWS Bedrock stdin input must be valid UTF-8")?
+        .trim();
+    if text.starts_with('{') {
+        #[derive(serde::Deserialize)]
+        struct JsonInput {
+            access_key_id: String,
+            secret_access_key: String,
+        }
+        let parsed: JsonInput = serde_json::from_str(text).context(
+            "expected JSON {\"access_key_id\":\"...\",\"secret_access_key\":\"...\"} on stdin",
+        )?;
+        return Ok((
+            parsed.access_key_id.trim().to_owned(),
+            Zeroizing::new(parsed.secret_access_key.trim().to_owned()),
+        ));
+    }
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let akid = lines
+        .next()
+        .context("expected AWS access key ID on line 1 and secret access key on line 2 of stdin")?
+        .to_owned();
+    let secret = Zeroizing::new(
+        lines
+            .next()
+            .context("expected AWS secret access key on line 2 of stdin")?
+            .to_owned(),
+    );
+    Ok((akid, secret))
+}
 
 /// Asks for the value of a credential of `kind` for `provider`, in plain
 /// words: what to paste and where to get it (#4715). The input is hidden.

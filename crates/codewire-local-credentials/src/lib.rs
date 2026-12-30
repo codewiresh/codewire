@@ -3361,6 +3361,7 @@ fn auth_kind_to_str(kind: CredentialAuthKind) -> &'static str {
         CredentialAuthKind::GitHubApp => "github_app",
         CredentialAuthKind::SshKey => "ssh_key",
         CredentialAuthKind::ClaudeSignIn => "claude_sign_in",
+        CredentialAuthKind::AwsAccessKey => "aws_access_key",
     }
 }
 
@@ -3372,6 +3373,7 @@ fn parse_auth_kind(value: &str) -> Result<CredentialAuthKind, LocalCredentialErr
         "github_app" => Ok(CredentialAuthKind::GitHubApp),
         "ssh_key" => Ok(CredentialAuthKind::SshKey),
         "claude_sign_in" => Ok(CredentialAuthKind::ClaudeSignIn),
+        "aws_access_key" => Ok(CredentialAuthKind::AwsAccessKey),
         _ => Err(LocalCredentialError::CorruptMetadata),
     }
 }

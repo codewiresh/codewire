@@ -165,6 +165,7 @@ pub(crate) fn proto_credential(value: codewire_access::CredentialMetadata) -> Cr
             Kind::GitHubApp => CredentialAuthenticationKind::GithubApp,
             Kind::SshKey => CredentialAuthenticationKind::SshKey,
             Kind::ClaudeSignIn => CredentialAuthenticationKind::ClaudeSignIn,
+            Kind::AwsAccessKey => CredentialAuthenticationKind::AwsAccessKey,
         }
         .into(),
         account_hint: value.account_hint,

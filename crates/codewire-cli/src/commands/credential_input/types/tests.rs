@@ -77,6 +77,10 @@ fn the_picker_shows_every_type_as_approved() {
                 "Anthropic API key",
                 "paste a key from console.anthropic.com"
             ),
+            (
+                "AWS Bedrock",
+                "AWS IAM access keys + region for Claude on Amazon Bedrock"
+            ),
             ("OpenAI API key", "paste a key from platform.openai.com"),
             ("Gemini API key", "paste a key from aistudio.google.com"),
             ("Amp API key", "paste a key from ampcode.com"),
@@ -101,8 +105,11 @@ fn the_picker_shows_every_type_as_approved() {
         ]
     );
     let words = picker.iter().map(|row| row.word).collect::<Vec<_>>();
-    assert_eq!(TYPE_HELP, format!("{} or bound", words[..12].join(", ")));
-    assert_eq!(words[12], "bound");
+    assert_eq!(
+        TYPE_HELP,
+        format!("{} or bound", words[..words.len() - 1].join(", "))
+    );
+    assert_eq!(words[words.len() - 1], "bound");
     // Help output hides native `claude` while explicit `connect claude` still parses.
     for verb in ["add", "connect"] {
         let mut command = <Cli as clap::CommandFactory>::command();
@@ -294,6 +301,7 @@ fn the_verbs_help_names_every_flow() {
             CredentialFlow::SshKey => "set up an SSH key",
             CredentialFlow::Registry => "add a container registry",
             CredentialFlow::Bound => "host-bound token",
+            CredentialFlow::Bedrock => "AWS Bedrock",
         };
         assert!(ADD_AND_CONNECT_ABOUT.contains(named), "{}", row.word);
     }

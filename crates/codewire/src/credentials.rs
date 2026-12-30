@@ -101,6 +101,20 @@ impl CodewireClient {
             .map_err(ClientError::from)
     }
 
+    /// Submit an AWS Bedrock IAM access key pair bound to a validated
+    /// commercial AWS region for protected storage.
+    pub async fn add_bedrock_credential(
+        &self,
+        request: AddBedrockCredentialRequest,
+    ) -> Result<AddBedrockCredentialResponse, ClientError> {
+        self.inner
+            .credential_mutations
+            .add_bedrock_credential_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
     /// Submit a Docker/OCI registry credential for protected storage. There is
     /// deliberately no read-back method; the reply contains only committed
     /// metadata and non-secret registry binding details.

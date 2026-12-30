@@ -6,6 +6,7 @@
 //! validates placement-local credential metadata, revisioned access profiles,
 //! and the derived grants consumed by a placement credential broker.
 
+mod bedrock;
 mod binding;
 mod bound_credential;
 mod catalog;
@@ -26,6 +27,11 @@ mod refusal;
 mod registry;
 mod secret_slot;
 
+pub use bedrock::{
+    BEDROCK_AUTH_HEADER, BEDROCK_REGIONS, BEDROCK_RUNTIME_HOSTS, bedrock_region_from_host,
+    bedrock_runtime_host, is_bedrock_runtime_host, validate_aws_access_key_id,
+    validate_aws_secret_access_key, validate_bedrock_region,
+};
 pub use binding::{
     BindingError, BindingWrite, BoundHeader, BoundHost, DEFAULT_BASIC_USERNAME,
     DEFAULT_BOUND_HEADER, DEFAULT_BOUND_SCHEME, HOST_BOUND_SECRETS, HostBinding, MAX_BOUND_HEADERS,
@@ -63,7 +69,8 @@ pub use front_door::{
     KIMI_HOSTS, LINQ_API_HOST, MESSAGING_HOSTS, NOTION_API_HOST, OPENAI_API_HOST, ROUTED_SUFFIXES,
     SENDBLUE_API_HOST, SLACK_API_HOST, ZAI_API_HOST, ZAI_HOSTS, binds_amp, binds_antigravity,
     binds_gemini, binds_github, binds_gmail, binds_kimi, binds_messaging, binds_notion,
-    binds_slack, binds_zai, front_door_hosts, one_label_under, routed_suffix,
+    binds_slack, binds_zai, front_door_hosts, front_door_hosts_with_bedrock_region,
+    one_label_under, routed_suffix,
 };
 pub use grant::{
     AvailableBoundCredentialGrants, AvailableGrants, AvailableRegistryGrants,

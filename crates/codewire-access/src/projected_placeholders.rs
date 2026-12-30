@@ -37,6 +37,7 @@ pub const PROJECTED_PLACEHOLDER_SLOTS: [&str; 11] = [
 #[derive(Clone, Default)]
 pub struct ProjectedPlaceholders {
     anthropic: Option<CredentialPlaceholder>,
+    bedrock_region: Option<&'static str>,
     github: Option<CredentialPlaceholder>,
     gemini: Option<CredentialPlaceholder>,
     gmail: Option<CredentialPlaceholder>,
@@ -61,6 +62,15 @@ impl ProjectedPlaceholders {
         };
         let mut set = Self::default();
         for (slot, placeholder) in entries {
+            if slot == "bedrock_region" {
+                if set.bedrock_region.is_some() {
+                    return Err(invalid);
+                }
+                let region =
+                    crate::validate_bedrock_region(placeholder).map_err(|_| invalid.clone())?;
+                set.bedrock_region = Some(region);
+                continue;
+            }
             let entry = if slot == CapabilitySlot::anthropic().as_str() {
                 &mut set.anthropic
             } else if slot == CapabilitySlot::github().as_str() {
@@ -119,6 +129,17 @@ impl ProjectedPlaceholders {
 
     pub fn anthropic(&self) -> Option<&CredentialPlaceholder> {
         self.anthropic.as_ref()
+    }
+
+    /// The validated AWS Bedrock region when the `anthropic` slot holds a
+    /// Bedrock credential.
+    pub fn with_bedrock_region(mut self, region: &'static str) -> Self {
+        self.bedrock_region = Some(region);
+        self
+    }
+
+    pub fn bedrock_region(&self) -> Option<&'static str> {
+        self.bedrock_region
     }
 
     /// The `github` slot's placeholder, which Git and `gh` take while
@@ -233,6 +254,7 @@ impl ProjectedPlaceholders {
 
     pub fn is_empty(&self) -> bool {
         self.anthropic.is_none()
+            && self.bedrock_region.is_none()
             && self.github.is_none()
             && self.gemini.is_none()
             && self.gmail.is_none()
@@ -305,16 +327,21 @@ impl ProjectedPlaceholders {
 
     /// The admission header's one value; [`Self::from_header`] reads it back.
     pub fn header_value(&self) -> String {
-        self.entries()
+        let mut parts: Vec<String> = self
+            .entries()
             .map(|(slot, placeholder)| format!("{slot}={}", placeholder.as_str()))
-            .collect::<Vec<_>>()
-            .join(",")
+            .collect();
+        if let Some(region) = self.bedrock_region {
+            parts.push(format!("bedrock_region={region}"));
+        }
+        parts.join(",")
     }
 
     /// Whether both sets hold the same placeholders, compared in constant
     /// time.
     pub fn ct_eq(&self, other: &Self) -> bool {
         same(&self.anthropic, &other.anthropic)
+            & (self.bedrock_region == other.bedrock_region)
             & same(&self.github, &other.github)
             & same(&self.gemini, &other.gemini)
             & same(&self.gmail, &other.gmail)

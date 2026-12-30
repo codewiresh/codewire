@@ -1556,6 +1556,7 @@ pub fn credential_type(
         kind if kind == CredentialAuthenticationKind::ApiKey => Form::ApiKey,
         kind if kind == CredentialAuthenticationKind::AccessToken => Form::AccessToken,
         kind if kind == CredentialAuthenticationKind::ClaudeSignIn => Form::ClaudeSignIn,
+        kind if kind == CredentialAuthenticationKind::AwsAccessKey => Form::AwsAccessKey,
         kind if kind == CredentialAuthenticationKind::SshKey => Form::SshKey,
         _ => return Err(invalid_metadata()),
     };
@@ -1569,7 +1570,7 @@ pub fn credential_form(credential: &Credential) -> Result<&'static str, ConnectE
 
 fn form_slot(form: &'static str) -> &'static str {
     match form {
-        "claude-token" | "claude" => "anthropic",
+        "claude-token" | "claude" | "bedrock" => "anthropic",
         "linq" | "blooio" | "sendblue" => "messaging",
         form => form,
     }
@@ -1600,6 +1601,7 @@ fn attention_notice(form: &str) -> &'static str {
         "github" => "GitHub needs Reconnect",
         "openai" => "OpenAI API key needs replacing",
         "anthropic" => "Anthropic API key needs replacing",
+        "bedrock" => "AWS Bedrock credentials need replacing",
         "gemini" => "Gemini API key needs replacing",
         "amp" => "Amp API key needs replacing",
         "kimi" => "Kimi API key needs replacing",
@@ -1632,7 +1634,8 @@ fn attention_view(form: &str, credential_id: &str) -> CredentialAttentionView {
         "openai" | "anthropic" | "gemini" | "amp" | "kimi" | "zai" | "linq" | "blooio"
         | "sendblue" | "bound" => "rotate",
         "claude-token" => "replace",
-        "claude" | "antigravity" | "gmail" | "slack" | "notion" | "ssh" | "registry" => "",
+        "claude" | "bedrock" | "antigravity" | "gmail" | "slack" | "notion" | "ssh"
+        | "registry" => "",
         _ => unreachable!("closed form"),
     };
     CredentialAttentionView {
@@ -2675,6 +2678,9 @@ mod tests {
                 }
                 codewire_access::CredentialAuthKind::ClaudeSignIn => {
                     CredentialAuthenticationKind::ClaudeSignIn
+                }
+                codewire_access::CredentialAuthKind::AwsAccessKey => {
+                    CredentialAuthenticationKind::AwsAccessKey
                 }
                 codewire_access::CredentialAuthKind::SshKey => CredentialAuthenticationKind::SshKey,
                 other => panic!("no dashboard form for {other:?}"),

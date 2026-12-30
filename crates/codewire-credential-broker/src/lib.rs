@@ -15,6 +15,7 @@ pub mod amp;
 pub mod anthropic;
 pub mod antigravity;
 mod antigravity_oauth;
+pub mod bedrock;
 pub mod bound_credential;
 pub mod bound_secret;
 mod bridge;

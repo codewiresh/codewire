@@ -172,6 +172,12 @@ where
             ("github", Some(host @ (RouteHost::GitHub | RouteHost::GitHubApi))) => {
                 self.execute_github_intercepted(host, request, body).await
             }
+            ("anthropic", Some(RouteHost::BedrockRuntime(host))) => {
+                if body.is_some() {
+                    return Err(BrokerRequestError::InvalidRequest);
+                }
+                self.execute_bedrock_swap(host, request).await
+            }
             ("anthropic", _) if request.route.as_str() == CLAUDE_TOKEN_ROUTE => {
                 if body.is_some() {
                     return Err(BrokerRequestError::InvalidRequest);
@@ -246,6 +252,7 @@ pub(super) fn intercepted(
         BridgeEntry::Loopback
             if request.intercepted_host.is_empty()
                 && request.route != CLAUDE_TOKEN_ROUTE
+                && request.route != crate::bedrock::ROUTE
                 && request.capability_slot != "gemini"
                 && request.route != crate::gemini::ROUTE
                 && request.capability_slot != "antigravity"

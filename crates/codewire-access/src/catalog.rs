@@ -130,6 +130,7 @@ pub fn builtin_provider_catalog() -> ProviderCatalog {
                 CredentialAuthKind::OAuth,
                 CredentialAuthKind::ApiKey,
                 CredentialAuthKind::ClaudeSignIn,
+                CredentialAuthKind::AwsAccessKey,
             ]),
             capabilities: BTreeMap::from([(
                 CapabilitySlot::anthropic(),
@@ -138,6 +139,7 @@ pub fn builtin_provider_catalog() -> ProviderCatalog {
                         CredentialAuthKind::OAuth,
                         CredentialAuthKind::ApiKey,
                         CredentialAuthKind::ClaudeSignIn,
+                        CredentialAuthKind::AwsAccessKey,
                     ]),
                     permissions: BTreeSet::from([
                         GrantPermission {
@@ -145,6 +147,12 @@ pub fn builtin_provider_catalog() -> ProviderCatalog {
                                 .expect("built-in Messages operation ID"),
                             route: BrokerRouteId::parse("anthropic-api")
                                 .expect("built-in Anthropic route ID"),
+                        },
+                        GrantPermission {
+                            operation: BrokerOperationId::parse("invoke")
+                                .expect("built-in Bedrock invoke operation ID"),
+                            route: BrokerRouteId::parse("bedrock-api")
+                                .expect("built-in Bedrock route ID"),
                         },
                         claude_login_permission(),
                     ]),
@@ -549,6 +557,7 @@ mod tests {
                 CredentialAuthKind::OAuth,
                 CredentialAuthKind::ApiKey,
                 CredentialAuthKind::ClaudeSignIn,
+                CredentialAuthKind::AwsAccessKey,
             ])
         );
         assert_eq!(
@@ -558,9 +567,11 @@ mod tests {
                     CredentialAuthKind::OAuth,
                     CredentialAuthKind::ApiKey,
                     CredentialAuthKind::ClaudeSignIn,
+                    CredentialAuthKind::AwsAccessKey,
                 ],
                 &[
                     ("messages", "anthropic-api"),
+                    ("invoke", "bedrock-api"),
                     ("claude-login", "claude-login")
                 ]
             )

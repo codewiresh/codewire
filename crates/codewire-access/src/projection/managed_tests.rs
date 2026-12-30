@@ -1473,6 +1473,10 @@ fn the_anthropic_credential_kind_fixes_claude_codes_form() {
         selected.with_anthropic_kind(CredentialAuthKind::ClaudeSignIn),
         selected.with_anthropic_sign_in()
     );
+    assert_eq!(
+        selected.with_anthropic_kind(CredentialAuthKind::AwsAccessKey),
+        selected.with_anthropic_bedrock()
+    );
     for kind in [
         CredentialAuthKind::AccessToken,
         CredentialAuthKind::GitHubApp,
@@ -1493,6 +1497,89 @@ fn the_anthropic_credential_kind_fixes_claude_codes_form() {
         codex
             .with_anthropic_kind(CredentialAuthKind::ClaudeSignIn)
             .is_err()
+    );
+    assert!(
+        codex
+            .with_anthropic_kind(CredentialAuthKind::AwsAccessKey)
+            .is_err()
+    );
+}
+
+#[test]
+fn bedrock_projects_claude_code_env_with_zero_real_aws_keys_and_pinned_host() {
+    let placeholder = placeholder();
+    let selected = clients(&["anthropic"]).with_anthropic_bedrock().unwrap();
+    assert!(selected.anthropic_bedrock());
+    assert!(!selected.anthropic_subscription_token());
+    assert!(!selected.anthropic_sign_in());
+    // Mutually exclusive with other Anthropic forms.
+    assert!(selected.with_anthropic_subscription_token().is_err());
+    assert!(selected.with_anthropic_sign_in().is_err());
+    // Round-trips through v4 encoding.
+    let encoded = selected.encode();
+    assert!(encoded.starts_with("v4:"), "{encoded}");
+    assert_eq!(ManagedCredentialClients::decode(&encoded), Ok(selected));
+
+    // Non-intercepted placement projects no loopback base URL or real keys.
+    let plain = selected.for_placement(ManagedCredentialClientPlacement::Platform);
+    assert!(!plain.environment.contains_key("ANTHROPIC_BASE_URL"));
+    assert!(!plain.environment.contains_key("ANTHROPIC_AUTH_TOKEN"));
+    assert!(!plain.environment.contains_key("AWS_ACCESS_KEY_ID"));
+    assert!(!plain.environment.contains_key("AWS_SECRET_ACCESS_KEY"));
+
+    // Intercepted placement projects the exact Bedrock env vars and zero AWS keys.
+    let interception =
+        Interception::new(Some(placeholder.clone())).with_bedrock_region("us-east-1");
+    let projected = selected.for_placement_intercepted(
+        ManagedCredentialClientPlacement::Platform,
+        Some(&interception),
+    );
+    assert_eq!(
+        projected
+            .environment
+            .get("CLAUDE_CODE_USE_BEDROCK")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        projected.environment.get("AWS_REGION").map(String::as_str),
+        Some("us-east-1")
+    );
+    assert_eq!(
+        projected
+            .environment
+            .get("CLAUDE_CODE_SKIP_BEDROCK_AUTH")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        projected
+            .environment
+            .get("ANTHROPIC_CUSTOM_HEADERS")
+            .map(String::as_str),
+        Some(format!("x-codewire-bedrock-auth: {}", placeholder.as_str()).as_str())
+    );
+    for forbidden in [
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_BEDROCK_BASE_URL",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ] {
+        assert!(
+            !projected.environment.contains_key(forbidden),
+            "guest env must never contain {forbidden}"
+        );
+    }
+
+    // Front-door host narrows to the exact regional Bedrock runtime host.
+    let hosts = crate::front_door_hosts_with_bedrock_region(selected, Some("us-east-1"));
+    assert_eq!(
+        hosts.iter().map(|h| h.host).collect::<Vec<_>>(),
+        vec!["bedrock-runtime.us-east-1.amazonaws.com"]
     );
 }
 

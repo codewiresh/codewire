@@ -271,6 +271,7 @@ pub(crate) fn auth_kind(kind: CredentialAuthKind) -> &'static str {
         CredentialAuthKind::GitHubApp => "github_app",
         CredentialAuthKind::SshKey => "ssh_key",
         CredentialAuthKind::ClaudeSignIn => "claude_sign_in",
+        CredentialAuthKind::AwsAccessKey => "aws_access_key",
     }
 }
 
@@ -282,6 +283,7 @@ pub(crate) fn parse_auth_kind(value: &str) -> Result<CredentialAuthKind, Error> 
         "github_app" => Ok(CredentialAuthKind::GitHubApp),
         "ssh_key" => Ok(CredentialAuthKind::SshKey),
         "claude_sign_in" => Ok(CredentialAuthKind::ClaudeSignIn),
+        "aws_access_key" => Ok(CredentialAuthKind::AwsAccessKey),
         _ => Err(Error::CorruptRecord),
     }
 }

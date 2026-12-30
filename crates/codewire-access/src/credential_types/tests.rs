@@ -116,6 +116,7 @@ fn each_row_names_the_family_the_broker_selects() {
         | HttpProvider::AnthropicApiKey
         | HttpProvider::AnthropicSubscriptionToken
         | HttpProvider::AnthropicClaudeSignIn
+        | HttpProvider::AnthropicBedrock
         | HttpProvider::GeminiApiKey
         | HttpProvider::AntigravityOAuth
         | HttpProvider::GmailOAuth
@@ -147,6 +148,7 @@ fn each_row_names_the_family_the_broker_selects() {
         HttpProvider::AnthropicApiKey,
         HttpProvider::AnthropicSubscriptionToken,
         HttpProvider::AnthropicClaudeSignIn,
+        HttpProvider::AnthropicBedrock,
         HttpProvider::GeminiApiKey,
         HttpProvider::AntigravityOAuth,
         HttpProvider::GmailOAuth,
@@ -263,6 +265,7 @@ fn each_type_runs_one_subcommands_flow() {
         words(CredentialVerb::Add),
         [
             "anthropic",
+            "bedrock",
             "openai",
             "gemini",
             "amp",

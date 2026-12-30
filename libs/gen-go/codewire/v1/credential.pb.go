@@ -34,6 +34,9 @@ const (
 	// OAuth login whose refresh token Codewire rotates. Distinct from the pasted
 	// Claude subscription token, which is the provider's OAUTH kind.
 	CredentialAuthenticationKind_CREDENTIAL_AUTHENTICATION_KIND_CLAUDE_SIGN_IN CredentialAuthenticationKind = 8
+	// Static AWS IAM access key pair bound to a commercial AWS Bedrock region,
+	// signed with SigV4 at the credential broker behind the TLS front door.
+	CredentialAuthenticationKind_CREDENTIAL_AUTHENTICATION_KIND_AWS_ACCESS_KEY CredentialAuthenticationKind = 9
 )
 
 // Enum value maps for CredentialAuthenticationKind.
@@ -46,6 +49,7 @@ var (
 		4: "CREDENTIAL_AUTHENTICATION_KIND_GITHUB_APP",
 		7: "CREDENTIAL_AUTHENTICATION_KIND_SSH_KEY",
 		8: "CREDENTIAL_AUTHENTICATION_KIND_CLAUDE_SIGN_IN",
+		9: "CREDENTIAL_AUTHENTICATION_KIND_AWS_ACCESS_KEY",
 	}
 	CredentialAuthenticationKind_value = map[string]int32{
 		"CREDENTIAL_AUTHENTICATION_KIND_UNSPECIFIED":    0,
@@ -55,6 +59,7 @@ var (
 		"CREDENTIAL_AUTHENTICATION_KIND_GITHUB_APP":     4,
 		"CREDENTIAL_AUTHENTICATION_KIND_SSH_KEY":        7,
 		"CREDENTIAL_AUTHENTICATION_KIND_CLAUDE_SIGN_IN": 8,
+		"CREDENTIAL_AUTHENTICATION_KIND_AWS_ACCESS_KEY": 9,
 	}
 )
 
@@ -1815,6 +1820,128 @@ func (x *AddApiKeyCredentialResponse) GetCredential() *Credential {
 	return nil
 }
 
+// Explicit write-only AWS Bedrock IAM access-key enrollment. The region must
+// be in Codewire's static commercial Bedrock region allowlist.
+type AddBedrockCredentialRequest struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Name            string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Region          string                 `protobuf:"bytes,2,opt,name=region,proto3" json:"region,omitempty"`
+	AccessKeyId     string                 `protobuf:"bytes,3,opt,name=access_key_id,json=accessKeyId,proto3" json:"access_key_id,omitempty"`
+	SecretAccessKey []byte                 `protobuf:"bytes,4,opt,name=secret_access_key,json=secretAccessKey,proto3" json:"secret_access_key,omitempty"`
+	ExpiresAtUnix   *uint64                `protobuf:"varint,5,opt,name=expires_at_unix,json=expiresAtUnix,proto3,oneof" json:"expires_at_unix,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *AddBedrockCredentialRequest) Reset() {
+	*x = AddBedrockCredentialRequest{}
+	mi := &file_codewire_v1_credential_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AddBedrockCredentialRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AddBedrockCredentialRequest) ProtoMessage() {}
+
+func (x *AddBedrockCredentialRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_codewire_v1_credential_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AddBedrockCredentialRequest.ProtoReflect.Descriptor instead.
+func (*AddBedrockCredentialRequest) Descriptor() ([]byte, []int) {
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *AddBedrockCredentialRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *AddBedrockCredentialRequest) GetRegion() string {
+	if x != nil {
+		return x.Region
+	}
+	return ""
+}
+
+func (x *AddBedrockCredentialRequest) GetAccessKeyId() string {
+	if x != nil {
+		return x.AccessKeyId
+	}
+	return ""
+}
+
+func (x *AddBedrockCredentialRequest) GetSecretAccessKey() []byte {
+	if x != nil {
+		return x.SecretAccessKey
+	}
+	return nil
+}
+
+func (x *AddBedrockCredentialRequest) GetExpiresAtUnix() uint64 {
+	if x != nil && x.ExpiresAtUnix != nil {
+		return *x.ExpiresAtUnix
+	}
+	return 0
+}
+
+type AddBedrockCredentialResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Credential    *Credential            `protobuf:"bytes,1,opt,name=credential,proto3" json:"credential,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AddBedrockCredentialResponse) Reset() {
+	*x = AddBedrockCredentialResponse{}
+	mi := &file_codewire_v1_credential_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AddBedrockCredentialResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AddBedrockCredentialResponse) ProtoMessage() {}
+
+func (x *AddBedrockCredentialResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_codewire_v1_credential_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AddBedrockCredentialResponse.ProtoReflect.Descriptor instead.
+func (*AddBedrockCredentialResponse) Descriptor() ([]byte, []int) {
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *AddBedrockCredentialResponse) GetCredential() *Credential {
+	if x != nil {
+		return x.Credential
+	}
+	return nil
+}
+
 // Shape is checked only: a bounded token without whitespace. No provider call
 // is made. Both replacement fields must be present together, with a positive
 // generation, the existing credential's exact name and a Claude subscription
@@ -1833,7 +1960,7 @@ type AddClaudeSubscriptionTokenCredentialRequest struct {
 
 func (x *AddClaudeSubscriptionTokenCredentialRequest) Reset() {
 	*x = AddClaudeSubscriptionTokenCredentialRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[24]
+	mi := &file_codewire_v1_credential_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1845,7 +1972,7 @@ func (x *AddClaudeSubscriptionTokenCredentialRequest) String() string {
 func (*AddClaudeSubscriptionTokenCredentialRequest) ProtoMessage() {}
 
 func (x *AddClaudeSubscriptionTokenCredentialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[24]
+	mi := &file_codewire_v1_credential_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1858,7 +1985,7 @@ func (x *AddClaudeSubscriptionTokenCredentialRequest) ProtoReflect() protoreflec
 
 // Deprecated: Use AddClaudeSubscriptionTokenCredentialRequest.ProtoReflect.Descriptor instead.
 func (*AddClaudeSubscriptionTokenCredentialRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{24}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *AddClaudeSubscriptionTokenCredentialRequest) GetName() string {
@@ -1898,7 +2025,7 @@ type AddClaudeSubscriptionTokenCredentialResponse struct {
 
 func (x *AddClaudeSubscriptionTokenCredentialResponse) Reset() {
 	*x = AddClaudeSubscriptionTokenCredentialResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[25]
+	mi := &file_codewire_v1_credential_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1910,7 +2037,7 @@ func (x *AddClaudeSubscriptionTokenCredentialResponse) String() string {
 func (*AddClaudeSubscriptionTokenCredentialResponse) ProtoMessage() {}
 
 func (x *AddClaudeSubscriptionTokenCredentialResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[25]
+	mi := &file_codewire_v1_credential_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1923,7 +2050,7 @@ func (x *AddClaudeSubscriptionTokenCredentialResponse) ProtoReflect() protorefle
 
 // Deprecated: Use AddClaudeSubscriptionTokenCredentialResponse.ProtoReflect.Descriptor instead.
 func (*AddClaudeSubscriptionTokenCredentialResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{25}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *AddClaudeSubscriptionTokenCredentialResponse) GetCredential() *Credential {
@@ -1941,7 +2068,7 @@ type StartClaudeSignInRequest struct {
 
 func (x *StartClaudeSignInRequest) Reset() {
 	*x = StartClaudeSignInRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[26]
+	mi := &file_codewire_v1_credential_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1953,7 +2080,7 @@ func (x *StartClaudeSignInRequest) String() string {
 func (*StartClaudeSignInRequest) ProtoMessage() {}
 
 func (x *StartClaudeSignInRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[26]
+	mi := &file_codewire_v1_credential_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1966,7 +2093,7 @@ func (x *StartClaudeSignInRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartClaudeSignInRequest.ProtoReflect.Descriptor instead.
 func (*StartClaudeSignInRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{26}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{28}
 }
 
 type StartClaudeSignInResponse struct {
@@ -1989,7 +2116,7 @@ type StartClaudeSignInResponse struct {
 
 func (x *StartClaudeSignInResponse) Reset() {
 	*x = StartClaudeSignInResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[27]
+	mi := &file_codewire_v1_credential_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2001,7 +2128,7 @@ func (x *StartClaudeSignInResponse) String() string {
 func (*StartClaudeSignInResponse) ProtoMessage() {}
 
 func (x *StartClaudeSignInResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[27]
+	mi := &file_codewire_v1_credential_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2014,7 +2141,7 @@ func (x *StartClaudeSignInResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartClaudeSignInResponse.ProtoReflect.Descriptor instead.
 func (*StartClaudeSignInResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{27}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *StartClaudeSignInResponse) GetAuthorizeUrl() string {
@@ -2056,7 +2183,7 @@ type CompleteClaudeSignInRequest struct {
 
 func (x *CompleteClaudeSignInRequest) Reset() {
 	*x = CompleteClaudeSignInRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[28]
+	mi := &file_codewire_v1_credential_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2068,7 +2195,7 @@ func (x *CompleteClaudeSignInRequest) String() string {
 func (*CompleteClaudeSignInRequest) ProtoMessage() {}
 
 func (x *CompleteClaudeSignInRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[28]
+	mi := &file_codewire_v1_credential_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2081,7 +2208,7 @@ func (x *CompleteClaudeSignInRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteClaudeSignInRequest.ProtoReflect.Descriptor instead.
 func (*CompleteClaudeSignInRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{28}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *CompleteClaudeSignInRequest) GetName() string {
@@ -2128,7 +2255,7 @@ type CompleteClaudeSignInResponse struct {
 
 func (x *CompleteClaudeSignInResponse) Reset() {
 	*x = CompleteClaudeSignInResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[29]
+	mi := &file_codewire_v1_credential_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2140,7 +2267,7 @@ func (x *CompleteClaudeSignInResponse) String() string {
 func (*CompleteClaudeSignInResponse) ProtoMessage() {}
 
 func (x *CompleteClaudeSignInResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[29]
+	mi := &file_codewire_v1_credential_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2153,7 +2280,7 @@ func (x *CompleteClaudeSignInResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteClaudeSignInResponse.ProtoReflect.Descriptor instead.
 func (*CompleteClaudeSignInResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{29}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *CompleteClaudeSignInResponse) GetCredential() *Credential {
@@ -2171,7 +2298,7 @@ type StartAntigravitySignInRequest struct {
 
 func (x *StartAntigravitySignInRequest) Reset() {
 	*x = StartAntigravitySignInRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[30]
+	mi := &file_codewire_v1_credential_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2183,7 +2310,7 @@ func (x *StartAntigravitySignInRequest) String() string {
 func (*StartAntigravitySignInRequest) ProtoMessage() {}
 
 func (x *StartAntigravitySignInRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[30]
+	mi := &file_codewire_v1_credential_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2196,7 +2323,7 @@ func (x *StartAntigravitySignInRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartAntigravitySignInRequest.ProtoReflect.Descriptor instead.
 func (*StartAntigravitySignInRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{30}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{32}
 }
 
 type StartAntigravitySignInResponse struct {
@@ -2214,7 +2341,7 @@ type StartAntigravitySignInResponse struct {
 
 func (x *StartAntigravitySignInResponse) Reset() {
 	*x = StartAntigravitySignInResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[31]
+	mi := &file_codewire_v1_credential_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2226,7 +2353,7 @@ func (x *StartAntigravitySignInResponse) String() string {
 func (*StartAntigravitySignInResponse) ProtoMessage() {}
 
 func (x *StartAntigravitySignInResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[31]
+	mi := &file_codewire_v1_credential_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2239,7 +2366,7 @@ func (x *StartAntigravitySignInResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartAntigravitySignInResponse.ProtoReflect.Descriptor instead.
 func (*StartAntigravitySignInResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{31}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *StartAntigravitySignInResponse) GetAuthorizeUrl() string {
@@ -2282,7 +2409,7 @@ type CompleteAntigravitySignInRequest struct {
 
 func (x *CompleteAntigravitySignInRequest) Reset() {
 	*x = CompleteAntigravitySignInRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[32]
+	mi := &file_codewire_v1_credential_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2294,7 +2421,7 @@ func (x *CompleteAntigravitySignInRequest) String() string {
 func (*CompleteAntigravitySignInRequest) ProtoMessage() {}
 
 func (x *CompleteAntigravitySignInRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[32]
+	mi := &file_codewire_v1_credential_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2307,7 +2434,7 @@ func (x *CompleteAntigravitySignInRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteAntigravitySignInRequest.ProtoReflect.Descriptor instead.
 func (*CompleteAntigravitySignInRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{32}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *CompleteAntigravitySignInRequest) GetName() string {
@@ -2354,7 +2481,7 @@ type CompleteAntigravitySignInResponse struct {
 
 func (x *CompleteAntigravitySignInResponse) Reset() {
 	*x = CompleteAntigravitySignInResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[33]
+	mi := &file_codewire_v1_credential_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2366,7 +2493,7 @@ func (x *CompleteAntigravitySignInResponse) String() string {
 func (*CompleteAntigravitySignInResponse) ProtoMessage() {}
 
 func (x *CompleteAntigravitySignInResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[33]
+	mi := &file_codewire_v1_credential_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2379,7 +2506,7 @@ func (x *CompleteAntigravitySignInResponse) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use CompleteAntigravitySignInResponse.ProtoReflect.Descriptor instead.
 func (*CompleteAntigravitySignInResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{33}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *CompleteAntigravitySignInResponse) GetCredential() *Credential {
@@ -2403,7 +2530,7 @@ type StartGmailSignInRequest struct {
 
 func (x *StartGmailSignInRequest) Reset() {
 	*x = StartGmailSignInRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[34]
+	mi := &file_codewire_v1_credential_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2415,7 +2542,7 @@ func (x *StartGmailSignInRequest) String() string {
 func (*StartGmailSignInRequest) ProtoMessage() {}
 
 func (x *StartGmailSignInRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[34]
+	mi := &file_codewire_v1_credential_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2428,7 +2555,7 @@ func (x *StartGmailSignInRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartGmailSignInRequest.ProtoReflect.Descriptor instead.
 func (*StartGmailSignInRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{34}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *StartGmailSignInRequest) GetAccessMode() string {
@@ -2463,7 +2590,7 @@ type StartGmailSignInResponse struct {
 
 func (x *StartGmailSignInResponse) Reset() {
 	*x = StartGmailSignInResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[35]
+	mi := &file_codewire_v1_credential_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2475,7 +2602,7 @@ func (x *StartGmailSignInResponse) String() string {
 func (*StartGmailSignInResponse) ProtoMessage() {}
 
 func (x *StartGmailSignInResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[35]
+	mi := &file_codewire_v1_credential_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2488,7 +2615,7 @@ func (x *StartGmailSignInResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartGmailSignInResponse.ProtoReflect.Descriptor instead.
 func (*StartGmailSignInResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{35}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *StartGmailSignInResponse) GetAuthorizeUrl() string {
@@ -2525,7 +2652,7 @@ type CompleteGmailSignInRequest struct {
 
 func (x *CompleteGmailSignInRequest) Reset() {
 	*x = CompleteGmailSignInRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[36]
+	mi := &file_codewire_v1_credential_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2537,7 +2664,7 @@ func (x *CompleteGmailSignInRequest) String() string {
 func (*CompleteGmailSignInRequest) ProtoMessage() {}
 
 func (x *CompleteGmailSignInRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[36]
+	mi := &file_codewire_v1_credential_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2550,7 +2677,7 @@ func (x *CompleteGmailSignInRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteGmailSignInRequest.ProtoReflect.Descriptor instead.
 func (*CompleteGmailSignInRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{36}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *CompleteGmailSignInRequest) GetName() string {
@@ -2597,7 +2724,7 @@ type CompleteGmailSignInResponse struct {
 
 func (x *CompleteGmailSignInResponse) Reset() {
 	*x = CompleteGmailSignInResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[37]
+	mi := &file_codewire_v1_credential_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2609,7 +2736,7 @@ func (x *CompleteGmailSignInResponse) String() string {
 func (*CompleteGmailSignInResponse) ProtoMessage() {}
 
 func (x *CompleteGmailSignInResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[37]
+	mi := &file_codewire_v1_credential_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2622,7 +2749,7 @@ func (x *CompleteGmailSignInResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteGmailSignInResponse.ProtoReflect.Descriptor instead.
 func (*CompleteGmailSignInResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{37}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *CompleteGmailSignInResponse) GetCredential() *Credential {
@@ -2642,7 +2769,7 @@ type StartSlackSignInRequest struct {
 
 func (x *StartSlackSignInRequest) Reset() {
 	*x = StartSlackSignInRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[38]
+	mi := &file_codewire_v1_credential_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2654,7 +2781,7 @@ func (x *StartSlackSignInRequest) String() string {
 func (*StartSlackSignInRequest) ProtoMessage() {}
 
 func (x *StartSlackSignInRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[38]
+	mi := &file_codewire_v1_credential_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2667,7 +2794,7 @@ func (x *StartSlackSignInRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartSlackSignInRequest.ProtoReflect.Descriptor instead.
 func (*StartSlackSignInRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{38}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *StartSlackSignInRequest) GetIdentityMode() string {
@@ -2688,7 +2815,7 @@ type StartSlackSignInResponse struct {
 
 func (x *StartSlackSignInResponse) Reset() {
 	*x = StartSlackSignInResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[39]
+	mi := &file_codewire_v1_credential_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2700,7 +2827,7 @@ func (x *StartSlackSignInResponse) String() string {
 func (*StartSlackSignInResponse) ProtoMessage() {}
 
 func (x *StartSlackSignInResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[39]
+	mi := &file_codewire_v1_credential_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2713,7 +2840,7 @@ func (x *StartSlackSignInResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartSlackSignInResponse.ProtoReflect.Descriptor instead.
 func (*StartSlackSignInResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{39}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *StartSlackSignInResponse) GetAuthorizeUrl() string {
@@ -2750,7 +2877,7 @@ type CompleteSlackSignInRequest struct {
 
 func (x *CompleteSlackSignInRequest) Reset() {
 	*x = CompleteSlackSignInRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[40]
+	mi := &file_codewire_v1_credential_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2762,7 +2889,7 @@ func (x *CompleteSlackSignInRequest) String() string {
 func (*CompleteSlackSignInRequest) ProtoMessage() {}
 
 func (x *CompleteSlackSignInRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[40]
+	mi := &file_codewire_v1_credential_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2775,7 +2902,7 @@ func (x *CompleteSlackSignInRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteSlackSignInRequest.ProtoReflect.Descriptor instead.
 func (*CompleteSlackSignInRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{40}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *CompleteSlackSignInRequest) GetName() string {
@@ -2822,7 +2949,7 @@ type CompleteSlackSignInResponse struct {
 
 func (x *CompleteSlackSignInResponse) Reset() {
 	*x = CompleteSlackSignInResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[41]
+	mi := &file_codewire_v1_credential_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2834,7 +2961,7 @@ func (x *CompleteSlackSignInResponse) String() string {
 func (*CompleteSlackSignInResponse) ProtoMessage() {}
 
 func (x *CompleteSlackSignInResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[41]
+	mi := &file_codewire_v1_credential_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2847,7 +2974,7 @@ func (x *CompleteSlackSignInResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteSlackSignInResponse.ProtoReflect.Descriptor instead.
 func (*CompleteSlackSignInResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{41}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *CompleteSlackSignInResponse) GetCredential() *Credential {
@@ -2865,7 +2992,7 @@ type StartNotionSignInRequest struct {
 
 func (x *StartNotionSignInRequest) Reset() {
 	*x = StartNotionSignInRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[42]
+	mi := &file_codewire_v1_credential_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2877,7 +3004,7 @@ func (x *StartNotionSignInRequest) String() string {
 func (*StartNotionSignInRequest) ProtoMessage() {}
 
 func (x *StartNotionSignInRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[42]
+	mi := &file_codewire_v1_credential_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2890,7 +3017,7 @@ func (x *StartNotionSignInRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartNotionSignInRequest.ProtoReflect.Descriptor instead.
 func (*StartNotionSignInRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{42}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{44}
 }
 
 type StartNotionSignInResponse struct {
@@ -2904,7 +3031,7 @@ type StartNotionSignInResponse struct {
 
 func (x *StartNotionSignInResponse) Reset() {
 	*x = StartNotionSignInResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[43]
+	mi := &file_codewire_v1_credential_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2916,7 +3043,7 @@ func (x *StartNotionSignInResponse) String() string {
 func (*StartNotionSignInResponse) ProtoMessage() {}
 
 func (x *StartNotionSignInResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[43]
+	mi := &file_codewire_v1_credential_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2929,7 +3056,7 @@ func (x *StartNotionSignInResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartNotionSignInResponse.ProtoReflect.Descriptor instead.
 func (*StartNotionSignInResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{43}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *StartNotionSignInResponse) GetAuthorizeUrl() string {
@@ -2966,7 +3093,7 @@ type CompleteNotionSignInRequest struct {
 
 func (x *CompleteNotionSignInRequest) Reset() {
 	*x = CompleteNotionSignInRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[44]
+	mi := &file_codewire_v1_credential_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2978,7 +3105,7 @@ func (x *CompleteNotionSignInRequest) String() string {
 func (*CompleteNotionSignInRequest) ProtoMessage() {}
 
 func (x *CompleteNotionSignInRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[44]
+	mi := &file_codewire_v1_credential_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2991,7 +3118,7 @@ func (x *CompleteNotionSignInRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteNotionSignInRequest.ProtoReflect.Descriptor instead.
 func (*CompleteNotionSignInRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{44}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *CompleteNotionSignInRequest) GetName() string {
@@ -3038,7 +3165,7 @@ type CompleteNotionSignInResponse struct {
 
 func (x *CompleteNotionSignInResponse) Reset() {
 	*x = CompleteNotionSignInResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[45]
+	mi := &file_codewire_v1_credential_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3050,7 +3177,7 @@ func (x *CompleteNotionSignInResponse) String() string {
 func (*CompleteNotionSignInResponse) ProtoMessage() {}
 
 func (x *CompleteNotionSignInResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[45]
+	mi := &file_codewire_v1_credential_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3063,7 +3190,7 @@ func (x *CompleteNotionSignInResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteNotionSignInResponse.ProtoReflect.Descriptor instead.
 func (*CompleteNotionSignInResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{45}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *CompleteNotionSignInResponse) GetCredential() *Credential {
@@ -3088,7 +3215,7 @@ type AddMessagingCredentialRequest struct {
 
 func (x *AddMessagingCredentialRequest) Reset() {
 	*x = AddMessagingCredentialRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[46]
+	mi := &file_codewire_v1_credential_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3100,7 +3227,7 @@ func (x *AddMessagingCredentialRequest) String() string {
 func (*AddMessagingCredentialRequest) ProtoMessage() {}
 
 func (x *AddMessagingCredentialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[46]
+	mi := &file_codewire_v1_credential_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3113,7 +3240,7 @@ func (x *AddMessagingCredentialRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddMessagingCredentialRequest.ProtoReflect.Descriptor instead.
 func (*AddMessagingCredentialRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{46}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *AddMessagingCredentialRequest) GetProvider() string {
@@ -3160,7 +3287,7 @@ type AddMessagingCredentialResponse struct {
 
 func (x *AddMessagingCredentialResponse) Reset() {
 	*x = AddMessagingCredentialResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[47]
+	mi := &file_codewire_v1_credential_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3172,7 +3299,7 @@ func (x *AddMessagingCredentialResponse) String() string {
 func (*AddMessagingCredentialResponse) ProtoMessage() {}
 
 func (x *AddMessagingCredentialResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[47]
+	mi := &file_codewire_v1_credential_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3185,7 +3312,7 @@ func (x *AddMessagingCredentialResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddMessagingCredentialResponse.ProtoReflect.Descriptor instead.
 func (*AddMessagingCredentialResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{47}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *AddMessagingCredentialResponse) GetCredential() *Credential {
@@ -3204,7 +3331,7 @@ type VerifySendblueContactRequest struct {
 
 func (x *VerifySendblueContactRequest) Reset() {
 	*x = VerifySendblueContactRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[48]
+	mi := &file_codewire_v1_credential_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3216,7 +3343,7 @@ func (x *VerifySendblueContactRequest) String() string {
 func (*VerifySendblueContactRequest) ProtoMessage() {}
 
 func (x *VerifySendblueContactRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[48]
+	mi := &file_codewire_v1_credential_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3229,7 +3356,7 @@ func (x *VerifySendblueContactRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VerifySendblueContactRequest.ProtoReflect.Descriptor instead.
 func (*VerifySendblueContactRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{48}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *VerifySendblueContactRequest) GetPhoneNumber() string {
@@ -3248,7 +3375,7 @@ type VerifySendblueContactResponse struct {
 
 func (x *VerifySendblueContactResponse) Reset() {
 	*x = VerifySendblueContactResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[49]
+	mi := &file_codewire_v1_credential_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3260,7 +3387,7 @@ func (x *VerifySendblueContactResponse) String() string {
 func (*VerifySendblueContactResponse) ProtoMessage() {}
 
 func (x *VerifySendblueContactResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[49]
+	mi := &file_codewire_v1_credential_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3273,7 +3400,7 @@ func (x *VerifySendblueContactResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VerifySendblueContactResponse.ProtoReflect.Descriptor instead.
 func (*VerifySendblueContactResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{49}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *VerifySendblueContactResponse) GetAccepted() bool {
@@ -3300,7 +3427,7 @@ type AddRegistryCredentialRequest struct {
 
 func (x *AddRegistryCredentialRequest) Reset() {
 	*x = AddRegistryCredentialRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[50]
+	mi := &file_codewire_v1_credential_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3312,7 +3439,7 @@ func (x *AddRegistryCredentialRequest) String() string {
 func (*AddRegistryCredentialRequest) ProtoMessage() {}
 
 func (x *AddRegistryCredentialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[50]
+	mi := &file_codewire_v1_credential_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3325,7 +3452,7 @@ func (x *AddRegistryCredentialRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddRegistryCredentialRequest.ProtoReflect.Descriptor instead.
 func (*AddRegistryCredentialRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{50}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *AddRegistryCredentialRequest) GetName() string {
@@ -3386,7 +3513,7 @@ type AddRegistryCredentialResponse struct {
 
 func (x *AddRegistryCredentialResponse) Reset() {
 	*x = AddRegistryCredentialResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[51]
+	mi := &file_codewire_v1_credential_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3398,7 +3525,7 @@ func (x *AddRegistryCredentialResponse) String() string {
 func (*AddRegistryCredentialResponse) ProtoMessage() {}
 
 func (x *AddRegistryCredentialResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[51]
+	mi := &file_codewire_v1_credential_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3411,7 +3538,7 @@ func (x *AddRegistryCredentialResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddRegistryCredentialResponse.ProtoReflect.Descriptor instead.
 func (*AddRegistryCredentialResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{51}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *AddRegistryCredentialResponse) GetCredential() *Credential {
@@ -3444,7 +3571,7 @@ type AddBoundCredentialRequest struct {
 
 func (x *AddBoundCredentialRequest) Reset() {
 	*x = AddBoundCredentialRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[52]
+	mi := &file_codewire_v1_credential_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3456,7 +3583,7 @@ func (x *AddBoundCredentialRequest) String() string {
 func (*AddBoundCredentialRequest) ProtoMessage() {}
 
 func (x *AddBoundCredentialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[52]
+	mi := &file_codewire_v1_credential_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3469,7 +3596,7 @@ func (x *AddBoundCredentialRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddBoundCredentialRequest.ProtoReflect.Descriptor instead.
 func (*AddBoundCredentialRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{52}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *AddBoundCredentialRequest) GetName() string {
@@ -3551,7 +3678,7 @@ type AddBoundCredentialResponse struct {
 
 func (x *AddBoundCredentialResponse) Reset() {
 	*x = AddBoundCredentialResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[53]
+	mi := &file_codewire_v1_credential_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3563,7 +3690,7 @@ func (x *AddBoundCredentialResponse) String() string {
 func (*AddBoundCredentialResponse) ProtoMessage() {}
 
 func (x *AddBoundCredentialResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[53]
+	mi := &file_codewire_v1_credential_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3576,7 +3703,7 @@ func (x *AddBoundCredentialResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AddBoundCredentialResponse.ProtoReflect.Descriptor instead.
 func (*AddBoundCredentialResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{53}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *AddBoundCredentialResponse) GetCredential() *Credential {
@@ -3619,7 +3746,7 @@ type UpdateBoundCredentialRequest struct {
 
 func (x *UpdateBoundCredentialRequest) Reset() {
 	*x = UpdateBoundCredentialRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[54]
+	mi := &file_codewire_v1_credential_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3631,7 +3758,7 @@ func (x *UpdateBoundCredentialRequest) String() string {
 func (*UpdateBoundCredentialRequest) ProtoMessage() {}
 
 func (x *UpdateBoundCredentialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[54]
+	mi := &file_codewire_v1_credential_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3644,7 +3771,7 @@ func (x *UpdateBoundCredentialRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateBoundCredentialRequest.ProtoReflect.Descriptor instead.
 func (*UpdateBoundCredentialRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{54}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *UpdateBoundCredentialRequest) GetCredentialId() string {
@@ -3747,7 +3874,7 @@ type UpdateBoundCredentialResponse struct {
 
 func (x *UpdateBoundCredentialResponse) Reset() {
 	*x = UpdateBoundCredentialResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[55]
+	mi := &file_codewire_v1_credential_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3759,7 +3886,7 @@ func (x *UpdateBoundCredentialResponse) String() string {
 func (*UpdateBoundCredentialResponse) ProtoMessage() {}
 
 func (x *UpdateBoundCredentialResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[55]
+	mi := &file_codewire_v1_credential_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3772,7 +3899,7 @@ func (x *UpdateBoundCredentialResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateBoundCredentialResponse.ProtoReflect.Descriptor instead.
 func (*UpdateBoundCredentialResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{55}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *UpdateBoundCredentialResponse) GetCredential() *Credential {
@@ -3796,7 +3923,7 @@ type RenameCredentialRequest struct {
 
 func (x *RenameCredentialRequest) Reset() {
 	*x = RenameCredentialRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[56]
+	mi := &file_codewire_v1_credential_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3808,7 +3935,7 @@ func (x *RenameCredentialRequest) String() string {
 func (*RenameCredentialRequest) ProtoMessage() {}
 
 func (x *RenameCredentialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[56]
+	mi := &file_codewire_v1_credential_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3821,7 +3948,7 @@ func (x *RenameCredentialRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RenameCredentialRequest.ProtoReflect.Descriptor instead.
 func (*RenameCredentialRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{56}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *RenameCredentialRequest) GetCredentialId() string {
@@ -3861,7 +3988,7 @@ type RenameCredentialResponse struct {
 
 func (x *RenameCredentialResponse) Reset() {
 	*x = RenameCredentialResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[57]
+	mi := &file_codewire_v1_credential_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3873,7 +4000,7 @@ func (x *RenameCredentialResponse) String() string {
 func (*RenameCredentialResponse) ProtoMessage() {}
 
 func (x *RenameCredentialResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[57]
+	mi := &file_codewire_v1_credential_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3886,7 +4013,7 @@ func (x *RenameCredentialResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RenameCredentialResponse.ProtoReflect.Descriptor instead.
 func (*RenameCredentialResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{57}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *RenameCredentialResponse) GetCredential() *Credential {
@@ -3912,7 +4039,7 @@ type RotateApiKeyCredentialRequest struct {
 
 func (x *RotateApiKeyCredentialRequest) Reset() {
 	*x = RotateApiKeyCredentialRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[58]
+	mi := &file_codewire_v1_credential_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3924,7 +4051,7 @@ func (x *RotateApiKeyCredentialRequest) String() string {
 func (*RotateApiKeyCredentialRequest) ProtoMessage() {}
 
 func (x *RotateApiKeyCredentialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[58]
+	mi := &file_codewire_v1_credential_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3937,7 +4064,7 @@ func (x *RotateApiKeyCredentialRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateApiKeyCredentialRequest.ProtoReflect.Descriptor instead.
 func (*RotateApiKeyCredentialRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{58}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *RotateApiKeyCredentialRequest) GetCredentialId() string {
@@ -3977,7 +4104,7 @@ type RotateApiKeyCredentialResponse struct {
 
 func (x *RotateApiKeyCredentialResponse) Reset() {
 	*x = RotateApiKeyCredentialResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[59]
+	mi := &file_codewire_v1_credential_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3989,7 +4116,7 @@ func (x *RotateApiKeyCredentialResponse) String() string {
 func (*RotateApiKeyCredentialResponse) ProtoMessage() {}
 
 func (x *RotateApiKeyCredentialResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[59]
+	mi := &file_codewire_v1_credential_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4002,7 +4129,7 @@ func (x *RotateApiKeyCredentialResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateApiKeyCredentialResponse.ProtoReflect.Descriptor instead.
 func (*RotateApiKeyCredentialResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{59}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *RotateApiKeyCredentialResponse) GetCredential() *Credential {
@@ -4027,7 +4154,7 @@ type CodexDeviceChallenge struct {
 
 func (x *CodexDeviceChallenge) Reset() {
 	*x = CodexDeviceChallenge{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[60]
+	mi := &file_codewire_v1_credential_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4039,7 +4166,7 @@ func (x *CodexDeviceChallenge) String() string {
 func (*CodexDeviceChallenge) ProtoMessage() {}
 
 func (x *CodexDeviceChallenge) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[60]
+	mi := &file_codewire_v1_credential_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4052,7 +4179,7 @@ func (x *CodexDeviceChallenge) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CodexDeviceChallenge.ProtoReflect.Descriptor instead.
 func (*CodexDeviceChallenge) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{60}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *CodexDeviceChallenge) GetVerificationUrl() string {
@@ -4090,7 +4217,7 @@ type EnrollCodexResponse struct {
 
 func (x *EnrollCodexResponse) Reset() {
 	*x = EnrollCodexResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[61]
+	mi := &file_codewire_v1_credential_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4102,7 +4229,7 @@ func (x *EnrollCodexResponse) String() string {
 func (*EnrollCodexResponse) ProtoMessage() {}
 
 func (x *EnrollCodexResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[61]
+	mi := &file_codewire_v1_credential_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4115,7 +4242,7 @@ func (x *EnrollCodexResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnrollCodexResponse.ProtoReflect.Descriptor instead.
 func (*EnrollCodexResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{61}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *EnrollCodexResponse) GetEvent() isEnrollCodexResponse_Event {
@@ -4187,7 +4314,7 @@ type GithubDeviceChallenge struct {
 
 func (x *GithubDeviceChallenge) Reset() {
 	*x = GithubDeviceChallenge{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[62]
+	mi := &file_codewire_v1_credential_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4199,7 +4326,7 @@ func (x *GithubDeviceChallenge) String() string {
 func (*GithubDeviceChallenge) ProtoMessage() {}
 
 func (x *GithubDeviceChallenge) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[62]
+	mi := &file_codewire_v1_credential_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4212,7 +4339,7 @@ func (x *GithubDeviceChallenge) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GithubDeviceChallenge.ProtoReflect.Descriptor instead.
 func (*GithubDeviceChallenge) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{62}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *GithubDeviceChallenge) GetVerificationUrl() string {
@@ -4253,7 +4380,7 @@ type EnrollGithubResponse struct {
 
 func (x *EnrollGithubResponse) Reset() {
 	*x = EnrollGithubResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[63]
+	mi := &file_codewire_v1_credential_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4265,7 +4392,7 @@ func (x *EnrollGithubResponse) String() string {
 func (*EnrollGithubResponse) ProtoMessage() {}
 
 func (x *EnrollGithubResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[63]
+	mi := &file_codewire_v1_credential_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4278,7 +4405,7 @@ func (x *EnrollGithubResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnrollGithubResponse.ProtoReflect.Descriptor instead.
 func (*EnrollGithubResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{63}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *EnrollGithubResponse) GetEvent() isEnrollGithubResponse_Event {
@@ -4360,7 +4487,7 @@ type GithubAppPendingPermissions struct {
 
 func (x *GithubAppPendingPermissions) Reset() {
 	*x = GithubAppPendingPermissions{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[64]
+	mi := &file_codewire_v1_credential_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4372,7 +4499,7 @@ func (x *GithubAppPendingPermissions) String() string {
 func (*GithubAppPendingPermissions) ProtoMessage() {}
 
 func (x *GithubAppPendingPermissions) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[64]
+	mi := &file_codewire_v1_credential_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4385,7 +4512,7 @@ func (x *GithubAppPendingPermissions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GithubAppPendingPermissions.ProtoReflect.Descriptor instead.
 func (*GithubAppPendingPermissions) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{64}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *GithubAppPendingPermissions) GetAccount() string {
@@ -4424,7 +4551,7 @@ type CompleteGithubAppAuthorizationRequest struct {
 
 func (x *CompleteGithubAppAuthorizationRequest) Reset() {
 	*x = CompleteGithubAppAuthorizationRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[65]
+	mi := &file_codewire_v1_credential_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4436,7 +4563,7 @@ func (x *CompleteGithubAppAuthorizationRequest) String() string {
 func (*CompleteGithubAppAuthorizationRequest) ProtoMessage() {}
 
 func (x *CompleteGithubAppAuthorizationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[65]
+	mi := &file_codewire_v1_credential_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4449,7 +4576,7 @@ func (x *CompleteGithubAppAuthorizationRequest) ProtoReflect() protoreflect.Mess
 
 // Deprecated: Use CompleteGithubAppAuthorizationRequest.ProtoReflect.Descriptor instead.
 func (*CompleteGithubAppAuthorizationRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{65}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *CompleteGithubAppAuthorizationRequest) GetCode() []byte {
@@ -4485,7 +4612,7 @@ type CompleteGithubAppAuthorizationResponse struct {
 
 func (x *CompleteGithubAppAuthorizationResponse) Reset() {
 	*x = CompleteGithubAppAuthorizationResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[66]
+	mi := &file_codewire_v1_credential_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4497,7 +4624,7 @@ func (x *CompleteGithubAppAuthorizationResponse) String() string {
 func (*CompleteGithubAppAuthorizationResponse) ProtoMessage() {}
 
 func (x *CompleteGithubAppAuthorizationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[66]
+	mi := &file_codewire_v1_credential_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4510,7 +4637,7 @@ func (x *CompleteGithubAppAuthorizationResponse) ProtoReflect() protoreflect.Mes
 
 // Deprecated: Use CompleteGithubAppAuthorizationResponse.ProtoReflect.Descriptor instead.
 func (*CompleteGithubAppAuthorizationResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{66}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *CompleteGithubAppAuthorizationResponse) GetCredential() *Credential {
@@ -4537,7 +4664,7 @@ type RevokeCredentialRequest struct {
 
 func (x *RevokeCredentialRequest) Reset() {
 	*x = RevokeCredentialRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[67]
+	mi := &file_codewire_v1_credential_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4549,7 +4676,7 @@ func (x *RevokeCredentialRequest) String() string {
 func (*RevokeCredentialRequest) ProtoMessage() {}
 
 func (x *RevokeCredentialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[67]
+	mi := &file_codewire_v1_credential_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4562,7 +4689,7 @@ func (x *RevokeCredentialRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeCredentialRequest.ProtoReflect.Descriptor instead.
 func (*RevokeCredentialRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{67}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *RevokeCredentialRequest) GetCredentialId() string {
@@ -4591,7 +4718,7 @@ type RevokeCredentialResponse struct {
 
 func (x *RevokeCredentialResponse) Reset() {
 	*x = RevokeCredentialResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[68]
+	mi := &file_codewire_v1_credential_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4603,7 +4730,7 @@ func (x *RevokeCredentialResponse) String() string {
 func (*RevokeCredentialResponse) ProtoMessage() {}
 
 func (x *RevokeCredentialResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[68]
+	mi := &file_codewire_v1_credential_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4616,7 +4743,7 @@ func (x *RevokeCredentialResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeCredentialResponse.ProtoReflect.Descriptor instead.
 func (*RevokeCredentialResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{68}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *RevokeCredentialResponse) GetCredential() *Credential {
@@ -4649,7 +4776,7 @@ type ProviderRevocation struct {
 
 func (x *ProviderRevocation) Reset() {
 	*x = ProviderRevocation{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[69]
+	mi := &file_codewire_v1_credential_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4661,7 +4788,7 @@ func (x *ProviderRevocation) String() string {
 func (*ProviderRevocation) ProtoMessage() {}
 
 func (x *ProviderRevocation) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[69]
+	mi := &file_codewire_v1_credential_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4674,7 +4801,7 @@ func (x *ProviderRevocation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProviderRevocation.ProtoReflect.Descriptor instead.
 func (*ProviderRevocation) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{69}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *ProviderRevocation) GetOutcome() ProviderRevocationOutcome {
@@ -4713,7 +4840,7 @@ type DeleteCredentialRequest struct {
 
 func (x *DeleteCredentialRequest) Reset() {
 	*x = DeleteCredentialRequest{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[70]
+	mi := &file_codewire_v1_credential_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4725,7 +4852,7 @@ func (x *DeleteCredentialRequest) String() string {
 func (*DeleteCredentialRequest) ProtoMessage() {}
 
 func (x *DeleteCredentialRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[70]
+	mi := &file_codewire_v1_credential_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4738,7 +4865,7 @@ func (x *DeleteCredentialRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteCredentialRequest.ProtoReflect.Descriptor instead.
 func (*DeleteCredentialRequest) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{70}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *DeleteCredentialRequest) GetCredentialId() string {
@@ -4776,7 +4903,7 @@ type DeleteCredentialResponse struct {
 
 func (x *DeleteCredentialResponse) Reset() {
 	*x = DeleteCredentialResponse{}
-	mi := &file_codewire_v1_credential_proto_msgTypes[71]
+	mi := &file_codewire_v1_credential_proto_msgTypes[73]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4788,7 +4915,7 @@ func (x *DeleteCredentialResponse) String() string {
 func (*DeleteCredentialResponse) ProtoMessage() {}
 
 func (x *DeleteCredentialResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_codewire_v1_credential_proto_msgTypes[71]
+	mi := &file_codewire_v1_credential_proto_msgTypes[73]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4801,7 +4928,7 @@ func (x *DeleteCredentialResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteCredentialResponse.ProtoReflect.Descriptor instead.
 func (*DeleteCredentialResponse) Descriptor() ([]byte, []int) {
-	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{71}
+	return file_codewire_v1_credential_proto_rawDescGZIP(), []int{73}
 }
 
 func (x *DeleteCredentialResponse) GetProviderRevocation() *ProviderRevocation {
@@ -5048,6 +5175,26 @@ var file_codewire_v1_credential_proto_rawDesc = string([]byte{
 	0x65, 0x73, 0x41, 0x74, 0x55, 0x6e, 0x69, 0x78, 0x88, 0x01, 0x01, 0x42, 0x12, 0x0a, 0x10, 0x5f,
 	0x65, 0x78, 0x70, 0x69, 0x72, 0x65, 0x73, 0x5f, 0x61, 0x74, 0x5f, 0x75, 0x6e, 0x69, 0x78, 0x22,
 	0x56, 0x0a, 0x1b, 0x41, 0x64, 0x64, 0x41, 0x70, 0x69, 0x4b, 0x65, 0x79, 0x43, 0x72, 0x65, 0x64,
+	0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x12, 0x37,
+	0x0a, 0x0a, 0x63, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x18, 0x01, 0x20, 0x01,
+	0x28, 0x0b, 0x32, 0x17, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31,
+	0x2e, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x52, 0x0a, 0x63, 0x72, 0x65,
+	0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x22, 0xe4, 0x01, 0x0a, 0x1b, 0x41, 0x64, 0x64, 0x42,
+	0x65, 0x64, 0x72, 0x6f, 0x63, 0x6b, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c,
+	0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x12, 0x12, 0x0a, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x18,
+	0x01, 0x20, 0x01, 0x28, 0x09, 0x52, 0x04, 0x6e, 0x61, 0x6d, 0x65, 0x12, 0x16, 0x0a, 0x06, 0x72,
+	0x65, 0x67, 0x69, 0x6f, 0x6e, 0x18, 0x02, 0x20, 0x01, 0x28, 0x09, 0x52, 0x06, 0x72, 0x65, 0x67,
+	0x69, 0x6f, 0x6e, 0x12, 0x27, 0x0a, 0x0d, 0x61, 0x63, 0x63, 0x65, 0x73, 0x73, 0x5f, 0x6b, 0x65,
+	0x79, 0x5f, 0x69, 0x64, 0x18, 0x03, 0x20, 0x01, 0x28, 0x09, 0x42, 0x03, 0x80, 0x01, 0x01, 0x52,
+	0x0b, 0x61, 0x63, 0x63, 0x65, 0x73, 0x73, 0x4b, 0x65, 0x79, 0x49, 0x64, 0x12, 0x2f, 0x0a, 0x11,
+	0x73, 0x65, 0x63, 0x72, 0x65, 0x74, 0x5f, 0x61, 0x63, 0x63, 0x65, 0x73, 0x73, 0x5f, 0x6b, 0x65,
+	0x79, 0x18, 0x04, 0x20, 0x01, 0x28, 0x0c, 0x42, 0x03, 0x80, 0x01, 0x01, 0x52, 0x0f, 0x73, 0x65,
+	0x63, 0x72, 0x65, 0x74, 0x41, 0x63, 0x63, 0x65, 0x73, 0x73, 0x4b, 0x65, 0x79, 0x12, 0x2b, 0x0a,
+	0x0f, 0x65, 0x78, 0x70, 0x69, 0x72, 0x65, 0x73, 0x5f, 0x61, 0x74, 0x5f, 0x75, 0x6e, 0x69, 0x78,
+	0x18, 0x05, 0x20, 0x01, 0x28, 0x04, 0x48, 0x00, 0x52, 0x0d, 0x65, 0x78, 0x70, 0x69, 0x72, 0x65,
+	0x73, 0x41, 0x74, 0x55, 0x6e, 0x69, 0x78, 0x88, 0x01, 0x01, 0x42, 0x12, 0x0a, 0x10, 0x5f, 0x65,
+	0x78, 0x70, 0x69, 0x72, 0x65, 0x73, 0x5f, 0x61, 0x74, 0x5f, 0x75, 0x6e, 0x69, 0x78, 0x22, 0x57,
+	0x0a, 0x1c, 0x41, 0x64, 0x64, 0x42, 0x65, 0x64, 0x72, 0x6f, 0x63, 0x6b, 0x43, 0x72, 0x65, 0x64,
 	0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x12, 0x37,
 	0x0a, 0x0a, 0x63, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x18, 0x01, 0x20, 0x01,
 	0x28, 0x0b, 0x32, 0x17, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31,
@@ -5559,7 +5706,7 @@ var file_codewire_v1_credential_proto_rawDesc = string([]byte{
 	0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x50, 0x72, 0x6f,
 	0x76, 0x69, 0x64, 0x65, 0x72, 0x52, 0x65, 0x76, 0x6f, 0x63, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x52,
 	0x12, 0x70, 0x72, 0x6f, 0x76, 0x69, 0x64, 0x65, 0x72, 0x52, 0x65, 0x76, 0x6f, 0x63, 0x61, 0x74,
-	0x69, 0x6f, 0x6e, 0x2a, 0xe3, 0x02, 0x0a, 0x1c, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69,
+	0x69, 0x6f, 0x6e, 0x2a, 0x96, 0x03, 0x0a, 0x1c, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69,
 	0x61, 0x6c, 0x41, 0x75, 0x74, 0x68, 0x65, 0x6e, 0x74, 0x69, 0x63, 0x61, 0x74, 0x69, 0x6f, 0x6e,
 	0x4b, 0x69, 0x6e, 0x64, 0x12, 0x2e, 0x0a, 0x2a, 0x43, 0x52, 0x45, 0x44, 0x45, 0x4e, 0x54, 0x49,
 	0x41, 0x4c, 0x5f, 0x41, 0x55, 0x54, 0x48, 0x45, 0x4e, 0x54, 0x49, 0x43, 0x41, 0x54, 0x49, 0x4f,
@@ -5581,128 +5728,138 @@ var file_codewire_v1_credential_proto_rawDesc = string([]byte{
 	0x5f, 0x4b, 0x45, 0x59, 0x10, 0x07, 0x12, 0x31, 0x0a, 0x2d, 0x43, 0x52, 0x45, 0x44, 0x45, 0x4e,
 	0x54, 0x49, 0x41, 0x4c, 0x5f, 0x41, 0x55, 0x54, 0x48, 0x45, 0x4e, 0x54, 0x49, 0x43, 0x41, 0x54,
 	0x49, 0x4f, 0x4e, 0x5f, 0x4b, 0x49, 0x4e, 0x44, 0x5f, 0x43, 0x4c, 0x41, 0x55, 0x44, 0x45, 0x5f,
-	0x53, 0x49, 0x47, 0x4e, 0x5f, 0x49, 0x4e, 0x10, 0x08, 0x2a, 0xb7, 0x01, 0x0a, 0x10, 0x43, 0x72,
-	0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x53, 0x74, 0x61, 0x74, 0x75, 0x73, 0x12, 0x21,
-	0x0a, 0x1d, 0x43, 0x52, 0x45, 0x44, 0x45, 0x4e, 0x54, 0x49, 0x41, 0x4c, 0x5f, 0x53, 0x54, 0x41,
-	0x54, 0x55, 0x53, 0x5f, 0x55, 0x4e, 0x53, 0x50, 0x45, 0x43, 0x49, 0x46, 0x49, 0x45, 0x44, 0x10,
-	0x00, 0x12, 0x1c, 0x0a, 0x18, 0x43, 0x52, 0x45, 0x44, 0x45, 0x4e, 0x54, 0x49, 0x41, 0x4c, 0x5f,
-	0x53, 0x54, 0x41, 0x54, 0x55, 0x53, 0x5f, 0x41, 0x43, 0x54, 0x49, 0x56, 0x45, 0x10, 0x01, 0x12,
-	0x1d, 0x0a, 0x19, 0x43, 0x52, 0x45, 0x44, 0x45, 0x4e, 0x54, 0x49, 0x41, 0x4c, 0x5f, 0x53, 0x54,
-	0x41, 0x54, 0x55, 0x53, 0x5f, 0x52, 0x45, 0x56, 0x4f, 0x4b, 0x45, 0x44, 0x10, 0x02, 0x12, 0x1d,
-	0x0a, 0x19, 0x43, 0x52, 0x45, 0x44, 0x45, 0x4e, 0x54, 0x49, 0x41, 0x4c, 0x5f, 0x53, 0x54, 0x41,
-	0x54, 0x55, 0x53, 0x5f, 0x45, 0x58, 0x50, 0x49, 0x52, 0x45, 0x44, 0x10, 0x03, 0x12, 0x24, 0x0a,
-	0x20, 0x43, 0x52, 0x45, 0x44, 0x45, 0x4e, 0x54, 0x49, 0x41, 0x4c, 0x5f, 0x53, 0x54, 0x41, 0x54,
-	0x55, 0x53, 0x5f, 0x52, 0x45, 0x46, 0x52, 0x45, 0x53, 0x48, 0x5f, 0x46, 0x41, 0x49, 0x4c, 0x45,
-	0x44, 0x10, 0x04, 0x2a, 0xb3, 0x01, 0x0a, 0x14, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x41, 0x70,
-	0x70, 0x41, 0x63, 0x63, 0x6f, 0x75, 0x6e, 0x74, 0x4b, 0x69, 0x6e, 0x64, 0x12, 0x27, 0x0a, 0x23,
-	0x47, 0x49, 0x54, 0x48, 0x55, 0x42, 0x5f, 0x41, 0x50, 0x50, 0x5f, 0x41, 0x43, 0x43, 0x4f, 0x55,
-	0x4e, 0x54, 0x5f, 0x4b, 0x49, 0x4e, 0x44, 0x5f, 0x55, 0x4e, 0x53, 0x50, 0x45, 0x43, 0x49, 0x46,
-	0x49, 0x45, 0x44, 0x10, 0x00, 0x12, 0x20, 0x0a, 0x1c, 0x47, 0x49, 0x54, 0x48, 0x55, 0x42, 0x5f,
-	0x41, 0x50, 0x50, 0x5f, 0x41, 0x43, 0x43, 0x4f, 0x55, 0x4e, 0x54, 0x5f, 0x4b, 0x49, 0x4e, 0x44,
-	0x5f, 0x55, 0x53, 0x45, 0x52, 0x10, 0x01, 0x12, 0x28, 0x0a, 0x24, 0x47, 0x49, 0x54, 0x48, 0x55,
-	0x42, 0x5f, 0x41, 0x50, 0x50, 0x5f, 0x41, 0x43, 0x43, 0x4f, 0x55, 0x4e, 0x54, 0x5f, 0x4b, 0x49,
-	0x4e, 0x44, 0x5f, 0x4f, 0x52, 0x47, 0x41, 0x4e, 0x49, 0x5a, 0x41, 0x54, 0x49, 0x4f, 0x4e, 0x10,
-	0x02, 0x12, 0x26, 0x0a, 0x22, 0x47, 0x49, 0x54, 0x48, 0x55, 0x42, 0x5f, 0x41, 0x50, 0x50, 0x5f,
-	0x41, 0x43, 0x43, 0x4f, 0x55, 0x4e, 0x54, 0x5f, 0x4b, 0x49, 0x4e, 0x44, 0x5f, 0x45, 0x4e, 0x54,
-	0x45, 0x52, 0x50, 0x52, 0x49, 0x53, 0x45, 0x10, 0x03, 0x2a, 0xca, 0x01, 0x0a, 0x19, 0x50, 0x72,
-	0x6f, 0x76, 0x69, 0x64, 0x65, 0x72, 0x52, 0x65, 0x76, 0x6f, 0x63, 0x61, 0x74, 0x69, 0x6f, 0x6e,
-	0x4f, 0x75, 0x74, 0x63, 0x6f, 0x6d, 0x65, 0x12, 0x2b, 0x0a, 0x27, 0x50, 0x52, 0x4f, 0x56, 0x49,
+	0x53, 0x49, 0x47, 0x4e, 0x5f, 0x49, 0x4e, 0x10, 0x08, 0x12, 0x31, 0x0a, 0x2d, 0x43, 0x52, 0x45,
+	0x44, 0x45, 0x4e, 0x54, 0x49, 0x41, 0x4c, 0x5f, 0x41, 0x55, 0x54, 0x48, 0x45, 0x4e, 0x54, 0x49,
+	0x43, 0x41, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x4b, 0x49, 0x4e, 0x44, 0x5f, 0x41, 0x57, 0x53, 0x5f,
+	0x41, 0x43, 0x43, 0x45, 0x53, 0x53, 0x5f, 0x4b, 0x45, 0x59, 0x10, 0x09, 0x2a, 0xb7, 0x01, 0x0a,
+	0x10, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x53, 0x74, 0x61, 0x74, 0x75,
+	0x73, 0x12, 0x21, 0x0a, 0x1d, 0x43, 0x52, 0x45, 0x44, 0x45, 0x4e, 0x54, 0x49, 0x41, 0x4c, 0x5f,
+	0x53, 0x54, 0x41, 0x54, 0x55, 0x53, 0x5f, 0x55, 0x4e, 0x53, 0x50, 0x45, 0x43, 0x49, 0x46, 0x49,
+	0x45, 0x44, 0x10, 0x00, 0x12, 0x1c, 0x0a, 0x18, 0x43, 0x52, 0x45, 0x44, 0x45, 0x4e, 0x54, 0x49,
+	0x41, 0x4c, 0x5f, 0x53, 0x54, 0x41, 0x54, 0x55, 0x53, 0x5f, 0x41, 0x43, 0x54, 0x49, 0x56, 0x45,
+	0x10, 0x01, 0x12, 0x1d, 0x0a, 0x19, 0x43, 0x52, 0x45, 0x44, 0x45, 0x4e, 0x54, 0x49, 0x41, 0x4c,
+	0x5f, 0x53, 0x54, 0x41, 0x54, 0x55, 0x53, 0x5f, 0x52, 0x45, 0x56, 0x4f, 0x4b, 0x45, 0x44, 0x10,
+	0x02, 0x12, 0x1d, 0x0a, 0x19, 0x43, 0x52, 0x45, 0x44, 0x45, 0x4e, 0x54, 0x49, 0x41, 0x4c, 0x5f,
+	0x53, 0x54, 0x41, 0x54, 0x55, 0x53, 0x5f, 0x45, 0x58, 0x50, 0x49, 0x52, 0x45, 0x44, 0x10, 0x03,
+	0x12, 0x24, 0x0a, 0x20, 0x43, 0x52, 0x45, 0x44, 0x45, 0x4e, 0x54, 0x49, 0x41, 0x4c, 0x5f, 0x53,
+	0x54, 0x41, 0x54, 0x55, 0x53, 0x5f, 0x52, 0x45, 0x46, 0x52, 0x45, 0x53, 0x48, 0x5f, 0x46, 0x41,
+	0x49, 0x4c, 0x45, 0x44, 0x10, 0x04, 0x2a, 0xb3, 0x01, 0x0a, 0x14, 0x47, 0x69, 0x74, 0x68, 0x75,
+	0x62, 0x41, 0x70, 0x70, 0x41, 0x63, 0x63, 0x6f, 0x75, 0x6e, 0x74, 0x4b, 0x69, 0x6e, 0x64, 0x12,
+	0x27, 0x0a, 0x23, 0x47, 0x49, 0x54, 0x48, 0x55, 0x42, 0x5f, 0x41, 0x50, 0x50, 0x5f, 0x41, 0x43,
+	0x43, 0x4f, 0x55, 0x4e, 0x54, 0x5f, 0x4b, 0x49, 0x4e, 0x44, 0x5f, 0x55, 0x4e, 0x53, 0x50, 0x45,
+	0x43, 0x49, 0x46, 0x49, 0x45, 0x44, 0x10, 0x00, 0x12, 0x20, 0x0a, 0x1c, 0x47, 0x49, 0x54, 0x48,
+	0x55, 0x42, 0x5f, 0x41, 0x50, 0x50, 0x5f, 0x41, 0x43, 0x43, 0x4f, 0x55, 0x4e, 0x54, 0x5f, 0x4b,
+	0x49, 0x4e, 0x44, 0x5f, 0x55, 0x53, 0x45, 0x52, 0x10, 0x01, 0x12, 0x28, 0x0a, 0x24, 0x47, 0x49,
+	0x54, 0x48, 0x55, 0x42, 0x5f, 0x41, 0x50, 0x50, 0x5f, 0x41, 0x43, 0x43, 0x4f, 0x55, 0x4e, 0x54,
+	0x5f, 0x4b, 0x49, 0x4e, 0x44, 0x5f, 0x4f, 0x52, 0x47, 0x41, 0x4e, 0x49, 0x5a, 0x41, 0x54, 0x49,
+	0x4f, 0x4e, 0x10, 0x02, 0x12, 0x26, 0x0a, 0x22, 0x47, 0x49, 0x54, 0x48, 0x55, 0x42, 0x5f, 0x41,
+	0x50, 0x50, 0x5f, 0x41, 0x43, 0x43, 0x4f, 0x55, 0x4e, 0x54, 0x5f, 0x4b, 0x49, 0x4e, 0x44, 0x5f,
+	0x45, 0x4e, 0x54, 0x45, 0x52, 0x50, 0x52, 0x49, 0x53, 0x45, 0x10, 0x03, 0x2a, 0xca, 0x01, 0x0a,
+	0x19, 0x50, 0x72, 0x6f, 0x76, 0x69, 0x64, 0x65, 0x72, 0x52, 0x65, 0x76, 0x6f, 0x63, 0x61, 0x74,
+	0x69, 0x6f, 0x6e, 0x4f, 0x75, 0x74, 0x63, 0x6f, 0x6d, 0x65, 0x12, 0x2b, 0x0a, 0x27, 0x50, 0x52,
+	0x4f, 0x56, 0x49, 0x44, 0x45, 0x52, 0x5f, 0x52, 0x45, 0x56, 0x4f, 0x43, 0x41, 0x54, 0x49, 0x4f,
+	0x4e, 0x5f, 0x4f, 0x55, 0x54, 0x43, 0x4f, 0x4d, 0x45, 0x5f, 0x55, 0x4e, 0x53, 0x50, 0x45, 0x43,
+	0x49, 0x46, 0x49, 0x45, 0x44, 0x10, 0x00, 0x12, 0x29, 0x0a, 0x25, 0x50, 0x52, 0x4f, 0x56, 0x49,
 	0x44, 0x45, 0x52, 0x5f, 0x52, 0x45, 0x56, 0x4f, 0x43, 0x41, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x4f,
-	0x55, 0x54, 0x43, 0x4f, 0x4d, 0x45, 0x5f, 0x55, 0x4e, 0x53, 0x50, 0x45, 0x43, 0x49, 0x46, 0x49,
-	0x45, 0x44, 0x10, 0x00, 0x12, 0x29, 0x0a, 0x25, 0x50, 0x52, 0x4f, 0x56, 0x49, 0x44, 0x45, 0x52,
-	0x5f, 0x52, 0x45, 0x56, 0x4f, 0x43, 0x41, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x4f, 0x55, 0x54, 0x43,
-	0x4f, 0x4d, 0x45, 0x5f, 0x43, 0x4f, 0x4e, 0x46, 0x49, 0x52, 0x4d, 0x45, 0x44, 0x10, 0x01, 0x12,
-	0x2d, 0x0a, 0x29, 0x50, 0x52, 0x4f, 0x56, 0x49, 0x44, 0x45, 0x52, 0x5f, 0x52, 0x45, 0x56, 0x4f,
-	0x43, 0x41, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x4f, 0x55, 0x54, 0x43, 0x4f, 0x4d, 0x45, 0x5f, 0x4e,
-	0x4f, 0x54, 0x5f, 0x41, 0x56, 0x41, 0x49, 0x4c, 0x41, 0x42, 0x4c, 0x45, 0x10, 0x02, 0x12, 0x26,
-	0x0a, 0x22, 0x50, 0x52, 0x4f, 0x56, 0x49, 0x44, 0x45, 0x52, 0x5f, 0x52, 0x45, 0x56, 0x4f, 0x43,
-	0x41, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x4f, 0x55, 0x54, 0x43, 0x4f, 0x4d, 0x45, 0x5f, 0x46, 0x41,
-	0x49, 0x4c, 0x45, 0x44, 0x10, 0x03, 0x2a, 0x9d, 0x02, 0x0a, 0x19, 0x50, 0x72, 0x6f, 0x76, 0x69,
-	0x64, 0x65, 0x72, 0x52, 0x65, 0x76, 0x6f, 0x63, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x46, 0x61, 0x69,
-	0x6c, 0x75, 0x72, 0x65, 0x12, 0x2b, 0x0a, 0x27, 0x50, 0x52, 0x4f, 0x56, 0x49, 0x44, 0x45, 0x52,
-	0x5f, 0x52, 0x45, 0x56, 0x4f, 0x43, 0x41, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x46, 0x41, 0x49, 0x4c,
-	0x55, 0x52, 0x45, 0x5f, 0x55, 0x4e, 0x53, 0x50, 0x45, 0x43, 0x49, 0x46, 0x49, 0x45, 0x44, 0x10,
-	0x00, 0x12, 0x2b, 0x0a, 0x27, 0x50, 0x52, 0x4f, 0x56, 0x49, 0x44, 0x45, 0x52, 0x5f, 0x52, 0x45,
-	0x56, 0x4f, 0x43, 0x41, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x46, 0x41, 0x49, 0x4c, 0x55, 0x52, 0x45,
-	0x5f, 0x55, 0x4e, 0x41, 0x56, 0x41, 0x49, 0x4c, 0x41, 0x42, 0x4c, 0x45, 0x10, 0x01, 0x12, 0x27,
-	0x0a, 0x23, 0x50, 0x52, 0x4f, 0x56, 0x49, 0x44, 0x45, 0x52, 0x5f, 0x52, 0x45, 0x56, 0x4f, 0x43,
-	0x41, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x46, 0x41, 0x49, 0x4c, 0x55, 0x52, 0x45, 0x5f, 0x52, 0x45,
-	0x46, 0x55, 0x53, 0x45, 0x44, 0x10, 0x02, 0x12, 0x2a, 0x0a, 0x26, 0x50, 0x52, 0x4f, 0x56, 0x49,
+	0x55, 0x54, 0x43, 0x4f, 0x4d, 0x45, 0x5f, 0x43, 0x4f, 0x4e, 0x46, 0x49, 0x52, 0x4d, 0x45, 0x44,
+	0x10, 0x01, 0x12, 0x2d, 0x0a, 0x29, 0x50, 0x52, 0x4f, 0x56, 0x49, 0x44, 0x45, 0x52, 0x5f, 0x52,
+	0x45, 0x56, 0x4f, 0x43, 0x41, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x4f, 0x55, 0x54, 0x43, 0x4f, 0x4d,
+	0x45, 0x5f, 0x4e, 0x4f, 0x54, 0x5f, 0x41, 0x56, 0x41, 0x49, 0x4c, 0x41, 0x42, 0x4c, 0x45, 0x10,
+	0x02, 0x12, 0x26, 0x0a, 0x22, 0x50, 0x52, 0x4f, 0x56, 0x49, 0x44, 0x45, 0x52, 0x5f, 0x52, 0x45,
+	0x56, 0x4f, 0x43, 0x41, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x4f, 0x55, 0x54, 0x43, 0x4f, 0x4d, 0x45,
+	0x5f, 0x46, 0x41, 0x49, 0x4c, 0x45, 0x44, 0x10, 0x03, 0x2a, 0x9d, 0x02, 0x0a, 0x19, 0x50, 0x72,
+	0x6f, 0x76, 0x69, 0x64, 0x65, 0x72, 0x52, 0x65, 0x76, 0x6f, 0x63, 0x61, 0x74, 0x69, 0x6f, 0x6e,
+	0x46, 0x61, 0x69, 0x6c, 0x75, 0x72, 0x65, 0x12, 0x2b, 0x0a, 0x27, 0x50, 0x52, 0x4f, 0x56, 0x49,
 	0x44, 0x45, 0x52, 0x5f, 0x52, 0x45, 0x56, 0x4f, 0x43, 0x41, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x46,
-	0x41, 0x49, 0x4c, 0x55, 0x52, 0x45, 0x5f, 0x55, 0x4e, 0x52, 0x45, 0x41, 0x44, 0x41, 0x42, 0x4c,
-	0x45, 0x10, 0x03, 0x12, 0x27, 0x0a, 0x23, 0x50, 0x52, 0x4f, 0x56, 0x49, 0x44, 0x45, 0x52, 0x5f,
-	0x52, 0x45, 0x56, 0x4f, 0x43, 0x41, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x46, 0x41, 0x49, 0x4c, 0x55,
-	0x52, 0x45, 0x5f, 0x45, 0x58, 0x50, 0x49, 0x52, 0x45, 0x44, 0x10, 0x04, 0x12, 0x28, 0x0a, 0x24,
-	0x50, 0x52, 0x4f, 0x56, 0x49, 0x44, 0x45, 0x52, 0x5f, 0x52, 0x45, 0x56, 0x4f, 0x43, 0x41, 0x54,
-	0x49, 0x4f, 0x4e, 0x5f, 0x46, 0x41, 0x49, 0x4c, 0x55, 0x52, 0x45, 0x5f, 0x4e, 0x4f, 0x54, 0x5f,
-	0x52, 0x45, 0x41, 0x44, 0x10, 0x05, 0x32, 0xd3, 0x01, 0x0a, 0x11, 0x43, 0x72, 0x65, 0x64, 0x65,
-	0x6e, 0x74, 0x69, 0x61, 0x6c, 0x53, 0x65, 0x72, 0x76, 0x69, 0x63, 0x65, 0x12, 0x61, 0x0a, 0x0f,
-	0x4c, 0x69, 0x73, 0x74, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x73, 0x12,
-	0x23, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x4c, 0x69,
-	0x73, 0x74, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x73, 0x52, 0x65, 0x71,
-	0x75, 0x65, 0x73, 0x74, 0x1a, 0x24, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e,
-	0x76, 0x31, 0x2e, 0x4c, 0x69, 0x73, 0x74, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61,
-	0x6c, 0x73, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x22, 0x03, 0x90, 0x02, 0x01, 0x12,
-	0x5b, 0x0a, 0x0d, 0x47, 0x65, 0x74, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c,
-	0x12, 0x21, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x47,
-	0x65, 0x74, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x52, 0x65, 0x71, 0x75,
-	0x65, 0x73, 0x74, 0x1a, 0x22, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76,
+	0x41, 0x49, 0x4c, 0x55, 0x52, 0x45, 0x5f, 0x55, 0x4e, 0x53, 0x50, 0x45, 0x43, 0x49, 0x46, 0x49,
+	0x45, 0x44, 0x10, 0x00, 0x12, 0x2b, 0x0a, 0x27, 0x50, 0x52, 0x4f, 0x56, 0x49, 0x44, 0x45, 0x52,
+	0x5f, 0x52, 0x45, 0x56, 0x4f, 0x43, 0x41, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x46, 0x41, 0x49, 0x4c,
+	0x55, 0x52, 0x45, 0x5f, 0x55, 0x4e, 0x41, 0x56, 0x41, 0x49, 0x4c, 0x41, 0x42, 0x4c, 0x45, 0x10,
+	0x01, 0x12, 0x27, 0x0a, 0x23, 0x50, 0x52, 0x4f, 0x56, 0x49, 0x44, 0x45, 0x52, 0x5f, 0x52, 0x45,
+	0x56, 0x4f, 0x43, 0x41, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x46, 0x41, 0x49, 0x4c, 0x55, 0x52, 0x45,
+	0x5f, 0x52, 0x45, 0x46, 0x55, 0x53, 0x45, 0x44, 0x10, 0x02, 0x12, 0x2a, 0x0a, 0x26, 0x50, 0x52,
+	0x4f, 0x56, 0x49, 0x44, 0x45, 0x52, 0x5f, 0x52, 0x45, 0x56, 0x4f, 0x43, 0x41, 0x54, 0x49, 0x4f,
+	0x4e, 0x5f, 0x46, 0x41, 0x49, 0x4c, 0x55, 0x52, 0x45, 0x5f, 0x55, 0x4e, 0x52, 0x45, 0x41, 0x44,
+	0x41, 0x42, 0x4c, 0x45, 0x10, 0x03, 0x12, 0x27, 0x0a, 0x23, 0x50, 0x52, 0x4f, 0x56, 0x49, 0x44,
+	0x45, 0x52, 0x5f, 0x52, 0x45, 0x56, 0x4f, 0x43, 0x41, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x46, 0x41,
+	0x49, 0x4c, 0x55, 0x52, 0x45, 0x5f, 0x45, 0x58, 0x50, 0x49, 0x52, 0x45, 0x44, 0x10, 0x04, 0x12,
+	0x28, 0x0a, 0x24, 0x50, 0x52, 0x4f, 0x56, 0x49, 0x44, 0x45, 0x52, 0x5f, 0x52, 0x45, 0x56, 0x4f,
+	0x43, 0x41, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x46, 0x41, 0x49, 0x4c, 0x55, 0x52, 0x45, 0x5f, 0x4e,
+	0x4f, 0x54, 0x5f, 0x52, 0x45, 0x41, 0x44, 0x10, 0x05, 0x32, 0xd3, 0x01, 0x0a, 0x11, 0x43, 0x72,
+	0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x53, 0x65, 0x72, 0x76, 0x69, 0x63, 0x65, 0x12,
+	0x61, 0x0a, 0x0f, 0x4c, 0x69, 0x73, 0x74, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61,
+	0x6c, 0x73, 0x12, 0x23, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31,
+	0x2e, 0x4c, 0x69, 0x73, 0x74, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x73,
+	0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x24, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69,
+	0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x4c, 0x69, 0x73, 0x74, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e,
+	0x74, 0x69, 0x61, 0x6c, 0x73, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x22, 0x03, 0x90,
+	0x02, 0x01, 0x12, 0x5b, 0x0a, 0x0d, 0x47, 0x65, 0x74, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74,
+	0x69, 0x61, 0x6c, 0x12, 0x21, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76,
 	0x31, 0x2e, 0x47, 0x65, 0x74, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x52,
-	0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x22, 0x03, 0x90, 0x02, 0x01, 0x32, 0xb0, 0x03, 0x0a,
-	0x17, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x52, 0x65, 0x70, 0x6f, 0x73, 0x69, 0x74, 0x6f, 0x72,
-	0x79, 0x53, 0x65, 0x72, 0x76, 0x69, 0x63, 0x65, 0x12, 0x76, 0x0a, 0x16, 0x4c, 0x69, 0x73, 0x74,
-	0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x52, 0x65, 0x70, 0x6f, 0x73, 0x69, 0x74, 0x6f, 0x72, 0x69,
-	0x65, 0x73, 0x12, 0x2a, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31,
-	0x2e, 0x4c, 0x69, 0x73, 0x74, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x52, 0x65, 0x70, 0x6f, 0x73,
-	0x69, 0x74, 0x6f, 0x72, 0x69, 0x65, 0x73, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x2b,
-	0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x4c, 0x69, 0x73,
-	0x74, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x52, 0x65, 0x70, 0x6f, 0x73, 0x69, 0x74, 0x6f, 0x72,
-	0x69, 0x65, 0x73, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x22, 0x03, 0x90, 0x02, 0x01,
-	0x12, 0x88, 0x01, 0x0a, 0x1c, 0x4c, 0x69, 0x73, 0x74, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x50,
+	0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x22, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72,
+	0x65, 0x2e, 0x76, 0x31, 0x2e, 0x47, 0x65, 0x74, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69,
+	0x61, 0x6c, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x22, 0x03, 0x90, 0x02, 0x01, 0x32,
+	0xb0, 0x03, 0x0a, 0x17, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x52, 0x65, 0x70, 0x6f, 0x73, 0x69,
+	0x74, 0x6f, 0x72, 0x79, 0x53, 0x65, 0x72, 0x76, 0x69, 0x63, 0x65, 0x12, 0x76, 0x0a, 0x16, 0x4c,
+	0x69, 0x73, 0x74, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x52, 0x65, 0x70, 0x6f, 0x73, 0x69, 0x74,
+	0x6f, 0x72, 0x69, 0x65, 0x73, 0x12, 0x2a, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65,
+	0x2e, 0x76, 0x31, 0x2e, 0x4c, 0x69, 0x73, 0x74, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x52, 0x65,
+	0x70, 0x6f, 0x73, 0x69, 0x74, 0x6f, 0x72, 0x69, 0x65, 0x73, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73,
+	0x74, 0x1a, 0x2b, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e,
+	0x4c, 0x69, 0x73, 0x74, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x52, 0x65, 0x70, 0x6f, 0x73, 0x69,
+	0x74, 0x6f, 0x72, 0x69, 0x65, 0x73, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x22, 0x03,
+	0x90, 0x02, 0x01, 0x12, 0x88, 0x01, 0x0a, 0x1c, 0x4c, 0x69, 0x73, 0x74, 0x47, 0x69, 0x74, 0x68,
+	0x75, 0x62, 0x50, 0x65, 0x6e, 0x64, 0x69, 0x6e, 0x67, 0x50, 0x65, 0x72, 0x6d, 0x69, 0x73, 0x73,
+	0x69, 0x6f, 0x6e, 0x73, 0x12, 0x30, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e,
+	0x76, 0x31, 0x2e, 0x4c, 0x69, 0x73, 0x74, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x50, 0x65, 0x6e,
+	0x64, 0x69, 0x6e, 0x67, 0x50, 0x65, 0x72, 0x6d, 0x69, 0x73, 0x73, 0x69, 0x6f, 0x6e, 0x73, 0x52,
+	0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x31, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72,
+	0x65, 0x2e, 0x76, 0x31, 0x2e, 0x4c, 0x69, 0x73, 0x74, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x50,
 	0x65, 0x6e, 0x64, 0x69, 0x6e, 0x67, 0x50, 0x65, 0x72, 0x6d, 0x69, 0x73, 0x73, 0x69, 0x6f, 0x6e,
-	0x73, 0x12, 0x30, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e,
-	0x4c, 0x69, 0x73, 0x74, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x50, 0x65, 0x6e, 0x64, 0x69, 0x6e,
-	0x67, 0x50, 0x65, 0x72, 0x6d, 0x69, 0x73, 0x73, 0x69, 0x6f, 0x6e, 0x73, 0x52, 0x65, 0x71, 0x75,
-	0x65, 0x73, 0x74, 0x1a, 0x31, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76,
-	0x31, 0x2e, 0x4c, 0x69, 0x73, 0x74, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x50, 0x65, 0x6e, 0x64,
-	0x69, 0x6e, 0x67, 0x50, 0x65, 0x72, 0x6d, 0x69, 0x73, 0x73, 0x69, 0x6f, 0x6e, 0x73, 0x52, 0x65,
-	0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x22, 0x03, 0x90, 0x02, 0x01, 0x12, 0x91, 0x01, 0x0a, 0x1f,
-	0x52, 0x65, 0x61, 0x64, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x52, 0x65, 0x70, 0x6f, 0x73, 0x69,
-	0x74, 0x6f, 0x72, 0x79, 0x50, 0x72, 0x6f, 0x6a, 0x65, 0x63, 0x74, 0x59, 0x61, 0x6d, 0x6c, 0x12,
-	0x33, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x52, 0x65,
-	0x61, 0x64, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x52, 0x65, 0x70, 0x6f, 0x73, 0x69, 0x74, 0x6f,
-	0x72, 0x79, 0x50, 0x72, 0x6f, 0x6a, 0x65, 0x63, 0x74, 0x59, 0x61, 0x6d, 0x6c, 0x52, 0x65, 0x71,
-	0x75, 0x65, 0x73, 0x74, 0x1a, 0x34, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e,
-	0x76, 0x31, 0x2e, 0x52, 0x65, 0x61, 0x64, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x52, 0x65, 0x70,
+	0x73, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x22, 0x03, 0x90, 0x02, 0x01, 0x12, 0x91,
+	0x01, 0x0a, 0x1f, 0x52, 0x65, 0x61, 0x64, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x52, 0x65, 0x70,
 	0x6f, 0x73, 0x69, 0x74, 0x6f, 0x72, 0x79, 0x50, 0x72, 0x6f, 0x6a, 0x65, 0x63, 0x74, 0x59, 0x61,
-	0x6d, 0x6c, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x22, 0x03, 0x90, 0x02, 0x01, 0x32,
-	0x92, 0x16, 0x0a, 0x19, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x4d, 0x75,
-	0x74, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x53, 0x65, 0x72, 0x76, 0x69, 0x63, 0x65, 0x12, 0x52, 0x0a,
-	0x0b, 0x45, 0x6e, 0x72, 0x6f, 0x6c, 0x6c, 0x43, 0x6f, 0x64, 0x65, 0x78, 0x12, 0x1f, 0x2e, 0x63,
-	0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x45, 0x6e, 0x72, 0x6f, 0x6c,
-	0x6c, 0x43, 0x6f, 0x64, 0x65, 0x78, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x20, 0x2e,
-	0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x45, 0x6e, 0x72, 0x6f,
-	0x6c, 0x6c, 0x43, 0x6f, 0x64, 0x65, 0x78, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x30,
-	0x01, 0x12, 0x55, 0x0a, 0x0c, 0x45, 0x6e, 0x72, 0x6f, 0x6c, 0x6c, 0x47, 0x69, 0x74, 0x68, 0x75,
-	0x62, 0x12, 0x20, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e,
-	0x45, 0x6e, 0x72, 0x6f, 0x6c, 0x6c, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x52, 0x65, 0x71, 0x75,
-	0x65, 0x73, 0x74, 0x1a, 0x21, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76,
-	0x31, 0x2e, 0x45, 0x6e, 0x72, 0x6f, 0x6c, 0x6c, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x52, 0x65,
-	0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x30, 0x01, 0x12, 0x89, 0x01, 0x0a, 0x1e, 0x43, 0x6f, 0x6d,
+	0x6d, 0x6c, 0x12, 0x33, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31,
+	0x2e, 0x52, 0x65, 0x61, 0x64, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x52, 0x65, 0x70, 0x6f, 0x73,
+	0x69, 0x74, 0x6f, 0x72, 0x79, 0x50, 0x72, 0x6f, 0x6a, 0x65, 0x63, 0x74, 0x59, 0x61, 0x6d, 0x6c,
+	0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x34, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69,
+	0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x52, 0x65, 0x61, 0x64, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62,
+	0x52, 0x65, 0x70, 0x6f, 0x73, 0x69, 0x74, 0x6f, 0x72, 0x79, 0x50, 0x72, 0x6f, 0x6a, 0x65, 0x63,
+	0x74, 0x59, 0x61, 0x6d, 0x6c, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x22, 0x03, 0x90,
+	0x02, 0x01, 0x32, 0xff, 0x16, 0x0a, 0x19, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61,
+	0x6c, 0x4d, 0x75, 0x74, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x53, 0x65, 0x72, 0x76, 0x69, 0x63, 0x65,
+	0x12, 0x52, 0x0a, 0x0b, 0x45, 0x6e, 0x72, 0x6f, 0x6c, 0x6c, 0x43, 0x6f, 0x64, 0x65, 0x78, 0x12,
+	0x1f, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x45, 0x6e,
+	0x72, 0x6f, 0x6c, 0x6c, 0x43, 0x6f, 0x64, 0x65, 0x78, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74,
+	0x1a, 0x20, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x45,
+	0x6e, 0x72, 0x6f, 0x6c, 0x6c, 0x43, 0x6f, 0x64, 0x65, 0x78, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e,
+	0x73, 0x65, 0x30, 0x01, 0x12, 0x55, 0x0a, 0x0c, 0x45, 0x6e, 0x72, 0x6f, 0x6c, 0x6c, 0x47, 0x69,
+	0x74, 0x68, 0x75, 0x62, 0x12, 0x20, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e,
+	0x76, 0x31, 0x2e, 0x45, 0x6e, 0x72, 0x6f, 0x6c, 0x6c, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x52,
+	0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x21, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72,
+	0x65, 0x2e, 0x76, 0x31, 0x2e, 0x45, 0x6e, 0x72, 0x6f, 0x6c, 0x6c, 0x47, 0x69, 0x74, 0x68, 0x75,
+	0x62, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x30, 0x01, 0x12, 0x89, 0x01, 0x0a, 0x1e,
+	0x43, 0x6f, 0x6d, 0x70, 0x6c, 0x65, 0x74, 0x65, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x41, 0x70,
+	0x70, 0x41, 0x75, 0x74, 0x68, 0x6f, 0x72, 0x69, 0x7a, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x12, 0x32,
+	0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x43, 0x6f, 0x6d,
 	0x70, 0x6c, 0x65, 0x74, 0x65, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x41, 0x70, 0x70, 0x41, 0x75,
-	0x74, 0x68, 0x6f, 0x72, 0x69, 0x7a, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x12, 0x32, 0x2e, 0x63, 0x6f,
-	0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x43, 0x6f, 0x6d, 0x70, 0x6c, 0x65,
-	0x74, 0x65, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x41, 0x70, 0x70, 0x41, 0x75, 0x74, 0x68, 0x6f,
-	0x72, 0x69, 0x7a, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a,
-	0x33, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x43, 0x6f,
-	0x6d, 0x70, 0x6c, 0x65, 0x74, 0x65, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x41, 0x70, 0x70, 0x41,
-	0x75, 0x74, 0x68, 0x6f, 0x72, 0x69, 0x7a, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x52, 0x65, 0x73, 0x70,
-	0x6f, 0x6e, 0x73, 0x65, 0x12, 0x68, 0x0a, 0x13, 0x41, 0x64, 0x64, 0x41, 0x70, 0x69, 0x4b, 0x65,
-	0x79, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x12, 0x27, 0x2e, 0x63, 0x6f,
-	0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x41, 0x64, 0x64, 0x41, 0x70, 0x69,
-	0x4b, 0x65, 0x79, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x52, 0x65, 0x71,
-	0x75, 0x65, 0x73, 0x74, 0x1a, 0x28, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e,
-	0x76, 0x31, 0x2e, 0x41, 0x64, 0x64, 0x41, 0x70, 0x69, 0x4b, 0x65, 0x79, 0x43, 0x72, 0x65, 0x64,
+	0x74, 0x68, 0x6f, 0x72, 0x69, 0x7a, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x52, 0x65, 0x71, 0x75, 0x65,
+	0x73, 0x74, 0x1a, 0x33, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31,
+	0x2e, 0x43, 0x6f, 0x6d, 0x70, 0x6c, 0x65, 0x74, 0x65, 0x47, 0x69, 0x74, 0x68, 0x75, 0x62, 0x41,
+	0x70, 0x70, 0x41, 0x75, 0x74, 0x68, 0x6f, 0x72, 0x69, 0x7a, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x52,
+	0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x12, 0x68, 0x0a, 0x13, 0x41, 0x64, 0x64, 0x41, 0x70,
+	0x69, 0x4b, 0x65, 0x79, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x12, 0x27,
+	0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x41, 0x64, 0x64,
+	0x41, 0x70, 0x69, 0x4b, 0x65, 0x79, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c,
+	0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x28, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69,
+	0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x41, 0x64, 0x64, 0x41, 0x70, 0x69, 0x4b, 0x65, 0x79, 0x43,
+	0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73,
+	0x65, 0x12, 0x6b, 0x0a, 0x14, 0x41, 0x64, 0x64, 0x42, 0x65, 0x64, 0x72, 0x6f, 0x63, 0x6b, 0x43,
+	0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x12, 0x28, 0x2e, 0x63, 0x6f, 0x64, 0x65,
+	0x77, 0x69, 0x72, 0x65, 0x2e, 0x76, 0x31, 0x2e, 0x41, 0x64, 0x64, 0x42, 0x65, 0x64, 0x72, 0x6f,
+	0x63, 0x6b, 0x43, 0x72, 0x65, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x52, 0x65, 0x71, 0x75,
+	0x65, 0x73, 0x74, 0x1a, 0x29, 0x2e, 0x63, 0x6f, 0x64, 0x65, 0x77, 0x69, 0x72, 0x65, 0x2e, 0x76,
+	0x31, 0x2e, 0x41, 0x64, 0x64, 0x42, 0x65, 0x64, 0x72, 0x6f, 0x63, 0x6b, 0x43, 0x72, 0x65, 0x64,
 	0x65, 0x6e, 0x74, 0x69, 0x61, 0x6c, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x12, 0x9b,
 	0x01, 0x0a, 0x24, 0x41, 0x64, 0x64, 0x43, 0x6c, 0x61, 0x75, 0x64, 0x65, 0x53, 0x75, 0x62, 0x73,
 	0x63, 0x72, 0x69, 0x70, 0x74, 0x69, 0x6f, 0x6e, 0x54, 0x6f, 0x6b, 0x65, 0x6e, 0x43, 0x72, 0x65,
@@ -5881,7 +6038,7 @@ func file_codewire_v1_credential_proto_rawDescGZIP() []byte {
 }
 
 var file_codewire_v1_credential_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_codewire_v1_credential_proto_msgTypes = make([]protoimpl.MessageInfo, 72)
+var file_codewire_v1_credential_proto_msgTypes = make([]protoimpl.MessageInfo, 74)
 var file_codewire_v1_credential_proto_goTypes = []any{
 	(CredentialAuthenticationKind)(0),                    // 0: codewire.v1.CredentialAuthenticationKind
 	(CredentialStatus)(0),                                // 1: codewire.v1.CredentialStatus
@@ -5912,57 +6069,59 @@ var file_codewire_v1_credential_proto_goTypes = []any{
 	(*EnrollmentHeartbeat)(nil),                          // 26: codewire.v1.EnrollmentHeartbeat
 	(*AddApiKeyCredentialRequest)(nil),                   // 27: codewire.v1.AddApiKeyCredentialRequest
 	(*AddApiKeyCredentialResponse)(nil),                  // 28: codewire.v1.AddApiKeyCredentialResponse
-	(*AddClaudeSubscriptionTokenCredentialRequest)(nil),  // 29: codewire.v1.AddClaudeSubscriptionTokenCredentialRequest
-	(*AddClaudeSubscriptionTokenCredentialResponse)(nil), // 30: codewire.v1.AddClaudeSubscriptionTokenCredentialResponse
-	(*StartClaudeSignInRequest)(nil),                     // 31: codewire.v1.StartClaudeSignInRequest
-	(*StartClaudeSignInResponse)(nil),                    // 32: codewire.v1.StartClaudeSignInResponse
-	(*CompleteClaudeSignInRequest)(nil),                  // 33: codewire.v1.CompleteClaudeSignInRequest
-	(*CompleteClaudeSignInResponse)(nil),                 // 34: codewire.v1.CompleteClaudeSignInResponse
-	(*StartAntigravitySignInRequest)(nil),                // 35: codewire.v1.StartAntigravitySignInRequest
-	(*StartAntigravitySignInResponse)(nil),               // 36: codewire.v1.StartAntigravitySignInResponse
-	(*CompleteAntigravitySignInRequest)(nil),             // 37: codewire.v1.CompleteAntigravitySignInRequest
-	(*CompleteAntigravitySignInResponse)(nil),            // 38: codewire.v1.CompleteAntigravitySignInResponse
-	(*StartGmailSignInRequest)(nil),                      // 39: codewire.v1.StartGmailSignInRequest
-	(*StartGmailSignInResponse)(nil),                     // 40: codewire.v1.StartGmailSignInResponse
-	(*CompleteGmailSignInRequest)(nil),                   // 41: codewire.v1.CompleteGmailSignInRequest
-	(*CompleteGmailSignInResponse)(nil),                  // 42: codewire.v1.CompleteGmailSignInResponse
-	(*StartSlackSignInRequest)(nil),                      // 43: codewire.v1.StartSlackSignInRequest
-	(*StartSlackSignInResponse)(nil),                     // 44: codewire.v1.StartSlackSignInResponse
-	(*CompleteSlackSignInRequest)(nil),                   // 45: codewire.v1.CompleteSlackSignInRequest
-	(*CompleteSlackSignInResponse)(nil),                  // 46: codewire.v1.CompleteSlackSignInResponse
-	(*StartNotionSignInRequest)(nil),                     // 47: codewire.v1.StartNotionSignInRequest
-	(*StartNotionSignInResponse)(nil),                    // 48: codewire.v1.StartNotionSignInResponse
-	(*CompleteNotionSignInRequest)(nil),                  // 49: codewire.v1.CompleteNotionSignInRequest
-	(*CompleteNotionSignInResponse)(nil),                 // 50: codewire.v1.CompleteNotionSignInResponse
-	(*AddMessagingCredentialRequest)(nil),                // 51: codewire.v1.AddMessagingCredentialRequest
-	(*AddMessagingCredentialResponse)(nil),               // 52: codewire.v1.AddMessagingCredentialResponse
-	(*VerifySendblueContactRequest)(nil),                 // 53: codewire.v1.VerifySendblueContactRequest
-	(*VerifySendblueContactResponse)(nil),                // 54: codewire.v1.VerifySendblueContactResponse
-	(*AddRegistryCredentialRequest)(nil),                 // 55: codewire.v1.AddRegistryCredentialRequest
-	(*AddRegistryCredentialResponse)(nil),                // 56: codewire.v1.AddRegistryCredentialResponse
-	(*AddBoundCredentialRequest)(nil),                    // 57: codewire.v1.AddBoundCredentialRequest
-	(*AddBoundCredentialResponse)(nil),                   // 58: codewire.v1.AddBoundCredentialResponse
-	(*UpdateBoundCredentialRequest)(nil),                 // 59: codewire.v1.UpdateBoundCredentialRequest
-	(*UpdateBoundCredentialResponse)(nil),                // 60: codewire.v1.UpdateBoundCredentialResponse
-	(*RenameCredentialRequest)(nil),                      // 61: codewire.v1.RenameCredentialRequest
-	(*RenameCredentialResponse)(nil),                     // 62: codewire.v1.RenameCredentialResponse
-	(*RotateApiKeyCredentialRequest)(nil),                // 63: codewire.v1.RotateApiKeyCredentialRequest
-	(*RotateApiKeyCredentialResponse)(nil),               // 64: codewire.v1.RotateApiKeyCredentialResponse
-	(*CodexDeviceChallenge)(nil),                         // 65: codewire.v1.CodexDeviceChallenge
-	(*EnrollCodexResponse)(nil),                          // 66: codewire.v1.EnrollCodexResponse
-	(*GithubDeviceChallenge)(nil),                        // 67: codewire.v1.GithubDeviceChallenge
-	(*EnrollGithubResponse)(nil),                         // 68: codewire.v1.EnrollGithubResponse
-	(*GithubAppPendingPermissions)(nil),                  // 69: codewire.v1.GithubAppPendingPermissions
-	(*CompleteGithubAppAuthorizationRequest)(nil),        // 70: codewire.v1.CompleteGithubAppAuthorizationRequest
-	(*CompleteGithubAppAuthorizationResponse)(nil),       // 71: codewire.v1.CompleteGithubAppAuthorizationResponse
-	(*RevokeCredentialRequest)(nil),                      // 72: codewire.v1.RevokeCredentialRequest
-	(*RevokeCredentialResponse)(nil),                     // 73: codewire.v1.RevokeCredentialResponse
-	(*ProviderRevocation)(nil),                           // 74: codewire.v1.ProviderRevocation
-	(*DeleteCredentialRequest)(nil),                      // 75: codewire.v1.DeleteCredentialRequest
-	(*DeleteCredentialResponse)(nil),                     // 76: codewire.v1.DeleteCredentialResponse
+	(*AddBedrockCredentialRequest)(nil),                  // 29: codewire.v1.AddBedrockCredentialRequest
+	(*AddBedrockCredentialResponse)(nil),                 // 30: codewire.v1.AddBedrockCredentialResponse
+	(*AddClaudeSubscriptionTokenCredentialRequest)(nil),  // 31: codewire.v1.AddClaudeSubscriptionTokenCredentialRequest
+	(*AddClaudeSubscriptionTokenCredentialResponse)(nil), // 32: codewire.v1.AddClaudeSubscriptionTokenCredentialResponse
+	(*StartClaudeSignInRequest)(nil),                     // 33: codewire.v1.StartClaudeSignInRequest
+	(*StartClaudeSignInResponse)(nil),                    // 34: codewire.v1.StartClaudeSignInResponse
+	(*CompleteClaudeSignInRequest)(nil),                  // 35: codewire.v1.CompleteClaudeSignInRequest
+	(*CompleteClaudeSignInResponse)(nil),                 // 36: codewire.v1.CompleteClaudeSignInResponse
+	(*StartAntigravitySignInRequest)(nil),                // 37: codewire.v1.StartAntigravitySignInRequest
+	(*StartAntigravitySignInResponse)(nil),               // 38: codewire.v1.StartAntigravitySignInResponse
+	(*CompleteAntigravitySignInRequest)(nil),             // 39: codewire.v1.CompleteAntigravitySignInRequest
+	(*CompleteAntigravitySignInResponse)(nil),            // 40: codewire.v1.CompleteAntigravitySignInResponse
+	(*StartGmailSignInRequest)(nil),                      // 41: codewire.v1.StartGmailSignInRequest
+	(*StartGmailSignInResponse)(nil),                     // 42: codewire.v1.StartGmailSignInResponse
+	(*CompleteGmailSignInRequest)(nil),                   // 43: codewire.v1.CompleteGmailSignInRequest
+	(*CompleteGmailSignInResponse)(nil),                  // 44: codewire.v1.CompleteGmailSignInResponse
+	(*StartSlackSignInRequest)(nil),                      // 45: codewire.v1.StartSlackSignInRequest
+	(*StartSlackSignInResponse)(nil),                     // 46: codewire.v1.StartSlackSignInResponse
+	(*CompleteSlackSignInRequest)(nil),                   // 47: codewire.v1.CompleteSlackSignInRequest
+	(*CompleteSlackSignInResponse)(nil),                  // 48: codewire.v1.CompleteSlackSignInResponse
+	(*StartNotionSignInRequest)(nil),                     // 49: codewire.v1.StartNotionSignInRequest
+	(*StartNotionSignInResponse)(nil),                    // 50: codewire.v1.StartNotionSignInResponse
+	(*CompleteNotionSignInRequest)(nil),                  // 51: codewire.v1.CompleteNotionSignInRequest
+	(*CompleteNotionSignInResponse)(nil),                 // 52: codewire.v1.CompleteNotionSignInResponse
+	(*AddMessagingCredentialRequest)(nil),                // 53: codewire.v1.AddMessagingCredentialRequest
+	(*AddMessagingCredentialResponse)(nil),               // 54: codewire.v1.AddMessagingCredentialResponse
+	(*VerifySendblueContactRequest)(nil),                 // 55: codewire.v1.VerifySendblueContactRequest
+	(*VerifySendblueContactResponse)(nil),                // 56: codewire.v1.VerifySendblueContactResponse
+	(*AddRegistryCredentialRequest)(nil),                 // 57: codewire.v1.AddRegistryCredentialRequest
+	(*AddRegistryCredentialResponse)(nil),                // 58: codewire.v1.AddRegistryCredentialResponse
+	(*AddBoundCredentialRequest)(nil),                    // 59: codewire.v1.AddBoundCredentialRequest
+	(*AddBoundCredentialResponse)(nil),                   // 60: codewire.v1.AddBoundCredentialResponse
+	(*UpdateBoundCredentialRequest)(nil),                 // 61: codewire.v1.UpdateBoundCredentialRequest
+	(*UpdateBoundCredentialResponse)(nil),                // 62: codewire.v1.UpdateBoundCredentialResponse
+	(*RenameCredentialRequest)(nil),                      // 63: codewire.v1.RenameCredentialRequest
+	(*RenameCredentialResponse)(nil),                     // 64: codewire.v1.RenameCredentialResponse
+	(*RotateApiKeyCredentialRequest)(nil),                // 65: codewire.v1.RotateApiKeyCredentialRequest
+	(*RotateApiKeyCredentialResponse)(nil),               // 66: codewire.v1.RotateApiKeyCredentialResponse
+	(*CodexDeviceChallenge)(nil),                         // 67: codewire.v1.CodexDeviceChallenge
+	(*EnrollCodexResponse)(nil),                          // 68: codewire.v1.EnrollCodexResponse
+	(*GithubDeviceChallenge)(nil),                        // 69: codewire.v1.GithubDeviceChallenge
+	(*EnrollGithubResponse)(nil),                         // 70: codewire.v1.EnrollGithubResponse
+	(*GithubAppPendingPermissions)(nil),                  // 71: codewire.v1.GithubAppPendingPermissions
+	(*CompleteGithubAppAuthorizationRequest)(nil),        // 72: codewire.v1.CompleteGithubAppAuthorizationRequest
+	(*CompleteGithubAppAuthorizationResponse)(nil),       // 73: codewire.v1.CompleteGithubAppAuthorizationResponse
+	(*RevokeCredentialRequest)(nil),                      // 74: codewire.v1.RevokeCredentialRequest
+	(*RevokeCredentialResponse)(nil),                     // 75: codewire.v1.RevokeCredentialResponse
+	(*ProviderRevocation)(nil),                           // 76: codewire.v1.ProviderRevocation
+	(*DeleteCredentialRequest)(nil),                      // 77: codewire.v1.DeleteCredentialRequest
+	(*DeleteCredentialResponse)(nil),                     // 78: codewire.v1.DeleteCredentialResponse
 }
 var file_codewire_v1_credential_proto_depIdxs = []int32{
-	69, // 0: codewire.v1.ListGithubPendingPermissionsResponse.pending_permissions:type_name -> codewire.v1.GithubAppPendingPermissions
+	71, // 0: codewire.v1.ListGithubPendingPermissionsResponse.pending_permissions:type_name -> codewire.v1.GithubAppPendingPermissions
 	10, // 1: codewire.v1.ListGithubRepositoriesResponse.repositories:type_name -> codewire.v1.GithubRepository
 	0,  // 2: codewire.v1.Credential.authentication_kind:type_name -> codewire.v1.CredentialAuthenticationKind
 	1,  // 3: codewire.v1.Credential.status:type_name -> codewire.v1.CredentialStatus
@@ -5974,100 +6133,103 @@ var file_codewire_v1_credential_proto_depIdxs = []int32{
 	12, // 9: codewire.v1.ListCredentialsResponse.credentials:type_name -> codewire.v1.Credential
 	12, // 10: codewire.v1.GetCredentialResponse.credential:type_name -> codewire.v1.Credential
 	12, // 11: codewire.v1.AddApiKeyCredentialResponse.credential:type_name -> codewire.v1.Credential
-	12, // 12: codewire.v1.AddClaudeSubscriptionTokenCredentialResponse.credential:type_name -> codewire.v1.Credential
-	12, // 13: codewire.v1.CompleteClaudeSignInResponse.credential:type_name -> codewire.v1.Credential
-	12, // 14: codewire.v1.CompleteAntigravitySignInResponse.credential:type_name -> codewire.v1.Credential
-	12, // 15: codewire.v1.CompleteGmailSignInResponse.credential:type_name -> codewire.v1.Credential
-	12, // 16: codewire.v1.CompleteSlackSignInResponse.credential:type_name -> codewire.v1.Credential
-	12, // 17: codewire.v1.CompleteNotionSignInResponse.credential:type_name -> codewire.v1.Credential
-	12, // 18: codewire.v1.AddMessagingCredentialResponse.credential:type_name -> codewire.v1.Credential
-	12, // 19: codewire.v1.AddRegistryCredentialResponse.credential:type_name -> codewire.v1.Credential
-	12, // 20: codewire.v1.AddBoundCredentialResponse.credential:type_name -> codewire.v1.Credential
-	12, // 21: codewire.v1.UpdateBoundCredentialResponse.credential:type_name -> codewire.v1.Credential
-	12, // 22: codewire.v1.RenameCredentialResponse.credential:type_name -> codewire.v1.Credential
-	12, // 23: codewire.v1.RotateApiKeyCredentialResponse.credential:type_name -> codewire.v1.Credential
-	65, // 24: codewire.v1.EnrollCodexResponse.challenge:type_name -> codewire.v1.CodexDeviceChallenge
-	12, // 25: codewire.v1.EnrollCodexResponse.credential:type_name -> codewire.v1.Credential
-	26, // 26: codewire.v1.EnrollCodexResponse.heartbeat:type_name -> codewire.v1.EnrollmentHeartbeat
-	67, // 27: codewire.v1.EnrollGithubResponse.challenge:type_name -> codewire.v1.GithubDeviceChallenge
-	12, // 28: codewire.v1.EnrollGithubResponse.credential:type_name -> codewire.v1.Credential
-	26, // 29: codewire.v1.EnrollGithubResponse.heartbeat:type_name -> codewire.v1.EnrollmentHeartbeat
-	69, // 30: codewire.v1.EnrollGithubResponse.pending_permissions:type_name -> codewire.v1.GithubAppPendingPermissions
-	2,  // 31: codewire.v1.GithubAppPendingPermissions.account_kind:type_name -> codewire.v1.GithubAppAccountKind
-	12, // 32: codewire.v1.CompleteGithubAppAuthorizationResponse.credential:type_name -> codewire.v1.Credential
-	69, // 33: codewire.v1.CompleteGithubAppAuthorizationResponse.pending_permissions:type_name -> codewire.v1.GithubAppPendingPermissions
-	12, // 34: codewire.v1.RevokeCredentialResponse.credential:type_name -> codewire.v1.Credential
-	74, // 35: codewire.v1.RevokeCredentialResponse.provider_revocation:type_name -> codewire.v1.ProviderRevocation
-	3,  // 36: codewire.v1.ProviderRevocation.outcome:type_name -> codewire.v1.ProviderRevocationOutcome
-	4,  // 37: codewire.v1.ProviderRevocation.failure:type_name -> codewire.v1.ProviderRevocationFailure
-	74, // 38: codewire.v1.DeleteCredentialResponse.provider_revocation:type_name -> codewire.v1.ProviderRevocation
-	20, // 39: codewire.v1.CredentialService.ListCredentials:input_type -> codewire.v1.ListCredentialsRequest
-	22, // 40: codewire.v1.CredentialService.GetCredential:input_type -> codewire.v1.GetCredentialRequest
-	9,  // 41: codewire.v1.GithubRepositoryService.ListGithubRepositories:input_type -> codewire.v1.ListGithubRepositoriesRequest
-	7,  // 42: codewire.v1.GithubRepositoryService.ListGithubPendingPermissions:input_type -> codewire.v1.ListGithubPendingPermissionsRequest
-	5,  // 43: codewire.v1.GithubRepositoryService.ReadGithubRepositoryProjectYaml:input_type -> codewire.v1.ReadGithubRepositoryProjectYamlRequest
-	24, // 44: codewire.v1.CredentialMutationService.EnrollCodex:input_type -> codewire.v1.EnrollCodexRequest
-	25, // 45: codewire.v1.CredentialMutationService.EnrollGithub:input_type -> codewire.v1.EnrollGithubRequest
-	70, // 46: codewire.v1.CredentialMutationService.CompleteGithubAppAuthorization:input_type -> codewire.v1.CompleteGithubAppAuthorizationRequest
-	27, // 47: codewire.v1.CredentialMutationService.AddApiKeyCredential:input_type -> codewire.v1.AddApiKeyCredentialRequest
-	29, // 48: codewire.v1.CredentialMutationService.AddClaudeSubscriptionTokenCredential:input_type -> codewire.v1.AddClaudeSubscriptionTokenCredentialRequest
-	31, // 49: codewire.v1.CredentialMutationService.StartClaudeSignIn:input_type -> codewire.v1.StartClaudeSignInRequest
-	33, // 50: codewire.v1.CredentialMutationService.CompleteClaudeSignIn:input_type -> codewire.v1.CompleteClaudeSignInRequest
-	35, // 51: codewire.v1.CredentialMutationService.StartAntigravitySignIn:input_type -> codewire.v1.StartAntigravitySignInRequest
-	37, // 52: codewire.v1.CredentialMutationService.CompleteAntigravitySignIn:input_type -> codewire.v1.CompleteAntigravitySignInRequest
-	39, // 53: codewire.v1.CredentialMutationService.StartGmailSignIn:input_type -> codewire.v1.StartGmailSignInRequest
-	41, // 54: codewire.v1.CredentialMutationService.CompleteGmailSignIn:input_type -> codewire.v1.CompleteGmailSignInRequest
-	43, // 55: codewire.v1.CredentialMutationService.StartSlackSignIn:input_type -> codewire.v1.StartSlackSignInRequest
-	45, // 56: codewire.v1.CredentialMutationService.CompleteSlackSignIn:input_type -> codewire.v1.CompleteSlackSignInRequest
-	47, // 57: codewire.v1.CredentialMutationService.StartNotionSignIn:input_type -> codewire.v1.StartNotionSignInRequest
-	49, // 58: codewire.v1.CredentialMutationService.CompleteNotionSignIn:input_type -> codewire.v1.CompleteNotionSignInRequest
-	51, // 59: codewire.v1.CredentialMutationService.AddMessagingCredential:input_type -> codewire.v1.AddMessagingCredentialRequest
-	53, // 60: codewire.v1.CredentialMutationService.VerifySendblueContact:input_type -> codewire.v1.VerifySendblueContactRequest
-	55, // 61: codewire.v1.CredentialMutationService.AddRegistryCredential:input_type -> codewire.v1.AddRegistryCredentialRequest
-	57, // 62: codewire.v1.CredentialMutationService.AddBoundCredential:input_type -> codewire.v1.AddBoundCredentialRequest
-	59, // 63: codewire.v1.CredentialMutationService.UpdateBoundCredential:input_type -> codewire.v1.UpdateBoundCredentialRequest
-	61, // 64: codewire.v1.CredentialMutationService.RenameCredential:input_type -> codewire.v1.RenameCredentialRequest
-	63, // 65: codewire.v1.CredentialMutationService.RotateApiKeyCredential:input_type -> codewire.v1.RotateApiKeyCredentialRequest
-	16, // 66: codewire.v1.CredentialMutationService.GenerateSshCredential:input_type -> codewire.v1.GenerateSshCredentialRequest
-	18, // 67: codewire.v1.CredentialMutationService.AddSshCredential:input_type -> codewire.v1.AddSshCredentialRequest
-	72, // 68: codewire.v1.CredentialMutationService.RevokeCredential:input_type -> codewire.v1.RevokeCredentialRequest
-	75, // 69: codewire.v1.CredentialMutationService.DeleteCredential:input_type -> codewire.v1.DeleteCredentialRequest
-	21, // 70: codewire.v1.CredentialService.ListCredentials:output_type -> codewire.v1.ListCredentialsResponse
-	23, // 71: codewire.v1.CredentialService.GetCredential:output_type -> codewire.v1.GetCredentialResponse
-	11, // 72: codewire.v1.GithubRepositoryService.ListGithubRepositories:output_type -> codewire.v1.ListGithubRepositoriesResponse
-	8,  // 73: codewire.v1.GithubRepositoryService.ListGithubPendingPermissions:output_type -> codewire.v1.ListGithubPendingPermissionsResponse
-	6,  // 74: codewire.v1.GithubRepositoryService.ReadGithubRepositoryProjectYaml:output_type -> codewire.v1.ReadGithubRepositoryProjectYamlResponse
-	66, // 75: codewire.v1.CredentialMutationService.EnrollCodex:output_type -> codewire.v1.EnrollCodexResponse
-	68, // 76: codewire.v1.CredentialMutationService.EnrollGithub:output_type -> codewire.v1.EnrollGithubResponse
-	71, // 77: codewire.v1.CredentialMutationService.CompleteGithubAppAuthorization:output_type -> codewire.v1.CompleteGithubAppAuthorizationResponse
-	28, // 78: codewire.v1.CredentialMutationService.AddApiKeyCredential:output_type -> codewire.v1.AddApiKeyCredentialResponse
-	30, // 79: codewire.v1.CredentialMutationService.AddClaudeSubscriptionTokenCredential:output_type -> codewire.v1.AddClaudeSubscriptionTokenCredentialResponse
-	32, // 80: codewire.v1.CredentialMutationService.StartClaudeSignIn:output_type -> codewire.v1.StartClaudeSignInResponse
-	34, // 81: codewire.v1.CredentialMutationService.CompleteClaudeSignIn:output_type -> codewire.v1.CompleteClaudeSignInResponse
-	36, // 82: codewire.v1.CredentialMutationService.StartAntigravitySignIn:output_type -> codewire.v1.StartAntigravitySignInResponse
-	38, // 83: codewire.v1.CredentialMutationService.CompleteAntigravitySignIn:output_type -> codewire.v1.CompleteAntigravitySignInResponse
-	40, // 84: codewire.v1.CredentialMutationService.StartGmailSignIn:output_type -> codewire.v1.StartGmailSignInResponse
-	42, // 85: codewire.v1.CredentialMutationService.CompleteGmailSignIn:output_type -> codewire.v1.CompleteGmailSignInResponse
-	44, // 86: codewire.v1.CredentialMutationService.StartSlackSignIn:output_type -> codewire.v1.StartSlackSignInResponse
-	46, // 87: codewire.v1.CredentialMutationService.CompleteSlackSignIn:output_type -> codewire.v1.CompleteSlackSignInResponse
-	48, // 88: codewire.v1.CredentialMutationService.StartNotionSignIn:output_type -> codewire.v1.StartNotionSignInResponse
-	50, // 89: codewire.v1.CredentialMutationService.CompleteNotionSignIn:output_type -> codewire.v1.CompleteNotionSignInResponse
-	52, // 90: codewire.v1.CredentialMutationService.AddMessagingCredential:output_type -> codewire.v1.AddMessagingCredentialResponse
-	54, // 91: codewire.v1.CredentialMutationService.VerifySendblueContact:output_type -> codewire.v1.VerifySendblueContactResponse
-	56, // 92: codewire.v1.CredentialMutationService.AddRegistryCredential:output_type -> codewire.v1.AddRegistryCredentialResponse
-	58, // 93: codewire.v1.CredentialMutationService.AddBoundCredential:output_type -> codewire.v1.AddBoundCredentialResponse
-	60, // 94: codewire.v1.CredentialMutationService.UpdateBoundCredential:output_type -> codewire.v1.UpdateBoundCredentialResponse
-	62, // 95: codewire.v1.CredentialMutationService.RenameCredential:output_type -> codewire.v1.RenameCredentialResponse
-	64, // 96: codewire.v1.CredentialMutationService.RotateApiKeyCredential:output_type -> codewire.v1.RotateApiKeyCredentialResponse
-	17, // 97: codewire.v1.CredentialMutationService.GenerateSshCredential:output_type -> codewire.v1.GenerateSshCredentialResponse
-	19, // 98: codewire.v1.CredentialMutationService.AddSshCredential:output_type -> codewire.v1.AddSshCredentialResponse
-	73, // 99: codewire.v1.CredentialMutationService.RevokeCredential:output_type -> codewire.v1.RevokeCredentialResponse
-	76, // 100: codewire.v1.CredentialMutationService.DeleteCredential:output_type -> codewire.v1.DeleteCredentialResponse
-	70, // [70:101] is the sub-list for method output_type
-	39, // [39:70] is the sub-list for method input_type
-	39, // [39:39] is the sub-list for extension type_name
-	39, // [39:39] is the sub-list for extension extendee
-	0,  // [0:39] is the sub-list for field type_name
+	12, // 12: codewire.v1.AddBedrockCredentialResponse.credential:type_name -> codewire.v1.Credential
+	12, // 13: codewire.v1.AddClaudeSubscriptionTokenCredentialResponse.credential:type_name -> codewire.v1.Credential
+	12, // 14: codewire.v1.CompleteClaudeSignInResponse.credential:type_name -> codewire.v1.Credential
+	12, // 15: codewire.v1.CompleteAntigravitySignInResponse.credential:type_name -> codewire.v1.Credential
+	12, // 16: codewire.v1.CompleteGmailSignInResponse.credential:type_name -> codewire.v1.Credential
+	12, // 17: codewire.v1.CompleteSlackSignInResponse.credential:type_name -> codewire.v1.Credential
+	12, // 18: codewire.v1.CompleteNotionSignInResponse.credential:type_name -> codewire.v1.Credential
+	12, // 19: codewire.v1.AddMessagingCredentialResponse.credential:type_name -> codewire.v1.Credential
+	12, // 20: codewire.v1.AddRegistryCredentialResponse.credential:type_name -> codewire.v1.Credential
+	12, // 21: codewire.v1.AddBoundCredentialResponse.credential:type_name -> codewire.v1.Credential
+	12, // 22: codewire.v1.UpdateBoundCredentialResponse.credential:type_name -> codewire.v1.Credential
+	12, // 23: codewire.v1.RenameCredentialResponse.credential:type_name -> codewire.v1.Credential
+	12, // 24: codewire.v1.RotateApiKeyCredentialResponse.credential:type_name -> codewire.v1.Credential
+	67, // 25: codewire.v1.EnrollCodexResponse.challenge:type_name -> codewire.v1.CodexDeviceChallenge
+	12, // 26: codewire.v1.EnrollCodexResponse.credential:type_name -> codewire.v1.Credential
+	26, // 27: codewire.v1.EnrollCodexResponse.heartbeat:type_name -> codewire.v1.EnrollmentHeartbeat
+	69, // 28: codewire.v1.EnrollGithubResponse.challenge:type_name -> codewire.v1.GithubDeviceChallenge
+	12, // 29: codewire.v1.EnrollGithubResponse.credential:type_name -> codewire.v1.Credential
+	26, // 30: codewire.v1.EnrollGithubResponse.heartbeat:type_name -> codewire.v1.EnrollmentHeartbeat
+	71, // 31: codewire.v1.EnrollGithubResponse.pending_permissions:type_name -> codewire.v1.GithubAppPendingPermissions
+	2,  // 32: codewire.v1.GithubAppPendingPermissions.account_kind:type_name -> codewire.v1.GithubAppAccountKind
+	12, // 33: codewire.v1.CompleteGithubAppAuthorizationResponse.credential:type_name -> codewire.v1.Credential
+	71, // 34: codewire.v1.CompleteGithubAppAuthorizationResponse.pending_permissions:type_name -> codewire.v1.GithubAppPendingPermissions
+	12, // 35: codewire.v1.RevokeCredentialResponse.credential:type_name -> codewire.v1.Credential
+	76, // 36: codewire.v1.RevokeCredentialResponse.provider_revocation:type_name -> codewire.v1.ProviderRevocation
+	3,  // 37: codewire.v1.ProviderRevocation.outcome:type_name -> codewire.v1.ProviderRevocationOutcome
+	4,  // 38: codewire.v1.ProviderRevocation.failure:type_name -> codewire.v1.ProviderRevocationFailure
+	76, // 39: codewire.v1.DeleteCredentialResponse.provider_revocation:type_name -> codewire.v1.ProviderRevocation
+	20, // 40: codewire.v1.CredentialService.ListCredentials:input_type -> codewire.v1.ListCredentialsRequest
+	22, // 41: codewire.v1.CredentialService.GetCredential:input_type -> codewire.v1.GetCredentialRequest
+	9,  // 42: codewire.v1.GithubRepositoryService.ListGithubRepositories:input_type -> codewire.v1.ListGithubRepositoriesRequest
+	7,  // 43: codewire.v1.GithubRepositoryService.ListGithubPendingPermissions:input_type -> codewire.v1.ListGithubPendingPermissionsRequest
+	5,  // 44: codewire.v1.GithubRepositoryService.ReadGithubRepositoryProjectYaml:input_type -> codewire.v1.ReadGithubRepositoryProjectYamlRequest
+	24, // 45: codewire.v1.CredentialMutationService.EnrollCodex:input_type -> codewire.v1.EnrollCodexRequest
+	25, // 46: codewire.v1.CredentialMutationService.EnrollGithub:input_type -> codewire.v1.EnrollGithubRequest
+	72, // 47: codewire.v1.CredentialMutationService.CompleteGithubAppAuthorization:input_type -> codewire.v1.CompleteGithubAppAuthorizationRequest
+	27, // 48: codewire.v1.CredentialMutationService.AddApiKeyCredential:input_type -> codewire.v1.AddApiKeyCredentialRequest
+	29, // 49: codewire.v1.CredentialMutationService.AddBedrockCredential:input_type -> codewire.v1.AddBedrockCredentialRequest
+	31, // 50: codewire.v1.CredentialMutationService.AddClaudeSubscriptionTokenCredential:input_type -> codewire.v1.AddClaudeSubscriptionTokenCredentialRequest
+	33, // 51: codewire.v1.CredentialMutationService.StartClaudeSignIn:input_type -> codewire.v1.StartClaudeSignInRequest
+	35, // 52: codewire.v1.CredentialMutationService.CompleteClaudeSignIn:input_type -> codewire.v1.CompleteClaudeSignInRequest
+	37, // 53: codewire.v1.CredentialMutationService.StartAntigravitySignIn:input_type -> codewire.v1.StartAntigravitySignInRequest
+	39, // 54: codewire.v1.CredentialMutationService.CompleteAntigravitySignIn:input_type -> codewire.v1.CompleteAntigravitySignInRequest
+	41, // 55: codewire.v1.CredentialMutationService.StartGmailSignIn:input_type -> codewire.v1.StartGmailSignInRequest
+	43, // 56: codewire.v1.CredentialMutationService.CompleteGmailSignIn:input_type -> codewire.v1.CompleteGmailSignInRequest
+	45, // 57: codewire.v1.CredentialMutationService.StartSlackSignIn:input_type -> codewire.v1.StartSlackSignInRequest
+	47, // 58: codewire.v1.CredentialMutationService.CompleteSlackSignIn:input_type -> codewire.v1.CompleteSlackSignInRequest
+	49, // 59: codewire.v1.CredentialMutationService.StartNotionSignIn:input_type -> codewire.v1.StartNotionSignInRequest
+	51, // 60: codewire.v1.CredentialMutationService.CompleteNotionSignIn:input_type -> codewire.v1.CompleteNotionSignInRequest
+	53, // 61: codewire.v1.CredentialMutationService.AddMessagingCredential:input_type -> codewire.v1.AddMessagingCredentialRequest
+	55, // 62: codewire.v1.CredentialMutationService.VerifySendblueContact:input_type -> codewire.v1.VerifySendblueContactRequest
+	57, // 63: codewire.v1.CredentialMutationService.AddRegistryCredential:input_type -> codewire.v1.AddRegistryCredentialRequest
+	59, // 64: codewire.v1.CredentialMutationService.AddBoundCredential:input_type -> codewire.v1.AddBoundCredentialRequest
+	61, // 65: codewire.v1.CredentialMutationService.UpdateBoundCredential:input_type -> codewire.v1.UpdateBoundCredentialRequest
+	63, // 66: codewire.v1.CredentialMutationService.RenameCredential:input_type -> codewire.v1.RenameCredentialRequest
+	65, // 67: codewire.v1.CredentialMutationService.RotateApiKeyCredential:input_type -> codewire.v1.RotateApiKeyCredentialRequest
+	16, // 68: codewire.v1.CredentialMutationService.GenerateSshCredential:input_type -> codewire.v1.GenerateSshCredentialRequest
+	18, // 69: codewire.v1.CredentialMutationService.AddSshCredential:input_type -> codewire.v1.AddSshCredentialRequest
+	74, // 70: codewire.v1.CredentialMutationService.RevokeCredential:input_type -> codewire.v1.RevokeCredentialRequest
+	77, // 71: codewire.v1.CredentialMutationService.DeleteCredential:input_type -> codewire.v1.DeleteCredentialRequest
+	21, // 72: codewire.v1.CredentialService.ListCredentials:output_type -> codewire.v1.ListCredentialsResponse
+	23, // 73: codewire.v1.CredentialService.GetCredential:output_type -> codewire.v1.GetCredentialResponse
+	11, // 74: codewire.v1.GithubRepositoryService.ListGithubRepositories:output_type -> codewire.v1.ListGithubRepositoriesResponse
+	8,  // 75: codewire.v1.GithubRepositoryService.ListGithubPendingPermissions:output_type -> codewire.v1.ListGithubPendingPermissionsResponse
+	6,  // 76: codewire.v1.GithubRepositoryService.ReadGithubRepositoryProjectYaml:output_type -> codewire.v1.ReadGithubRepositoryProjectYamlResponse
+	68, // 77: codewire.v1.CredentialMutationService.EnrollCodex:output_type -> codewire.v1.EnrollCodexResponse
+	70, // 78: codewire.v1.CredentialMutationService.EnrollGithub:output_type -> codewire.v1.EnrollGithubResponse
+	73, // 79: codewire.v1.CredentialMutationService.CompleteGithubAppAuthorization:output_type -> codewire.v1.CompleteGithubAppAuthorizationResponse
+	28, // 80: codewire.v1.CredentialMutationService.AddApiKeyCredential:output_type -> codewire.v1.AddApiKeyCredentialResponse
+	30, // 81: codewire.v1.CredentialMutationService.AddBedrockCredential:output_type -> codewire.v1.AddBedrockCredentialResponse
+	32, // 82: codewire.v1.CredentialMutationService.AddClaudeSubscriptionTokenCredential:output_type -> codewire.v1.AddClaudeSubscriptionTokenCredentialResponse
+	34, // 83: codewire.v1.CredentialMutationService.StartClaudeSignIn:output_type -> codewire.v1.StartClaudeSignInResponse
+	36, // 84: codewire.v1.CredentialMutationService.CompleteClaudeSignIn:output_type -> codewire.v1.CompleteClaudeSignInResponse
+	38, // 85: codewire.v1.CredentialMutationService.StartAntigravitySignIn:output_type -> codewire.v1.StartAntigravitySignInResponse
+	40, // 86: codewire.v1.CredentialMutationService.CompleteAntigravitySignIn:output_type -> codewire.v1.CompleteAntigravitySignInResponse
+	42, // 87: codewire.v1.CredentialMutationService.StartGmailSignIn:output_type -> codewire.v1.StartGmailSignInResponse
+	44, // 88: codewire.v1.CredentialMutationService.CompleteGmailSignIn:output_type -> codewire.v1.CompleteGmailSignInResponse
+	46, // 89: codewire.v1.CredentialMutationService.StartSlackSignIn:output_type -> codewire.v1.StartSlackSignInResponse
+	48, // 90: codewire.v1.CredentialMutationService.CompleteSlackSignIn:output_type -> codewire.v1.CompleteSlackSignInResponse
+	50, // 91: codewire.v1.CredentialMutationService.StartNotionSignIn:output_type -> codewire.v1.StartNotionSignInResponse
+	52, // 92: codewire.v1.CredentialMutationService.CompleteNotionSignIn:output_type -> codewire.v1.CompleteNotionSignInResponse
+	54, // 93: codewire.v1.CredentialMutationService.AddMessagingCredential:output_type -> codewire.v1.AddMessagingCredentialResponse
+	56, // 94: codewire.v1.CredentialMutationService.VerifySendblueContact:output_type -> codewire.v1.VerifySendblueContactResponse
+	58, // 95: codewire.v1.CredentialMutationService.AddRegistryCredential:output_type -> codewire.v1.AddRegistryCredentialResponse
+	60, // 96: codewire.v1.CredentialMutationService.AddBoundCredential:output_type -> codewire.v1.AddBoundCredentialResponse
+	62, // 97: codewire.v1.CredentialMutationService.UpdateBoundCredential:output_type -> codewire.v1.UpdateBoundCredentialResponse
+	64, // 98: codewire.v1.CredentialMutationService.RenameCredential:output_type -> codewire.v1.RenameCredentialResponse
+	66, // 99: codewire.v1.CredentialMutationService.RotateApiKeyCredential:output_type -> codewire.v1.RotateApiKeyCredentialResponse
+	17, // 100: codewire.v1.CredentialMutationService.GenerateSshCredential:output_type -> codewire.v1.GenerateSshCredentialResponse
+	19, // 101: codewire.v1.CredentialMutationService.AddSshCredential:output_type -> codewire.v1.AddSshCredentialResponse
+	75, // 102: codewire.v1.CredentialMutationService.RevokeCredential:output_type -> codewire.v1.RevokeCredentialResponse
+	78, // 103: codewire.v1.CredentialMutationService.DeleteCredential:output_type -> codewire.v1.DeleteCredentialResponse
+	72, // [72:104] is the sub-list for method output_type
+	40, // [40:72] is the sub-list for method input_type
+	40, // [40:40] is the sub-list for extension type_name
+	40, // [40:40] is the sub-list for extension extendee
+	0,  // [0:40] is the sub-list for field type_name
 }
 
 func init() { file_codewire_v1_credential_proto_init() }
@@ -6088,34 +6250,35 @@ func file_codewire_v1_credential_proto_init() {
 	file_codewire_v1_credential_proto_msgTypes[20].OneofWrappers = []any{}
 	file_codewire_v1_credential_proto_msgTypes[22].OneofWrappers = []any{}
 	file_codewire_v1_credential_proto_msgTypes[24].OneofWrappers = []any{}
-	file_codewire_v1_credential_proto_msgTypes[28].OneofWrappers = []any{}
-	file_codewire_v1_credential_proto_msgTypes[32].OneofWrappers = []any{}
-	file_codewire_v1_credential_proto_msgTypes[36].OneofWrappers = []any{}
-	file_codewire_v1_credential_proto_msgTypes[40].OneofWrappers = []any{}
-	file_codewire_v1_credential_proto_msgTypes[44].OneofWrappers = []any{}
+	file_codewire_v1_credential_proto_msgTypes[26].OneofWrappers = []any{}
+	file_codewire_v1_credential_proto_msgTypes[30].OneofWrappers = []any{}
+	file_codewire_v1_credential_proto_msgTypes[34].OneofWrappers = []any{}
+	file_codewire_v1_credential_proto_msgTypes[38].OneofWrappers = []any{}
+	file_codewire_v1_credential_proto_msgTypes[42].OneofWrappers = []any{}
 	file_codewire_v1_credential_proto_msgTypes[46].OneofWrappers = []any{}
-	file_codewire_v1_credential_proto_msgTypes[50].OneofWrappers = []any{}
+	file_codewire_v1_credential_proto_msgTypes[48].OneofWrappers = []any{}
 	file_codewire_v1_credential_proto_msgTypes[52].OneofWrappers = []any{}
 	file_codewire_v1_credential_proto_msgTypes[54].OneofWrappers = []any{}
-	file_codewire_v1_credential_proto_msgTypes[58].OneofWrappers = []any{}
-	file_codewire_v1_credential_proto_msgTypes[61].OneofWrappers = []any{
+	file_codewire_v1_credential_proto_msgTypes[56].OneofWrappers = []any{}
+	file_codewire_v1_credential_proto_msgTypes[60].OneofWrappers = []any{}
+	file_codewire_v1_credential_proto_msgTypes[63].OneofWrappers = []any{
 		(*EnrollCodexResponse_Challenge)(nil),
 		(*EnrollCodexResponse_Credential)(nil),
 		(*EnrollCodexResponse_Heartbeat)(nil),
 	}
-	file_codewire_v1_credential_proto_msgTypes[63].OneofWrappers = []any{
+	file_codewire_v1_credential_proto_msgTypes[65].OneofWrappers = []any{
 		(*EnrollGithubResponse_Challenge)(nil),
 		(*EnrollGithubResponse_Credential)(nil),
 		(*EnrollGithubResponse_Heartbeat)(nil),
 	}
-	file_codewire_v1_credential_proto_msgTypes[65].OneofWrappers = []any{}
+	file_codewire_v1_credential_proto_msgTypes[67].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_codewire_v1_credential_proto_rawDesc), len(file_codewire_v1_credential_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   72,
+			NumMessages:   74,
 			NumExtensions: 0,
 			NumServices:   3,
 		},

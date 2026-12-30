@@ -275,6 +275,9 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
                 self.derive_projected_slot(placeholders, grant, &mut cached_key)
                     .await?,
             );
+            if let Some(region) = self.bedrock_region_for_grant(grant).await? {
+                projected = projected.with_bedrock_region(region);
+            }
         }
         if let Some(grant) = openai {
             projected = projected.with_openai(
@@ -337,6 +340,35 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
             );
         }
         Ok(projected)
+    }
+
+    async fn bedrock_region_for_grant(
+        &self,
+        grant: &DerivedGrant,
+    ) -> Result<Option<&'static str>, BrokerLeaseError> {
+        let user_owner = codewire_access::Owner::User(self.session.context.user_id.clone());
+        match self
+            .credentials
+            .record(&user_owner, &grant.credential_id)
+            .await
+        {
+            Ok(record) => return Ok(record.metadata.bedrock_region()),
+            Err(PlatformCredentialError::NotFound) => {}
+            Err(_) => return Err(BrokerLeaseError::Unavailable),
+        }
+        if let Some(org_id) = &self.session.context.organization_id {
+            let org_owner = codewire_access::Owner::Organization(org_id.clone());
+            match self
+                .credentials
+                .record(&org_owner, &grant.credential_id)
+                .await
+            {
+                Ok(record) => return Ok(record.metadata.bedrock_region()),
+                Err(PlatformCredentialError::NotFound) => {}
+                Err(_) => return Err(BrokerLeaseError::Unavailable),
+            }
+        }
+        Ok(None)
     }
 
     async fn derive_projected_slot(

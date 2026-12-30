@@ -24,12 +24,12 @@ use crate::commands::{CredentialGenerateArgs, CredentialsCommand, OutputFormat};
 
 /// The type positional's help, the same for both verbs: every picker type's
 /// word, in picker order.
-pub(in crate::commands) const TYPE_HELP: &str = "codex, github, claude-token, anthropic, openai, gemini, amp, kimi, zai, antigravity, ssh, registry or bound";
+pub(in crate::commands) const TYPE_HELP: &str = "codex, github, claude-token, anthropic, bedrock, openai, gemini, amp, kimi, zai, antigravity, ssh, registry or bound";
 pub(in crate::commands) const KEY_FILE_HELP: &str = "OpenSSH private-key file to import, for ssh";
 pub(in crate::commands) const YES_HELP: &str = "Confirm reconnecting an existing named credential";
 /// `add`'s and `connect`'s one help line: what each of the registry's flows
 /// does, since both verbs run every type's own flow.
-pub(in crate::commands) const ADD_AND_CONNECT_ABOUT: &str = "Sign in, paste a key or token, add a container registry or host-bound token, or set up an SSH key; asks for anything missing at a terminal";
+pub(in crate::commands) const ADD_AND_CONNECT_ABOUT: &str = "Sign in, paste a key or token, add a container registry, AWS Bedrock or host-bound token, or set up an SSH key; asks for anything missing at a terminal";
 
 /// Registry- and host-bound-specific flags accepted by `add registry` and
 /// `add bound` (and rejected for every other credential type by [`route`]).
@@ -88,6 +88,12 @@ pub(crate) struct RegistryAddArgs {
         help = "Optional short ASCII placeholder prefix (for example vt_), for bound"
     )]
     pub(crate) prefix: Option<String>,
+    #[arg(
+        long,
+        value_name = "REGION",
+        help = "Commercial AWS Bedrock region (for example us-east-1), for bedrock"
+    )]
+    pub(crate) region: Option<String>,
 }
 
 impl RegistryAddArgs {
@@ -102,6 +108,7 @@ impl RegistryAddArgs {
             self.token_endpoint.is_none(),
             "--token-endpoint doesn't apply to {label}"
         );
+        anyhow::ensure!(self.region.is_none(), "--region doesn't apply to {label}");
         self.ensure_registry_only(label)
     }
 
@@ -111,6 +118,7 @@ impl RegistryAddArgs {
         anyhow::ensure!(self.scheme.is_none(), "--scheme doesn't apply to {label}");
         anyhow::ensure!(self.env_var.is_none(), "--env-var doesn't apply to {label}");
         anyhow::ensure!(self.prefix.is_none(), "--prefix doesn't apply to {label}");
+        anyhow::ensure!(self.region.is_none(), "--region doesn't apply to {label}");
         Ok(())
     }
 
@@ -120,6 +128,26 @@ impl RegistryAddArgs {
             self.token_endpoint.is_none(),
             "--token-endpoint doesn't apply to {label}"
         );
+        anyhow::ensure!(self.region.is_none(), "--region doesn't apply to {label}");
+        Ok(())
+    }
+
+    pub(crate) fn ensure_bedrock_only(&self, label: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(self.preset.is_none(), "--preset doesn't apply to {label}");
+        anyhow::ensure!(self.hosts.is_empty(), "--host doesn't apply to {label}");
+        anyhow::ensure!(
+            self.username.is_none(),
+            "--username doesn't apply to {label}"
+        );
+        anyhow::ensure!(
+            self.token_endpoint.is_none(),
+            "--token-endpoint doesn't apply to {label}"
+        );
+        anyhow::ensure!(!self.basic, "--basic doesn't apply to {label}");
+        anyhow::ensure!(self.headers.is_empty(), "--header doesn't apply to {label}");
+        anyhow::ensure!(self.scheme.is_none(), "--scheme doesn't apply to {label}");
+        anyhow::ensure!(self.env_var.is_none(), "--env-var doesn't apply to {label}");
+        anyhow::ensure!(self.prefix.is_none(), "--prefix doesn't apply to {label}");
         Ok(())
     }
 }
@@ -299,6 +327,14 @@ pub(in crate::commands) fn route(command: &mut CredentialsCommand) -> anyhow::Re
                 }
                 CredentialFlow::Bound => {
                     typed.registry.ensure_bound_only(row.label)?;
+                    anyhow::ensure!(
+                        typed.account_hint.is_none(),
+                        "--account-hint doesn't apply to {}",
+                        row.label
+                    );
+                }
+                CredentialFlow::Bedrock => {
+                    typed.registry.ensure_bedrock_only(row.label)?;
                     anyhow::ensure!(
                         typed.account_hint.is_none(),
                         "--account-hint doesn't apply to {}",

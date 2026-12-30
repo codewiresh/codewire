@@ -292,6 +292,36 @@ impl CredentialMutationService for Service {
         })
     }
 
+    async fn add_bedrock_credential(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::AddBedrockCredentialRequest>,
+    ) -> ServiceResult<proto::AddBedrockCredentialResponse> {
+        let authority = authority(&ctx)?;
+        let mut request = request.to_owned_message();
+        let secret_bytes = zeroize::Zeroizing::new(std::mem::take(&mut request.secret_access_key));
+        let secret_access_key = std::str::from_utf8(&secret_bytes)
+            .map_err(|_| error(Error::InvalidInput))?
+            .to_owned();
+        drop(secret_bytes);
+        let metadata = self
+            .owner
+            .add_bedrock(
+                authority,
+                request.name,
+                request.region,
+                request.access_key_id,
+                secret_access_key,
+                request.expires_at_unix,
+            )
+            .await
+            .map_err(error)?;
+        connectrpc::Response::ok(proto::AddBedrockCredentialResponse {
+            credential: Some(credential(metadata)).into(),
+            ..Default::default()
+        })
+    }
+
     async fn add_claude_subscription_token_credential(
         &self,
         ctx: RequestContext,
@@ -809,6 +839,7 @@ pub(super) fn credential(metadata: CredentialMetadata) -> proto::Credential {
             CredentialAuthKind::GitHubApp => proto::CredentialAuthenticationKind::GithubApp,
             CredentialAuthKind::SshKey => proto::CredentialAuthenticationKind::SshKey,
             CredentialAuthKind::ClaudeSignIn => proto::CredentialAuthenticationKind::ClaudeSignIn,
+            CredentialAuthKind::AwsAccessKey => proto::CredentialAuthenticationKind::AwsAccessKey,
         }
         .into(),
         account_hint: metadata.account_hint,

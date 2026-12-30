@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .credential_pb2 import AddApiKeyCredentialRequest, AddApiKeyCredentialResponse, AddBoundCredentialRequest, AddBoundCredentialResponse, AddClaudeSubscriptionTokenCredentialRequest, AddClaudeSubscriptionTokenCredentialResponse, AddMessagingCredentialRequest, AddMessagingCredentialResponse, AddRegistryCredentialRequest, AddRegistryCredentialResponse, AddSshCredentialRequest, AddSshCredentialResponse, CompleteAntigravitySignInRequest, CompleteAntigravitySignInResponse, CompleteClaudeSignInRequest, CompleteClaudeSignInResponse, CompleteGithubAppAuthorizationRequest, CompleteGithubAppAuthorizationResponse, CompleteGmailSignInRequest, CompleteGmailSignInResponse, CompleteNotionSignInRequest, CompleteNotionSignInResponse, CompleteSlackSignInRequest, CompleteSlackSignInResponse, DeleteCredentialRequest, DeleteCredentialResponse, EnrollCodexRequest, EnrollCodexResponse, EnrollGithubRequest, EnrollGithubResponse, GenerateSshCredentialRequest, GenerateSshCredentialResponse, GetCredentialRequest, GetCredentialResponse, ListCredentialsRequest, ListCredentialsResponse, ListGithubPendingPermissionsRequest, ListGithubPendingPermissionsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ReadGithubRepositoryProjectYamlRequest, ReadGithubRepositoryProjectYamlResponse, RenameCredentialRequest, RenameCredentialResponse, RevokeCredentialRequest, RevokeCredentialResponse, RotateApiKeyCredentialRequest, RotateApiKeyCredentialResponse, StartAntigravitySignInRequest, StartAntigravitySignInResponse, StartClaudeSignInRequest, StartClaudeSignInResponse, StartGmailSignInRequest, StartGmailSignInResponse, StartNotionSignInRequest, StartNotionSignInResponse, StartSlackSignInRequest, StartSlackSignInResponse, UpdateBoundCredentialRequest, UpdateBoundCredentialResponse, VerifySendblueContactRequest, VerifySendblueContactResponse
+from .credential_pb2 import AddApiKeyCredentialRequest, AddApiKeyCredentialResponse, AddBedrockCredentialRequest, AddBedrockCredentialResponse, AddBoundCredentialRequest, AddBoundCredentialResponse, AddClaudeSubscriptionTokenCredentialRequest, AddClaudeSubscriptionTokenCredentialResponse, AddMessagingCredentialRequest, AddMessagingCredentialResponse, AddRegistryCredentialRequest, AddRegistryCredentialResponse, AddSshCredentialRequest, AddSshCredentialResponse, CompleteAntigravitySignInRequest, CompleteAntigravitySignInResponse, CompleteClaudeSignInRequest, CompleteClaudeSignInResponse, CompleteGithubAppAuthorizationRequest, CompleteGithubAppAuthorizationResponse, CompleteGmailSignInRequest, CompleteGmailSignInResponse, CompleteNotionSignInRequest, CompleteNotionSignInResponse, CompleteSlackSignInRequest, CompleteSlackSignInResponse, DeleteCredentialRequest, DeleteCredentialResponse, EnrollCodexRequest, EnrollCodexResponse, EnrollGithubRequest, EnrollGithubResponse, GenerateSshCredentialRequest, GenerateSshCredentialResponse, GetCredentialRequest, GetCredentialResponse, ListCredentialsRequest, ListCredentialsResponse, ListGithubPendingPermissionsRequest, ListGithubPendingPermissionsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, ReadGithubRepositoryProjectYamlRequest, ReadGithubRepositoryProjectYamlResponse, RenameCredentialRequest, RenameCredentialResponse, RevokeCredentialRequest, RevokeCredentialResponse, RotateApiKeyCredentialRequest, RotateApiKeyCredentialResponse, StartAntigravitySignInRequest, StartAntigravitySignInResponse, StartClaudeSignInRequest, StartClaudeSignInResponse, StartGmailSignInRequest, StartGmailSignInResponse, StartNotionSignInRequest, StartNotionSignInResponse, StartSlackSignInRequest, StartSlackSignInResponse, UpdateBoundCredentialRequest, UpdateBoundCredentialResponse, VerifySendblueContactRequest, VerifySendblueContactResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping
@@ -600,6 +600,9 @@ class CredentialMutationService(Protocol):
     async def add_api_key_credential(self, request: AddApiKeyCredentialRequest, ctx: RequestContext[AddApiKeyCredentialRequest, AddApiKeyCredentialResponse]) -> AddApiKeyCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    async def add_bedrock_credential(self, request: AddBedrockCredentialRequest, ctx: RequestContext[AddBedrockCredentialRequest, AddBedrockCredentialResponse]) -> AddBedrockCredentialResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     async def add_claude_subscription_token_credential(self, request: AddClaudeSubscriptionTokenCredentialRequest, ctx: RequestContext[AddClaudeSubscriptionTokenCredentialRequest, AddClaudeSubscriptionTokenCredentialResponse]) -> AddClaudeSubscriptionTokenCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -719,6 +722,16 @@ class CredentialMutationServiceASGIApplication(ConnectASGIApplication[Credential
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.add_api_key_credential,
+                ),
+                "/codewire.v1.CredentialMutationService/AddBedrockCredential": Endpoint.unary(
+                    method=MethodInfo(
+                        name="AddBedrockCredential",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=AddBedrockCredentialRequest,
+                        output=AddBedrockCredentialResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.add_bedrock_credential,
                 ),
                 "/codewire.v1.CredentialMutationService/AddClaudeSubscriptionTokenCredential": Endpoint.unary(
                     method=MethodInfo(
@@ -1052,6 +1065,26 @@ class CredentialMutationServiceClient(ConnectClient):
                 service_name="codewire.v1.CredentialMutationService",
                 input=AddApiKeyCredentialRequest,
                 output=AddApiKeyCredentialResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def add_bedrock_credential(
+        self,
+        request: AddBedrockCredentialRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> AddBedrockCredentialResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="AddBedrockCredential",
+                service_name="codewire.v1.CredentialMutationService",
+                input=AddBedrockCredentialRequest,
+                output=AddBedrockCredentialResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,
@@ -1511,6 +1544,9 @@ class CredentialMutationServiceSync(Protocol):
     def add_api_key_credential(self, request: AddApiKeyCredentialRequest, ctx: RequestContext[AddApiKeyCredentialRequest, AddApiKeyCredentialResponse]) -> AddApiKeyCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    def add_bedrock_credential(self, request: AddBedrockCredentialRequest, ctx: RequestContext[AddBedrockCredentialRequest, AddBedrockCredentialResponse]) -> AddBedrockCredentialResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     def add_claude_subscription_token_credential(self, request: AddClaudeSubscriptionTokenCredentialRequest, ctx: RequestContext[AddClaudeSubscriptionTokenCredentialRequest, AddClaudeSubscriptionTokenCredentialResponse]) -> AddClaudeSubscriptionTokenCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -1628,6 +1664,16 @@ class CredentialMutationServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.add_api_key_credential,
+                ),
+                "/codewire.v1.CredentialMutationService/AddBedrockCredential": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="AddBedrockCredential",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=AddBedrockCredentialRequest,
+                        output=AddBedrockCredentialResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.add_bedrock_credential,
                 ),
                 "/codewire.v1.CredentialMutationService/AddClaudeSubscriptionTokenCredential": EndpointSync.unary(
                     method=MethodInfo(
@@ -1958,6 +2004,25 @@ class CredentialMutationServiceClientSync(ConnectClientSync):
                 service_name="codewire.v1.CredentialMutationService",
                 input=AddApiKeyCredentialRequest,
                 output=AddApiKeyCredentialResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def add_bedrock_credential(
+        self,
+        request: AddBedrockCredentialRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> AddBedrockCredentialResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="AddBedrockCredential",
+                service_name="codewire.v1.CredentialMutationService",
+                input=AddBedrockCredentialRequest,
+                output=AddBedrockCredentialResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

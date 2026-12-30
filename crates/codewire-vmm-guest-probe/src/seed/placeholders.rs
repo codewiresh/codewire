@@ -186,10 +186,12 @@ mod registry_tests {
             (PlaceholderSlot::KimiApiKey, 7, "kimi"),
             (PlaceholderSlot::ZaiApiKey, 8, "zai"),
         ];
-        // Org-gated hosted assistant channels ride on the hosted bridge's
+        // Org-gated hosted assistant channels and AWS Bedrock ride on
         // `ProjectedPlaceholders` rather than the `seed=17` local VM seed
         // region (#6875).
-        let hosted_only = ["gmail", "slack", "linq", "blooio", "sendblue", "notion"];
+        let hosted_only = [
+            "bedrock", "gmail", "slack", "linq", "blooio", "sendblue", "notion",
+        ];
         assert_eq!(PlaceholderSlot::ALL, slots.map(|(slot, ..)| slot));
         for (slot, code, _) in slots {
             assert_eq!(slot.code(), code);

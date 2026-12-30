@@ -982,6 +982,54 @@ async fn add_credential(
     if args.provider.as_deref().and_then(add_kind) == Some(AddKind::Bound) {
         return bound::add_bound(client, &args, execution).await;
     }
+    if args.provider.as_deref().and_then(add_kind) == Some(AddKind::Bedrock) {
+        let name = trimmed_required(
+            args.name
+                .as_deref()
+                .context("credential name is required")?,
+            "credential name",
+        )?
+        .to_owned();
+        let records = store_wait::waiting_on_store(false, client.list_credentials()).await?;
+        admit_name("anthropic", &name, &records, None, local_kind)?;
+        let input =
+            super::credential_input::read_bedrock_credentials(args.registry.region.as_deref())?;
+        let encoded = codewire_credential_broker::bedrock::BedrockMaterial {
+            access_key_id: input.access_key_id,
+            secret_access_key: input.secret_access_key.to_string(),
+            session_token: None,
+        }
+        .to_json_bytes()
+        .context("encode AWS Bedrock credential material")?;
+        let material =
+            ProtectedValue::new(encoded).context("seal AWS Bedrock credential material")?;
+        let save = Save {
+            placement: "local",
+            kind: Kind::Write {
+                command: "add bedrock",
+                provider: "anthropic",
+                what: "AWS Bedrock credential",
+            },
+            name: &name,
+        };
+        let record = store_wait::waiting_on_store(
+            false,
+            client.add_credential(
+                NewCredential {
+                    provider: ProviderId::parse("anthropic").expect("built-in anthropic provider"),
+                    authentication_kind: CredentialAuthKind::AwsAccessKey,
+                    display_name: name.clone(),
+                    account_hint: Some(input.region.to_owned()),
+                    expires_at_unix: args.expires_at,
+                },
+                material,
+            ),
+        )
+        .await
+        .map_err(|status| local_save_error(save, &status))?;
+        remember_local(&record, execution);
+        return print_credentials(&[record], OutputFormat::Text);
+    }
     if args.provider.as_deref().and_then(add_kind) == Some(AddKind::SshKey) {
         let name = validate_ssh_import(&args)?;
         let records = store_wait::waiting_on_store(false, client.list_credentials()).await?;

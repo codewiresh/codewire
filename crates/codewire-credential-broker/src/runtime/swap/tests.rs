@@ -382,3 +382,88 @@ fn anthropic_prefixed_placeholders_follow_exact_shape_and_route_scoping() {
         );
     }
 }
+
+#[test]
+fn bedrock_swap_carrier_admits_placeholder_forwards_user_sigv4_and_refuses_conflicts() {
+    // 1. Exact placeholder in x-codewire-bedrock-auth triggers swap.
+    assert_eq!(
+        placeholder(Presented::of_for(
+            &headers(&[("x-codewire-bedrock-auth", OURS.to_owned())]),
+            SwapCarrier::Bedrock,
+        ))
+        .as_deref(),
+        Some(OURS)
+    );
+
+    // 2. User's own AWS SigV4 request (no placeholder) is Foreign -> forwarded untouched.
+    assert!(matches!(
+        Presented::of_for(
+            &headers(&[
+                (
+                    "authorization",
+                    "AWS4-HMAC-SHA256 Credential=AKIAUSEROWNKEY/20261229/us-east-1/bedrock/aws4_request, SignedHeaders=host;x-amz-date, Signature=deadbeef".to_owned(),
+                ),
+                ("x-amz-security-token", "user-sts-session-token".to_owned()),
+            ]),
+            SwapCarrier::Bedrock,
+        ),
+        Presented::Foreign
+    ));
+
+    // 3. Placeholder + Authorization or x-amz-security-token is Conflict (400).
+    for conflict_header in [
+        (
+            "authorization",
+            "AWS4-HMAC-SHA256 Credential=AKIAUSER/20261229/us-east-1/bedrock/aws4_request"
+                .to_owned(),
+        ),
+        ("x-amz-security-token", "user-sts-token".to_owned()),
+        ("x-api-key", "sk-user-key".to_owned()),
+    ] {
+        assert!(
+            matches!(
+                Presented::of_for(
+                    &headers(&[
+                        ("x-codewire-bedrock-auth", OURS.to_owned()),
+                        conflict_header.clone(),
+                    ]),
+                    SwapCarrier::Bedrock,
+                ),
+                Presented::Conflict
+            ),
+            "expected Conflict for {conflict_header:?}"
+        );
+    }
+
+    // 4. Placeholder in any disallowed header on Bedrock fails closed (400).
+    for disallowed in [
+        ("authorization", format!("Bearer {OURS}")),
+        ("x-api-key", OURS.to_owned()),
+        ("x-amz-security-token", OURS.to_owned()),
+    ] {
+        assert!(
+            matches!(
+                Presented::of_for(
+                    &headers(std::slice::from_ref(&disallowed)),
+                    SwapCarrier::Bedrock,
+                ),
+                Presented::DisallowedPlaceholder
+            ),
+            "expected DisallowedPlaceholder for {disallowed:?}"
+        );
+    }
+
+    // 5. Bedrock placeholder header sent to Anthropic or Standard fails closed (400).
+    for carrier in [SwapCarrier::Anthropic, SwapCarrier::Standard] {
+        assert!(
+            matches!(
+                Presented::of_for(
+                    &headers(&[("x-codewire-bedrock-auth", OURS.to_owned())]),
+                    carrier,
+                ),
+                Presented::DisallowedPlaceholder
+            ),
+            "expected DisallowedPlaceholder on {carrier:?}"
+        );
+    }
+}

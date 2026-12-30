@@ -316,6 +316,8 @@ pub(super) fn platform_authentication_kind(
         Ok(CredentialAuthKind::SshKey)
     } else if credential.authentication_kind == Kind::ClaudeSignIn {
         Ok(CredentialAuthKind::ClaudeSignIn)
+    } else if credential.authentication_kind == Kind::AwsAccessKey {
+        Ok(CredentialAuthKind::AwsAccessKey)
     } else {
         anyhow::bail!("Codewire returned a credential kind this cw doesn't know; upgrade cw")
     }

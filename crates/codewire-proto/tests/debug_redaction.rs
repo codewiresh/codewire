@@ -169,6 +169,7 @@ fn cases() -> BTreeMap<&'static str, Check> {
         "codewire.internal.v1.WorkspaceDefaults" => internal::v1::WorkspaceDefaults,
         "codewire.v1.AcceptInvitationRequest" => v1::AcceptInvitationRequest,
         "codewire.v1.AddApiKeyCredentialRequest" => v1::AddApiKeyCredentialRequest,
+        "codewire.v1.AddBedrockCredentialRequest" => v1::AddBedrockCredentialRequest,
         "codewire.v1.AddBoundCredentialRequest" => v1::AddBoundCredentialRequest,
         "codewire.v1.AddClaudeSubscriptionTokenCredentialRequest" => v1::AddClaudeSubscriptionTokenCredentialRequest,
         "codewire.v1.AddMessagingCredentialRequest" => v1::AddMessagingCredentialRequest,

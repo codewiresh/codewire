@@ -68,6 +68,10 @@ pub enum CredentialAuthKind {
     /// is never confused with the pasted Claude subscription token, which is
     /// the provider's `OAuth` kind and has no refresh.
     ClaudeSignIn,
+    /// Static AWS IAM access key pair (`access_key_id`, `secret_access_key`)
+    /// with a validated commercial AWS Bedrock region, signed with SigV4 at
+    /// the credential broker.
+    AwsAccessKey,
 }
 
 impl CredentialAuthKind {
@@ -230,6 +234,24 @@ impl CredentialMetadata {
                     field: "bound credential metadata",
                 })?;
         }
+        if self.authentication_kind == CredentialAuthKind::AwsAccessKey {
+            if self.provider.as_str() != "anthropic"
+                || self.ssh_public_key.is_some()
+                || self.registry_binding.is_some()
+                || self.bound_binding.is_some()
+            {
+                return Err(AccessError::InvalidField {
+                    field: "AWS Bedrock credential metadata",
+                });
+            }
+            let region = self
+                .account_hint
+                .as_deref()
+                .ok_or(AccessError::InvalidField {
+                    field: "AWS Bedrock region",
+                })?;
+            crate::validate_bedrock_region(region)?;
+        }
         if self.revocation_generation == 0 {
             return Err(AccessError::ZeroGeneration {
                 field: "credential revocation generation",
@@ -243,6 +265,19 @@ impl CredentialMetadata {
     pub fn is_claude_subscription_token(&self) -> bool {
         self.provider.as_str() == "anthropic"
             && self.authentication_kind == CredentialAuthKind::OAuth
+    }
+
+    /// The canonical AWS region when this credential is an AWS Bedrock
+    /// credential (`anthropic` provider with [`CredentialAuthKind::AwsAccessKey`]).
+    pub fn bedrock_region(&self) -> Option<&'static str> {
+        (self.provider.as_str() == "anthropic"
+            && self.authentication_kind == CredentialAuthKind::AwsAccessKey)
+            .then(|| {
+                self.account_hint
+                    .as_deref()
+                    .and_then(|region| crate::validate_bedrock_region(region).ok())
+            })
+            .flatten()
     }
 
     /// A provider login whose material rotates through a refresh: an OAuth
@@ -379,6 +414,11 @@ pub enum HttpProvider {
     /// login. The broker injects its access token as a bearer and refreshes it
     /// at Claude's token endpoint; the refresh token never leaves Codewire.
     AnthropicClaudeSignIn,
+    /// The Anthropic slot's AWS Bedrock form: static AWS IAM access keys
+    /// bound to an allowlisted commercial AWS region, signed with SigV4 at
+    /// the broker behind the TLS front door on
+    /// `bedrock-runtime.<region>.amazonaws.com`.
+    AnthropicBedrock,
     /// The Gemini slot's API key: injected as `x-goog-api-key` on
     /// `generativelanguage.googleapis.com` behind the front door only (#6555).
     GeminiApiKey,
@@ -487,6 +527,17 @@ impl HttpProvider {
                 "ANTHROPIC_AUTH_TOKEN",
                 "CLAUDE_CODE_OAUTH_TOKEN",
             ],
+            Self::AnthropicBedrock => &[
+                "CLAUDE_CODE_USE_BEDROCK",
+                "AWS_REGION",
+                "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+                "ANTHROPIC_CUSTOM_HEADERS",
+                "ANTHROPIC_BEDROCK_BASE_URL",
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            ],
             Self::GeminiApiKey => &["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL"],
             Self::AntigravityOAuth => &[],
             Self::GmailOAuth => &["CODEWIRE_GMAIL_TOKEN"],
@@ -528,6 +579,7 @@ impl HttpProvider {
             Self::AnthropicApiKey => "anthropic-api-key",
             Self::AnthropicSubscriptionToken => "anthropic-subscription-token",
             Self::AnthropicClaudeSignIn => "anthropic-claude-sign-in",
+            Self::AnthropicBedrock => "anthropic-bedrock",
             Self::GeminiApiKey => "gemini-api-key",
             Self::AntigravityOAuth => "antigravity-oauth",
             Self::GmailOAuth => "gmail-oauth",
@@ -566,6 +618,7 @@ impl HttpProvider {
             "anthropic-api-key" => Some(Self::AnthropicApiKey),
             "anthropic-subscription-token" => Some(Self::AnthropicSubscriptionToken),
             "anthropic-claude-sign-in" => Some(Self::AnthropicClaudeSignIn),
+            "anthropic-bedrock" => Some(Self::AnthropicBedrock),
             "gemini-api-key" => Some(Self::GeminiApiKey),
             "antigravity-oauth" => Some(Self::AntigravityOAuth),
             "gmail-oauth" => Some(Self::GmailOAuth),
@@ -598,6 +651,9 @@ impl HttpProvider {
             }
             ("anthropic", "anthropic", CredentialAuthKind::ClaudeSignIn) => {
                 Some(Self::AnthropicClaudeSignIn)
+            }
+            ("anthropic", "anthropic", CredentialAuthKind::AwsAccessKey) => {
+                Some(Self::AnthropicBedrock)
             }
             ("gemini", "google", CredentialAuthKind::ApiKey) => Some(Self::GeminiApiKey),
             ("antigravity", "google", CredentialAuthKind::OAuth) => Some(Self::AntigravityOAuth),
