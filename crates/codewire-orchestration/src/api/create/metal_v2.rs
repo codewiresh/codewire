@@ -570,4 +570,59 @@ mod tests {
         .expect_err("metal-v2 snapshot must fail closed for non-opted-in org");
         assert!(format!("{err:?}").contains("metal_v2_not_enabled"));
     }
+
+    #[test]
+    fn wildcard_org_gate_selects_metal_v2_for_any_org_and_fails_closed_without_driver() {
+        let driver = routing_driver("*");
+        assert!(
+            resolve_metal_v2_selection_with_env(
+                &MetalV2Selection {
+                    runtime: Some(driver.as_ref()),
+                    org_id: "org-any-customer",
+                    isolation_tier: "standard",
+                    placed_on_host: false,
+                    has_source_snapshot: false,
+                    source_snapshot_runtime_profile: None,
+                    requested_runtime_profile: None,
+                },
+                |_| None,
+            )
+            .expect("wildcard org gate routes any non-empty org to metal-v2")
+        );
+
+        let primary = FakeRuntimeDriver::default();
+        let wildcard_env: HashMap<&str, String> =
+            [(CW_METAL_V2_ALLOWED_ORGS_ENV, "*".to_owned())].into();
+        let err = resolve_metal_v2_selection_with_env(
+            &MetalV2Selection {
+                runtime: Some(&primary),
+                org_id: "org-any-customer",
+                isolation_tier: "standard",
+                placed_on_host: false,
+                has_source_snapshot: false,
+                source_snapshot_runtime_profile: None,
+                requested_runtime_profile: None,
+            },
+            |k| wildcard_env.get(k).cloned(),
+        )
+        .expect_err("wildcard allowlist must fail closed when MetalDriver is absent");
+        assert!(format!("{err:?}").contains("metal_v2_not_configured"));
+
+        let invalid_env: HashMap<&str, String> =
+            [(CW_METAL_V2_ALLOWED_ORGS_ENV, "*=invalid".to_owned())].into();
+        let err = resolve_metal_v2_selection_with_env(
+            &MetalV2Selection {
+                runtime: Some(&primary),
+                org_id: "org-any-customer",
+                isolation_tier: "standard",
+                placed_on_host: false,
+                has_source_snapshot: false,
+                source_snapshot_runtime_profile: None,
+                requested_runtime_profile: None,
+            },
+            |k| invalid_env.get(k).cloned(),
+        )
+        .expect_err("malformed allowlist must fail closed");
+        assert!(format!("{err:?}").contains("metal_v2_not_configured"));
+    }
 }

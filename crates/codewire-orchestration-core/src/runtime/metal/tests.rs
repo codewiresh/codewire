@@ -85,13 +85,20 @@ fn sample_claim(org_id: &str, env_id: &str) -> ClaimOpts {
 }
 
 #[test]
-fn org_gate_is_fail_closed_and_refuses_wildcards() {
+fn org_gate_is_fail_closed_and_supports_explicit_wildcard() {
     let closed = MetalV2OrgGate::default();
     assert!(closed.is_empty());
+    assert!(!closed.is_allow_all());
     assert!(!closed.is_allowed("org-1"));
 
-    assert!(MetalV2OrgGate::parse("*").is_err());
+    let wildcard = MetalV2OrgGate::parse("*").expect("sole wildcard");
+    assert!(!wildcard.is_empty());
+    assert!(wildcard.is_allow_all());
+    assert!(wildcard.is_allowed("org-1"));
+    assert!(!wildcard.is_allowed(""));
+
     assert!(MetalV2OrgGate::parse("org-1, *").is_err());
+    assert!(MetalV2OrgGate::parse("*=invalid").is_err());
 
     let gate = MetalV2OrgGate::parse(" org-alpha , org-beta ").expect("valid allowlist");
     assert!(gate.is_allowed("org-alpha"));

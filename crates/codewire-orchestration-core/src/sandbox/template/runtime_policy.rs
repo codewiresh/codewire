@@ -38,30 +38,70 @@ pub fn supports_vm_sleep(runtime_profile: &str, isolation_tier: &str) -> bool {
             RUNTIME_PROFILE_STANDARD | RUNTIME_PROFILE_METAL_V2
         )
 }
-/// Comma-separated list of organization IDs permitted to use `metal-v2` (#8109).
-/// Empty by default (disabled for all organizations unless explicitly opted in).
+/// Comma-separated list of organization IDs permitted to use `metal-v2` (#8109),
+/// or `*` to allow all organizations. Empty by default (disabled for all
+/// organizations unless explicitly opted in).
 pub const METAL_V2_ALLOWED_ORG_IDS_ENV: &str = "METAL_V2_ALLOWED_ORG_IDS";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MetalV2OrgAllowlist {
+    Explicit(std::collections::BTreeSet<String>),
+    AllowAll,
+}
+
+impl Default for MetalV2OrgAllowlist {
+    fn default() -> Self {
+        Self::Explicit(std::collections::BTreeSet::new())
+    }
+}
 
 /// Fail-closed organization allowlist for the `metal-v2` runtime profile (#8109).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MetalV2OrgGate {
-    allowed_org_ids: std::collections::BTreeSet<String>,
+    allowlist: MetalV2OrgAllowlist,
 }
 
 impl MetalV2OrgGate {
-    /// Parse a comma-separated allowlist. Empty input produces a closed gate;
-    /// wildcard entries (`*`) are rejected so org-gating is always explicit.
+    /// Parse a comma-separated allowlist or the explicit `*` wildcard.
+    ///
+    /// Empty or whitespace-only input produces a closed gate that denies all
+    /// organizations. A sole `*` (with optional surrounding whitespace) allows
+    /// all non-empty organization IDs. Mixing `*` with other entries, empty
+    /// comma-separated segments, or malformed organization tokens fails closed.
     pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::default());
+        }
+        if trimmed == "*" {
+            return Ok(Self {
+                allowlist: MetalV2OrgAllowlist::AllowAll,
+            });
+        }
+
         let mut allowed_org_ids = std::collections::BTreeSet::new();
-        for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        for segment in trimmed.split(',') {
+            let entry = segment.trim();
+            if entry.is_empty() {
+                return Err(format!(
+                    "{METAL_V2_ALLOWED_ORG_IDS_ENV} contains an empty organization entry"
+                ));
+            }
             if entry == "*" {
                 return Err(format!(
-                    "{METAL_V2_ALLOWED_ORG_IDS_ENV} refuses wildcard '*'; list explicit org IDs"
+                    "{METAL_V2_ALLOWED_ORG_IDS_ENV} wildcard '*' cannot be combined with other entries"
+                ));
+            }
+            if !is_valid_org_id_token(entry) {
+                return Err(format!(
+                    "{METAL_V2_ALLOWED_ORG_IDS_ENV} contains invalid organization token {entry:?}"
                 ));
             }
             allowed_org_ids.insert(entry.to_owned());
         }
-        Ok(Self { allowed_org_ids })
+        Ok(Self {
+            allowlist: MetalV2OrgAllowlist::Explicit(allowed_org_ids),
+        })
     }
 
     pub fn from_env() -> Result<Self, String> {
@@ -72,12 +112,34 @@ impl MetalV2OrgGate {
     }
 
     pub fn is_allowed(&self, organization_id: &str) -> bool {
-        !organization_id.is_empty() && self.allowed_org_ids.contains(organization_id)
+        if organization_id.trim().is_empty() {
+            return false;
+        }
+        match &self.allowlist {
+            MetalV2OrgAllowlist::AllowAll => true,
+            MetalV2OrgAllowlist::Explicit(allowed_org_ids) => {
+                allowed_org_ids.contains(organization_id)
+            }
+        }
+    }
+
+    pub fn is_allow_all(&self) -> bool {
+        matches!(self.allowlist, MetalV2OrgAllowlist::AllowAll)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.allowed_org_ids.is_empty()
+        match &self.allowlist {
+            MetalV2OrgAllowlist::AllowAll => false,
+            MetalV2OrgAllowlist::Explicit(allowed_org_ids) => allowed_org_ids.is_empty(),
+        }
     }
+}
+
+fn is_valid_org_id_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 /// What a `standard` workspace container's limits hold beyond the user's
 /// size: the VM process and the runtime beside the guest. The request stays
@@ -357,5 +419,80 @@ pub(crate) fn dind_image(opts: &TemplateOpts) -> &str {
         DEFAULT_DIND_IMAGE
     } else {
         image
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MetalV2OrgGate;
+
+    #[test]
+    fn metal_v2_org_gate_empty_and_default_fail_closed() {
+        for gate in [
+            MetalV2OrgGate::default(),
+            MetalV2OrgGate::parse("").expect("empty input"),
+            MetalV2OrgGate::parse("   \t\n ").expect("whitespace-only input"),
+        ] {
+            assert!(gate.is_empty());
+            assert!(!gate.is_allow_all());
+            assert!(!gate.is_allowed("org-1"));
+            assert!(!gate.is_allowed(""));
+            assert!(!gate.is_allowed("   "));
+        }
+    }
+
+    #[test]
+    fn metal_v2_org_gate_wildcard_allows_all_non_empty_orgs() {
+        for raw in ["*", " * ", "\t*\n"] {
+            let gate = MetalV2OrgGate::parse(raw).expect("sole wildcard");
+            assert!(!gate.is_empty());
+            assert!(gate.is_allow_all());
+            assert!(gate.is_allowed("org-alpha"));
+            assert!(gate.is_allowed("550e8400-e29b-41d4-a716-446655440000"));
+            assert!(!gate.is_allowed(""));
+            assert!(!gate.is_allowed("   "));
+        }
+    }
+
+    #[test]
+    fn metal_v2_org_gate_explicit_allowlist_matches_exact_org_ids() {
+        let gate = MetalV2OrgGate::parse(" org-alpha , org_beta-2 , org-alpha ")
+            .expect("explicit allowlist");
+        assert!(!gate.is_empty());
+        assert!(!gate.is_allow_all());
+        assert!(gate.is_allowed("org-alpha"));
+        assert!(gate.is_allowed("org_beta-2"));
+        assert!(!gate.is_allowed("org-gamma"));
+        assert!(!gate.is_allowed(""));
+        assert!(!gate.is_allowed("   "));
+    }
+
+    #[test]
+    fn metal_v2_org_gate_rejects_mixed_wildcards_and_malformed_tokens() {
+        for invalid in [
+            "org-1, *",
+            "*, org-1",
+            "*, *",
+            "*,",
+            ",*",
+            ",",
+            " , ",
+            "org-1,",
+            ",org-1",
+            "org-1,,org-2",
+            "*=invalid",
+            "org-1, *=invalid",
+            "org-*",
+            "*org",
+            "**",
+            "org 1",
+            "org=1",
+            "org/1",
+        ] {
+            assert!(
+                MetalV2OrgGate::parse(invalid).is_err(),
+                "expected {invalid:?} to fail closed"
+            );
+        }
     }
 }

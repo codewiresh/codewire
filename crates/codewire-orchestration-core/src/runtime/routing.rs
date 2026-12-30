@@ -1971,22 +1971,42 @@ mod tests {
     }
 
     #[test]
-    fn metal_driver_config_fails_closed_on_missing_token_or_wildcard_org_gate() {
+    fn metal_driver_config_fails_closed_on_missing_token_or_malformed_org_gate() {
         let missing_token = MetalDriverConfig::from_env_lookup(lookup_from(&[(
             CW_METAL_WORKER_ENDPOINTS_ENV,
             "node-0=http://127.0.0.1:9443",
         )]));
         assert!(missing_token.is_err());
 
-        let wildcard_org = MetalDriverConfig::from_env_lookup(lookup_from(&[
+        for invalid_orgs in ["org-1, *", "*=invalid", "org-*"] {
+            let malformed_org = MetalDriverConfig::from_env_lookup(lookup_from(&[
+                (
+                    CW_METAL_WORKER_ENDPOINTS_ENV,
+                    "node-0=https://10.0.0.1:9443",
+                ),
+                (CW_METAL_AUTH_TOKEN_ENV, "tok-secret"),
+                (CW_METAL_V2_ALLOWED_ORGS_ENV, invalid_orgs),
+            ]));
+            assert!(
+                malformed_org.is_err(),
+                "expected {invalid_orgs:?} to fail closed"
+            );
+        }
+
+        let wildcard_cfg = MetalDriverConfig::from_env_lookup(lookup_from(&[
             (
                 CW_METAL_WORKER_ENDPOINTS_ENV,
-                "node-0=http://127.0.0.1:9443",
+                "node-0=https://10.0.0.1:9443",
             ),
             (CW_METAL_AUTH_TOKEN_ENV, "tok-secret"),
             (CW_METAL_V2_ALLOWED_ORGS_ENV, "*"),
-        ]));
-        assert!(wildcard_org.is_err());
+        ]))
+        .expect("parse wildcard")
+        .expect("configured");
+        assert!(wildcard_cfg.org_gate.is_allow_all());
+        assert!(!wildcard_cfg.org_gate.is_empty());
+        assert!(wildcard_cfg.org_gate.is_allowed("org-any"));
+        assert!(!wildcard_cfg.org_gate.is_allowed(""));
 
         let dup_node = MetalDriverConfig::from_env_lookup(lookup_from(&[
             (

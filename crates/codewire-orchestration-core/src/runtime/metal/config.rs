@@ -17,8 +17,9 @@ pub const CW_METAL_WORKER_ENDPOINTS_ENV: &str = "CW_METAL_WORKER_ENDPOINTS";
 /// Shared bearer token authenticating `MetalDriver` calls to `cw-metal-worker`.
 /// Required whenever `CW_METAL_WORKER_ENDPOINTS` is set.
 pub const CW_METAL_AUTH_TOKEN_ENV: &str = "CW_METAL_AUTH_TOKEN";
-/// Comma-separated allowlist of organization IDs opted into `metal-v2` (#8109).
-/// Falls back to `METAL_V2_ALLOWED_ORG_IDS` when unset; empty fails closed.
+/// Comma-separated allowlist of organization IDs opted into `metal-v2` (#8109),
+/// or `*` to allow all organizations. Falls back to `METAL_V2_ALLOWED_ORG_IDS`
+/// when unset; empty fails closed.
 pub const CW_METAL_V2_ALLOWED_ORGS_ENV: &str = "CW_METAL_V2_ALLOWED_ORGS";
 /// Optional golden snapshot ID for `MAP_PRIVATE` CoW forks (`shared=off`).
 pub const CW_METAL_DEFAULT_GOLDEN_SNAPSHOT_ID_ENV: &str = "CW_METAL_DEFAULT_GOLDEN_SNAPSHOT_ID";
@@ -63,7 +64,7 @@ pub struct MetalDriverConfig {
     pub auth_token: String,
     /// Optional golden snapshot ID for `MAP_PRIVATE` CoW forks (`shared=off`).
     pub default_golden_snapshot_id: Option<String>,
-    /// Explicit organization allowlist; empty by default (fail-closed).
+    /// Organization allowlist (`*` or explicit org IDs); empty by default (fail-closed).
     pub org_gate: MetalV2OrgGate,
     pub request_timeout: Duration,
     /// Optional TLS/mTLS configuration for `cw-metal-worker` connections.
