@@ -726,6 +726,17 @@ impl std::fmt::Debug for CaptureDiskR2MultipartGrant {
     }
 }
 
+/// Wire format selector for portable R2 disk snapshot uploads (#9047).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskSnapshotFormat {
+    /// Legacy single-stream sparse snapshot format (`CWDS01\0\0`).
+    Cwds01,
+    /// Chunked content-addressed parent-delta format (`CWDS02\0\0`).
+    #[default]
+    Cwds02,
+}
+
 /// Request sent by `MetalDriver` to seal and upload a kept capture's sparse
 /// disk (`state.raw`) to Cloudflare R2 (`POST /v1/captures/{capture_name}/upload-r2`).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -736,6 +747,13 @@ pub struct UploadCaptureDiskR2Request {
     pub dek_hex: zeroize::Zeroizing<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multipart: Option<CaptureDiskR2MultipartGrant>,
+    /// Wire format to emit; defaults to `Cwds02` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<DiskSnapshotFormat>,
+    /// Optional local kept parent capture name on the same node used for XFS
+    /// FIEMAP parent-delta extent skipping in `CWDS02` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_capture_name: Option<String>,
 }
 
 impl std::fmt::Debug for UploadCaptureDiskR2Request {
@@ -745,6 +763,8 @@ impl std::fmt::Debug for UploadCaptureDiskR2Request {
             .field("presigned_put_url", &"[REDACTED]")
             .field("dek_hex", &"[REDACTED]")
             .field("multipart", &self.multipart)
+            .field("format", &self.format)
+            .field("parent_capture_name", &self.parent_capture_name)
             .finish()
     }
 }
@@ -759,6 +779,14 @@ pub struct UploadCaptureDiskR2Response {
     pub ciphertext_bytes: u64,
     pub sha256_hex: String,
     pub chunk_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<DiskSnapshotFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_capture_name: Option<String>,
+    #[serde(default)]
+    pub parent_ref_chunk_count: u32,
+    #[serde(default)]
+    pub delta_bytes_skipped: u64,
 }
 
 /// Request sent by `MetalDriver` to download, authenticate, decrypt, and
@@ -772,6 +800,10 @@ pub struct HydrateCaptureDiskR2Request {
     pub dek_hex: zeroize::Zeroizing<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sha256_hex: Option<String>,
+    /// Optional local kept parent capture name supplying unchanged extents for
+    /// `CWDS02` parent-delta snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_capture_name: Option<String>,
 }
 
 impl std::fmt::Debug for HydrateCaptureDiskR2Request {
@@ -781,6 +813,7 @@ impl std::fmt::Debug for HydrateCaptureDiskR2Request {
             .field("presigned_get_url", &"[REDACTED]")
             .field("dek_hex", &"[REDACTED]")
             .field("expected_sha256_hex", &self.expected_sha256_hex)
+            .field("parent_capture_name", &self.parent_capture_name)
             .finish()
     }
 }

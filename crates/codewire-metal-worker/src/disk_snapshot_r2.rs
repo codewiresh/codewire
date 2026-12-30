@@ -31,7 +31,6 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use rand::RngCore as _;
 use sha2::{Digest as _, Sha256};
-use zeroize::Zeroizing;
 
 use crate::error::WorkerError;
 use crate::types::{
@@ -39,8 +38,7 @@ use crate::types::{
     UploadCaptureDiskR2Response, validate_vm_id,
 };
 use crate::uffd_r2::{
-    R2_AEAD_TAG_BYTES, R2_AES_256_KEY_BYTES, R2_BASE_NONCE_BYTES, decode_r2_dek_hex,
-    validate_org_id,
+    R2_AEAD_TAG_BYTES, R2_AES_256_KEY_BYTES, R2_BASE_NONCE_BYTES, validate_org_id,
 };
 use crate::uffd_zstd::{compress_zstd_level1, decompress_zstd_bounded};
 
@@ -92,7 +90,7 @@ pub struct HydratedDiskStats {
     pub chunk_count: u32,
 }
 
-fn validate_presigned_url(raw: &str) -> Result<reqwest::Url, WorkerError> {
+pub(crate) fn validate_presigned_url(raw: &str) -> Result<reqwest::Url, WorkerError> {
     let parsed = reqwest::Url::parse(raw.trim())
         .map_err(|err| WorkerError::InvalidRequest(format!("invalid presigned R2 URL: {err}")))?;
     let is_loopback = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
@@ -109,7 +107,7 @@ fn validate_presigned_url(raw: &str) -> Result<reqwest::Url, WorkerError> {
     Ok(parsed)
 }
 
-fn build_transfer_client(url: &reqwest::Url) -> Result<reqwest::Client, WorkerError> {
+pub(crate) fn build_transfer_client(url: &reqwest::Url) -> Result<reqwest::Client, WorkerError> {
     let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(TRANSFER_TIMEOUT);
@@ -125,7 +123,10 @@ fn build_transfer_client(url: &reqwest::Url) -> Result<reqwest::Client, WorkerEr
         .map_err(|err| WorkerError::Vmm(format!("build R2 HTTP client: {err}")))
 }
 
-fn derive_record_nonce(base_nonce: [u8; R2_BASE_NONCE_BYTES], record_index: u32) -> [u8; 12] {
+pub(crate) fn derive_record_nonce(
+    base_nonce: [u8; R2_BASE_NONCE_BYTES],
+    record_index: u32,
+) -> [u8; 12] {
     let mut nonce = [0u8; 12];
     nonce[..R2_BASE_NONCE_BYTES].copy_from_slice(&base_nonce);
     nonce[R2_BASE_NONCE_BYTES..].copy_from_slice(&record_index.to_be_bytes());
@@ -169,7 +170,7 @@ fn encode_record_aad(
     Ok(out)
 }
 
-fn is_all_zero(buf: &[u8]) -> bool {
+pub(crate) fn is_all_zero(buf: &[u8]) -> bool {
     let (chunks, rem) = buf.as_chunks::<8>();
     chunks.iter().all(|&c| u64::from_ne_bytes(c) == 0) && rem.iter().all(|&b| b == 0)
 }
@@ -184,7 +185,11 @@ fn encode_sha256_hex(digest: [u8; 32]) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn seek_sparse(file: &File, offset: u64, whence: libc::c_int) -> io::Result<Option<u64>> {
+pub(crate) fn seek_sparse(
+    file: &File,
+    offset: u64,
+    whence: libc::c_int,
+) -> io::Result<Option<u64>> {
     let off = libc::off_t::try_from(offset)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "sparse seek offset overflow"))?;
     // SAFETY: `file` is a live open descriptor; `lseek` does not dereference any pointer.
@@ -201,14 +206,14 @@ fn seek_sparse(file: &File, offset: u64, whence: libc::c_int) -> io::Result<Opti
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative lseek offset"))
 }
 
-struct HashingWriter<W: Write> {
+pub(crate) struct HashingWriter<W: Write> {
     inner: W,
     hasher: Sha256,
     written: u64,
 }
 
 impl<W: Write> HashingWriter<W> {
-    fn new(inner: W) -> Self {
+    pub(crate) fn new(inner: W) -> Self {
         Self {
             inner,
             hasher: Sha256::new(),
@@ -216,7 +221,7 @@ impl<W: Write> HashingWriter<W> {
         }
     }
 
-    fn finish(mut self) -> io::Result<(u64, String)> {
+    pub(crate) fn finish(mut self) -> io::Result<(u64, String)> {
         self.inner.flush()?;
         let digest: [u8; 32] = self.hasher.finalize().into();
         Ok((self.written, encode_sha256_hex(digest)))
@@ -236,14 +241,14 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-struct HashingReader<R: Read> {
+pub(crate) struct HashingReader<R: Read> {
     inner: R,
     hasher: Sha256,
     read_bytes: u64,
 }
 
 impl<R: Read> HashingReader<R> {
-    fn new(inner: R) -> Self {
+    pub(crate) fn new(inner: R) -> Self {
         Self {
             inner,
             hasher: Sha256::new(),
@@ -251,7 +256,7 @@ impl<R: Read> HashingReader<R> {
         }
     }
 
-    fn finish(self) -> (u64, String) {
+    pub(crate) fn finish(self) -> (u64, String) {
         let digest: [u8; 32] = self.hasher.finalize().into();
         (self.read_bytes, encode_sha256_hex(digest))
     }
@@ -473,8 +478,8 @@ pub fn seal_sparse_disk_to_writer<W: Write>(
     })
 }
 
-/// Decrypt, authenticate, decompress, and hydrate a `CWDS01\0\0` stream into a
-/// new sparse regular file at `dst_disk_path`.
+/// Decrypt, authenticate, decompress, and hydrate a `CWDS01\0\0` or `CWDS02\0\0`
+/// stream into a new sparse regular file at `dst_disk_path`.
 pub fn hydrate_sparse_disk_from_reader<R: Read>(
     src_reader: R,
     dst_disk_path: &Path,
@@ -483,38 +488,77 @@ pub fn hydrate_sparse_disk_from_reader<R: Read>(
     dek: &[u8; R2_AES_256_KEY_BYTES],
     expected_sha256_hex: Option<&str>,
 ) -> Result<HydratedDiskStats, WorkerError> {
+    hydrate_sparse_disk_from_reader_with_parent(
+        src_reader,
+        dst_disk_path,
+        organization_id,
+        capture_name,
+        dek,
+        None,
+        expected_sha256_hex,
+    )
+}
+
+/// Decrypt, authenticate, decompress, and hydrate a `CWDS01\0\0` or `CWDS02\0\0`
+/// stream (with optional parent disk source for `CWDS02` parent-delta snapshots)
+/// into a new sparse regular file at `dst_disk_path`.
+pub fn hydrate_sparse_disk_from_reader_with_parent<R: Read>(
+    src_reader: R,
+    dst_disk_path: &Path,
+    organization_id: &str,
+    capture_name: &str,
+    dek: &[u8; R2_AES_256_KEY_BYTES],
+    parent: Option<&crate::disk_snapshot_cwds02::Cwds02ParentHydrateSource<'_>>,
+    expected_sha256_hex: Option<&str>,
+) -> Result<HydratedDiskStats, WorkerError> {
     validate_org_id(organization_id)?;
     validate_vm_id(capture_name).map_err(WorkerError::InvalidRequest)?;
 
-    if let Some(parent) = dst_disk_path.parent() {
-        fs::create_dir_all(parent).map_err(WorkerError::Io)?;
-    }
-
     let mut reader = HashingReader::new(BufReader::new(src_reader));
-    let mut header = [0u8; DISK_SNAPSHOT_HEADER_BYTES];
-    reader.read_exact(&mut header).map_err(|err| {
+    let mut magic = [0u8; 8];
+    reader.read_exact(&mut magic).map_err(|err| {
         WorkerError::EpochFencingViolation(format!("truncated disk snapshot header: {err}"))
     })?;
-    if header[0..8] != DISK_SNAPSHOT_MAGIC {
+    if magic == crate::disk_snapshot_cwds02::DISK_SNAPSHOT_MAGIC_V2 {
+        return crate::disk_snapshot_cwds02::hydrate_cwds02_after_magic(
+            reader,
+            dst_disk_path,
+            organization_id,
+            capture_name,
+            dek,
+            parent,
+            expected_sha256_hex,
+        );
+    }
+    if magic != DISK_SNAPSHOT_MAGIC {
         return Err(WorkerError::EpochFencingViolation(
             "invalid disk snapshot magic".into(),
         ));
     }
-    let logical_size_bytes = u64::from_le_bytes(header[8..16].try_into().expect("8 bytes"));
+
+    if let Some(parent_dir) = dst_disk_path.parent() {
+        fs::create_dir_all(parent_dir).map_err(WorkerError::Io)?;
+    }
+
+    let mut rest = [0u8; DISK_SNAPSHOT_HEADER_BYTES - 8];
+    reader.read_exact(&mut rest).map_err(|err| {
+        WorkerError::EpochFencingViolation(format!("truncated disk snapshot header: {err}"))
+    })?;
+    let logical_size_bytes = u64::from_le_bytes(rest[0..8].try_into().expect("8 bytes"));
     if logical_size_bytes > MAX_LOGICAL_DISK_BYTES {
         return Err(WorkerError::EpochFencingViolation(format!(
             "disk snapshot logical_size_bytes {logical_size_bytes} exceeds cap {MAX_LOGICAL_DISK_BYTES}"
         )));
     }
-    let chunk_size_bytes = u32::from_le_bytes(header[16..20].try_into().expect("4 bytes"));
+    let chunk_size_bytes = u32::from_le_bytes(rest[8..12].try_into().expect("4 bytes"));
     if !(MIN_DISK_CHUNK_BYTES..=MAX_DISK_CHUNK_BYTES).contains(&chunk_size_bytes) {
         return Err(WorkerError::EpochFencingViolation(format!(
             "disk snapshot chunk_size_bytes {chunk_size_bytes} out of bounds"
         )));
     }
     let mut base_nonce = [0u8; R2_BASE_NONCE_BYTES];
-    base_nonce.copy_from_slice(&header[20..28]);
-    let flags = u32::from_le_bytes(header[28..32].try_into().expect("4 bytes"));
+    base_nonce.copy_from_slice(&rest[12..20]);
+    let flags = u32::from_le_bytes(rest[20..24].try_into().expect("4 bytes"));
     if flags != 0 {
         return Err(WorkerError::EpochFencingViolation(format!(
             "unsupported disk snapshot header flags {flags}"
@@ -741,33 +785,9 @@ pub fn hydrate_sparse_disk_from_reader<R: Read>(
     })
 }
 
-async fn upload_file_single_part(
-    client: &reqwest::Client,
-    put_url: &reqwest::Url,
-    sealed_path: &Path,
-    content_length: u64,
+pub(crate) fn validate_multipart_grant(
+    multipart: &CaptureDiskR2MultipartGrant,
 ) -> Result<(), WorkerError> {
-    let file = tokio::fs::File::open(sealed_path)
-        .await
-        .map_err(WorkerError::Io)?;
-    let resp = client
-        .put(put_url.clone())
-        .header(reqwest::header::CONTENT_LENGTH, content_length)
-        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-        .body(reqwest::Body::from(file))
-        .send()
-        .await
-        .map_err(|err| WorkerError::Vmm(format!("R2 presigned PUT failed: {err}")))?;
-    if !resp.status().is_success() {
-        return Err(WorkerError::Vmm(format!(
-            "R2 presigned PUT returned HTTP {}",
-            resp.status()
-        )));
-    }
-    Ok(())
-}
-
-fn validate_multipart_grant(multipart: &CaptureDiskR2MultipartGrant) -> Result<(), WorkerError> {
     if multipart.part_size_bytes == 0
         || multipart.part_size_bytes > MAX_MULTIPART_PART_BYTES
         || multipart.part_urls.is_empty()
@@ -781,7 +801,7 @@ fn validate_multipart_grant(multipart: &CaptureDiskR2MultipartGrant) -> Result<(
     Ok(())
 }
 
-fn validate_s3_etag(raw: &str) -> Result<String, WorkerError> {
+pub(crate) fn validate_s3_etag(raw: &str) -> Result<String, WorkerError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 256 {
         return Err(WorkerError::Vmm(
@@ -799,307 +819,50 @@ fn validate_s3_etag(raw: &str) -> Result<String, WorkerError> {
     Ok(trimmed.to_owned())
 }
 
-async fn upload_file_multipart(
-    client: &reqwest::Client,
-    sealed_path: &Path,
-    total_bytes: u64,
-    multipart: &CaptureDiskR2MultipartGrant,
-) -> Result<(), WorkerError> {
-    validate_multipart_grant(multipart)?;
-    let complete_url = validate_presigned_url(&multipart.complete_url)?;
-    let abort_url = multipart
-        .abort_url
-        .as_deref()
-        .map(validate_presigned_url)
-        .transpose()?;
-
-    let mut etags: Vec<(usize, String)> = Vec::new();
-    let upload_res: Result<(), WorkerError> = async {
-        let mut file = tokio::fs::File::open(sealed_path)
-            .await
-            .map_err(WorkerError::Io)?;
-        let mut remaining = total_bytes;
-        let mut part_idx = 0usize;
-        while remaining > 0 {
-            let raw_url = multipart.part_urls.get(part_idx).ok_or_else(|| {
-                WorkerError::Vmm("sealed disk snapshot exceeded presigned multipart URLs".into())
-            })?;
-            let part_url = validate_presigned_url(raw_url)?;
-            let part_len = remaining.min(multipart.part_size_bytes);
-            let mut buf = vec![0u8; usize::try_from(part_len).unwrap_or(usize::MAX)];
-            tokio::io::AsyncReadExt::read_exact(&mut file, &mut buf)
-                .await
-                .map_err(WorkerError::Io)?;
-            let resp = client
-                .put(part_url)
-                .header(reqwest::header::CONTENT_LENGTH, part_len)
-                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                .body(buf)
-                .send()
-                .await
-                .map_err(|err| {
-                    WorkerError::Vmm(format!(
-                        "R2 multipart PUT part {} failed: {err}",
-                        part_idx + 1
-                    ))
-                })?;
-            if !resp.status().is_success() {
-                return Err(WorkerError::Vmm(format!(
-                    "R2 multipart PUT part {} returned HTTP {}",
-                    part_idx + 1,
-                    resp.status()
-                )));
-            }
-            let raw_etag = resp
-                .headers()
-                .get(reqwest::header::ETAG)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| {
-                    WorkerError::Vmm(format!(
-                        "R2 multipart PUT part {} missing ETag header",
-                        part_idx + 1
-                    ))
-                })?;
-            let etag = validate_s3_etag(raw_etag)?;
-            etags.push((part_idx + 1, etag));
-            remaining -= part_len;
-            part_idx += 1;
-        }
-
-        let mut xml = String::from("<CompleteMultipartUpload>");
-        for (part_num, etag) in &etags {
-            use std::fmt::Write as _;
-            let _ = write!(
-                &mut xml,
-                "<Part><PartNumber>{part_num}</PartNumber><ETag>{etag}</ETag></Part>"
-            );
-        }
-        xml.push_str("</CompleteMultipartUpload>");
-
-        let resp = client
-            .post(complete_url)
-            .header(reqwest::header::CONTENT_TYPE, "application/xml")
-            .body(xml)
-            .send()
-            .await
-            .map_err(|err| WorkerError::Vmm(format!("R2 CompleteMultipartUpload failed: {err}")))?;
-        if !resp.status().is_success() {
-            return Err(WorkerError::Vmm(format!(
-                "R2 CompleteMultipartUpload returned HTTP {}",
-                resp.status()
-            )));
-        }
-        Ok(())
-    }
-    .await;
-
-    if upload_res.is_err()
-        && let Some(abort_url) = abort_url
-    {
-        // Best-effort abort so R2 does not retain orphan multipart parts.
-        let _ = client.delete(abort_url).send().await;
-    }
-    upload_res
-}
-
-/// Seal a kept capture's `state.raw` into `CWDS01\0\0` and upload it via the
-/// orchestration-minted presigned R2 URL (or S3 Multipart Upload).
+/// Seal a kept capture's `state.raw` into `CWDS02\0\0` (or `CWDS01\0\0` when
+/// explicitly requested) and stream it directly to Cloudflare R2 with zero
+/// local staging file.
 pub async fn upload_capture_disk_to_r2(
     src_disk_path: &Path,
-    staging_root: &Path,
+    _staging_root: &Path,
     node_name: &str,
     capture_name: &str,
     req: &UploadCaptureDiskR2Request,
 ) -> Result<UploadCaptureDiskR2Response, WorkerError> {
-    validate_org_id(&req.organization_id)?;
-    validate_vm_id(capture_name).map_err(WorkerError::InvalidRequest)?;
-    let put_url = validate_presigned_url(&req.presigned_put_url)?;
-    let dek: Zeroizing<[u8; R2_AES_256_KEY_BYTES]> = decode_r2_dek_hex(req.dek_hex.as_str())?;
-
-    fs::create_dir_all(staging_root).map_err(WorkerError::Io)?;
-    let sealed_path = staging_root.join(format!(
-        ".upload-r2-{capture_name}-{}.cwds",
-        uuid::Uuid::new_v4()
-    ));
-
-    let src_owned = src_disk_path.to_path_buf();
-    let sealed_owned = sealed_path.clone();
-    let org_owned = req.organization_id.clone();
-    let cap_owned = capture_name.to_owned();
-
-    let stats = tokio::task::spawn_blocking(move || {
-        let out_file = {
-            #[cfg(target_os = "linux")]
-            {
-                OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(&sealed_owned)
-                    .map_err(WorkerError::Io)?
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&sealed_owned)
-                    .map_err(WorkerError::Io)?
-            }
-        };
-        out_file
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(WorkerError::Io)?;
-        seal_sparse_disk_to_writer(
-            &src_owned,
-            &org_owned,
-            &cap_owned,
-            &dek,
-            DEFAULT_DISK_CHUNK_BYTES,
-            out_file,
-        )
-    })
+    crate::disk_snapshot_r2_stream::upload_capture_disk_to_r2_streaming(
+        src_disk_path,
+        None,
+        node_name,
+        capture_name,
+        req,
+    )
     .await
-    .map_err(|err| WorkerError::Vmm(format!("disk snapshot seal task failed: {err}")))?;
-
-    let stats = match stats {
-        Ok(stats) => stats,
-        Err(err) => {
-            let _ = fs::remove_file(&sealed_path);
-            return Err(err);
-        }
-    };
-
-    let client = build_transfer_client(&put_url)?;
-    let upload_res = if stats.ciphertext_bytes > SINGLE_PART_PUT_THRESHOLD_BYTES {
-        match req.multipart.as_ref() {
-            Some(mp) => upload_file_multipart(&client, &sealed_path, stats.ciphertext_bytes, mp).await,
-            None => Err(WorkerError::InvalidRequest(
-                "sealed disk snapshot exceeds 4 GiB single-part limit and no multipart grant was supplied".into(),
-            )),
-        }
-    } else {
-        upload_file_single_part(&client, &put_url, &sealed_path, stats.ciphertext_bytes).await
-    };
-
-    let _ = fs::remove_file(&sealed_path);
-    upload_res?;
-
-    Ok(UploadCaptureDiskR2Response {
-        capture_name: capture_name.to_owned(),
-        organization_id: req.organization_id.clone(),
-        node_name: node_name.to_owned(),
-        logical_size_bytes: stats.logical_size_bytes,
-        ciphertext_bytes: stats.ciphertext_bytes,
-        sha256_hex: stats.sha256_hex,
-        chunk_count: stats.chunk_count,
-    })
 }
 
-/// Download a `CWDS01\0\0` object from an orchestration-minted presigned R2 GET
-/// URL, authenticate/decrypt/decompress it, and hydrate it into a sparse file
-/// at `dst_disk_path`.
+/// Stream a `CWDS01\0\0` or `CWDS02\0\0` object directly from an
+/// orchestration-minted presigned R2 GET URL, authenticate/decrypt/decompress
+/// it, and hydrate it into a sparse file at `dst_disk_path` with zero local
+/// `download.cwds` staging file.
 pub async fn download_and_hydrate_capture_disk_from_r2(
     dst_disk_path: &Path,
-    staging_dir: &Path,
+    _staging_dir: &Path,
     capture_name: &str,
     req: &HydrateCaptureDiskR2Request,
 ) -> Result<HydratedDiskStats, WorkerError> {
-    validate_org_id(&req.organization_id)?;
-    validate_vm_id(capture_name).map_err(WorkerError::InvalidRequest)?;
-    let get_url = validate_presigned_url(&req.presigned_get_url)?;
-    let dek: Zeroizing<[u8; R2_AES_256_KEY_BYTES]> = decode_r2_dek_hex(req.dek_hex.as_str())?;
-
-    let client = build_transfer_client(&get_url)?;
-    let resp = client
-        .get(get_url)
-        .send()
-        .await
-        .map_err(|err| WorkerError::Vmm(format!("R2 presigned GET failed: {err}")))?;
-    if !resp.status().is_success() {
-        return Err(WorkerError::Vmm(format!(
-            "R2 presigned GET returned HTTP {}",
-            resp.status()
-        )));
-    }
-    if let Some(content_len) = resp.content_length()
-        && content_len > MAX_DOWNLOAD_CWDS_BYTES
-    {
-        return Err(WorkerError::EpochFencingViolation(format!(
-            "R2 presigned GET Content-Length {content_len} exceeds cap {MAX_DOWNLOAD_CWDS_BYTES}"
-        )));
-    }
-
-    let tmp_blob_path = staging_dir.join("download.cwds");
-    let mut tmp_file = {
-        let mut opts = tokio::fs::OpenOptions::new();
-        opts.create_new(true).write(true).mode(0o600);
-        #[cfg(target_os = "linux")]
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-        opts.open(&tmp_blob_path).await.map_err(WorkerError::Io)?
-    };
-    let mut stream = resp.bytes_stream();
-    let mut downloaded_bytes: u64 = 0;
-    let download_res: Result<(), WorkerError> = async {
-        while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
-            let bytes = chunk.map_err(|err| {
-                WorkerError::Vmm(format!("R2 presigned GET stream failed: {err}"))
-            })?;
-            downloaded_bytes = downloaded_bytes
-                .checked_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
-                .ok_or_else(|| {
-                    WorkerError::EpochFencingViolation("R2 download byte count overflow".into())
-                })?;
-            if downloaded_bytes > MAX_DOWNLOAD_CWDS_BYTES {
-                return Err(WorkerError::EpochFencingViolation(format!(
-                    "R2 presigned GET stream exceeded cap {MAX_DOWNLOAD_CWDS_BYTES} bytes"
-                )));
-            }
-            tokio::io::AsyncWriteExt::write_all(&mut tmp_file, &bytes)
-                .await
-                .map_err(WorkerError::Io)?;
-        }
-        tokio::io::AsyncWriteExt::flush(&mut tmp_file)
-            .await
-            .map_err(WorkerError::Io)?;
-        Ok(())
-    }
-    .await;
-    drop(tmp_file);
-    if let Err(err) = download_res {
-        let _ = fs::remove_file(&tmp_blob_path);
-        return Err(err);
-    }
-
-    let dst_owned = dst_disk_path.to_path_buf();
-    let tmp_owned = tmp_blob_path.clone();
-    let org_owned = req.organization_id.clone();
-    let cap_owned = capture_name.to_owned();
-    let expected_sha = req.expected_sha256_hex.clone();
-
-    let res = tokio::task::spawn_blocking(move || {
-        let reader = File::open(&tmp_owned).map_err(WorkerError::Io)?;
-        hydrate_sparse_disk_from_reader(
-            reader,
-            &dst_owned,
-            &org_owned,
-            &cap_owned,
-            &dek,
-            expected_sha.as_deref(),
-        )
-    })
+    crate::disk_snapshot_r2_stream::download_and_hydrate_capture_disk_streaming(
+        dst_disk_path,
+        None,
+        capture_name,
+        req,
+    )
     .await
-    .map_err(|err| WorkerError::Vmm(format!("disk snapshot hydrate task failed: {err}")))?;
-
-    let _ = fs::remove_file(&tmp_blob_path);
-    res
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use zeroize::Zeroizing;
 
     fn test_dek() -> Zeroizing<[u8; R2_AES_256_KEY_BYTES]> {
         Zeroizing::new([0x42u8; R2_AES_256_KEY_BYTES])

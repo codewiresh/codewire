@@ -1077,9 +1077,18 @@ impl MetalVmManager {
                 "capture {capture_name} has no state.raw disk file to upload"
             ))
         })?;
-        crate::disk_snapshot_r2::upload_capture_disk_to_r2(
+        let parent_disk = match req.parent_capture_name.as_deref() {
+            Some(parent_name) => {
+                let _parent_meta =
+                    self.validate_capture_for_restore(&req.organization_id, parent_name)?;
+                let parent_dir = self.config.snapshot_root.join(parent_name);
+                find_capture_state_disk(&parent_dir)
+            }
+            None => None,
+        };
+        crate::disk_snapshot_r2_stream::upload_capture_disk_to_r2_streaming(
             &src_disk,
-            &self.config.snapshot_root,
+            parent_disk.as_deref(),
             &self.config.node_name,
             capture_name,
             req,
@@ -1134,20 +1143,31 @@ impl MetalVmManager {
         }
         let dst_disk_path = staging_dir.join(&dst_rel);
 
-        let stats = match crate::disk_snapshot_r2::download_and_hydrate_capture_disk_from_r2(
-            &dst_disk_path,
-            &staging_dir,
-            capture_name,
-            req,
-        )
-        .await
-        {
-            Ok(stats) => stats,
-            Err(err) => {
-                let _ = remove_capture_dir_if_exists(&staging_dir);
-                return Err(err);
+        let parent_disk = match req.parent_capture_name.as_deref() {
+            Some(parent_name) => {
+                let _parent_meta =
+                    self.validate_capture_for_restore(&req.organization_id, parent_name)?;
+                let parent_dir = self.config.snapshot_root.join(parent_name);
+                find_capture_state_disk(&parent_dir)
             }
+            None => None,
         };
+
+        let stats =
+            match crate::disk_snapshot_r2_stream::download_and_hydrate_capture_disk_streaming(
+                &dst_disk_path,
+                parent_disk.as_deref(),
+                capture_name,
+                req,
+            )
+            .await
+            {
+                Ok(stats) => stats,
+                Err(err) => {
+                    let _ = remove_capture_dir_if_exists(&staging_dir);
+                    return Err(err);
+                }
+            };
 
         let record = CaptureRecord {
             capture_name: capture_name.to_owned(),

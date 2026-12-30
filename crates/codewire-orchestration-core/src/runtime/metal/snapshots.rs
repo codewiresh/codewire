@@ -921,6 +921,7 @@ impl MetalDriver {
             presigned_get_url: r2_download.presigned_get_url.clone(),
             dek_hex: r2_download.dek_hex.clone(),
             expected_sha256_hex: r2_download.expected_sha256_hex.clone(),
+            parent_capture_name: None,
         };
         let mut cold_req = req.clone();
         cold_req.launch_mode = LaunchMode::CaptureRestore {
@@ -1806,6 +1807,8 @@ mod tests {
             presigned_put_url: upload_grant.presigned_put_url.to_string(),
             dek_hex: upload_grant.dek_hex.clone(),
             multipart: None,
+            format: None,
+            parent_capture_name: None,
         };
         let receipt = driver
             .upload_capture_disk_to_r2(&placement, CaptureKind::Snapshot, "snap-r2-1", &upload_req)
@@ -2045,6 +2048,8 @@ mod tests {
                     presigned_put_url: upload_grant.presigned_put_url.to_string(),
                     dek_hex: upload_grant.dek_hex.clone(),
                     multipart: None,
+                    format: None,
+                    parent_capture_name: None,
                 },
             )
             .await

@@ -177,6 +177,8 @@ async fn upload_metal_disk_snapshot_to_r2_inner(
         presigned_put_url: grant.presigned_put_url.to_string(),
         dek_hex: grant.dek_hex.clone(),
         multipart,
+        format: None,
+        parent_capture_name: None,
     };
 
     let receipt = match runtime
