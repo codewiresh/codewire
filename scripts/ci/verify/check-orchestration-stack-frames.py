@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Verify x86_64 stack frame sizes in the compiled codewire-orchestration binary.
 
-Builds (with --build) or inspects (--binary) the optimized unstripped
-`--profile ci` binary (identical codegen to `--profile runtime`: opt-level = 3,
-lto = false, codegen-units = 16, strip = false) and fails closed if any single
-function's stack frame exceeds `--max-frame-bytes`.
+Builds (with --build) or inspects (--binary) the unstripped `--profile ci-stack`
+binary (identical codegen to `--profile runtime`: opt-level = 2, lto = "off",
+codegen-units = 16, strip = false) and fails closed if any single function's
+stack frame exceeds `--max-frame-bytes`.
 
 Why this exists:
 `cargo test` uses the unoptimized dev profile and does not reflect the LLVM
@@ -16,7 +16,10 @@ from overflowing Tokio worker thread stacks in production.
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
+from concurrent.futures import ProcessPoolExecutor
 import json
+import multiprocessing
 import os
 import re
 import shutil
@@ -31,7 +34,8 @@ DEFAULT_MAX_FRAME_BYTES = 512 * 1024  # 512 KiB (current main max ~344 KiB; Toki
 DEFAULT_TOP_COUNT = 15
 DEFAULT_PACKAGE = "codewire-orchestration"
 DEFAULT_BIN = "codewire-orchestration"
-DEFAULT_PROFILE = "ci"
+DEFAULT_PROFILE = "ci-stack"
+MAX_AUTO_WORKERS = 16
 
 # Sign-extended 64-bit negative immediates (e.g. `sub $0xffffffffffffff80,%rsp`,
 # which is an x86_64 stack deallocation of +128 bytes) exceed 32-bit signed max.
@@ -47,6 +51,10 @@ MOV_IMM_RAX_RE = re.compile(r"\bmov\s+\$0x([0-9a-f]+),%(?:eax|rax)\b")
 PROBE_TOUCH_RE = re.compile(
     r"\b(?:movq|movl|orl|orq|testl|testq)\s+\$0x0,\(%rsp\)|\bcmp\s+%r[a-z0-9]+,%rsp|\bjne\b"
 )
+SECTION_HDR_RE = re.compile(
+    r"^\s*\d+\s+(\S+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+2\*\*\d+\s*$"
+)
+SYMTAB_RE = re.compile(r"^([0-9a-fA-F]+)\s+(.{7})\s+(\S+)\s+([0-9a-fA-F]+)\s+")
 
 
 @dataclass(frozen=True)
@@ -60,6 +68,132 @@ class FrameRecord:
 class ScanResult:
     functions_scanned: int
     frames: dict[str, FrameRecord]
+
+
+def resolve_worker_count(requested: int | None = None) -> int:
+    """Resolve parallel objdump worker count from --jobs, CODEWIRE_CI_CPU_SHARE, or CPU count."""
+    if requested is not None:
+        if requested < 1:
+            raise ValueError("--jobs must be positive")
+        return requested
+    raw_share = os.environ.get("CODEWIRE_CI_CPU_SHARE", "").strip()
+    if raw_share.isdigit():
+        share = int(raw_share)
+        if share > 0:
+            return min(share, MAX_AUTO_WORKERS)
+    return min(os.cpu_count() or 1, MAX_AUTO_WORKERS)
+
+
+def _objdump_env() -> dict[str, str]:
+    """Build an objdump environment that never stalls on debuginfod network lookups."""
+    env = dict(os.environ)
+    env["DEBUGINFOD_URLS"] = ""
+    return env
+
+
+def parse_code_sections(section_headers: str) -> list[tuple[str, int, int]]:
+    """Parse `objdump -h` output into executable CODE sections: (name, vma_start, vma_end)."""
+    sections: list[tuple[str, int, int]] = []
+    pending: tuple[str, int, int] | None = None
+    for line in section_headers.splitlines():
+        if pending is not None:
+            if re.search(r"\bCODE\b", line):
+                sections.append(pending)
+            pending = None
+            continue
+        m = SECTION_HDR_RE.match(line)
+        if m:
+            name = m.group(1)
+            size = int(m.group(2), 16)
+            vma = int(m.group(3), 16)
+            if size > 0:
+                pending = (name, vma, vma + size)
+    return sections
+
+
+def parse_section_function_boundaries(
+    symtab_output: str,
+    section_name: str,
+    sec_start: int,
+    sec_end: int,
+) -> list[int]:
+    """Return sorted function start addresses in `section_name` guaranteed not to split any function."""
+    funcs: list[tuple[int, int]] = []
+    for line in symtab_output.splitlines():
+        if section_name not in line:
+            continue
+        m = SYMTAB_RE.match(line)
+        if not m:
+            continue
+        flags = m.group(2)
+        if "F" not in flags or m.group(3) != section_name:
+            continue
+        addr = int(m.group(1), 16)
+        if sec_start <= addr < sec_end:
+            size = int(m.group(4), 16)
+            funcs.append((addr, size))
+    if not funcs:
+        return []
+    funcs.sort(key=lambda item: (item[0], -item[1]))
+    safe: list[int] = []
+    max_end = sec_start
+    for addr, size in funcs:
+        if addr >= max_end and addr > sec_start:
+            safe.append(addr)
+        end = addr + max(size, 1)
+        if end > max_end:
+            max_end = end
+    return safe
+
+
+def partition_address_range(
+    start: int,
+    end: int,
+    boundaries: list[int],
+    chunks: int,
+) -> list[tuple[int, int]]:
+    """Partition [start, end) into up to `chunks` non-overlapping ranges aligned on `boundaries`."""
+    if chunks <= 1 or not boundaries or end <= start:
+        return [(start, end)]
+    span = end - start
+    splits: list[int] = []
+    prev = start
+    for idx in range(1, chunks):
+        target = start + (span * idx) // chunks
+        pos = bisect_left(boundaries, target)
+        candidates: list[int] = []
+        if pos < len(boundaries):
+            candidates.append(boundaries[pos])
+        if pos > 0:
+            candidates.append(boundaries[pos - 1])
+        valid = [b for b in candidates if prev < b < end]
+        if not valid:
+            continue
+        chosen = min(valid, key=lambda b: abs(b - target))
+        splits.append(chosen)
+        prev = chosen
+    if not splits:
+        return [(start, end)]
+    ranges: list[tuple[int, int]] = []
+    cur = start
+    for split in splits:
+        ranges.append((cur, split))
+        cur = split
+    ranges.append((cur, end))
+    return ranges
+
+
+def merge_scan_results(results: Iterable[ScanResult]) -> ScanResult:
+    """Merge independent worker ScanResults using identical max-per-symbol semantics."""
+    total_functions = 0
+    merged: dict[str, FrameRecord] = {}
+    for res in results:
+        total_functions += res.functions_scanned
+        for sym, rec in res.frames.items():
+            prev = merged.get(sym)
+            if prev is None or rec.size_bytes > prev.size_bytes:
+                merged[sym] = rec
+    return ScanResult(functions_scanned=total_functions, frames=merged)
 
 
 def parse_disassembly(lines: Iterable[str]) -> ScanResult:
@@ -84,20 +218,21 @@ def parse_disassembly(lines: Iterable[str]) -> ScanResult:
             frames[fn] = FrameRecord(symbol=fn, size_bytes=size, kind=kind)
 
     for line in lines:
-        m = FN_RE.match(line)
-        if m:
-            if cur_fn is not None and unrolled_sum > 0:
-                record(cur_fn, unrolled_sum, "prologue_sum")
-            cur_fn = m.group(1)
-            fn_count += 1
-            in_prologue = True
-            prologue_insns = 0
-            unrolled_sum = 0
-            rsp_alias_reg = None
-            loop_probe_size = 0
-            loop_probe_active = False
-            prev_mov_rax = None
-            continue
+        if ">:" in line:
+            m = FN_RE.match(line)
+            if m:
+                if cur_fn is not None and unrolled_sum > 0:
+                    record(cur_fn, unrolled_sum, "prologue_sum")
+                cur_fn = m.group(1)
+                fn_count += 1
+                in_prologue = True
+                prologue_insns = 0
+                unrolled_sum = 0
+                rsp_alias_reg = None
+                loop_probe_size = 0
+                loop_probe_active = False
+                prev_mov_rax = None
+                continue
 
         if cur_fn is None:
             continue
@@ -111,30 +246,33 @@ def parse_disassembly(lines: Iterable[str]) -> ScanResult:
                 loop_probe_active = False
                 rsp_alias_reg = None
 
-        ms = SUB_RSP_RE.search(line)
-        if ms:
-            val = int(ms.group(1), 16)
-            if val <= MAX_POSITIVE_IMM:
-                if loop_probe_active:
-                    if val != 0x1000:
-                        record(cur_fn, loop_probe_size + val, "loop_probe")
-                        loop_probe_active = False
-                        loop_probe_size = 0
-                elif in_prologue:
-                    unrolled_sum += val
-                    record(cur_fn, unrolled_sum, "prologue_sum")
-                else:
-                    record(cur_fn, val, "sub_rsp")
-            prev_mov_rax = None
-            continue
-
-        if in_prologue:
-            mr = MOV_RSP_REG_RE.search(line)
-            if mr:
-                rsp_alias_reg = mr.group(1)
+        has_rsp = "%rsp" in line
+        if has_rsp and "sub" in line:
+            ms = SUB_RSP_RE.search(line)
+            if ms:
+                val = int(ms.group(1), 16)
+                if val <= MAX_POSITIVE_IMM:
+                    if loop_probe_active:
+                        if val != 0x1000:
+                            record(cur_fn, loop_probe_size + val, "loop_probe")
+                            loop_probe_active = False
+                            loop_probe_size = 0
+                    elif in_prologue:
+                        unrolled_sum += val
+                        record(cur_fn, unrolled_sum, "prologue_sum")
+                    else:
+                        record(cur_fn, val, "sub_rsp")
                 prev_mov_rax = None
                 continue
-            if rsp_alias_reg is not None:
+
+        if in_prologue:
+            if has_rsp:
+                mr = MOV_RSP_REG_RE.search(line)
+                if mr:
+                    rsp_alias_reg = mr.group(1)
+                    prev_mov_rax = None
+                    continue
+            if rsp_alias_reg is not None and "sub" in line:
                 msr = SUB_REG_RE.search(line)
                 if msr and msr.group(2) == rsp_alias_reg:
                     val = int(msr.group(1), 16)
@@ -145,15 +283,16 @@ def parse_disassembly(lines: Iterable[str]) -> ScanResult:
                     rsp_alias_reg = None
                     prev_mov_rax = None
                     continue
-            ml = LEA_RSP_RE.search(line)
-            if ml:
-                val = int(ml.group(1), 16)
-                if val <= MAX_POSITIVE_IMM:
-                    loop_probe_size = val
-                    loop_probe_active = True
-                    record(cur_fn, val, "lea_probe")
-                prev_mov_rax = None
-                continue
+            if has_rsp and "lea" in line:
+                ml = LEA_RSP_RE.search(line)
+                if ml:
+                    val = int(ml.group(1), 16)
+                    if val <= MAX_POSITIVE_IMM:
+                        loop_probe_size = val
+                        loop_probe_active = True
+                        record(cur_fn, val, "lea_probe")
+                    prev_mov_rax = None
+                    continue
             if loop_probe_active and PROBE_TOUCH_RE.search(line):
                 prev_mov_rax = None
                 continue
@@ -170,15 +309,18 @@ def parse_disassembly(lines: Iterable[str]) -> ScanResult:
                 loop_probe_active = False
                 rsp_alias_reg = None
 
-        if "__rust_probestack" in line and prev_mov_rax is not None:
+        if prev_mov_rax is not None and "__rust_probestack" in line:
             record(cur_fn, prev_mov_rax, "probestack")
             prev_mov_rax = None
             continue
 
-        mm = MOV_IMM_RAX_RE.search(line)
-        if mm:
-            val = int(mm.group(1), 16)
-            prev_mov_rax = val if val <= MAX_POSITIVE_IMM else None
+        if "$0x" in line and ("%eax" in line or "%rax" in line):
+            mm = MOV_IMM_RAX_RE.search(line)
+            if mm:
+                val = int(mm.group(1), 16)
+                prev_mov_rax = val if val <= MAX_POSITIVE_IMM else None
+            else:
+                prev_mov_rax = None
         else:
             prev_mov_rax = None
 
@@ -240,20 +382,15 @@ def build_binary(
     return target_dir / profile_dir / bin_name
 
 
-def scan_binary(binary_path: Path, objdump_bin: str) -> ScanResult:
-    """Disassemble an ELF binary with objdump and parse stack frames."""
-    if not binary_path.is_file():
-        raise RuntimeError(f"binary not found: {binary_path}")
-    resolved_objdump = shutil.which(objdump_bin)
-    if not resolved_objdump:
-        raise RuntimeError(f"disassembler not found in PATH: {objdump_bin}")
-
+def _run_objdump_task(cmd: list[str]) -> ScanResult:
+    """Run one objdump disassembly command and parse its stdout into a ScanResult."""
     proc = subprocess.Popen(
-        [resolved_objdump, "-d", "--no-show-raw-insn", str(binary_path)],
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         errors="replace",
+        env=_objdump_env(),
     )
     assert proc.stdout is not None
     assert proc.stderr is not None
@@ -267,10 +404,95 @@ def scan_binary(binary_path: Path, objdump_bin: str) -> ScanResult:
     if rc != 0:
         detail = stderr.strip().splitlines()[:5]
         raise RuntimeError(
-            f"{objdump_bin} failed with exit code {rc}"
+            f"{cmd[0]} failed with exit code {rc}"
             + (f": {'; '.join(detail)}" if detail else "")
         )
     return result
+
+
+def _plan_parallel_objdump_tasks(
+    resolved_objdump: str,
+    binary_path: Path,
+    workers: int,
+) -> list[list[str]] | None:
+    """Partition executable ELF sections across `workers` non-overlapping objdump commands."""
+    if workers <= 1:
+        return None
+    env = _objdump_env()
+    hdr_proc = subprocess.run(
+        [resolved_objdump, "-h", str(binary_path)],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        env=env,
+        check=False,
+    )
+    if hdr_proc.returncode != 0:
+        return None
+    code_sections = parse_code_sections(hdr_proc.stdout)
+    if not code_sections:
+        return None
+
+    primary = max(code_sections, key=lambda sec: sec[2] - sec[1])
+    other_sections = [sec[0] for sec in code_sections if sec[0] != primary[0]]
+
+    sym_proc = subprocess.run(
+        [resolved_objdump, "-t", str(binary_path)],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        env=env,
+        check=False,
+    )
+    if sym_proc.returncode != 0:
+        return None
+    boundaries = parse_section_function_boundaries(sym_proc.stdout, primary[0], primary[1], primary[2])
+    ranges = partition_address_range(primary[1], primary[2], boundaries, workers)
+    if len(ranges) <= 1:
+        return None
+
+    tasks: list[list[str]] = [
+        [
+            resolved_objdump,
+            "-d",
+            "--no-show-raw-insn",
+            "-j",
+            primary[0],
+            f"--start-address={hex(r_start)}",
+            f"--stop-address={hex(r_end)}",
+            str(binary_path),
+        ]
+        for r_start, r_end in ranges
+    ]
+    if other_sections:
+        other_cmd = [resolved_objdump, "-d", "--no-show-raw-insn"]
+        for sec_name in other_sections:
+            other_cmd.extend(["-j", sec_name])
+        other_cmd.append(str(binary_path))
+        tasks.append(other_cmd)
+    return tasks
+
+
+def scan_binary(binary_path: Path, objdump_bin: str, jobs: int | None = None) -> ScanResult:
+    """Disassemble an ELF binary with objdump (in parallel when possible) and parse stack frames."""
+    if not binary_path.is_file():
+        raise RuntimeError(f"binary not found: {binary_path}")
+    resolved_objdump = shutil.which(objdump_bin)
+    if not resolved_objdump:
+        raise RuntimeError(f"disassembler not found in PATH: {objdump_bin}")
+
+    workers = resolve_worker_count(jobs)
+    tasks = _plan_parallel_objdump_tasks(resolved_objdump, binary_path, workers)
+    if tasks is None:
+        return _run_objdump_task([resolved_objdump, "-d", "--no-show-raw-insn", str(binary_path)])
+
+    max_workers = min(workers, len(tasks))
+    executor_kwargs: dict[str, object] = {"max_workers": max_workers}
+    if "fork" in multiprocessing.get_all_start_methods():
+        executor_kwargs["mp_context"] = multiprocessing.get_context("fork")
+    with ProcessPoolExecutor(**executor_kwargs) as pool:
+        results = list(pool.map(_run_objdump_task, tasks))
+    return merge_scan_results(results)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -286,7 +508,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     source.add_argument(
         "--build",
         action="store_true",
-        help="Build codewire-orchestration with --profile ci before scanning.",
+        help=f"Build codewire-orchestration with --profile {DEFAULT_PROFILE} before scanning.",
     )
     source.add_argument(
         "--disassembly-file",
@@ -304,6 +526,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=int,
         default=DEFAULT_TOP_COUNT,
         help=f"Number of largest frames to display (default: {DEFAULT_TOP_COUNT}).",
+    )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="Parallel objdump worker count (default: CODEWIRE_CI_CPU_SHARE or CPU count).",
     )
     parser.add_argument("--cargo", default="cargo", help="Cargo executable (default: cargo).")
     parser.add_argument("--objdump", default="objdump", help="objdump executable (default: objdump).")
@@ -324,6 +552,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.max_frame_bytes <= 0:
         print("::error::--max-frame-bytes must be positive", file=sys.stderr)
         return 2
+    if args.jobs is not None and args.jobs <= 0:
+        print("::error::--jobs must be positive", file=sys.stderr)
+        return 2
 
     started = time.monotonic()
     repo_root = Path(__file__).resolve().parents[3]
@@ -341,9 +572,9 @@ def main(argv: list[str] | None = None) -> int:
                 else args.binary
             )
             assert binary_path is not None
-            scan = scan_binary(binary_path, args.objdump)
+            scan = scan_binary(binary_path, args.objdump, jobs=args.jobs)
             source_label = str(binary_path)
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         print(f"::error::orchestration stack-frame gate failed: {exc}", file=sys.stderr)
         return 2
 

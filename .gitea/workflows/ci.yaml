@@ -1407,12 +1407,13 @@ jobs:
         run: scripts/ci/setup/build-once.sh finish
 
   rust-stack-frames:
-    # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this untrusted job has no protected credential and uses only its warm Rust seat.
-    # Build the optimized --profile ci codewire-orchestration binary and verify
+    # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this untrusted job has no protected credential and uses only its warm Rust seat and local disk sccache.
+    # Build the unstripped --profile ci-stack codewire-orchestration binary
+    # (matching [profile.runtime] codegen: opt-level=2, lto="off") and verify
     # x86_64 stack frame bounds in its own parallel job off the xlarge build VM
     # (on the untrusted-medium-parallel warm VM for PR/mq runs, and main's
-    # medium-parallel pool on main pushes), eliminating the 444s opt-level=3
-    # contention against Build test archives and Rust checks (infra#1534).
+    # medium-parallel pool on main pushes), eliminating contention against Build
+    # test archives and Rust checks.
     name: Orchestration stack frames
     runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (vars.CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM') || (vars.CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM_PARALLEL || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM_PARALLEL') }}
     timeout-minutes: 30
@@ -1430,7 +1431,7 @@ jobs:
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
         with:
           ref: ${{ needs.verification-selection.outputs.source_sha }}
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Stop if a check of this run has already failed
         if: ${{ github.event_name == 'pull_request' && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
@@ -1460,6 +1461,15 @@ jobs:
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
         run: scripts/ci/setup/assert-ci-runner-image.sh
 
+      - name: Select existing compiler cache
+        if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/target/ci-cache/orchestration-stack-sccache"
+          CODEWIRE_SCCACHE_REQUEST=local \
+            CODEWIRE_SCCACHE_DIR="$GITHUB_WORKSPACE/target/ci-cache/orchestration-stack-sccache" \
+            CODEWIRE_SCCACHE_CACHE_SIZE=4G \
+            scripts/ci/setup/select-untrusted-rust-cache.sh "$RUNNER_TEMP/codewire-sccache-r2.aws"
+
       - name: Install pinned protoc for Rust compilation
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
         env:
@@ -1487,6 +1497,10 @@ jobs:
       - name: Check orchestration stack frames
         if: ${{ needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
         run: python3 -I -B scripts/ci/verify/check-orchestration-stack-frames.py --build
+
+      - name: Report and clean Rust cache
+        if: ${{ always() && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}
+        run: scripts/ci/setup/finish-untrusted-rust-cache.sh "$RUNNER_TEMP/codewire-sccache-r2.aws"
 
       - name: Report the warm Rust cache
         if: ${{ always() && needs.verification-selection.outputs.tested_tree_receipt != 'accepted' }}

@@ -141,9 +141,9 @@ elif [ "$tested_tree_receipt" = fallback ]; then
       || [ "${expected[services_runtime]}" = true ]; then
     expected[rust_compile]=true
   fi
-  # Orchestration stack-frame verification builds the optimized --profile ci
-  # binary in its own parallel job off the xlarge build VM so it never contends
-  # with Build test archives or Rust checks (infra#1534).
+  # Orchestration stack-frame verification builds the unstripped
+  # --profile ci-stack binary in its own parallel job off the xlarge build VM
+  # so it never contends with Build test archives or Rust checks.
   if [ "${expected[rust_compile]}" = true ] \
       && selected_any \
         rust_pkg_codewire_orchestration \

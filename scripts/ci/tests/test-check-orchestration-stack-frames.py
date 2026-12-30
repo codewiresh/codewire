@@ -6,10 +6,12 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -27,6 +29,24 @@ def load_module():
 
 
 MOD = load_module()
+
+
+class CargoProfileParityTests(unittest.TestCase):
+    def test_ci_stack_profile_matches_runtime_codegen_without_stripping(self) -> None:
+        cargo_toml = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        profiles = cargo_toml["profile"]
+        runtime = profiles["runtime"]
+        ci_stack = profiles["ci-stack"]
+
+        self.assertEqual(ci_stack.get("inherits"), "release")
+        for key in ("opt-level", "lto", "codegen-units"):
+            self.assertEqual(
+                ci_stack.get(key),
+                runtime.get(key),
+                f"[profile.ci-stack].{key} must match [profile.runtime].{key}",
+            )
+        self.assertIs(ci_stack.get("strip"), False)
+        self.assertEqual(MOD.DEFAULT_PROFILE, "ci-stack")
 
 
 class ParseDisassemblyTests(unittest.TestCase):
@@ -107,6 +127,91 @@ class ParseDisassemblyTests(unittest.TestCase):
 """.splitlines()
         result = MOD.parse_disassembly(disasm)
         self.assertEqual(result.frames["fiat_p256_square"].size_bytes, 0x80)
+
+
+class ParallelPartitionTests(unittest.TestCase):
+    def test_parse_code_sections(self) -> None:
+        headers = """
+Sections:
+Idx Name          Size      VMA               LMA               File off  Algn
+  9 .init         0000001b  0000000000001000  0000000000001000  00001000  2**2
+                  CONTENTS, ALLOC, LOAD, READONLY, CODE
+ 10 .text         00040000  0000000000002000  0000000000002000  00002000  2**4
+                  CONTENTS, ALLOC, LOAD, READONLY, CODE
+ 11 .empty_code   00000000  0000000000042000  0000000000042000  00042000  2**2
+                  CONTENTS, ALLOC, LOAD, READONLY, CODE
+ 12 .rodata       00010000  0000000000050000  0000000000050000  00050000  2**5
+                  CONTENTS, ALLOC, LOAD, READONLY, DATA
+"""
+        self.assertEqual(
+            MOD.parse_code_sections(headers),
+            [
+                (".init", 0x1000, 0x101B),
+                (".text", 0x2000, 0x42000),
+            ],
+        )
+
+    def test_parse_section_function_boundaries_skips_non_func_and_nested(self) -> None:
+        symtab = """
+SYMBOL TABLE:
+0000000000002000 l     F .text\t0000000000000100 fn_a
+0000000000002050 l     F .text\t0000000000000020 nested_inside_fn_a
+0000000000002080 l       .text\t0000000000000000 local_label
+0000000000002100 g     F .text\t0000000000000200 fn_b
+0000000000002100 w     F .text\t0000000000000200 fn_b_alias
+0000000000002300 g     F .text\t0000000000000100 fn_c
+0000000000001000 g     F .init\t0000000000000010 _init
+"""
+        boundaries = MOD.parse_section_function_boundaries(symtab, ".text", 0x2000, 0x3000)
+        self.assertEqual(boundaries, [0x2100, 0x2300])
+
+    def test_partition_address_range_is_contiguous_and_complete(self) -> None:
+        boundaries = [0x1200, 0x1500, 0x1900, 0x1C00, 0x1E00]
+        ranges = MOD.partition_address_range(0x1000, 0x2000, boundaries, 4)
+        self.assertEqual(ranges[0][0], 0x1000)
+        self.assertEqual(ranges[-1][1], 0x2000)
+        self.assertEqual(len(ranges), 4)
+        for prev, nxt in zip(ranges, ranges[1:]):
+            self.assertEqual(prev[1], nxt[0])
+            self.assertIn(prev[1], boundaries)
+            self.assertLess(prev[0], prev[1])
+
+    def test_resolve_worker_count_respects_cpu_share_and_explicit_jobs(self) -> None:
+        prev = os.environ.get("CODEWIRE_CI_CPU_SHARE")
+        try:
+            os.environ["CODEWIRE_CI_CPU_SHARE"] = "6"
+            self.assertEqual(MOD.resolve_worker_count(None), 6)
+            self.assertEqual(MOD.resolve_worker_count(3), 3)
+            os.environ["CODEWIRE_CI_CPU_SHARE"] = "64"
+            self.assertEqual(MOD.resolve_worker_count(None), MOD.MAX_AUTO_WORKERS)
+            with self.assertRaises(ValueError):
+                MOD.resolve_worker_count(0)
+        finally:
+            if prev is None:
+                os.environ.pop("CODEWIRE_CI_CPU_SHARE", None)
+            else:
+                os.environ["CODEWIRE_CI_CPU_SHARE"] = prev
+
+    def test_merge_scan_results_keeps_largest_frame(self) -> None:
+        r1 = MOD.ScanResult(
+            functions_scanned=2,
+            frames={
+                "fn_a": MOD.FrameRecord("fn_a", 128, "prologue_sum"),
+                "fn_shared": MOD.FrameRecord("fn_shared", 256, "sub_rsp"),
+            },
+        )
+        r2 = MOD.ScanResult(
+            functions_scanned=3,
+            frames={
+                "fn_shared": MOD.FrameRecord("fn_shared", 512, "loop_probe"),
+                "fn_b": MOD.FrameRecord("fn_b", 64, "prologue_sum"),
+            },
+        )
+        merged = MOD.merge_scan_results([r1, r2])
+        self.assertEqual(merged.functions_scanned, 5)
+        self.assertEqual(merged.frames["fn_a"].size_bytes, 128)
+        self.assertEqual(merged.frames["fn_shared"].size_bytes, 512)
+        self.assertEqual(merged.frames["fn_b"].size_bytes, 64)
 
 
 class CliGateTests(unittest.TestCase):
@@ -203,7 +308,7 @@ class CliGateTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 2)
             self.assertIn("failed with exit code 1", proc.stderr)
 
-    def test_build_mode_invokes_cargo_profile_ci_and_scans_output(self) -> None:
+    def test_build_mode_invokes_cargo_profile_ci_stack_and_scans_output(self) -> None:
         with self._tmpdir() as tmp:
             tmp_path = Path(tmp)
             target_dir = tmp_path / "target"
@@ -214,8 +319,8 @@ class CliGateTests(unittest.TestCase):
                 "#!/bin/sh\n"
                 "set -eu\n"
                 f"printf '%s\\n' \"$*\" > {str(cargo_log)!r}\n"
-                "mkdir -p \"$CARGO_TARGET_DIR/ci\"\n"
-                ": > \"$CARGO_TARGET_DIR/ci/codewire-orchestration\"\n",
+                "mkdir -p \"$CARGO_TARGET_DIR/ci-stack\"\n"
+                ": > \"$CARGO_TARGET_DIR/ci-stack/codewire-orchestration\"\n",
                 encoding="utf-8",
             )
             fake_cargo.chmod(fake_cargo.stat().st_mode | stat.S_IXUSR)
@@ -247,8 +352,103 @@ class CliGateTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(
                 cargo_log.read_text(encoding="utf-8").strip(),
-                "build --locked --profile ci -p codewire-orchestration --bin codewire-orchestration",
+                "build --locked --profile ci-stack -p codewire-orchestration --bin codewire-orchestration",
             )
+
+    def test_parallel_scan_matches_serial_scan_on_partitioned_binary(self) -> None:
+        with self._tmpdir() as tmp:
+            tmp_path = Path(tmp)
+            fake_bin = tmp_path / "fake-elf"
+            fake_bin.write_bytes(b"ELF")
+            fake_objdump = tmp_path / "fake-objdump"
+            fake_objdump.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "if '-h' in args:\n"
+                "    print('Sections:')\n"
+                "    print('Idx Name          Size      VMA               LMA               File off  Algn')\n"
+                "    print('  0 .init         00000010  0000000000001000  0000000000001000  00001000  2**2')\n"
+                "    print('                  CONTENTS, ALLOC, LOAD, READONLY, CODE')\n"
+                "    print('  1 .text         00000400  0000000000002000  0000000000002000  00002000  2**4')\n"
+                "    print('                  CONTENTS, ALLOC, LOAD, READONLY, CODE')\n"
+                "    raise SystemExit(0)\n"
+                "if '-t' in args:\n"
+                "    print('SYMBOL TABLE:')\n"
+                "    print('0000000000002000 g     F .text\\t0000000000000100 fn_1')\n"
+                "    print('0000000000002100 g     F .text\\t0000000000000100 fn_2')\n"
+                "    print('0000000000002200 g     F .text\\t0000000000000100 fn_3')\n"
+                "    print('0000000000002300 g     F .text\\t0000000000000100 fn_4')\n"
+                "    raise SystemExit(0)\n"
+                "sections = [args[i + 1] for i, a in enumerate(args) if a == '-j']\n"
+                "start = 0\n"
+                "stop = 1 << 63\n"
+                "for a in args:\n"
+                "    if a.startswith('--start-address='):\n"
+                "        start = int(a.split('=', 1)[1], 16)\n"
+                "    elif a.startswith('--stop-address='):\n"
+                "        stop = int(a.split('=', 1)[1], 16)\n"
+                "funcs = [\n"
+                "    ('.init', 0x1000, 'init_fn', 0x40),\n"
+                "    ('.text', 0x2000, 'fn_1', 0x1000),\n"
+                "    ('.text', 0x2100, 'fn_2', 0x2000),\n"
+                "    ('.text', 0x2200, 'fn_3', 0x3000),\n"
+                "    ('.text', 0x2300, 'fn_4', 0x4000),\n"
+                "]\n"
+                "for sec, addr, name, sz in funcs:\n"
+                "    if sections and sec not in sections:\n"
+                "        continue\n"
+                "    if not (start <= addr < stop):\n"
+                "        continue\n"
+                "    print(f'{addr:016x} <{name}>:')\n"
+                "    print(f' {addr:x}:\\tsub    $0x{sz:x},%rsp')\n"
+                "    print(f' {addr + 7:x}:\\tret')\n",
+                encoding="utf-8",
+            )
+            fake_objdump.chmod(fake_objdump.stat().st_mode | stat.S_IXUSR)
+
+            serial = MOD.scan_binary(fake_bin, str(fake_objdump), jobs=1)
+            parallel = MOD.scan_binary(fake_bin, str(fake_objdump), jobs=4)
+            self.assertEqual(parallel, serial)
+            self.assertEqual(parallel.functions_scanned, 5)
+            self.assertEqual(parallel.frames["init_fn"].size_bytes, 0x40)
+            self.assertEqual(parallel.frames["fn_4"].size_bytes, 0x4000)
+
+    def test_parallel_scan_matches_serial_on_real_compiled_elf(self) -> None:
+        cc = shutil.which("cc")
+        objdump = shutil.which("objdump")
+        if not cc or not objdump:
+            self.skipTest("cc or objdump unavailable")
+        with self._tmpdir() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "sample.c"
+            binary = tmp_path / "sample"
+            body = [
+                "#include <stdint.h>",
+                "static volatile uint8_t sink;",
+            ]
+            for idx in range(24):
+                size = 64 * (idx + 1)
+                body.append(
+                    f"__attribute__((noinline)) int fn_{idx}(int x) {{\n"
+                    f"    volatile uint8_t buf[{size}];\n"
+                    f"    buf[0] = (uint8_t)x;\n"
+                    f"    buf[{size - 1}] = (uint8_t)(x + {idx});\n"
+                    f"    sink = buf[0] ^ buf[{size - 1}];\n"
+                    f"    return (int)sink;\n"
+                    f"}}"
+                )
+            calls = " + ".join(f"fn_{idx}(argc)" for idx in range(24))
+            body.append(f"int main(int argc, char **argv) {{ (void)argv; return {calls}; }}")
+            src.write_text("\n".join(body) + "\n", encoding="utf-8")
+            proc = subprocess.run([cc, "-O2", "-o", str(binary), str(src)], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            serial = MOD.scan_binary(binary, objdump, jobs=1)
+            parallel = MOD.scan_binary(binary, objdump, jobs=4)
+            self.assertGreaterEqual(serial.functions_scanned, 24)
+            self.assertEqual(parallel.functions_scanned, serial.functions_scanned)
+            self.assertEqual(parallel.frames, serial.frames)
 
 
 if __name__ == "__main__":

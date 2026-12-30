@@ -446,6 +446,18 @@ lto = false
 codegen-units = 16
 strip = false
 
+# Unstripped counterpart to [profile.runtime] for x86_64 stack-frame
+# verification (scripts/ci/verify/check-orchestration-stack-frames.py): keeps
+# identical runtime codegen (`opt-level = 2`, `lto = "off"`, `codegen-units = 16`)
+# while retaining symbols (`strip = false`) for ELF disassembly. No image builds
+# it; every image builds [profile.runtime].
+[profile.ci-stack]
+inherits = "release"
+opt-level = 2
+lto = "off"
+codegen-units = 16
+strip = false
+
 [patch.crates-io]
 # Never built: stands in for sqlx's unused SQLite driver, whose libsqlite3-sys
 # links claim would hold rusqlite on a vulnerable bundled SQLite. Delete with
