@@ -295,9 +295,18 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
     Ok(pool)
 }
 
-/// [`connect`], capped by [`MAX_CONNECTIONS_ENV`], pre-warmed to
+/// Maximum concurrent connection handshakes per wave during background pool
+/// pre-warming so high `DATABASE_MIN_CONNECTIONS` floors warm promptly without
+/// creating an unbounded connection burst on Postgres.
+const PREWARM_CONCURRENCY: usize = 8;
+
+/// [`connect`], capped by [`MAX_CONNECTIONS_ENV`], pre-warmed asynchronously to
 /// [`MIN_CONNECTIONS_ENV`], and published under `name` ([`publish_pool`]): a
 /// service's own pool.
+///
+/// Startup proves writable-primary connectivity with a single connection inside
+/// the pool's acquire timeout, then warms any remaining `min_connections` in
+/// the background so cross-node handshakes cannot crash-loop process startup.
 pub async fn connect_published(url: &str, name: &'static str) -> anyhow::Result<PgPool> {
     let invalid_max = |error| anyhow::anyhow!("{MAX_CONNECTIONS_ENV}: {error}");
     let cap = match std::env::var(MAX_CONNECTIONS_ENV) {
@@ -315,13 +324,108 @@ pub async fn connect_published(url: &str, name: &'static str) -> anyhow::Result<
         }
     };
     let floor = min_connections(floor.as_deref(), cap).map_err(invalid_min)?;
-    let pool = pool_options(PoolHealth::default())
-        .max_connections(cap)
-        .min_connections(floor)
-        .connect(url)
-        .await?;
+    connect_published_with_options(
+        url,
+        name,
+        pool_options(PoolHealth::default())
+            .max_connections(cap)
+            .min_connections(floor),
+    )
+    .await
+}
+
+async fn connect_published_with_options(
+    url: &str,
+    name: &'static str,
+    options: PgPoolOptions,
+) -> anyhow::Result<PgPool> {
+    let floor = options.get_min_connections();
+    // `connect_lazy` skips sqlx's synchronous `try_min_connections` loop, which
+    // opens every `min_connections` entry sequentially inside one 5s
+    // `acquire_timeout`. Instead we prove a single writable-primary connection
+    // synchronously and warm the rest in the background.
+    let pool = options.connect_lazy(url)?;
+    let initial = pool.acquire().await?;
+    drop(initial);
     publish_pool(name, &pool);
+    if floor > 1 {
+        spawn_async_prewarm(pool.clone(), floor, name);
+    }
     Ok(pool)
+}
+
+fn spawn_async_prewarm(pool: PgPool, floor: u32, name: &'static str) {
+    tokio::spawn(async move {
+        prewarm_pool(pool, floor, name).await;
+    });
+}
+
+async fn prewarm_pool(pool: PgPool, floor: u32, name: &'static str) {
+    let target = usize::try_from(floor).unwrap_or(usize::MAX);
+    let mut held = Vec::with_capacity(target);
+
+    while !pool.is_closed() && pool.size() < floor {
+        while held.len() < target {
+            let Some(conn) = pool.try_acquire() else {
+                break;
+            };
+            held.push(conn);
+        }
+
+        let remaining = floor.saturating_sub(pool.size());
+        if remaining == 0 {
+            break;
+        }
+        let capacity_left = target.saturating_sub(held.len());
+        let batch = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(capacity_left)
+            .min(PREWARM_CONCURRENCY);
+        if batch == 0 {
+            break;
+        }
+
+        let acquires = (0..batch).map(|_| pool.acquire());
+        let Ok(results) = pool
+            .close_event()
+            .do_until(futures::future::join_all(acquires))
+            .await
+        else {
+            return;
+        };
+
+        let mut wave_error: Option<sqlx::Error> = None;
+        for result in results {
+            match result {
+                Ok(conn) => held.push(conn),
+                Err(sqlx::Error::PoolClosed) => return,
+                Err(error) => {
+                    if wave_error.is_none() {
+                        wave_error = Some(error);
+                    }
+                }
+            }
+        }
+
+        if let Some(error) = wave_error {
+            tracing::warn!(
+                pool = name,
+                size = pool.size(),
+                target = floor,
+                %error,
+                "background database pool pre-warm stopped early"
+            );
+            break;
+        }
+    }
+
+    drop(held);
+    tracing::debug!(
+        pool = name,
+        size = pool.size(),
+        target = floor,
+        "background database pool pre-warm finished"
+    );
 }
 
 /// How often [`publish_pool`] samples a pool. A pool opens connections as
@@ -466,6 +570,412 @@ mod tests {
             PoolHealth::default().reprove_after_idle,
             Duration::from_secs(30)
         );
+    }
+
+    mod async_prewarm {
+        use std::net::SocketAddr;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::{TcpListener, TcpStream};
+
+        use super::*;
+
+        struct MockPostgresConfig {
+            writable_primary: bool,
+            connect_delay: Duration,
+            fail_after_accepts: Option<usize>,
+        }
+
+        struct MockPostgresServer {
+            addr: SocketAddr,
+            accepted: Arc<AtomicUsize>,
+            configured: Arc<AtomicUsize>,
+            handle: tokio::task::JoinHandle<()>,
+        }
+
+        impl MockPostgresServer {
+            async fn start(config: MockPostgresConfig) -> Self {
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind loopback mock postgres listener");
+                let addr = listener.local_addr().expect("mock postgres local_addr");
+                let accepted = Arc::new(AtomicUsize::new(0));
+                let configured = Arc::new(AtomicUsize::new(0));
+                let config = Arc::new(config);
+                let accepted_bg = Arc::clone(&accepted);
+                let configured_bg = Arc::clone(&configured);
+
+                let handle = tokio::spawn(async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        let conn_index = accepted_bg.fetch_add(1, Ordering::AcqRel);
+                        let cfg = Arc::clone(&config);
+                        let configured_conn = Arc::clone(&configured_bg);
+                        tokio::spawn(async move {
+                            if cfg
+                                .fail_after_accepts
+                                .is_some_and(|limit| conn_index >= limit)
+                            {
+                                drop(stream);
+                                return;
+                            }
+                            let _ = handle_mock_pg_connection(stream, &cfg, &configured_conn).await;
+                        });
+                    }
+                });
+
+                Self {
+                    addr,
+                    accepted,
+                    configured,
+                    handle,
+                }
+            }
+
+            fn url(&self) -> String {
+                format!(
+                    "postgres://synthetic@127.0.0.1:{}/synthetic?sslmode=disable",
+                    self.addr.port()
+                )
+            }
+        }
+
+        impl Drop for MockPostgresServer {
+            fn drop(&mut self) {
+                self.handle.abort();
+            }
+        }
+
+        fn pg_msg(tag: u8, payload: &[u8]) -> Vec<u8> {
+            let len = i32::try_from(payload.len() + 4).expect("mock postgres message fits in i32");
+            let mut out = Vec::with_capacity(payload.len() + 5);
+            out.push(tag);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn pg_parameter_status(name: &str, value: &str) -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(name.as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(value.as_bytes());
+            payload.push(0);
+            pg_msg(b'S', &payload)
+        }
+
+        fn pg_bool_row_description() -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&1_i16.to_be_bytes()); // 1 column
+            payload.extend_from_slice(b"?column?\0");
+            payload.extend_from_slice(&0_i32.to_be_bytes()); // table OID
+            payload.extend_from_slice(&0_i16.to_be_bytes()); // column attr
+            payload.extend_from_slice(&16_i32.to_be_bytes()); // BOOL OID
+            payload.extend_from_slice(&1_i16.to_be_bytes()); // type size
+            payload.extend_from_slice(&(-1_i32).to_be_bytes()); // type modifier
+            payload.extend_from_slice(&1_i16.to_be_bytes()); // binary format
+            pg_msg(b'T', &payload)
+        }
+
+        fn pg_bool_data_row(value: bool) -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&1_i16.to_be_bytes()); // 1 column
+            payload.extend_from_slice(&1_i32.to_be_bytes()); // 1 byte
+            payload.push(u8::from(value));
+            pg_msg(b'D', &payload)
+        }
+
+        async fn handle_mock_pg_connection(
+            mut stream: TcpStream,
+            config: &MockPostgresConfig,
+            configured: &AtomicUsize,
+        ) -> std::io::Result<()> {
+            if !config.connect_delay.is_zero() {
+                tokio::time::sleep(config.connect_delay).await;
+            }
+
+            // Read StartupMessage: 4-byte BE total length followed by body.
+            let mut len_buf = [0_u8; 4];
+            stream.read_exact(&mut len_buf).await?;
+            let startup_len = usize::try_from(i32::from_be_bytes(len_buf))
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "neg len"))?;
+            if startup_len < 4 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "short startup",
+                ));
+            }
+            let mut startup_body = vec![0_u8; startup_len - 4];
+            stream.read_exact(&mut startup_body).await?;
+
+            // Send AuthenticationOk + required ParameterStatus + ReadyForQuery.
+            stream
+                .write_all(&pg_msg(b'R', &0_i32.to_be_bytes()))
+                .await?;
+            stream
+                .write_all(&pg_parameter_status("server_version", "16.0"))
+                .await?;
+            stream
+                .write_all(&pg_parameter_status("client_encoding", "UTF8"))
+                .await?;
+            stream
+                .write_all(&pg_parameter_status("DateStyle", "ISO, MDY"))
+                .await?;
+            stream
+                .write_all(&pg_parameter_status("TimeZone", "UTC"))
+                .await?;
+            stream.write_all(&pg_msg(b'Z', b"I")).await?;
+            stream.flush().await?;
+
+            let mut last_parsed_query = String::new();
+            let mut saw_writable_check = false;
+
+            loop {
+                let mut header = [0_u8; 5];
+                if stream.read_exact(&mut header).await.is_err() {
+                    return Ok(());
+                }
+                let tag = header[0];
+                let msg_len = usize::try_from(i32::from_be_bytes([
+                    header[1], header[2], header[3], header[4],
+                ]))
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "neg msg len"))?;
+                let mut body = vec![0_u8; msg_len.saturating_sub(4)];
+                stream.read_exact(&mut body).await?;
+
+                match tag {
+                    b'P' => {
+                        // Parse: stmt_name\0query\0...
+                        let mut parts = body.split(|b| *b == 0);
+                        let _stmt = parts.next();
+                        if let Some(query_bytes) = parts.next() {
+                            last_parsed_query = String::from_utf8_lossy(query_bytes).into_owned();
+                            if last_parsed_query.contains("pg_is_in_recovery") {
+                                saw_writable_check = true;
+                            }
+                        }
+                        stream.write_all(&pg_msg(b'1', &[])).await?;
+                    }
+                    b'B' => {
+                        stream.write_all(&pg_msg(b'2', &[])).await?;
+                    }
+                    b'D' => {
+                        if body.first() == Some(&b'S') {
+                            stream
+                                .write_all(&pg_msg(b't', &0_i16.to_be_bytes()))
+                                .await?;
+                        }
+                        stream.write_all(&pg_bool_row_description()).await?;
+                    }
+                    b'E' => {
+                        let value = if last_parsed_query.contains("pg_is_in_recovery") {
+                            config.writable_primary
+                        } else {
+                            true
+                        };
+                        stream.write_all(&pg_bool_data_row(value)).await?;
+                        stream.write_all(&pg_msg(b'C', b"SELECT 1\0")).await?;
+                    }
+                    b'S' => {
+                        stream.write_all(&pg_msg(b'Z', b"I")).await?;
+                        stream.flush().await?;
+                    }
+                    b'Q' => {
+                        let query = String::from_utf8_lossy(&body);
+                        let trimmed = query.trim_end_matches('\0').trim();
+                        if trimmed.is_empty() {
+                            stream.write_all(&pg_msg(b'I', &[])).await?;
+                        } else {
+                            if saw_writable_check
+                                && trimmed.contains("idle_in_transaction_session_timeout")
+                                && trimmed.contains("statement_timeout")
+                            {
+                                configured.fetch_add(1, Ordering::AcqRel);
+                            }
+                            stream.write_all(&pg_msg(b'C', b"SET\0")).await?;
+                        }
+                        stream.write_all(&pg_msg(b'Z', b"I")).await?;
+                        stream.flush().await?;
+                    }
+                    b'X' => return Ok(()),
+                    _ => {}
+                }
+            }
+        }
+
+        /// High `min_connections` warms asynchronously in the background so
+        /// startup only pays for 1 connection and does not time out even when
+        /// warming the full floor takes longer than `acquire_timeout`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn startup_does_not_block_or_timeout_on_high_min_connections() {
+            let floor = 18;
+            let cap = 25;
+            let acquire_timeout = Duration::from_millis(450);
+            // 18 connections in waves of 8 (3 waves * 200ms = 600ms) exceeds
+            // the 450ms acquire_timeout, and synchronous connect (18 * 200ms =
+            // 3.6s) would time out every time.
+            let server = MockPostgresServer::start(MockPostgresConfig {
+                writable_primary: true,
+                connect_delay: Duration::from_millis(200),
+                fail_after_accepts: None,
+            })
+            .await;
+
+            let started = Instant::now();
+            let pool = connect_published_with_options(
+                &server.url(),
+                "prewarm-high-floor-test",
+                pool_options(PoolHealth::default())
+                    .acquire_timeout(acquire_timeout)
+                    .max_connections(cap)
+                    .min_connections(floor),
+            )
+            .await
+            .expect("startup must succeed with 1 connection despite high min_connections");
+            let startup_elapsed = started.elapsed();
+
+            assert!(
+                startup_elapsed < acquire_timeout,
+                "startup took {startup_elapsed:?}, expected < {acquire_timeout:?}"
+            );
+            assert_eq!(pool.options().get_max_connections(), cap);
+            assert_eq!(pool.options().get_min_connections(), floor);
+            assert_eq!(pool.options().get_max_lifetime(), Some(MAX_LIFETIME));
+
+            // Wait for background pre-warming to open and configure all `floor`
+            // connections (which takes > acquire_timeout across waves).
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while pool.size() < floor
+                    || server.configured.load(Ordering::Acquire)
+                        < usize::try_from(floor).unwrap_or(0)
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("background pre-warm must open and configure all min_connections");
+
+            assert_eq!(pool.size(), floor);
+            assert!(
+                server.configured.load(Ordering::Acquire) >= usize::try_from(floor).unwrap_or(0),
+                "every warmed connection must run configure_primary_connection"
+            );
+            pool.close().await;
+        }
+
+        /// Startup fails closed within `acquire_timeout` when the database is
+        /// unreachable.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn startup_fails_closed_when_database_is_unreachable() {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind ephemeral port");
+            let port = listener.local_addr().expect("ephemeral local_addr").port();
+            drop(listener);
+
+            let url = format!("postgres://synthetic@127.0.0.1:{port}/synthetic?sslmode=disable");
+            let acquire_timeout = Duration::from_millis(300);
+            let started = Instant::now();
+            let result = connect_published_with_options(
+                &url,
+                "prewarm-unreachable-test",
+                pool_options(PoolHealth::default())
+                    .acquire_timeout(acquire_timeout)
+                    .max_connections(25)
+                    .min_connections(25),
+            )
+            .await;
+
+            assert!(
+                result.is_err(),
+                "unreachable database must fail startup closed"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "startup failure must stay bounded, took {:?}",
+                started.elapsed()
+            );
+        }
+
+        /// Startup fails closed within `acquire_timeout` when the database
+        /// answers `WRITABLE_PRIMARY_QUERY` as read-only / standby.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn startup_fails_closed_when_database_is_read_only() {
+            let server = MockPostgresServer::start(MockPostgresConfig {
+                writable_primary: false,
+                connect_delay: Duration::ZERO,
+                fail_after_accepts: None,
+            })
+            .await;
+
+            let acquire_timeout = Duration::from_millis(300);
+            let started = Instant::now();
+            let result = connect_published_with_options(
+                &server.url(),
+                "prewarm-readonly-test",
+                pool_options(PoolHealth::default())
+                    .acquire_timeout(acquire_timeout)
+                    .max_connections(25)
+                    .min_connections(25),
+            )
+            .await;
+
+            assert!(
+                result.is_err(),
+                "read-only / standby database must fail startup closed"
+            );
+            assert!(
+                server.accepted.load(Ordering::Acquire) >= 1,
+                "startup must have probed the database"
+            );
+            assert_eq!(
+                server.configured.load(Ordering::Acquire),
+                0,
+                "read-only connection must be rejected before session setup"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "read-only failure must stay bounded, took {:?}",
+                started.elapsed()
+            );
+        }
+
+        /// Failures during background pre-warming never fail startup and leave
+        /// the initial connection usable.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn background_prewarm_failure_does_not_fail_startup() {
+            let server = MockPostgresServer::start(MockPostgresConfig {
+                writable_primary: true,
+                connect_delay: Duration::ZERO,
+                fail_after_accepts: Some(1),
+            })
+            .await;
+
+            let pool = connect_published_with_options(
+                &server.url(),
+                "prewarm-bg-fail-test",
+                pool_options(PoolHealth::default())
+                    .acquire_timeout(Duration::from_millis(250))
+                    .max_connections(10)
+                    .min_connections(10),
+            )
+            .await
+            .expect("startup must succeed when initial connection succeeds");
+
+            // Give the background pre-warmer time to hit the rejection and exit.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert!(!pool.is_closed());
+            assert_eq!(pool.size(), 1);
+            // The initial connection remains usable.
+            let conn = pool
+                .acquire()
+                .await
+                .expect("initial connection must remain acquirable after prewarm stops");
+            drop(conn);
+            pool.close().await;
+        }
     }
 
     /// Round trips a statement costs through a link that delays every
