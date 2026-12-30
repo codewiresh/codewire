@@ -7,6 +7,9 @@
 //! lease heartbeats never mask stalled progress), classifies surviving
 //! workspace `disk_state`, and derives deterministic `safe_next_actions`.
 
+use axum::http::StatusCode;
+use codewire_server_core::credit_enforcement::CreditEnforcement;
+use codewire_server_core::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 use time::OffsetDateTime;
@@ -14,6 +17,44 @@ use time::format_description::well_known::Rfc3339;
 
 use super::{JobKind, JobState, JobStep, ORCHESTRATION_JOBS_CHANNEL, OrchestrationJobRow};
 use crate::worker::{forks, snapshots};
+
+const MAX_CAPTURING_PER_ORG: i64 = 4;
+const MAX_SNAPSHOTS_PER_ORG: i64 = 32;
+const MAX_CHECKPOINTS_PER_ENVIRONMENT: i64 = 10;
+
+/// Admission inputs required when resuming an operation on behalf of a
+/// customer (`OperationService.ResumeOperation`).
+#[derive(Debug, Clone, Copy)]
+pub struct ResumeOperationAdmission {
+    pub credit_enforcement: CreditEnforcement,
+    pub quota: crate::quota::OrgQuota,
+}
+
+fn coded(status: StatusCode, code: &'static str, detail: &'static str) -> AppError {
+    AppError::Coded {
+        status,
+        code,
+        detail: detail.into(),
+    }
+}
+
+async fn count_org_capturing_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &str,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT
+             (SELECT count(*) FROM public.hosted_snapshots
+               WHERE org_id = $1 AND state = 'capturing')
+           + (SELECT count(*) FROM public.environment_checkpoints
+               WHERE org_id = $1 AND state = 'capturing')
+           + (SELECT count(*) FROM public.environment_fork_captures
+               WHERE org_id = $1 AND state = 'capturing')",
+    )
+    .bind(org_id)
+    .fetch_one(&mut **tx)
+    .await
+}
 
 /// Generate a stable `op_`-prefixed operation identifier for `orchestration_jobs.id`.
 pub fn new_operation_id() -> String {
@@ -472,16 +513,58 @@ pub enum ResumeOperationOutcome {
     NotFound,
 }
 
-/// Idempotently resume a failed or cancelled operation in place, repairing
-/// domain row state (`environments`, `hosted_snapshots`,
-/// `environment_fork_captures`, `environment_checkpoints`) inside the same
-/// transaction so resuming never creates a duplicate billable sandbox (#9012).
+/// Idempotently resume a failed or cancelled operation in place, enforcing
+/// organization suspension, credit, spend ceilings, quotas, and capture caps
+/// under the appropriate admission locks before repairing domain row state
+/// (`environments`, `hosted_snapshots`, `environment_fork_captures`,
+/// `environment_checkpoints`) inside the same transaction so resuming never
+/// bypasses admission or creates a duplicate billable sandbox (#9012).
 pub async fn resume_operation(
     pool: &PgPool,
     org_id: &str,
     op_id: &str,
-) -> Result<ResumeOperationOutcome, sqlx::Error> {
+    admission: ResumeOperationAdmission,
+) -> AppResult<ResumeOperationOutcome> {
+    // Peek the immutable job kind before opening the write transaction so we
+    // can acquire locks in the canonical order:
+    //   'hosted_snapshots:' || org_id  ->  organizations (quota lock)  ->  orchestration_jobs
+    let peek_kind_str: Option<String> = sqlx::query_scalar(
+        "SELECT j.kind
+           FROM public.orchestration_jobs j
+           JOIN public.environments e ON e.id = j.environment_id
+          WHERE j.id = $1
+            AND e.org_id = $2",
+    )
+    .bind(op_id)
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(peek_kind_str) = peek_kind_str else {
+        return Ok(ResumeOperationOutcome::NotFound);
+    };
+    let peek_kind = JobKind::parse(&peek_kind_str);
+
     let mut tx = pool.begin().await?;
+    if matches!(
+        peek_kind,
+        Some(JobKind::SnapshotCapture | JobKind::CheckpointCapture | JobKind::ForkCapture)
+    ) {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('hosted_snapshots:' || $1, 0))")
+            .bind(org_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if matches!(
+        peek_kind,
+        Some(
+            JobKind::ColdOciPull | JobKind::SevSnpBoot | JobKind::R2UffdWake | JobKind::ForkCapture
+        )
+    ) && !crate::quota::lock_org_quota_admission_in(&mut tx, org_id).await?
+    {
+        tx.commit().await?;
+        return Ok(ResumeOperationOutcome::NotFound);
+    }
+
     let current = sqlx::query_as::<_, OrgOperationRow>(sqlx::AssertSqlSafe(format!(
         "SELECT {ORG_OP_COLUMNS}
            FROM public.orchestration_jobs j
@@ -542,6 +625,208 @@ pub async fn resume_operation(
     if let Some(active) = existing_active {
         tx.commit().await?;
         return Ok(ResumeOperationOutcome::AlreadyActive(active));
+    }
+
+    // Fail-closed admission under lock: never resume any operation for a
+    // suspended organization, and re-verify quotas, credits, spend ceilings,
+    // and capture caps before reviving failed compute or capture rows.
+    crate::quota::check_not_suspended_in(&mut tx, org_id).await?;
+    match kind {
+        JobKind::ColdOciPull | JobKind::SevSnpBoot | JobKind::R2UffdWake => {
+            if let Some(env_id) = row.environment_id.as_deref() {
+                type EnvAdmissionRow = (
+                    String,
+                    String,
+                    String,
+                    i32,
+                    i32,
+                    i32,
+                    Option<OffsetDateTime>,
+                    Option<i64>,
+                    i64,
+                );
+                let (
+                    env_state,
+                    env_type,
+                    backend,
+                    cpu_millicores,
+                    memory_mb,
+                    disk_gb,
+                    budget_exceeded_at,
+                    max_cost_nano_usd,
+                    cumulative_cost_nano_usd,
+                ): EnvAdmissionRow = sqlx::query_as(
+                    "SELECT state, type, runtime_backend, cpu_millicores, memory_mb, disk_gb,
+                            budget_exceeded_at, max_cost_nano_usd, cumulative_cost_nano_usd
+                       FROM public.environments
+                      WHERE id = $1 AND org_id = $2",
+                )
+                .bind(env_id)
+                .bind(org_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                crate::lifecycle::check_spend_ceiling_not_exceeded(
+                    budget_exceeded_at,
+                    max_cost_nano_usd,
+                    cumulative_cost_nano_usd,
+                )?;
+                let parsed_backend =
+                    crate::runtime::RuntimeBackend::parse(&backend).map_err(AppError::Internal)?;
+                if matches!(env_state.as_str(), "error" | "stopped") {
+                    crate::quota::check_quota_in(
+                        &mut tx,
+                        org_id,
+                        crate::quota::QuotaRequest {
+                            credit_enforcement: admission.credit_enforcement,
+                            quota: admission.quota,
+                            env_type: &env_type,
+                            backend: parsed_backend,
+                            cpu_millicores,
+                            memory_mb,
+                            disk_gb,
+                            user_id: None,
+                        },
+                    )
+                    .await?;
+                } else if parsed_backend.platform_compute() && admission.credit_enforcement.is_on()
+                {
+                    crate::quota::check_credit_in(&mut tx, org_id).await?;
+                }
+            }
+        }
+        JobKind::SnapshotCapture => {
+            if admission.credit_enforcement.is_on() {
+                crate::quota::check_credit_in(&mut tx, org_id).await?;
+            }
+            let rate_card: Option<String> =
+                sqlx::query_scalar("SELECT rate_card FROM public.organizations WHERE id = $1")
+                    .bind(org_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let unlimited = rate_card
+                .as_deref()
+                .is_some_and(|rc| rc.eq_ignore_ascii_case("unlimited"));
+            let capturing = count_org_capturing_in(&mut tx, org_id).await?;
+            if capturing >= MAX_CAPTURING_PER_ORG {
+                return Err(coded(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too_many_captures",
+                    "this organization has too many snapshots being captured; try again shortly",
+                ));
+            }
+            let held: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM public.hosted_snapshots
+                  WHERE org_id = $1 AND state NOT IN ('deleting', 'failed')",
+            )
+            .bind(org_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !unlimited && held >= MAX_SNAPSHOTS_PER_ORG {
+                return Err(coded(
+                    StatusCode::CONFLICT,
+                    "snapshot_limit_reached",
+                    "this organization holds the most snapshots it can; remove one first",
+                ));
+            }
+        }
+        JobKind::CheckpointCapture => {
+            if admission.credit_enforcement.is_on() {
+                crate::quota::check_credit_in(&mut tx, org_id).await?;
+            }
+            if let Some(env_id) = row.environment_id.as_deref() {
+                let restoring: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM public.environment_restore_operations
+                          WHERE environment_id = $1
+                            AND state IN ('pending', 'stopping', 'staging', 'restoring')
+                     )",
+                )
+                .bind(env_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if restoring {
+                    return Err(coded(
+                        StatusCode::CONFLICT,
+                        "restore_in_progress",
+                        "a checkpoint restore is already in progress for this environment",
+                    ));
+                }
+                let held: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM public.environment_checkpoints
+                      WHERE environment_id = $1 AND state NOT IN ('deleting', 'failed')",
+                )
+                .bind(env_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if held >= MAX_CHECKPOINTS_PER_ENVIRONMENT {
+                    return Err(coded(
+                        StatusCode::CONFLICT,
+                        "checkpoint_limit_reached",
+                        "this environment holds the most checkpoints it can; remove one first",
+                    ));
+                }
+            }
+            let capturing = count_org_capturing_in(&mut tx, org_id).await?;
+            if capturing >= MAX_CAPTURING_PER_ORG {
+                return Err(coded(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too_many_captures",
+                    "this organization has too many captures in progress; try again shortly",
+                ));
+            }
+        }
+        JobKind::ForkCapture => {
+            if admission.credit_enforcement.is_on() {
+                crate::quota::check_credit_in(&mut tx, org_id).await?;
+            }
+            let capturing = count_org_capturing_in(&mut tx, org_id).await?;
+            if capturing >= MAX_CAPTURING_PER_ORG {
+                return Err(coded(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too_many_captures",
+                    "this organization has too many captures in progress; try again shortly",
+                ));
+            }
+            if let Some(env_id) = row.environment_id.as_deref() {
+                type ForkEnvRow = (String, String, String, i32, i32, i32);
+                let (env_state, env_type, backend, cpu_millicores, memory_mb, disk_gb): ForkEnvRow =
+                    sqlx::query_as(
+                        "SELECT state, type, runtime_backend, cpu_millicores, memory_mb, disk_gb
+                           FROM public.environments
+                          WHERE id = $1 AND org_id = $2",
+                    )
+                    .bind(env_id)
+                    .bind(org_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                if env_state == "error" {
+                    let parsed_backend = crate::runtime::RuntimeBackend::parse(&backend)
+                        .map_err(AppError::Internal)?;
+                    crate::quota::check_quota_in(
+                        &mut tx,
+                        org_id,
+                        crate::quota::QuotaRequest {
+                            credit_enforcement: admission.credit_enforcement,
+                            quota: admission.quota,
+                            env_type: &env_type,
+                            backend: parsed_backend,
+                            cpu_millicores,
+                            memory_mb,
+                            disk_gb,
+                            user_id: None,
+                        },
+                    )
+                    .await?;
+                }
+            }
+        }
+        JobKind::EnvironmentResize | JobKind::RetrySetup | JobKind::RestartSources => {
+            if admission.credit_enforcement.is_on() {
+                crate::quota::check_credit_in(&mut tx, org_id).await?;
+            }
+        }
+        JobKind::R2Hibernate => {}
+        _ => {}
     }
 
     let current_step = JobStep::parse(&row.step).unwrap_or_else(|| kind.initial_step());

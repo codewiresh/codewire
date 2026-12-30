@@ -587,6 +587,15 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
         .collect();
 
     if due.is_empty() && due_snapshots.is_empty() {
+        if !locked_env_ids.is_empty() {
+            enforce_environment_spend_ceilings(
+                &mut transaction,
+                organization_id,
+                &locked_env_ids,
+                now,
+            )
+            .await?;
+        }
         transaction.commit().await?;
         return Ok(0);
     }
@@ -697,6 +706,8 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
             .execute(&mut *transaction)
             .await?;
         }
+    }
+    if !locked_env_ids.is_empty() {
         enforce_environment_spend_ceilings(&mut transaction, organization_id, &locked_env_ids, now)
             .await?;
     }
@@ -4691,6 +4702,93 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(audit_count_after, 1);
+
+        sqlx::query("DELETE FROM audit_logs WHERE metadata->>'environment_id' = $1")
+            .bind(&env_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environments WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environment_presets WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(&user)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn db_spend_ceiling_enforced_even_when_no_running_sessions_due() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let user = format!("user_budget_idle_{suffix}");
+        let org = format!("org_budget_idle_{suffix}");
+        let env_id = format!("env_budget_idle_{suffix}");
+
+        sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
+            .bind(&user)
+            .bind(format!("{user}@example.test"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_by, rate_card) \
+             VALUES ($1, $1, $2, $3, 'regular')",
+        )
+        .bind(&org)
+        .bind(format!("budget-idle-{}", &suffix[..8]))
+        .bind(&user)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO environment_presets (id, org_id, name, build_status, project_spec) \
+             VALUES ($1, $1, 'Preset', 'ready', '{}'::jsonb)",
+        )
+        .bind(&org)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO environments (id, org_id, created_by, type, preset_id, state, \
+             desired_state, project_spec, max_cost_nano_usd, cumulative_cost_nano_usd, budget_action) \
+             VALUES ($1, $2, $3, 'sandbox', $2, 'running', 'started', '{}'::jsonb, 1000, 1000, 'stop')",
+        )
+        .bind(&env_id)
+        .bind(&org)
+        .bind(&user)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let drawn = draw_organization(&pool, &org).await.unwrap();
+        assert_eq!(drawn, 0);
+
+        let exceeded_at: Option<OffsetDateTime> =
+            sqlx::query_scalar("SELECT budget_exceeded_at FROM environments WHERE id = $1")
+                .bind(&env_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            exceeded_at.is_some(),
+            "spend ceiling must be stamped even when no running sessions are due"
+        );
 
         sqlx::query("DELETE FROM audit_logs WHERE metadata->>'environment_id' = $1")
             .bind(&env_id)

@@ -3678,7 +3678,22 @@ credentials: {profile: user/work}
         .await
         .unwrap();
         crate::lifecycle::Service::for_pool(pool.clone())
-            .retry_confidential_start(&environment_id, &org_id)
+            .retry_confidential_start(
+                &environment_id,
+                &org_id,
+                crate::lifecycle::StartQuota {
+                    credit_enforcement: CreditEnforcement::Off,
+                    quota: crate::quota::OrgQuota {
+                        max_concurrent_environments: 100,
+                        max_concurrent_sandbox: 100,
+                        max_cpu_millicores: 64_000,
+                        max_memory_mb: 131_072,
+                    },
+                    env_type: "sandbox",
+                    cpu_millicores: 2000,
+                    memory_mb: 4096,
+                },
+            )
             .await
             .expect("an errored confidential environment retries");
         let retried: (String, String) =

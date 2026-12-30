@@ -909,3 +909,235 @@ async fn db_default_cloud_sandbox_resources_pass_every_plan_definition() {
 
     fixture.cleanup().await;
 }
+
+async fn seed_start_admission_env(
+    pool: &sqlx::PgPool,
+    org_id: &str,
+    user_id: &str,
+    env_id: &str,
+    state: &str,
+    cloud_activated: bool,
+) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(user_id)
+        .bind(format!("{user_id}@example.test"))
+        .execute(pool)
+        .await?;
+    let slug: String = org_id
+        .replace('_', "-")
+        .chars()
+        .take(24)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_owned();
+    sqlx::query(
+        "INSERT INTO organizations (id, name, slug, created_by, rate_card, cloud_activated_at)
+         VALUES ($1, $1, $2, $3, 'regular', CASE WHEN $4 THEN NOW() ELSE NULL END)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(org_id)
+    .bind(&slug)
+    .bind(user_id)
+    .bind(cloud_activated)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO environment_presets (id, org_id, name, build_status, project_spec)
+         VALUES ($1, $1, 'Preset', 'ready', '{}'::jsonb)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(org_id)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO environments
+            (id, org_id, created_by, type, preset_id, state, desired_state,
+             runtime_backend, isolation_tier, cpu_millicores, memory_mb, disk_gb, project_spec)
+         VALUES ($1, $2, $3, 'sandbox', $2, $4, 'stopped',
+                 'kubernetes', 'standard', 2000, 4096, 120, '{}'::jsonb)",
+    )
+    .bind(env_id)
+    .bind(org_id)
+    .bind(user_id)
+    .bind(state)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn db_start_errored_environment_enforces_credit_quota_and_activation() -> anyhow::Result<()> {
+    let db = crate::test_database_support::TestDatabase::create().await?;
+    let pool = db.pool.clone();
+    let result = async {
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let org_id = format!("org_err_{suffix}");
+        let user_id = format!("user_err_{suffix}");
+        let env_id = format!("env_err_{suffix}");
+        seed_start_admission_env(&pool, &org_id, &user_id, &env_id, "error", false).await?;
+        let lifecycle = crate::lifecycle::Service::for_pool(pool.clone());
+        let zero_balance_quota = crate::lifecycle::StartQuota {
+            credit_enforcement: CreditEnforcement::On,
+            quota: crate::quota::OrgQuota {
+                max_concurrent_environments: 10,
+                max_concurrent_sandbox: 10,
+                max_cpu_millicores: 64_000,
+                max_memory_mb: 131_072,
+            },
+            env_type: "sandbox",
+            cpu_millicores: 2000,
+            memory_mb: 4096,
+        };
+
+        // 1. Unactivated org must be refused with org_not_activated.
+        let err = lifecycle
+            .admit_reset_for_retry(&env_id, &org_id, zero_balance_quota)
+            .await
+            .expect_err("unactivated org must not retry errored cloud sandbox");
+        let app_err = err
+            .downcast::<codewire_server_core::AppError>()
+            .expect("AppError");
+        assert!(
+            format!("{app_err:?}").contains("org_not_activated"),
+            "{app_err:?}"
+        );
+
+        // 2. Activated org without a plan and 0 credit must be refused with plan_required.
+        sqlx::query("UPDATE organizations SET cloud_activated_at = NOW() WHERE id = $1")
+            .bind(&org_id)
+            .execute(&pool)
+            .await?;
+        let err = lifecycle
+            .admit_reset_for_retry(&env_id, &org_id, zero_balance_quota)
+            .await
+            .expect_err("unplanned org with zero balance must not retry errored cloud sandbox");
+        let app_err = err
+            .downcast::<codewire_server_core::AppError>()
+            .expect("AppError");
+        assert!(
+            format!("{app_err:?}").contains("plan_required"),
+            "{app_err:?}"
+        );
+
+        // 3. Activated org on active PAYG with 0 credit balance must be refused with credit_exhausted.
+        upsert_subscription(&pool, &org_id, "payg", "active").await;
+        let err = lifecycle
+            .admit_reset_for_retry(&env_id, &org_id, zero_balance_quota)
+            .await
+            .expect_err("zero balance org must not retry errored cloud sandbox");
+        let app_err = err
+            .downcast::<codewire_server_core::AppError>()
+            .expect("AppError");
+        assert!(
+            format!("{app_err:?}").contains("credit_exhausted"),
+            "{app_err:?}"
+        );
+
+        // 4. Org at max_concurrent_environments = 1 must be refused with quota_exceeded.
+        let running_env = format!("env_run_{suffix}");
+        seed_start_admission_env(&pool, &org_id, &user_id, &running_env, "running", true).await?;
+        let tight_quota = crate::lifecycle::StartQuota {
+            credit_enforcement: CreditEnforcement::Off,
+            quota: crate::quota::OrgQuota {
+                max_concurrent_environments: 1,
+                max_concurrent_sandbox: 1,
+                max_cpu_millicores: 64_000,
+                max_memory_mb: 131_072,
+            },
+            env_type: "sandbox",
+            cpu_millicores: 2000,
+            memory_mb: 4096,
+        };
+        let err = lifecycle
+            .admit_reset_for_retry(&env_id, &org_id, tight_quota)
+            .await
+            .expect_err("org at concurrent quota must not retry errored cloud sandbox");
+        let app_err = err
+            .downcast::<codewire_server_core::AppError>()
+            .expect("AppError");
+        assert!(
+            format!("{app_err:?}").contains("quota_exceeded"),
+            "{app_err:?}"
+        );
+
+        let still_error: String =
+            sqlx::query_scalar("SELECT state FROM environments WHERE id = $1")
+                .bind(&env_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(still_error, "error");
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn db_start_and_retry_refuse_budget_exceeded_environment() -> anyhow::Result<()> {
+    let db = crate::test_database_support::TestDatabase::create().await?;
+    let pool = db.pool.clone();
+    let result = async {
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let org_id = format!("org_bgt_{suffix}");
+        let user_id = format!("user_bgt_{suffix}");
+        let stopped_env = format!("env_bgt_stop_{suffix}");
+        let errored_env = format!("env_bgt_err_{suffix}");
+        seed_start_admission_env(&pool, &org_id, &user_id, &stopped_env, "stopped", true).await?;
+        seed_start_admission_env(&pool, &org_id, &user_id, &errored_env, "error", true).await?;
+
+        sqlx::query(
+            "UPDATE environments
+                SET max_cost_nano_usd = 1000,
+                    cumulative_cost_nano_usd = 1000,
+                    budget_exceeded_at = NOW()
+              WHERE id IN ($1, $2)",
+        )
+        .bind(&stopped_env)
+        .bind(&errored_env)
+        .execute(&pool)
+        .await?;
+
+        let lifecycle = crate::lifecycle::Service::for_pool(pool.clone());
+        let open_quota = crate::lifecycle::StartQuota {
+            credit_enforcement: CreditEnforcement::Off,
+            quota: crate::quota::OrgQuota {
+                max_concurrent_environments: 10,
+                max_concurrent_sandbox: 10,
+                max_cpu_millicores: 64_000,
+                max_memory_mb: 131_072,
+            },
+            env_type: "sandbox",
+            cpu_millicores: 2000,
+            memory_mb: 4096,
+        };
+
+        let start_err = lifecycle
+            .admit_start(&stopped_env, &org_id, "standard", open_quota)
+            .await
+            .expect_err("budget_exceeded stopped sandbox must not start");
+        let app_err = start_err
+            .downcast::<codewire_server_core::AppError>()
+            .expect("AppError");
+        assert!(
+            format!("{app_err:?}").contains("budget_exceeded"),
+            "{app_err:?}"
+        );
+
+        let retry_err = lifecycle
+            .admit_reset_for_retry(&errored_env, &org_id, open_quota)
+            .await
+            .expect_err("budget_exceeded errored sandbox must not retry");
+        let app_err = retry_err
+            .downcast::<codewire_server_core::AppError>()
+            .expect("AppError");
+        assert!(
+            format!("{app_err:?}").contains("budget_exceeded"),
+            "{app_err:?}"
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

@@ -84,13 +84,25 @@ impl Service<PgLifecycleStore> {
         if !crate::quota::lock_org_quota_admission_in(&mut tx, org_id).await? {
             anyhow::bail!("organization {org_id} not found");
         }
-        let (backend, disk_gb): (String, i32) = sqlx::query_as(
-            "SELECT runtime_backend, disk_gb FROM environments WHERE id = $1 AND org_id = $2",
+        let (backend, disk_gb, budget_exceeded_at, max_cost_nano_usd, cumulative_cost_nano_usd): (
+            String,
+            i32,
+            Option<time::OffsetDateTime>,
+            Option<i64>,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT runtime_backend, disk_gb, budget_exceeded_at, max_cost_nano_usd, cumulative_cost_nano_usd \
+             FROM environments WHERE id = $1 AND org_id = $2",
         )
         .bind(env_id)
         .bind(org_id)
         .fetch_one(&mut *tx)
         .await?;
+        super::check_spend_ceiling_not_exceeded(
+            budget_exceeded_at,
+            max_cost_nano_usd,
+            cumulative_cost_nano_usd,
+        )?;
         crate::quota::check_quota_in(
             &mut tx,
             org_id,
@@ -155,15 +167,55 @@ impl Service<PgLifecycleStore> {
         Ok(op_id)
     }
 
-    /// Atomically reset an errored Confidential environment to `pending` /
-    /// `desired_state = 'started'` and enqueue `JobKind::SevSnpBoot` +
-    /// `pg_notify` in one transaction.
+    /// Atomically admit and reset an errored Confidential environment to
+    /// `pending` / `desired_state = 'started'` under the organization quota
+    /// lock, enforcing spend ceilings and full quota/credit/plan/activation
+    /// admission, and enqueue `JobKind::SevSnpBoot` + `pg_notify` in one
+    /// transaction.
     pub async fn retry_confidential_start_with_outbox(
         &self,
         env_id: &str,
         org_id: &str,
+        quota: StartQuota<'_>,
     ) -> anyhow::Result<String> {
         let mut tx = self.store.pool.begin().await?;
+        if !crate::quota::lock_org_quota_admission_in(&mut tx, org_id).await? {
+            anyhow::bail!("organization {org_id} not found");
+        }
+        let (backend, disk_gb, budget_exceeded_at, max_cost_nano_usd, cumulative_cost_nano_usd): (
+            String,
+            i32,
+            Option<time::OffsetDateTime>,
+            Option<i64>,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT runtime_backend, disk_gb, budget_exceeded_at, max_cost_nano_usd, cumulative_cost_nano_usd \
+             FROM environments WHERE id = $1 AND org_id = $2",
+        )
+        .bind(env_id)
+        .bind(org_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        super::check_spend_ceiling_not_exceeded(
+            budget_exceeded_at,
+            max_cost_nano_usd,
+            cumulative_cost_nano_usd,
+        )?;
+        crate::quota::check_quota_in(
+            &mut tx,
+            org_id,
+            crate::quota::QuotaRequest {
+                credit_enforcement: quota.credit_enforcement,
+                quota: quota.quota,
+                env_type: quota.env_type,
+                backend: crate::runtime::RuntimeBackend::parse(&backend)?,
+                cpu_millicores: quota.cpu_millicores,
+                memory_mb: quota.memory_mb,
+                disk_gb,
+                user_id: None,
+            },
+        )
+        .await?;
         let changed = sqlx::query(
             r#"UPDATE environments SET state = 'pending', desired_state = 'started', stop_reason = NULL,
                error_reason = NULL, error_code = NULL,
@@ -204,17 +256,74 @@ impl Service<PgLifecycleStore> {
         Ok(op_id)
     }
 
-    /// Atomically reset an errored or pending environment for retry and
+    /// Atomically admit and reset an errored or pending environment for retry
+    /// under the organization quota lock, enforcing spend ceilings and (for
+    /// `state = 'error'`) full quota/credit/plan/activation admission, and
     /// enqueue `outbox_kind` (`ColdOciPull` or `SevSnpBoot`) + `pg_notify`
     /// in one transaction.
     pub async fn reset_for_retry_with_outbox(
         &self,
         env_id: &str,
+        org_id: &str,
+        quota: StartQuota<'_>,
         outbox_kind: JobKind,
     ) -> anyhow::Result<String> {
         let mut tx = self.store.pool.begin().await?;
         if let Some(authority) = &self.store.authority {
             authority.lock_transaction(&mut tx).await?;
+        }
+        if !crate::quota::lock_org_quota_admission_in(&mut tx, org_id).await? {
+            anyhow::bail!("organization {org_id} not found");
+        }
+        let (
+            state,
+            backend,
+            disk_gb,
+            budget_exceeded_at,
+            max_cost_nano_usd,
+            cumulative_cost_nano_usd,
+        ): (
+            String,
+            String,
+            i32,
+            Option<time::OffsetDateTime>,
+            Option<i64>,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT state, runtime_backend, disk_gb, budget_exceeded_at, max_cost_nano_usd, cumulative_cost_nano_usd \
+             FROM environments WHERE id = $1 AND org_id = $2",
+        )
+        .bind(env_id)
+        .bind(org_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        super::check_spend_ceiling_not_exceeded(
+            budget_exceeded_at,
+            max_cost_nano_usd,
+            cumulative_cost_nano_usd,
+        )?;
+        let parsed_backend = crate::runtime::RuntimeBackend::parse(&backend)?;
+        if state == "error" {
+            crate::quota::check_quota_in(
+                &mut tx,
+                org_id,
+                crate::quota::QuotaRequest {
+                    credit_enforcement: quota.credit_enforcement,
+                    quota: quota.quota,
+                    env_type: quota.env_type,
+                    backend: parsed_backend,
+                    cpu_millicores: quota.cpu_millicores,
+                    memory_mb: quota.memory_mb,
+                    disk_gb,
+                    user_id: None,
+                },
+            )
+            .await?;
+        } else {
+            crate::quota::check_not_suspended_in(&mut tx, org_id).await?;
+            if parsed_backend.platform_compute() && quota.credit_enforcement.is_on() {
+                crate::quota::check_credit_in(&mut tx, org_id).await?;
+            }
         }
         let changed = sqlx::query(
             r#"UPDATE environments SET state = 'pending',
@@ -226,9 +335,10 @@ impl Service<PgLifecycleStore> {
                restart_pending_cause = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN NULL ELSE restart_pending_cause END,
                retry_count = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN 0 ELSE retry_count + 1 END,
                state_changed_at = NOW()
-               WHERE id = $1 AND state = 'error'"#,
+               WHERE id = $1 AND org_id = $2 AND state = 'error'"#,
         )
         .bind(env_id)
+        .bind(org_id)
         .execute(&mut *tx)
         .await?;
         if changed.rows_affected() > 0 {

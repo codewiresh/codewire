@@ -975,8 +975,20 @@ async fn phase2_transactional_outbox_hibernate_wake_and_boot_retry_are_atomic() 
             .bind(&env_id)
             .execute(&pool)
             .await?;
+        let retry_quota = crate::lifecycle::StartQuota {
+            credit_enforcement: codewire_server_core::credit_enforcement::CreditEnforcement::Off,
+            quota: crate::quota::OrgQuota {
+                max_concurrent_environments: 100,
+                max_concurrent_sandbox: 100,
+                max_cpu_millicores: 64_000,
+                max_memory_mb: 131_072,
+            },
+            env_type: "sandbox",
+            cpu_millicores: 2000,
+            memory_mb: 4096,
+        };
         lifecycle
-            .reset_for_retry_with_outbox(&env_id, JobKind::ColdOciPull)
+            .reset_for_retry_with_outbox(&env_id, &org_id, retry_quota, JobKind::ColdOciPull)
             .await?;
         let cold_notif = tokio::time::timeout(Duration::from_secs(3), listener.recv()).await??;
         assert_eq!(cold_notif.payload(), JobKind::ColdOciPull.as_str());
@@ -985,7 +997,7 @@ async fn phase2_transactional_outbox_hibernate_wake_and_boot_retry_are_atomic() 
         let (sev_org, sev_env) =
             insert_test_environment(&pool, &sev_suffix, "error", "started", "confidential").await?;
         lifecycle
-            .retry_confidential_start_with_outbox(&sev_env, &sev_org)
+            .retry_confidential_start_with_outbox(&sev_env, &sev_org, retry_quota)
             .await?;
         let sev_notif = tokio::time::timeout(Duration::from_secs(3), listener.recv()).await??;
         assert_eq!(sev_notif.payload(), JobKind::SevSnpBoot.as_str());

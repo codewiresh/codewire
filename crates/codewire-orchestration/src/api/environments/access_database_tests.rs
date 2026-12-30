@@ -164,3 +164,271 @@ async fn db_only_current_members_reach_an_environment() {
     }
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn db_operations_enforce_private_capture_isolation_no_oracle_and_resume_admission()
+-> anyhow::Result<()> {
+    use crate::api::operations::{
+        cancel_operation_core, get_operation_core, list_operations_core, resume_operation_core,
+    };
+    use codewire_server_core::auth::AuthUser;
+    use codewire_server_core::credit_enforcement::CreditEnforcement;
+
+    fn auth_user(id: &str) -> AuthUser {
+        AuthUser {
+            user_id: id.to_owned(),
+            org_id: None,
+            is_admin: false,
+            via_api_key: false,
+        }
+    }
+
+    let db = crate::test_database_support::TestDatabase::create().await?;
+    let pool = db.pool.clone();
+    let result = async {
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let org_id = format!("org_ops_{suffix}");
+        let creator_id = format!("user_creator_{suffix}");
+        let operator_id = format!("user_oper_{suffix}");
+        let admin_id = format!("user_admin_{suffix}");
+        let shared_env = format!("env_shared_{suffix}");
+        let private_env = format!("env_priv_{suffix}");
+        let private_name = format!("secret-box-{}", &suffix[..8]);
+        let snap_id = format!("snap_{suffix}");
+        let snap_op_id = format!("op_snap_{suffix}");
+        let hib_op_id = format!("op_hib_{suffix}");
+
+        for uid in [&creator_id, &operator_id, &admin_id] {
+            sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
+                .bind(uid)
+                .bind(format!("{uid}@example.test"))
+                .execute(&pool)
+                .await?;
+        }
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_by, rate_card, cloud_activated_at)
+             VALUES ($1, $1, $2, $3, 'regular', NOW())",
+        )
+        .bind(&org_id)
+        .bind(format!("ops-{}", &suffix[..8]))
+        .bind(&creator_id)
+        .execute(&pool)
+        .await?;
+        for (uid, role) in [
+            (&creator_id, "member"),
+            (&operator_id, "member"),
+            (&admin_id, "admin"),
+        ] {
+            sqlx::query(
+                "INSERT INTO org_members (id, org_id, user_id, role)
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(format!("mem_{uid}"))
+            .bind(&org_id)
+            .bind(uid)
+            .bind(role)
+            .execute(&pool)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO environment_presets (id, org_id, name, build_status, project_spec)
+             VALUES ($1, $1, 'Preset', 'ready', '{}'::jsonb)",
+        )
+        .bind(&org_id)
+        .execute(&pool)
+        .await?;
+
+        // Shared sandbox visible to org; operator has explicit operator grant.
+        sqlx::query(
+            "INSERT INTO environments
+                (id, org_id, name, created_by, visibility, type, preset_id, state, desired_state, project_spec)
+             VALUES ($1, $2, $3, $4, 'organization', 'sandbox', $2, 'running', 'started', '{}'::jsonb)",
+        )
+        .bind(&shared_env)
+        .bind(&org_id)
+        .bind(format!("shared-{}", &suffix[..8]))
+        .bind(&creator_id)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO environment_access (id, environment_id, user_id, permission, granted_by)
+             VALUES ($1, $2, $3, 'operator', $4)",
+        )
+        .bind(format!("grant_{operator_id}"))
+        .bind(&shared_env)
+        .bind(&operator_id)
+        .bind(&creator_id)
+        .execute(&pool)
+        .await?;
+
+        // Private sandbox owned by creator only.
+        sqlx::query(
+            "INSERT INTO environments
+                (id, org_id, name, created_by, visibility, type, preset_id, state, desired_state, project_spec)
+             VALUES ($1, $2, $3, $4, 'private', 'sandbox', $2, 'running', 'started', '{}'::jsonb)",
+        )
+        .bind(&private_env)
+        .bind(&org_id)
+        .bind(&private_name)
+        .bind(&creator_id)
+        .execute(&pool)
+        .await?;
+
+        // Failed private snapshot owned by creator on shared_env.
+        sqlx::query(
+            "INSERT INTO hosted_snapshots
+                (id, org_id, created_by, source_environment_id, name, state, failure_code)
+             VALUES ($1, $2, $3, $4, $5, 'failed', 'capture_raw_failed')",
+        )
+        .bind(&snap_id)
+        .bind(&org_id)
+        .bind(&creator_id)
+        .bind(&shared_env)
+        .bind(format!("snap-{}", &suffix[..8]))
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO orchestration_jobs
+                (id, kind, subject_id, environment_id, state, step)
+             VALUES ($1, 'snapshot_capture', $2, $3, 'failed', 'capture_raw')",
+        )
+        .bind(&snap_op_id)
+        .bind(&snap_id)
+        .bind(&shared_env)
+        .execute(&pool)
+        .await?;
+
+        // Failed R2Hibernate operation on shared_env (requires owner role to mutate).
+        sqlx::query(
+            "INSERT INTO orchestration_jobs
+                (id, kind, subject_id, environment_id, state, step)
+             VALUES ($1, 'r2_hibernate', $2, $2, 'failed', 'execute')",
+        )
+        .bind(&hib_op_id)
+        .bind(&shared_env)
+        .execute(&pool)
+        .await?;
+
+        let mut state = crate::api::test_state::offline(pool.clone()).await;
+        state.credit_enforcement = CreditEnforcement::On;
+        let creator = auth_user(&creator_id);
+        let operator = auth_user(&operator_id);
+        let admin = auth_user(&admin_id);
+
+        // 1. Neither shared-sandbox operator nor org admin may inspect, list,
+        //    cancel, or resume another user's private snapshot capture.
+        for other in [&operator, &admin] {
+            let err = get_operation_core(&state, other, &org_id, &snap_op_id)
+                .await
+                .expect_err("non-creator must not get private capture op");
+            assert!(
+                format!("{err:?}").contains("operation_not_found"),
+                "{err:?}"
+            );
+
+            let listed =
+                list_operations_core(&state, other, &org_id, Some(&shared_env), 50).await?;
+            assert!(
+                !listed.iter().any(|op| op.id == snap_op_id),
+                "private capture op must be filtered from non-creator list"
+            );
+
+            let err = cancel_operation_core(&state, other, &org_id, &snap_op_id)
+                .await
+                .expect_err("non-creator must not cancel private capture op");
+            assert!(
+                format!("{err:?}").contains("operation_not_found"),
+                "{err:?}"
+            );
+
+            let err = resume_operation_core(&state, other, &org_id, &snap_op_id)
+                .await
+                .expect_err("non-creator must not resume private capture op");
+            assert!(
+                format!("{err:?}").contains("operation_not_found"),
+                "{err:?}"
+            );
+        }
+
+        // 2. Non-admin querying private sandbox name gets uniform 404 (no oracle).
+        let priv_err = list_operations_core(&state, &operator, &org_id, Some(&private_name), 20)
+            .await
+            .expect_err("non-admin must get 404 for private sandbox name");
+        let missing_err =
+            list_operations_core(&state, &operator, &org_id, Some("does-not-exist"), 20)
+                .await
+                .expect_err("missing name must get 404");
+        assert!(
+            format!("{priv_err:?}").contains("environment_not_found"),
+            "{priv_err:?}"
+        );
+        assert!(
+            format!("{missing_err:?}").contains("environment_not_found"),
+            "{missing_err:?}"
+        );
+
+        // 3. Operator (non-owner) must not resume or cancel R2Hibernate.
+        let err = resume_operation_core(&state, &operator, &org_id, &hib_op_id)
+            .await
+            .expect_err("operator must not resume R2Hibernate");
+        assert!(
+            format!("{err:?}").contains("access denied")
+                || format!("{err:?}").contains("Forbidden"),
+            "{err:?}"
+        );
+
+        // 4. Creator resuming snapshot capture fails when org has 0 credit,
+        //    when org is suspended, or when org is at MAX_SNAPSHOTS_PER_ORG (32).
+        let credit_err = resume_operation_core(&state, &creator, &org_id, &snap_op_id)
+            .await
+            .expect_err("zero balance org must not resume snapshot capture");
+        assert!(
+            format!("{credit_err:?}").contains("credit_exhausted"),
+            "{credit_err:?}"
+        );
+
+        state.credit_enforcement = CreditEnforcement::Off;
+        sqlx::query("UPDATE organizations SET suspended_at = NOW() WHERE id = $1")
+            .bind(&org_id)
+            .execute(&pool)
+            .await?;
+        let susp_err = resume_operation_core(&state, &creator, &org_id, &snap_op_id)
+            .await
+            .expect_err("suspended org must not resume snapshot capture");
+        assert!(
+            format!("{susp_err:?}").contains("organization_suspended"),
+            "{susp_err:?}"
+        );
+
+        sqlx::query("UPDATE organizations SET suspended_at = NULL WHERE id = $1")
+            .bind(&org_id)
+            .execute(&pool)
+            .await?;
+        for i in 0..32 {
+            sqlx::query(
+                "INSERT INTO hosted_snapshots
+                    (id, org_id, created_by, source_environment_id, name, state)
+                 VALUES ($1, $2, $3, $4, $5, 'ready')",
+            )
+            .bind(format!("snap_cap_{i}_{suffix}"))
+            .bind(&org_id)
+            .bind(&creator_id)
+            .bind(&shared_env)
+            .bind(format!("cap-{i}-{}", &suffix[..8]))
+            .execute(&pool)
+            .await?;
+        }
+        let cap_err = resume_operation_core(&state, &creator, &org_id, &snap_op_id)
+            .await
+            .expect_err("org at MAX_SNAPSHOTS_PER_ORG must not resume snapshot capture");
+        assert!(
+            format!("{cap_err:?}").contains("snapshot_limit_reached"),
+            "{cap_err:?}"
+        );
+
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

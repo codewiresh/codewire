@@ -546,6 +546,15 @@ async fn activate_payg_plan_db(pool: &PgPool, org_id: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// Stripe proration behavior for a paid-to-paid plan switch.
+///
+/// Paid monthly plans grant 2.5x upfront compute allowances that are never
+/// clawed back mid-cycle, so downgrades and same-price switches must never
+/// emit Stripe proration credits against that allowance.
+const fn plan_switch_proration_behavior(is_upgrade: bool) -> &'static str {
+    if is_upgrade { "always_invoice" } else { "none" }
+}
+
 /// Switches an organization between `payg`, `pro`, `max`, and `ultra`.
 pub async fn switch_organization_plan(
     state: &BillingState,
@@ -714,11 +723,7 @@ pub async fn switch_organization_plan(
                         item_id: &item_id,
                         price_id: &target_price_id,
                         plan_key: target_plan,
-                        proration_behavior: if is_upgrade {
-                            "always_invoice"
-                        } else {
-                            "create_prorations"
-                        },
+                        proration_behavior: plan_switch_proration_behavior(is_upgrade),
                         payment_behavior: is_upgrade.then_some("error_if_incomplete"),
                         cancel_at_period_end: false,
                     },
@@ -2070,14 +2075,181 @@ mod tests {
             snapshot.post_bodies[0]
         );
         assert!(
-            snapshot.post_bodies[1].contains("proration_behavior=create_prorations")
+            snapshot.post_bodies[1].contains("proration_behavior=none")
+                && !snapshot.post_bodies[1].contains("proration_behavior=create_prorations")
                 && !snapshot.post_bodies[1].contains("payment_behavior"),
-            "downgrade request should use create_prorations without error_if_incomplete: {}",
+            "downgrade request must use proration_behavior=none without error_if_incomplete: {}",
             snapshot.post_bodies[1]
         );
 
         sqlx::query(
             "UPDATE billing_plan_definitions SET stripe_price_id_test = NULL WHERE plan_key IN ('pro', 'max')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn plan_switch_downgrade_never_creates_prorations() {
+        assert_eq!(plan_switch_proration_behavior(false), "none");
+        assert_ne!(plan_switch_proration_behavior(false), "create_prorations");
+        assert_eq!(plan_switch_proration_behavior(true), "always_invoice");
+    }
+
+    #[tokio::test]
+    async fn db_switch_organization_plan_ultra_to_pro_downgrade_uses_proration_none() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let (org_id, user_id) = seed_org(&pool, &suffix).await;
+        let sub_id = format!("sub_ultra_down_{suffix}");
+        let price_ultra = format!("price_ultra_down_{suffix}");
+        let price_pro = format!("price_pro_down_{suffix}");
+        sqlx::query(
+            "UPDATE billing_plan_definitions SET stripe_price_id_test = $2 WHERE plan_key = $1",
+        )
+        .bind("ultra")
+        .bind(&price_ultra)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE billing_plan_definitions SET stripe_price_id_test = $2 WHERE plan_key = $1",
+        )
+        .bind("pro")
+        .bind(&price_pro)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let now = OffsetDateTime::now_utc();
+        let start_ts = (now - Duration::hours(1)).unix_timestamp();
+        let end_ts = (now + Duration::days(29)).unix_timestamp();
+
+        #[derive(Clone)]
+        struct FakeSub {
+            price_id: String,
+            plan_key: String,
+            post_bodies: Vec<String>,
+        }
+        let fake = Arc::new(Mutex::new(FakeSub {
+            price_id: price_ultra.clone(),
+            plan_key: "ultra".to_owned(),
+            post_bodies: Vec::new(),
+        }));
+        let fake_get = fake.clone();
+        let fake_post = fake.clone();
+        let sub_id_get = sub_id.clone();
+        let sub_id_post = sub_id.clone();
+        let app = Router::new().route(
+            "/v1/subscriptions/{id}",
+            axum::routing::get(move || {
+                let s = fake_get.lock().unwrap().clone();
+                let sub_id = sub_id_get.clone();
+                async move {
+                    (
+                        [("content-type", "application/json")],
+                        synthetic_subscription_json(
+                            &sub_id,
+                            "cus_ultra_down",
+                            &s.price_id,
+                            "active",
+                            false,
+                            Some(&s.plan_key),
+                            (start_ts, end_ts),
+                        )
+                        .to_string(),
+                    )
+                }
+            })
+            .post(move |body: String| {
+                let mut s = fake_post.lock().unwrap();
+                s.post_bodies.push(body.clone());
+                for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
+                    match k.as_ref() {
+                        "items[0][price]" => s.price_id = v.into_owned(),
+                        "metadata[plan_key]" => s.plan_key = v.into_owned(),
+                        _ => {}
+                    }
+                }
+                let snapshot = s.clone();
+                drop(s);
+                let sub_id = sub_id_post.clone();
+                async move {
+                    (
+                        [("content-type", "application/json")],
+                        synthetic_subscription_json(
+                            &sub_id,
+                            "cus_ultra_down",
+                            &snapshot.price_id,
+                            "active",
+                            false,
+                            Some(&snapshot.plan_key),
+                            (start_ts, end_ts),
+                        )
+                        .to_string(),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = test_billing_state(
+            pool.clone(),
+            StripeHandle::for_test(&format!("http://{addr}")),
+        );
+        let user = test_auth_user(&user_id);
+
+        sqlx::query(
+            r#"INSERT INTO org_subscriptions (org_id, plan, status, stripe_subscription_id)
+               VALUES ($1, 'ultra', 'active', $2)"#,
+        )
+        .bind(&org_id)
+        .bind(&sub_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        grant_cycle_allowance(
+            &pool,
+            &org_id,
+            "ultra",
+            now - Duration::hours(1),
+            now + Duration::days(29),
+            1_250_000_000_000,
+            &format!("in_ultra_down_{suffix}"),
+        )
+        .await
+        .unwrap();
+
+        let switched = switch_organization_plan(
+            &state,
+            &user,
+            &org_id,
+            "pro",
+            "https://app.codewire.test/ok",
+            "https://app.codewire.test/cancel",
+        )
+        .await
+        .expect("ultra -> pro downgrade should succeed");
+        assert_eq!(switched.plan, "pro");
+        assert_eq!(switched.status, "active");
+
+        let bodies = fake.lock().unwrap().post_bodies.clone();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains("proration_behavior=none")
+                && !bodies[0].contains("proration_behavior=create_prorations")
+                && !bodies[0].contains("payment_behavior"),
+            "ultra -> pro mid-cycle downgrade must never generate proration credits: {}",
+            bodies[0]
+        );
+
+        sqlx::query(
+            "UPDATE billing_plan_definitions SET stripe_price_id_test = NULL WHERE plan_key IN ('pro', 'ultra')",
         )
         .execute(&pool)
         .await

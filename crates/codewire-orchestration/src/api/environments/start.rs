@@ -40,7 +40,20 @@ pub(crate) async fn start_environment_core(
             match env.state.as_str() {
                 "stopped" => {} // normal start flow below
                 "error" | "pending" => {
-                    // Reset for immediate re-creation.
+                    // Retrying an errored or pending environment re-allocates
+                    // compute, so it must pass the start rate limit, spend
+                    // ceiling, and (for `state = 'error'`) full quota, credit,
+                    // plan, and cloud-activation admission under the org lock.
+                    crate::api::create::take_start_limit(&state.pool, &user.user_id, org_id)
+                        .await?;
+                    let quota = admission_quota(&state.pool, org_id).await?;
+                    let start_quota = crate::lifecycle::StartQuota {
+                        credit_enforcement: state.credit_enforcement,
+                        quota,
+                        env_type: &env.env_type,
+                        cpu_millicores: env.cpu_millicores,
+                        memory_mb: env.memory_mb,
+                    };
                     let boot_job_kind = if env.isolation_tier == "confidential" {
                         crate::worker::jobs::sev_snp_boot_jobs_enabled()
                             .then_some(crate::worker::jobs::JobKind::SevSnpBoot)
@@ -53,28 +66,43 @@ pub(crate) async fn start_environment_core(
                             if env.state == "error" =>
                         {
                             lifecycle
-                                .retry_confidential_start_with_outbox(&env.id, org_id)
+                                .retry_confidential_start_with_outbox(&env.id, org_id, start_quota)
                                 .await
                                 .map(Some)
                         }
                         Some(kind) => lifecycle
-                            .reset_for_retry_with_outbox(&env.id, kind)
+                            .reset_for_retry_with_outbox(&env.id, org_id, start_quota, kind)
                             .await
                             .map(Some),
                         None if env.state == "error" && env.isolation_tier == "confidential" => {
                             lifecycle
-                                .retry_confidential_start(&env.id, org_id)
+                                .retry_confidential_start(&env.id, org_id, start_quota)
                                 .await
                                 .map(|()| None)
                         }
-                        None => lifecycle.reset_for_retry(&env.id).await.map(|()| None),
+                        None => lifecycle
+                            .admit_reset_for_retry(&env.id, org_id, start_quota)
+                            .await
+                            .map(|()| None),
                     };
-                    let Ok(mut operation_id) = retry_op_id else {
-                        return Err(coded(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "internal_error",
-                            "failed to reset environment",
-                        ));
+                    let mut operation_id = match retry_op_id {
+                        Ok(op_id) => op_id,
+                        Err(error) => {
+                            let error = match error.downcast::<AppError>() {
+                                Ok(refused) => return Err(refused),
+                                Err(error) => error,
+                            };
+                            tracing::error!(
+                                %error,
+                                environment_id = env.id,
+                                "retry environment admission failed"
+                            );
+                            return Err(coded(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "internal_error",
+                                "failed to reset environment",
+                            ));
+                        }
                     };
                     if boot_job_kind.is_none() {
                         match trigger_environment_returning_id(state, &env.id, "create").await {

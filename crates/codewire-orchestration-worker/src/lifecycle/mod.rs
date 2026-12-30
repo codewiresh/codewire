@@ -235,6 +235,7 @@ pub trait LifecycleStore {
 
 /// What a start asks of its organization's environment quota: the limits,
 /// read before the admission transaction, and the environment's own shape.
+#[derive(Debug, Clone, Copy)]
 pub struct StartQuota<'a> {
     pub credit_enforcement: codewire_server_core::credit_enforcement::CreditEnforcement,
     pub quota: crate::quota::OrgQuota,
@@ -296,13 +297,25 @@ impl Service<PgLifecycleStore> {
             anyhow::bail!("organization {org_id} not found");
         }
         // A host environment's start needs no credit or compute headroom.
-        let (backend, disk_gb): (String, i32) = sqlx::query_as(
-            "SELECT runtime_backend, disk_gb FROM environments WHERE id = $1 AND org_id = $2",
+        let (backend, disk_gb, budget_exceeded_at, max_cost_nano_usd, cumulative_cost_nano_usd): (
+            String,
+            i32,
+            Option<time::OffsetDateTime>,
+            Option<i64>,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT runtime_backend, disk_gb, budget_exceeded_at, max_cost_nano_usd, cumulative_cost_nano_usd \
+             FROM environments WHERE id = $1 AND org_id = $2",
         )
         .bind(env_id)
         .bind(org_id)
         .fetch_one(&mut *tx)
         .await?;
+        check_spend_ceiling_not_exceeded(
+            budget_exceeded_at,
+            max_cost_nano_usd,
+            cumulative_cost_nano_usd,
+        )?;
         crate::quota::check_quota_in(
             &mut tx,
             org_id,
@@ -358,10 +371,53 @@ impl Service<PgLifecycleStore> {
         Ok(())
     }
 
-    /// Retries an errored Confidential start: moves it back to pending with
-    /// the start intent, fenced on its organization.
-    pub async fn retry_confidential_start(&self, env_id: &str, org_id: &str) -> anyhow::Result<()> {
+    /// Retries an errored Confidential start under the organization quota lock,
+    /// enforcing spend ceilings and full quota/credit/plan/activation admission
+    /// because `state = 'error'` rows do not count toward active org quotas.
+    pub async fn retry_confidential_start(
+        &self,
+        env_id: &str,
+        org_id: &str,
+        quota: StartQuota<'_>,
+    ) -> anyhow::Result<()> {
         let mut tx = self.store.pool.begin().await?;
+        if !crate::quota::lock_org_quota_admission_in(&mut tx, org_id).await? {
+            anyhow::bail!("organization {org_id} not found");
+        }
+        let (backend, disk_gb, budget_exceeded_at, max_cost_nano_usd, cumulative_cost_nano_usd): (
+            String,
+            i32,
+            Option<time::OffsetDateTime>,
+            Option<i64>,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT runtime_backend, disk_gb, budget_exceeded_at, max_cost_nano_usd, cumulative_cost_nano_usd \
+             FROM environments WHERE id = $1 AND org_id = $2",
+        )
+        .bind(env_id)
+        .bind(org_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        check_spend_ceiling_not_exceeded(
+            budget_exceeded_at,
+            max_cost_nano_usd,
+            cumulative_cost_nano_usd,
+        )?;
+        crate::quota::check_quota_in(
+            &mut tx,
+            org_id,
+            crate::quota::QuotaRequest {
+                credit_enforcement: quota.credit_enforcement,
+                quota: quota.quota,
+                env_type: quota.env_type,
+                backend: crate::runtime::RuntimeBackend::parse(&backend)?,
+                cpu_millicores: quota.cpu_millicores,
+                memory_mb: quota.memory_mb,
+                disk_gb,
+                user_id: None,
+            },
+        )
+        .await?;
         let changed = sqlx::query(
             r#"UPDATE environments SET state = 'pending', desired_state = 'started', stop_reason = NULL,
                error_reason = NULL, error_code = NULL,
@@ -399,6 +455,132 @@ impl Service<PgLifecycleStore> {
         tx.commit().await?;
         Ok(())
     }
+
+    /// Admits a retry of an errored or pending environment under the
+    /// organization quota lock, enforcing spend ceilings and (for `state =
+    /// 'error'`, which does not count toward active org quotas) full
+    /// credit/plan/quota/activation admission before transitioning `error ->
+    /// pending`.
+    pub async fn admit_reset_for_retry(
+        &self,
+        env_id: &str,
+        org_id: &str,
+        quota: StartQuota<'_>,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.store.pool.begin().await?;
+        if let Some(authority) = &self.store.authority {
+            authority.lock_transaction(&mut tx).await?;
+        }
+        if !crate::quota::lock_org_quota_admission_in(&mut tx, org_id).await? {
+            anyhow::bail!("organization {org_id} not found");
+        }
+        let (
+            state,
+            backend,
+            disk_gb,
+            budget_exceeded_at,
+            max_cost_nano_usd,
+            cumulative_cost_nano_usd,
+        ): (
+            String,
+            String,
+            i32,
+            Option<time::OffsetDateTime>,
+            Option<i64>,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT state, runtime_backend, disk_gb, budget_exceeded_at, max_cost_nano_usd, cumulative_cost_nano_usd \
+             FROM environments WHERE id = $1 AND org_id = $2",
+        )
+        .bind(env_id)
+        .bind(org_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        check_spend_ceiling_not_exceeded(
+            budget_exceeded_at,
+            max_cost_nano_usd,
+            cumulative_cost_nano_usd,
+        )?;
+        let parsed_backend = crate::runtime::RuntimeBackend::parse(&backend)?;
+        if state == "error" {
+            crate::quota::check_quota_in(
+                &mut tx,
+                org_id,
+                crate::quota::QuotaRequest {
+                    credit_enforcement: quota.credit_enforcement,
+                    quota: quota.quota,
+                    env_type: quota.env_type,
+                    backend: parsed_backend,
+                    cpu_millicores: quota.cpu_millicores,
+                    memory_mb: quota.memory_mb,
+                    disk_gb,
+                    user_id: None,
+                },
+            )
+            .await?;
+        } else {
+            crate::quota::check_not_suspended_in(&mut tx, org_id).await?;
+            if parsed_backend.platform_compute() && quota.credit_enforcement.is_on() {
+                crate::quota::check_credit_in(&mut tx, org_id).await?;
+            }
+        }
+        let changed = sqlx::query(
+            r#"UPDATE environments SET state = 'pending',
+               desired_state = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN 'started' ELSE desired_state END,
+               stop_reason = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN NULL ELSE stop_reason END,
+               error_reason = NULL, error_code = NULL,
+               restarted_at = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN NULL ELSE restarted_at END,
+               restart_cause = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN NULL ELSE restart_cause END,
+               restart_pending_cause = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN NULL ELSE restart_pending_cause END,
+               retry_count = CASE WHEN error_code = 'sandbox_replacement_fuse' THEN 0 ELSE retry_count + 1 END,
+               state_changed_at = NOW()
+               WHERE id = $1 AND org_id = $2 AND state = 'error'"#,
+        )
+        .bind(env_id)
+        .bind(org_id)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() > 0 {
+            PgLifecycleStore::append_log_and_journal(
+                &mut tx,
+                env_id,
+                LogEntry {
+                    phase: "lifecycle_transition",
+                    status: "completed",
+                    message: "state transition error -> pending (retry reset)".into(),
+                    metadata: serde_json::json!({
+                        "kind": "state_transition",
+                        "from": "error",
+                        "to": "pending",
+                        "strategy": "retry_reset",
+                    }),
+                },
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+/// Refuses starting, retrying, or resuming a sandbox whose per-sandbox spend
+/// ceiling (`max_cost_nano_usd`) has been reached or already stamped in
+/// `budget_exceeded_at`.
+pub fn check_spend_ceiling_not_exceeded(
+    budget_exceeded_at: Option<time::OffsetDateTime>,
+    max_cost_nano_usd: Option<i64>,
+    cumulative_cost_nano_usd: i64,
+) -> Result<(), codewire_server_core::AppError> {
+    if budget_exceeded_at.is_some()
+        || max_cost_nano_usd.is_some_and(|max| cumulative_cost_nano_usd >= max)
+    {
+        return Err(codewire_server_core::AppError::Coded {
+            status: axum::http::StatusCode::PRECONDITION_FAILED,
+            code: "budget_exceeded",
+            detail: "this sandbox has reached its spend ceiling; raise or clear max_cost before starting or resuming it".into(),
+        });
+    }
+    Ok(())
 }
 
 impl<S: LifecycleStore> Service<S> {
@@ -2199,5 +2381,29 @@ mod tests {
 
         let rejected = Service::new(MockStore::new(false));
         assert!(!rejected.request_destroy("env-1", "running").await.unwrap());
+    }
+
+    #[test]
+    fn spend_ceiling_guard_refuses_stamped_or_reached_budget() {
+        let now = time::OffsetDateTime::now_utc();
+        assert!(check_spend_ceiling_not_exceeded(None, None, 10_000).is_ok());
+        assert!(check_spend_ceiling_not_exceeded(None, Some(10_000), 9_999).is_ok());
+
+        for (exceeded_at, max_cost, cumulative) in [
+            (Some(now), None, 0),
+            (Some(now), Some(10_000), 0),
+            (None, Some(10_000), 10_000),
+            (None, Some(10_000), 15_000),
+        ] {
+            let err = check_spend_ceiling_not_exceeded(exceeded_at, max_cost, cumulative)
+                .expect_err("breached spend ceiling must be refused");
+            match err {
+                codewire_server_core::AppError::Coded { status, code, .. } => {
+                    assert_eq!(status, axum::http::StatusCode::PRECONDITION_FAILED);
+                    assert_eq!(code, "budget_exceeded");
+                }
+                other => panic!("expected Coded budget_exceeded, got {other:?}"),
+            }
+        }
     }
 }

@@ -264,6 +264,9 @@ struct SuspendTarget {
     runtime_profile: String,
     isolation_tier: String,
     suspended_at: Option<time::OffsetDateTime>,
+    budget_exceeded_at: Option<time::OffsetDateTime>,
+    max_cost_nano_usd: Option<i64>,
+    cumulative_cost_nano_usd: i64,
     namespace: Option<String>,
     pod_name: Option<String>,
     node_name: Option<String>,
@@ -344,6 +347,11 @@ fn check_resume_target(target: &SuspendTarget) -> AppResult<ResumeCheck> {
     if target.suspended_at.is_none() {
         return Ok(ResumeCheck::AlreadyRunning);
     }
+    crate::lifecycle::check_spend_ceiling_not_exceeded(
+        target.budget_exceeded_at,
+        target.max_cost_nano_usd,
+        target.cumulative_cost_nano_usd,
+    )?;
     Ok(ResumeCheck::Ready)
 }
 
@@ -354,6 +362,7 @@ async fn fetch_suspend_target(
 ) -> AppResult<SuspendTarget> {
     let target: Option<SuspendTarget> = sqlx::query_as(
         "SELECT e.state, e.runtime_profile, e.isolation_tier, e.suspended_at, \
+                e.budget_exceeded_at, e.max_cost_nano_usd, e.cumulative_cost_nano_usd, \
                 b.namespace, b.pod_name, b.node_name \
          FROM environments e \
          LEFT JOIN sandbox_environment_backend b ON b.environment_id = e.id \
@@ -879,6 +888,9 @@ mod tests {
             runtime_profile: runtime_profile.to_owned(),
             isolation_tier: "standard".to_owned(),
             suspended_at: suspended.then(time::OffsetDateTime::now_utc),
+            budget_exceeded_at: None,
+            max_cost_nano_usd: None,
+            cumulative_cost_nano_usd: 0,
             namespace: Some("dev-sandboxes".to_owned()),
             pod_name: None,
             node_name: None,
@@ -956,6 +968,21 @@ mod tests {
             format!("{commodity:?}").contains("suspend_unsupported"),
             "{commodity:?}"
         );
+    }
+
+    #[test]
+    fn resume_refuses_budget_exceeded_sandbox() {
+        let mut stamped = target("running", "standard", true);
+        stamped.budget_exceeded_at = Some(time::OffsetDateTime::now_utc());
+        let err = check_resume_target(&stamped).expect_err("stamped budget must refuse resume");
+        assert!(format!("{err:?}").contains("budget_exceeded"), "{err:?}");
+
+        let mut reached = target("running", "metal-v2", true);
+        reached.max_cost_nano_usd = Some(5_000);
+        reached.cumulative_cost_nano_usd = 5_000;
+        let err =
+            check_resume_target(&reached).expect_err("reached spend ceiling must refuse resume");
+        assert!(format!("{err:?}").contains("budget_exceeded"), "{err:?}");
     }
 
     #[tokio::test(start_paused = true)]

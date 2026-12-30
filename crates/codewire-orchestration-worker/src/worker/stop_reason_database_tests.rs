@@ -128,8 +128,24 @@ async fn db_retrying_a_failed_confidential_start_clears_the_reason() -> Result<(
 
         stop(&svc, pool, StopReason::User).await?;
         set_state(pool, "error").await?;
-        svc.retry_confidential_start(ENVIRONMENT, ORGANIZATION)
-            .await?;
+        svc.retry_confidential_start(
+            ENVIRONMENT,
+            ORGANIZATION,
+            crate::lifecycle::StartQuota {
+                credit_enforcement:
+                    codewire_server_core::credit_enforcement::CreditEnforcement::Off,
+                quota: crate::quota::OrgQuota {
+                    max_concurrent_environments: 100,
+                    max_concurrent_sandbox: 100,
+                    max_cpu_millicores: 64_000,
+                    max_memory_mb: 131_072,
+                },
+                env_type: "sandbox",
+                cpu_millicores: 2000,
+                memory_mb: 4096,
+            },
+        )
+        .await?;
         let (desired, cleared) = row(pool).await?;
         ensure!(desired == "started", "{desired}");
         ensure!(cleared.is_none(), "{cleared:?}");
