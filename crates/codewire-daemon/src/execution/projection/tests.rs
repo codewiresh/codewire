@@ -444,3 +444,49 @@ async fn hosted_launch_refreshes_selection_digest_from_active_epoch_and_rejects_
         host_task.abort();
     }
 }
+
+#[test]
+fn projected_launch_refuses_root_user_in_runc_and_native_modes() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Runc mode: even when workload_may_become_root is true, projected secrets
+    // must never be delivered to ExecUser::Root.
+    let mut runc_cfg = config(directory.path());
+    if let ProcessExecution::Runc(ref mut runc) = runc_cfg.process_execution {
+        runc.workload_may_become_root = true;
+    }
+    let bridge = CredentialBridge::new(runc_cfg.credential_bridge.clone());
+    let env = crate::env::ProcessEnvironment {
+        entries: vec!["PUBLIC=value".into()],
+        override_names: std::collections::BTreeSet::from(["PUBLIC".into()]),
+    };
+    let err = PreparedProcess::prepare_configured_for_user(
+        (&runc_cfg, &bridge),
+        ExecUser::Root,
+        &["/usr/bin/env".into()],
+        "/workspace",
+        &env,
+        false,
+        0,
+        0,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+    // Native mode: projected secrets must also refuse ExecUser::Root.
+    let mut native_cfg = config(directory.path());
+    native_cfg.process_execution = ProcessExecution::Native;
+    let err = PreparedProcess::prepare_configured_for_user(
+        (&native_cfg, &bridge),
+        ExecUser::Root,
+        &["/usr/bin/env".into()],
+        "/workspace",
+        &env,
+        true,
+        80,
+        24,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+}

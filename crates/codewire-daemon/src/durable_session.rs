@@ -93,6 +93,8 @@ impl std::fmt::Debug for SessionEngine {
 struct SessionEngineInner {
     config: Config,
     credential_bridge: CredentialBridge,
+    root_anchor: PathBuf,
+    root_relative: Vec<&'static str>,
     root: PathBuf,
     initialized: OnceCell<()>,
     sessions: Mutex<BTreeMap<String, Arc<SessionHandle>>>,
@@ -635,14 +637,37 @@ impl SessionEngine {
         credential_bridge: CredentialBridge,
         bounds: HostBounds,
     ) -> Self {
+        let (root_anchor, root_relative, root) = match &config.host {
+            Some(host) => (
+                host.state_root.clone(),
+                vec!["sessions"],
+                host.state_root.join("sessions"),
+            ),
+            None => match &config.process_execution {
+                ProcessExecution::Runc(runc) => {
+                    let anchor = runc
+                        .process_directory
+                        .parent()
+                        .filter(|parent| *parent != Path::new("/"))
+                        .unwrap_or(&runc.process_directory)
+                        .to_path_buf();
+                    let root = anchor.join("sessions");
+                    (anchor, vec!["sessions"], root)
+                }
+                ProcessExecution::Native | ProcessExecution::NativeWithRootExec(_) => (
+                    config.home_root.clone(),
+                    vec![".codewire", "daemon", "sessions"],
+                    config.home_root.join(SESSION_DIRECTORY),
+                ),
+            },
+        };
         Self {
             inner: Arc::new(SessionEngineInner {
                 config: config.clone(),
                 credential_bridge,
-                root: match &config.host {
-                    Some(host) => host.state_root.join("sessions"),
-                    None => config.home_root.join(SESSION_DIRECTORY),
-                },
+                root_anchor,
+                root_relative,
+                root,
                 initialized: OnceCell::new(),
                 sessions: Mutex::new(BTreeMap::new()),
                 active: Mutex::new(HashMap::new()),
@@ -2713,38 +2738,10 @@ impl SessionEngine {
     async fn create_session_id(&self) -> Result<String, SessionError> {
         for _ in 0..4 {
             let session_id = format!("session-{}", Uuid::new_v4());
-            let directory = session_directory(&self.inner.root, &session_id)?;
-            match tokio::fs::create_dir(&directory).await {
-                Ok(()) => {
-                    set_private_directory_permissions(&directory).await?;
-                    let output_path = directory.join(OUTPUT_FILE);
-                    let file = tokio::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&output_path)
-                        .await
-                        .map_err(|error| {
-                            SessionError::Internal(format!(
-                                "create session output {}: {error}",
-                                output_path.display()
-                            ))
-                        })?;
-                    file.sync_all().await.map_err(|error| {
-                        SessionError::Internal(format!(
-                            "sync session output {}: {error}",
-                            output_path.display()
-                        ))
-                    })?;
-                    set_private_file_permissions(&output_path).await?;
-                    return Ok(session_id);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    return Err(SessionError::Internal(format!(
-                        "create session directory {}: {error}",
-                        directory.display()
-                    )));
-                }
+            validate_session_id(&session_id)?;
+            if store_fs::create_session_dir_and_output(&self.inner.root, &session_id, OUTPUT_FILE)?
+            {
+                return Ok(session_id);
             }
         }
         Err(SessionError::Internal(
@@ -3439,18 +3436,10 @@ impl SessionEngineInner {
         #[cfg(not(target_os = "linux"))]
         let platform_tree: Option<()> = None;
         if platform_tree.is_none() {
-            tokio::fs::create_dir_all(&self.root)
-                .await
-                .map_err(|error| {
-                    SessionError::Internal(format!(
-                        "create session store {}: {error}",
-                        self.root.display()
-                    ))
-                })?;
-            set_private_directory_permissions(&self.root).await?;
+            store_fs::ensure_store_root(&self.root_anchor, &self.root_relative)?;
         }
         if let Some(host) = &self.config.host {
-            set_private_directory_permissions(&host.state_root).await?;
+            store_fs::set_private_directory_permissions(&host.state_root)?;
         }
         if platform_tree.is_none() {
             drain_retired_records(&self.root).await?;
@@ -3496,11 +3485,7 @@ impl SessionEngineInner {
                         "platform retired record requires identified cleanup".into(),
                     ));
                 }
-                tokio::fs::remove_dir_all(entry.path())
-                    .await
-                    .map_err(|error| {
-                        SessionError::Internal(format!("clean retired session record: {error}"))
-                    })?;
+                store_fs::remove_retired_entry(&self.root, &session_id)?;
                 continue;
             }
             validate_session_id(&session_id)?;
@@ -3556,12 +3541,7 @@ impl SessionEngineInner {
             let private_bytes: Option<Vec<u8>> = None;
             let decoded = match private_bytes {
                 Some(bytes) => Ok(bytes),
-                None => tokio::fs::read(&path).await.map_err(|error| {
-                    SessionError::Internal(format!(
-                        "read session metadata {}: {error}",
-                        path.display()
-                    ))
-                }),
+                None => store_fs::read_session_file(&self.root, &session_id, METADATA_FILE),
             }
             .and_then(|bytes| {
                 serde_json::from_slice::<PersistedSession>(&bytes).map_err(|error| {
@@ -3741,11 +3721,7 @@ async fn drain_retired_records(root: &Path) -> Result<(), SessionError> {
         let name = entry.file_name().to_string_lossy().into_owned();
         if let Some(session_id) = name.strip_prefix(RETIRED_SESSION_PREFIX) {
             validate_session_id(session_id)?;
-            tokio::fs::remove_dir_all(entry.path())
-                .await
-                .map_err(|error| {
-                    SessionError::Internal(format!("remove retired session record: {error}"))
-                })?;
+            store_fs::remove_retired_entry(root, &name)?;
         }
     }
     Ok(())
@@ -3810,19 +3786,13 @@ async fn prune_session_records_preserving(
         let _operation = handle.operation.lock().await;
         #[cfg(target_os = "linux")]
         retire_managed_before_prune(inner, &session_id, &handle).await;
-        let path = session_directory(&inner.root, &session_id)?;
-        let retired = inner
-            .root
-            .join(format!("{RETIRED_SESSION_PREFIX}{session_id}"));
+        validate_session_id(&session_id)?;
+        let retired_name = format!("{RETIRED_SESSION_PREFIX}{session_id}");
         // Admission and restart share the retention lock. Retire atomically
         // before deleting files so incomplete cleanup is never a visible record.
-        tokio::fs::rename(&path, &retired).await.map_err(|error| {
-            SessionError::Internal(format!("retire expired session record: {error}"))
-        })?;
+        store_fs::retire_session_dir(&inner.root, &session_id, &retired_name)?;
         lock(&inner.sessions).remove(&session_id);
-        tokio::fs::remove_dir_all(&retired).await.map_err(|error| {
-            SessionError::Internal(format!("remove retired session record: {error}"))
-        })?;
+        store_fs::remove_retired_entry(&inner.root, &retired_name)?;
     }
     Ok(())
 }
@@ -4795,12 +4765,11 @@ async fn read_output(
 
     let path = session_directory(root, &metadata.session_id)?.join(OUTPUT_FILE);
     let output_index = lock(&handle.output_index).clone();
-    let mut file = tokio::fs::File::open(&path).await.map_err(|error| {
-        SessionError::Internal(format!(
-            "open session output {} for read: {error}",
-            path.display()
-        ))
-    })?;
+    let mut file = tokio::fs::File::from_std(store_fs::open_session_file_read(
+        root,
+        &metadata.session_id,
+        OUTPUT_FILE,
+    )?);
     // Pin the inode and matching index before allowing atomic compaction.
     drop(metadata);
     let mut next_offset = offset;
@@ -4947,13 +4916,11 @@ async fn append_output_inner(
     header[0..8].copy_from_slice(&offset.to_le_bytes());
     header[8] = stream as u8;
     header[9..17].copy_from_slice(&length.to_le_bytes());
-    let mut file = tokio::fs::OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .await
-        .map_err(|error| {
-            SessionError::Internal(format!("open session output {}: {error}", path.display()))
-        })?;
+    let mut file = tokio::fs::File::from_std(store_fs::open_session_file_append(
+        root,
+        &metadata.session_id,
+        OUTPUT_FILE,
+    )?);
     let physical_offset = file
         .metadata()
         .await
@@ -5017,20 +4984,17 @@ async fn compact_output(
     let start = retained
         .first()
         .map_or(metadata.output_end_offset, |frame| frame.offset);
-    let directory = session_directory(root, &metadata.session_id)?;
-    let path = directory.join(OUTPUT_FILE);
-    let temporary = directory.join(OUTPUT_TEMP_FILE);
-    let mut source = tokio::fs::File::open(&path)
-        .await
-        .map_err(|error| SessionError::Internal(format!("open retained output: {error}")))?;
-    let mut target = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&temporary)
-        .await
-        .map_err(|error| SessionError::Internal(format!("create retained output: {error}")))?;
-    set_private_file_permissions(&temporary).await?;
+    validate_session_id(&metadata.session_id)?;
+    let mut source = tokio::fs::File::from_std(store_fs::open_session_file_read(
+        root,
+        &metadata.session_id,
+        OUTPUT_FILE,
+    )?);
+    let mut target = tokio::fs::File::from_std(store_fs::create_temp_session_file(
+        root,
+        &metadata.session_id,
+        OUTPUT_TEMP_FILE,
+    )?);
     let mut physical = 0;
     let mut replacement = Vec::with_capacity(retained.len());
     for frame in retained {
@@ -5071,24 +5035,18 @@ async fn compact_output(
         .await
         .map_err(|error| SessionError::Internal(format!("sync retained output: {error}")))?;
     drop(target);
-    tokio::fs::rename(&temporary, &path)
-        .await
-        .map_err(|error| SessionError::Internal(format!("publish retained output: {error}")))?;
+    store_fs::rename_session_file(
+        root,
+        &metadata.session_id,
+        OUTPUT_TEMP_FILE,
+        OUTPUT_FILE,
+        true,
+    )?;
     // Publish the matching in-memory cursor/index immediately after rename.
     // Recovery derives the first cursor from the replacement file if the
     // process exits before the metadata rename completes.
     metadata.output_start_offset = start;
     *lock(&handle.output_index) = replacement;
-    tokio::fs::File::open(&directory)
-        .await
-        .map_err(|error| {
-            SessionError::Internal(format!("open retained output directory: {error}"))
-        })?
-        .sync_all()
-        .await
-        .map_err(|error| {
-            SessionError::Internal(format!("sync retained output directory: {error}"))
-        })?;
     persist_metadata(root, metadata).await
 }
 
@@ -5097,14 +5055,11 @@ async fn reconcile_output_cursor(
     metadata: &mut PersistedSession,
 ) -> Result<(bool, Vec<OutputFrameIndex>), SessionError> {
     let path = session_directory(root, &metadata.session_id)?.join(OUTPUT_FILE);
-    let mut file = tokio::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .await
-        .map_err(|error| {
-            SessionError::Internal(format!("open session output {}: {error}", path.display()))
-        })?;
+    let mut file = tokio::fs::File::from_std(store_fs::open_session_file_read_write(
+        root,
+        &metadata.session_id,
+        OUTPUT_FILE,
+    )?);
     let file_length = file
         .metadata()
         .await
@@ -5291,18 +5246,11 @@ async fn persist_metadata(root: &Path, metadata: &PersistedSession) -> Result<()
             SessionError::Internal("platform session publication outcome unknown".into())
         });
     }
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&temporary)
-        .await
-        .map_err(|error| {
-            SessionError::Internal(format!(
-                "open session metadata {}: {error}",
-                temporary.display()
-            ))
-        })?;
+    let mut file = tokio::fs::File::from_std(store_fs::create_temp_session_file(
+        root,
+        &metadata.session_id,
+        METADATA_TEMP_FILE,
+    )?);
     file.write_all(&bytes).await.map_err(|error| {
         SessionError::Internal(format!(
             "write session metadata {}: {error}",
@@ -5341,15 +5289,14 @@ async fn persist_metadata(root: &Path, metadata: &PersistedSession) -> Result<()
         )));
     }
     drop(file);
-    set_private_file_permissions(&temporary).await?;
-    tokio::fs::rename(&temporary, &path)
-        .await
-        .map_err(|error| {
-            SessionError::Internal(format!(
-                "replace session metadata {}: {error}",
-                path.display()
-            ))
-        })?;
+    store_fs::rename_session_file(
+        root,
+        &metadata.session_id,
+        METADATA_TEMP_FILE,
+        METADATA_FILE,
+        false,
+    )?;
+    let _ = path;
     Ok(())
 }
 
@@ -5471,42 +5418,6 @@ impl From<PersistedTimestamp> for prost_types::Timestamp {
             nanos: timestamp.nanos,
         }
     }
-}
-
-#[cfg(unix)]
-async fn set_private_directory_permissions(path: &Path) -> Result<(), SessionError> {
-    use std::os::unix::fs::PermissionsExt;
-    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-        .await
-        .map_err(|error| {
-            SessionError::Internal(format!(
-                "set session directory permissions {}: {error}",
-                path.display()
-            ))
-        })
-}
-
-#[cfg(not(unix))]
-async fn set_private_directory_permissions(_path: &Path) -> Result<(), SessionError> {
-    Ok(())
-}
-
-#[cfg(unix)]
-async fn set_private_file_permissions(path: &Path) -> Result<(), SessionError> {
-    use std::os::unix::fs::PermissionsExt;
-    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .await
-        .map_err(|error| {
-            SessionError::Internal(format!(
-                "set session file permissions {}: {error}",
-                path.display()
-            ))
-        })
-}
-
-#[cfg(not(unix))]
-async fn set_private_file_permissions(_path: &Path) -> Result<(), SessionError> {
-    Ok(())
 }
 
 pub fn status_from_session_error(error: SessionError) -> Status {
@@ -5735,6 +5646,190 @@ mod tests {
             saw.trim(),
             "present",
             "the spec was gone before the helper read it"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runc_session_store_uses_outer_runc_directory_not_home_root() {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path().join("outer");
+        let processes = outer.join("exec");
+        let home = temp.path().join("home");
+        let canary = temp.path().join("canary");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&canary).unwrap();
+        std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&outer)
+            .unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&processes)
+            .unwrap();
+
+        // Plant a symlink inside workload-owned home_root/.codewire.
+        std::os::unix::fs::symlink(&canary, home.join(".codewire")).unwrap();
+
+        let config = Config {
+            interception: None,
+            listen_addr: "unused:0".into(),
+            workspace_root: temp.path().to_owned(),
+            home_root: home.clone(),
+            mount_roots: Vec::new(),
+            file_roots: Vec::new(),
+            auth_token: crate::DaemonAuthToken::new("synthetic-runc-store-test").unwrap(),
+            process_execution: ProcessExecution::Runc(Box::new(crate::execution::RuncExecution {
+                helper_path: PathBuf::from("/bin/true"),
+                process_directory: processes,
+                container_id: "workspace".into(),
+                process_wrapper: vec!["/bin/sh".into(), "-c".into()],
+                default_shell: "/bin/sh".into(),
+                base_environment: Vec::new(),
+                uid: 1000,
+                gid: 1000,
+                additional_gids: Vec::new(),
+                network_namespace: "/proc/self/ns/net".into(),
+                workload_may_become_root: false,
+                workload_root: "/generation/merged".into(),
+            })),
+            credential_bridge: None,
+            managed_credential_clients: Default::default(),
+            host: None,
+            launch_projection: None,
+            session_working_dir: None,
+            sandbox_server_url: None,
+            cache_env: Vec::new(),
+        };
+
+        let engine = SessionEngine::new(&config, CredentialBridge::new(None));
+        assert_eq!(engine.inner.root, outer.join("sessions"));
+        assert!(!engine.inner.root.starts_with(&home));
+        engine.ensure_initialized().await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&canary).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn durable_session_rejects_symlink_traversal_without_touching_canaries() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // 1. Pre-created symlink at home_root/.codewire/daemon/sessions refuses initialize().
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let workspace = temp.path().join("workspace");
+        let canary_dir = temp.path().join("canary-dir");
+        std::fs::create_dir_all(home.join(".codewire/daemon")).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&canary_dir).unwrap();
+        std::fs::set_permissions(&canary_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&canary_dir, home.join(".codewire/daemon/sessions")).unwrap();
+
+        let cfg = Config {
+            interception: None,
+            listen_addr: "unused:0".into(),
+            workspace_root: workspace.clone(),
+            home_root: home.clone(),
+            mount_roots: Vec::new(),
+            file_roots: Vec::new(),
+            auth_token: crate::DaemonAuthToken::new("synthetic-symlink-test").unwrap(),
+            process_execution: ProcessExecution::Native,
+            credential_bridge: None,
+            managed_credential_clients: Default::default(),
+            host: None,
+            launch_projection: None,
+            session_working_dir: None,
+            sandbox_server_url: None,
+            cache_env: Vec::new(),
+        };
+        let engine = SessionEngine::new(&cfg, CredentialBridge::new(None));
+        assert!(matches!(
+            engine.ensure_initialized().await,
+            Err(SessionError::StoreRefused(_))
+        ));
+        assert_eq!(
+            std::fs::metadata(&canary_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // 2. Replace <session>/output.bin and <session>/.session.json.tmp with symlinks.
+        let temp2 = tempfile::tempdir().unwrap();
+        let home2 = temp2.path().join("home");
+        let workspace2 = temp2.path().join("workspace");
+        let canary_out = temp2.path().join("canary-output");
+        let canary_meta = temp2.path().join("canary-meta");
+        let canary_retired_dir = temp2.path().join("canary-retired");
+        std::fs::create_dir_all(&home2).unwrap();
+        std::fs::create_dir_all(&workspace2).unwrap();
+        std::fs::write(&canary_out, b"untouched-output").unwrap();
+        std::fs::set_permissions(&canary_out, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&canary_meta, b"untouched-meta").unwrap();
+        std::fs::set_permissions(&canary_meta, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::create_dir_all(&canary_retired_dir).unwrap();
+        std::fs::write(canary_retired_dir.join("keep"), b"keep").unwrap();
+
+        let cfg2 = Config {
+            workspace_root: workspace2.clone(),
+            home_root: home2.clone(),
+            ..cfg
+        };
+        let engine2 = SessionEngine::new(&cfg2, CredentialBridge::new(None));
+        let record = engine2.launch(true_request(&workspace2)).await.unwrap();
+        let session_dir = engine2.inner.root.join(&record.session_id);
+        let handle = engine2.handle(&record.session_id).unwrap();
+
+        // Replace output.bin with symlink to canary_out -> append_output must fail closed.
+        std::fs::remove_file(session_dir.join(OUTPUT_FILE)).unwrap();
+        std::os::unix::fs::symlink(&canary_out, session_dir.join(OUTPUT_FILE)).unwrap();
+        let append_err = append_output(
+            &engine2.inner.root,
+            &handle,
+            v1::SessionOutputStream::Stdout,
+            b"attacker-controlled-bytes",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(append_err, SessionError::FailedPrecondition(_)));
+        assert_eq!(std::fs::read(&canary_out).unwrap(), b"untouched-output");
+        assert_eq!(
+            std::fs::metadata(&canary_out).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        // Plant symlink at .session.json.tmp -> persist_metadata must fail closed.
+        std::os::unix::fs::symlink(&canary_meta, session_dir.join(METADATA_TEMP_FILE)).unwrap();
+        let meta_snapshot = handle.metadata.lock().await.clone();
+        let meta_err = persist_metadata(&engine2.inner.root, &meta_snapshot)
+            .await
+            .unwrap_err();
+        assert!(matches!(meta_err, SessionError::FailedPrecondition(_)));
+        assert_eq!(std::fs::read(&canary_meta).unwrap(), b"untouched-meta");
+        assert_eq!(
+            std::fs::metadata(&canary_meta)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+
+        // Plant symlink at .retired-<uuid> -> drain_retired_records must fail closed
+        // and must not delete the external canary dir.
+        let retired_link = engine2.inner.root.join(format!(
+            "{RETIRED_SESSION_PREFIX}session-{}",
+            Uuid::new_v4()
+        ));
+        std::os::unix::fs::symlink(&canary_retired_dir, &retired_link).unwrap();
+        assert!(drain_retired_records(&engine2.inner.root).await.is_err());
+        assert!(canary_retired_dir.join("keep").exists());
+        assert_eq!(
+            std::fs::read(canary_retired_dir.join("keep")).unwrap(),
+            b"keep"
         );
     }
 
@@ -7296,3 +7391,4 @@ mod osc7577;
 #[cfg(all(test, unix))]
 #[path = "durable_session/osc7577_tests.rs"]
 mod osc7577_tests;
+mod store_fs;

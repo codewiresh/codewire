@@ -449,15 +449,23 @@ fn prepare_runc(
             ProcessCapabilities::for_workload(config.workload_may_become_root),
             !config.workload_may_become_root,
         ),
-        ExecUser::Root => (
-            ProcessUser {
-                uid: 0,
-                gid: 0,
-                additional_gids: Vec::new(),
-            },
-            ProcessCapabilities::for_root(),
-            false,
-        ),
+        ExecUser::Root => {
+            if !config.workload_may_become_root {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "root execution is not allowed in this environment",
+                ));
+            }
+            (
+                ProcessUser {
+                    uid: 0,
+                    gid: 0,
+                    additional_gids: Vec::new(),
+                },
+                ProcessCapabilities::for_root(),
+                false,
+            )
+        }
     };
     let process_spec = RuncProcessSpec {
         terminal,
@@ -1058,7 +1066,7 @@ mod tests {
             gid: 1000,
             additional_gids: vec![1000],
             network_namespace: "/run/codewire/netns/workspace".into(),
-            workload_may_become_root: false,
+            workload_may_become_root: true,
             workload_root: "/generation/merged".into(),
         }));
 
@@ -1089,6 +1097,39 @@ mod tests {
         }
         assert_eq!(value["capabilities"]["inheritable"], serde_json::json!([]));
         assert_eq!(value["capabilities"]["ambient"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn runc_root_exec_refused_when_workload_may_not_become_root() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let execution = ProcessExecution::Runc(Box::new(RuncExecution {
+            helper_path: PathBuf::from("/init"),
+            process_directory: directory.path().to_owned(),
+            container_id: "codewire-workspace".into(),
+            process_wrapper: vec!["/run/codewire-runtime/init".into(), "workspace-exec".into()],
+            default_shell: "/bin/sh".into(),
+            base_environment: Vec::new(),
+            uid: 1000,
+            gid: 1000,
+            additional_gids: vec![1000],
+            network_namespace: "/run/codewire/netns/workspace".into(),
+            workload_may_become_root: false,
+            workload_root: "/generation/merged".into(),
+        }));
+
+        let err = PreparedProcess::prepare_for_user(
+            &execution,
+            ExecUser::Root,
+            &["/bin/id".into()],
+            "/workspace",
+            &[],
+            false,
+            0,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]

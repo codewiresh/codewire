@@ -216,3 +216,69 @@ fn sync_with_entries_round_trips_and_cleans_up_entries_file() {
     assert!(!entries_path.exists());
     assert!(cfg.read_entries().unwrap().is_empty());
 }
+
+#[test]
+fn refuses_symlinked_home_or_docker_dir_without_altering_target_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let canary_dir = dir.path().join("canary-target");
+    fs::create_dir(&canary_dir).unwrap();
+    fs::set_permissions(&canary_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Symlinked ~/.docker must fail closed and leave target permissions 0o755.
+    let home = dir.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let docker_link = home.join(".docker");
+    std::os::unix::fs::symlink(&canary_dir, &docker_link).unwrap();
+    let cfg = DockerRegistryConfig::new(&docker_link);
+    assert!(cfg.sync(&[GHCR_REGISTRY_HOST.to_owned()]).is_err());
+    assert!(cfg.sync(&[]).is_err());
+    assert!(cfg.read_entries().is_err());
+    assert_eq!(
+        fs::metadata(&canary_dir).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    // Symlinked $HOME must also fail closed without altering target permissions.
+    let home_link = dir.path().join("home-link");
+    std::os::unix::fs::symlink(&canary_dir, &home_link).unwrap();
+    let cfg_via_link = DockerRegistryConfig::new(home_link.join(".docker"));
+    assert!(cfg_via_link.sync(&[GHCR_REGISTRY_HOST.to_owned()]).is_err());
+    assert_eq!(
+        fs::metadata(&canary_dir).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+}
+
+#[test]
+fn for_owner_validates_directory_and_rejects_foreign_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+
+    let cfg = DockerRegistryConfig::new(home.join(".docker"))
+        .for_owner(crate::private_files::FileOwner { uid, gid });
+    assert_eq!(
+        cfg.sync(&[GHCR_REGISTRY_HOST.to_owned()]).unwrap(),
+        DockerConfigSync::Updated
+    );
+    assert_eq!(
+        fs::metadata(home.join(".docker"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    // A mismatched owner must be refused even when the directory exists.
+    let foreign = DockerRegistryConfig::new(home.join(".docker")).for_owner(
+        crate::private_files::FileOwner {
+            uid: uid.saturating_add(1),
+            gid,
+        },
+    );
+    assert!(foreign.sync(&[GHCR_REGISTRY_HOST.to_owned()]).is_err());
+    assert!(foreign.read_entries().is_err());
+}

@@ -1000,11 +1000,17 @@ pub fn open_for_read(
 }
 
 pub fn read(config: &Config, path: &str, offset: i64, length: i64) -> Result<Vec<u8>> {
+    if length > 0 && u64::try_from(length).unwrap_or(u64::MAX) > super::MAX_UNARY_READ_BYTES {
+        return Err(FileError::InvalidLength);
+    }
     let super::read_stream::OpenedRead {
         mut file,
         offset: offset_u64,
         to_read,
     } = open_for_read(config, path, offset, length)?;
+    if to_read > super::MAX_UNARY_READ_BYTES {
+        return Err(FileError::InvalidLength);
+    }
     if to_read == 0 {
         return Ok(Vec::new());
     }
@@ -1036,10 +1042,15 @@ pub fn read(config: &Config, path: &str, offset: i64, length: i64) -> Result<Vec
             .unwrap_or(usize::MAX)
             .min(READ_PREALLOC_CAP_BYTES),
     );
-    if length > 0 {
-        file.take(to_read).read_to_end(&mut data)?;
+    let max_bytes = if length > 0 {
+        to_read
     } else {
-        file.read_to_end(&mut data)?;
+        super::MAX_UNARY_READ_BYTES
+    };
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > super::MAX_UNARY_READ_BYTES {
+        return Err(FileError::InvalidLength);
     }
     Ok(data)
 }

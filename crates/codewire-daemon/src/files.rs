@@ -307,6 +307,10 @@ pub fn open_file(
     Ok(())
 }
 
+/// Hard upper bound on bytes returned by a single unary [`read`] RPC.
+/// Callers reading larger files must use streaming reads (`open_for_read`).
+pub(crate) const MAX_UNARY_READ_BYTES: u64 = 16 * 1024 * 1024;
+
 #[cfg(not(target_os = "linux"))]
 pub fn open_for_read(
     config: &Config,
@@ -350,25 +354,39 @@ pub fn read(config: &Config, path: &str, offset: i64, length: i64) -> Result<Vec
     if length < 0 {
         return Err(FileError::InvalidLength);
     }
+    if length > 0 && u64::try_from(length).unwrap_or(u64::MAX) > MAX_UNARY_READ_BYTES {
+        return Err(FileError::InvalidLength);
+    }
 
     let mut file = File::open(target)?;
     let metadata = file.metadata()?;
     if metadata.is_dir() {
         return Err(FileError::IsDirectory);
     }
-    file.seek(SeekFrom::Start(offset as u64))?;
-
-    if length > 0 {
-        let available = metadata.size().saturating_sub(offset as u64);
-        let length = u64::try_from(length).unwrap_or(u64::MAX).min(available);
-        let mut data = Vec::new();
-        file.take(length).read_to_end(&mut data)?;
-        Ok(data)
+    let offset_u64 = u64::try_from(offset).map_err(|_| FileError::InvalidOffset)?;
+    let available = metadata.size().saturating_sub(offset_u64);
+    let to_read = if length > 0 {
+        let len_u64 = u64::try_from(length).map_err(|_| FileError::InvalidLength)?;
+        len_u64.min(available)
     } else {
-        let mut data = Vec::new();
-        file.read_to_end(&mut data)?;
-        Ok(data)
+        available
+    };
+    if to_read > MAX_UNARY_READ_BYTES {
+        return Err(FileError::InvalidLength);
     }
+    file.seek(SeekFrom::Start(offset_u64))?;
+
+    let limit = if length > 0 {
+        to_read
+    } else {
+        MAX_UNARY_READ_BYTES
+    };
+    let mut data = Vec::with_capacity(usize::try_from(to_read).unwrap_or(0));
+    file.take(limit.saturating_add(1)).read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_UNARY_READ_BYTES {
+        return Err(FileError::InvalidLength);
+    }
+    Ok(data)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -864,6 +882,39 @@ mod tests {
         let entry = file_metadata_from_info(&link, &metadata).expect("entry");
         assert_ne!(entry.mode & GO_MODE_SYMLINK, 0);
         assert_eq!(entry.link_target, "target");
+    }
+
+    #[test]
+    fn unary_read_rejects_oversized_files_and_lengths() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        let home = temp.path().join("home");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&home).expect("home");
+        let sparse = workspace.join("sparse.bin");
+        let file = fs::File::create(&sparse).expect("create sparse file");
+        file.set_len(32 * 1024 * 1024).expect("set_len 32 MiB");
+        drop(file);
+
+        let cfg = config(workspace, home);
+        let sparse_str = sparse.to_string_lossy();
+
+        // Unbounded read (length == 0) of a 32 MiB sparse file must fail closed.
+        assert!(matches!(
+            read(&cfg, &sparse_str, 0, 0),
+            Err(FileError::InvalidLength)
+        ));
+        // Explicit length > MAX_UNARY_READ_BYTES must also fail closed.
+        assert!(matches!(
+            read(&cfg, &sparse_str, 0, 32 * 1024 * 1024),
+            Err(FileError::InvalidLength)
+        ));
+        // Bounded unary read within the ceiling succeeds.
+        let chunk = read(&cfg, &sparse_str, 0, 64).expect("bounded read");
+        assert_eq!(chunk.len(), 64);
+        // Streaming read (open_for_read) remains allowed for large files.
+        let opened = open_for_read(&cfg, &sparse_str, 0, 0).expect("open_for_read");
+        assert_eq!(opened.to_read, 32 * 1024 * 1024);
     }
 
     /// #2505 L4: the non-Linux walker refuses a symlink at any depth below

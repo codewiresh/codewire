@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-use crate::private_files::{Entry, PrivateDirectory, ensure_private_directory};
+use crate::private_files::{Entry, FileOwner, PrivateDirectory};
 
 const DIRECTORY_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
@@ -73,12 +73,56 @@ struct ManagedRegistryEntries {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DockerRegistryConfig {
     directory: PathBuf,
+    owner: Option<FileOwner>,
 }
 
 impl DockerRegistryConfig {
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self {
             directory: directory.into(),
+            owner: None,
+        }
+    }
+
+    /// Create and validate the Docker config directory and its files as
+    /// `owner` (used in local VMs where the guest daemon runs as root on
+    /// behalf of the workload user).
+    pub fn for_owner(mut self, owner: FileOwner) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
+    pub fn with_owner(mut self, owner: Option<FileOwner>) -> Self {
+        self.owner = owner;
+        self
+    }
+
+    fn open_directory(&self, create: bool) -> io::Result<Option<PrivateDirectory>> {
+        let Some(parent) = self.directory.parent() else {
+            return Err(foreign_owner());
+        };
+        let Some(leaf) = self.directory.file_name().and_then(|name| name.to_str()) else {
+            return Err(foreign_owner());
+        };
+        let parent_dir = match PrivateDirectory::open_home_for(parent, self.owner) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => return Err(foreign_owner()),
+            Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if create {
+            let child = parent_dir
+                .open_or_create_child(leaf, DIRECTORY_MODE)?
+                .ok_or_else(foreign_owner)?;
+            child.set_mode(DIRECTORY_MODE)?;
+            Ok(Some(child))
+        } else {
+            match parent_dir.open_child(leaf) {
+                Ok(Some(child)) => Ok(Some(child)),
+                Ok(None) => Err(foreign_owner()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
         }
     }
 
@@ -88,11 +132,14 @@ impl DockerRegistryConfig {
     /// `"codewire"`). Preserves all user-owned Docker configuration fields.
     pub fn sync(&self, managed_keys: &[String]) -> io::Result<DockerConfigSync> {
         let desired: BTreeSet<String> = managed_keys.iter().cloned().collect();
-        if desired.is_empty() && !self.directory.exists() {
-            return Ok(DockerConfigSync::Unchanged);
-        }
-        ensure_private_directory(&self.directory, DIRECTORY_MODE)?;
-        let directory = PrivateDirectory::open(&self.directory)?.ok_or_else(foreign_owner)?;
+        let directory = if desired.is_empty() {
+            match self.open_directory(false)? {
+                Some(directory) => directory,
+                None => return Ok(DockerConfigSync::Unchanged),
+            }
+        } else {
+            self.open_directory(true)?.ok_or_else(foreign_owner)?
+        };
 
         let previous = read_managed_state(&directory)?;
         if desired.is_empty() && previous.is_empty() {
@@ -193,15 +240,12 @@ impl DockerRegistryConfig {
             .collect();
         let outcome = self.sync(&keys)?;
         if entries.is_empty() {
-            if self.directory.exists()
-                && let Some(directory) = PrivateDirectory::open(&self.directory)?
-            {
+            if let Some(directory) = self.open_directory(false)? {
                 directory.unlink(MANAGED_ENTRIES_FILE)?;
             }
             return Ok(outcome);
         }
-        ensure_private_directory(&self.directory, DIRECTORY_MODE)?;
-        let directory = PrivateDirectory::open(&self.directory)?.ok_or_else(foreign_owner)?;
+        let directory = self.open_directory(true)?.ok_or_else(foreign_owner)?;
         let stored = ManagedRegistryEntries {
             entries: entries
                 .iter()
@@ -221,10 +265,9 @@ impl DockerRegistryConfig {
     /// `docker-credential-codewire get`, failing closed on symlinks, foreign
     /// ownership, or malformed placeholders.
     pub fn read_entries(&self) -> io::Result<Vec<DockerCredentialEntry>> {
-        if !self.directory.exists() {
+        let Some(directory) = self.open_directory(false)? else {
             return Ok(Vec::new());
-        }
-        let directory = PrivateDirectory::open(&self.directory)?.ok_or_else(foreign_owner)?;
+        };
         match directory.read(MANAGED_ENTRIES_FILE, MAX_MANAGED_ENTRIES_BYTES)? {
             Entry::Absent => Ok(Vec::new()),
             Entry::Foreign => Err(foreign_owner()),

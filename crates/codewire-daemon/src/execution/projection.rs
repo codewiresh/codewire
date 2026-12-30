@@ -70,6 +70,12 @@ impl PreparedProcess {
                 height,
             );
         };
+        if user == ExecUser::Root {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "root execution is not supported with projected application secrets",
+            ));
+        }
         let identity = config.credential_bridge.as_ref().ok_or_else(denied)?;
         // Validate names-only framing before allocating a spec/socket or
         // requesting any protected projection. Values retain their old path.

@@ -24,28 +24,47 @@ pub struct FileOwner {
 }
 
 /// Create the owner-only directory `path`, or tighten an existing one to
-/// `mode`. A symlink or other non-directory is refused.
+/// `mode` via its opened directory descriptor (`O_DIRECTORY|O_NOFOLLOW` +
+/// `fchmod`). A symlink or other non-directory is refused without altering any
+/// symlink target.
 pub(crate) fn ensure_private_directory(path: &Path, mode: u32) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return Err(not_a_directory()),
+    let dir = match open_directory_nofollow(path) {
+        Ok(dir) => dir,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if let Some(parent) = path.parent() {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
                 fs::create_dir_all(parent)?;
             }
             match fs::DirBuilder::new().mode(mode).create(path) {
                 Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    if !fs::symlink_metadata(path)?.is_dir() {
-                        return Err(not_a_directory());
-                    }
-                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
+            open_directory_nofollow(path)?
         }
         Err(error) => return Err(error),
+    };
+    dir.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+fn open_directory_nofollow(path: &Path) -> io::Result<File> {
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(dir) => Ok(dir),
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR)
+            ) =>
+        {
+            Err(not_a_directory())
+        }
+        Err(error) => Err(error),
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
 fn not_a_directory() -> io::Error {
@@ -507,5 +526,35 @@ mod at {
             self.sync()?;
             Ok(replaced)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_private_directory_refuses_symlink_without_chmodding_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(ensure_private_directory(&link, 0o700).is_err());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "symlink target permissions must not be modified"
+        );
+
+        let real = dir.path().join("real");
+        ensure_private_directory(&real, 0o700).unwrap();
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 }

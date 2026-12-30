@@ -270,6 +270,7 @@ async fn apply_epoch(
         .collect();
     if let Err(error) =
         crate::docker_config::DockerRegistryConfig::new(base_config.home_root.join(".docker"))
+            .with_owner(owner)
             .sync_with_entries(&docker_entries)
     {
         tracing::warn!(
@@ -421,10 +422,12 @@ async fn apply_refusal(
         .antigravity
         .is_none()
         .then(|| antigravity_home.clone());
+    let owner = codex_home.owner();
     let docker_dir = base_config.home_root.join(".docker");
     let _ = tokio::task::spawn_blocking(move || {
-        if let Err(error) =
-            crate::docker_config::DockerRegistryConfig::new(docker_dir).sync_with_entries(&[])
+        if let Err(error) = crate::docker_config::DockerRegistryConfig::new(docker_dir)
+            .with_owner(owner)
+            .sync_with_entries(&[])
         {
             tracing::warn!(
                 error = %error,
