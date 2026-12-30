@@ -28,6 +28,7 @@ use codewire_metal_worker::types::{
 use codewire_server_core::pod_identity::VerifiedPodIdentity;
 
 use super::MetalDriver;
+use super::MetalTraceExt as _;
 use crate::runtime::{MemberFacts, Placement};
 
 /// Short TTL for verified local `metal-v2` claim state entries, matching
@@ -248,6 +249,7 @@ impl MetalDriver {
             .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(&AttestRequest {
                 vm_id: vm_id.to_owned(),
                 daemon_token: token.to_owned(),

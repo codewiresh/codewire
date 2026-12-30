@@ -17,6 +17,7 @@ use futures_util::future::join_all;
 use reqwest::StatusCode;
 
 use super::MetalDriver;
+use super::MetalTraceExt as _;
 use super::config::MetalDriverConfig;
 
 /// Short TTL for cached `GET /v1/capacity` snapshots across worker nodes.
@@ -760,6 +761,7 @@ async fn fetch_node_capacity(
         .get(url)
         .timeout(probe_timeout)
         .bearer_auth(auth_token)
+        .with_trace_context()
         .send()
         .await
         .with_context(|| format!("GET {url}"))?
@@ -939,6 +941,7 @@ impl MetalDriver {
                 .post(&url)
                 .timeout(create_timeout)
                 .bearer_auth(&self.config.auth_token)
+                .with_trace_context()
                 .json(effective_req.as_ref())
                 .send()
                 .await

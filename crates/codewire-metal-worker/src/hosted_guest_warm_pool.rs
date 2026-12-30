@@ -256,6 +256,7 @@ pub(crate) enum ClaimResizeOrActivateError<S> {
 /// Sequence standby cgroup update + live `vm.resize` strictly before standby
 /// `Activate` so Cloud Hypervisor injects ACPI CPU hotplug events and
 /// `virtio-mem` converges before `Tokens` are delivered to guest PID 1.
+#[tracing::instrument(name = "metal_worker.warm_claim", level = "debug", skip_all)]
 pub(crate) async fn claim_standby_resize_then_activate<S, R, F, A, T>(
     standby: S,
     resize_fut: R,

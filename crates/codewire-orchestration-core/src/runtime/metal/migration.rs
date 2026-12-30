@@ -36,6 +36,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::MetalDriver;
+use super::MetalTraceExt as _;
 
 struct MigratingVmGuard<'a> {
     driver: &'a MetalDriver,
@@ -219,6 +220,7 @@ impl MetalDriver {
                         .post(&url)
                         .timeout(timeout)
                         .bearer_auth(&auth_token)
+                        .with_trace_context()
                         .json(&req)
                         .send()
                         .await;
@@ -533,6 +535,7 @@ impl MetalDriver {
         self.control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(&prepare_req)
             .send()
             .await
@@ -562,6 +565,7 @@ impl MetalDriver {
         self.control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(&TransferMigrationRequest {
                 migration_id: migration_id.to_owned(),
                 expected_epoch,
@@ -594,6 +598,7 @@ impl MetalDriver {
         self.control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(&QuiesceAndFenceRequest {
                 migration_id: migration_id.to_owned(),
                 expected_epoch,
@@ -643,6 +648,7 @@ impl MetalDriver {
                         client
                             .post(&url)
                             .bearer_auth(&auth_token)
+                            .with_trace_context()
                             .json(&req)
                             .send()
                             .await
@@ -748,6 +754,7 @@ impl MetalDriver {
                         .post(&url)
                         .timeout(timeout)
                         .bearer_auth(&auth_token)
+                        .with_trace_context()
                         .json(&req)
                         .send()
                         .await
@@ -809,6 +816,7 @@ impl MetalDriver {
                 let _ = client
                     .post(&url)
                     .bearer_auth(&auth_token)
+                    .with_trace_context()
                     .json(&req)
                     .send()
                     .await;
@@ -832,6 +840,7 @@ impl MetalDriver {
         self.control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(&CommitMigrationRequest {
                 migration_id: migration_id.to_owned(),
                 certificate: certificate.clone(),
@@ -857,6 +866,7 @@ impl MetalDriver {
             .control_client()
             .post(&abort_url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(&AbortMigrationRequest {
                 migration_id: migration_id.to_owned(),
             })

@@ -182,6 +182,12 @@ impl MetalVmManager {
 
     /// Stream an indexed sparse snapshot's present chunks through AES-256-GCM
     /// AEAD encryption and upload them to an internal R2 HTTP gateway.
+    #[tracing::instrument(
+        name = "metal_worker.upload_snapshot_r2",
+        level = "debug",
+        skip_all,
+        fields(snapshot_id)
+    )]
     pub async fn upload_snapshot_to_r2(
         &self,
         organization_id: &str,

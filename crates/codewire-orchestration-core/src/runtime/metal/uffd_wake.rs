@@ -25,6 +25,7 @@ pub use codewire_metal_worker::uffd_r2::{R2WakeSource, UploadSnapshotR2Response}
 use uuid::Uuid;
 
 use super::MetalDriver;
+use super::MetalTraceExt as _;
 use super::config::CW_METAL_R2_GATEWAY_URL_ENV;
 
 /// Parameters for streaming an indexed worker snapshot's AEAD-encrypted chunks
@@ -185,6 +186,7 @@ impl MetalDriver {
             .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .header(SNAPSHOT_ORG_HEADER, &req.organization_id)
             .json(&UploadSnapshotR2Request {
                 r2_gateway_url,
@@ -213,6 +215,7 @@ impl MetalDriver {
                 .control_client()
                 .get(&url)
                 .bearer_auth(&self.config.auth_token)
+                .with_trace_context()
                 .header(SNAPSHOT_ORG_HEADER, organization_id)
                 .send()
                 .await
@@ -330,6 +333,7 @@ impl MetalDriver {
             .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(&create_req)
             .send()
             .await
@@ -410,6 +414,7 @@ impl MetalDriver {
         self.control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(&DemandFaultRequest { guest_offset })
             .send()
             .await
@@ -435,6 +440,7 @@ impl MetalDriver {
             .control_client()
             .get(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .send()
             .await
             .with_context(|| format!("GET {url}"))?;

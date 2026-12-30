@@ -12,6 +12,7 @@ use codewire_metal_worker::types::{
 };
 
 use super::MetalDriver;
+use super::MetalTraceExt as _;
 use super::scheduler::CreateVmAttemptOutcome;
 use crate::runtime::{
     CaptureStage, ClearingOpts, ClearingProgress, KeptSnapshot, SnapshotCreateOutcome,
@@ -152,6 +153,7 @@ impl MetalDriver {
                 .control_client()
                 .get(&url)
                 .bearer_auth(&self.config.auth_token)
+                .with_trace_context()
                 .send()
                 .await
             else {
@@ -337,6 +339,7 @@ impl MetalDriver {
             .control_client()
             .get(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .send()
             .await
             .with_context(|| format!("GET {url}"))?;
@@ -402,6 +405,7 @@ impl MetalDriver {
             .post(&url)
             .timeout(create_timeout)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(effective_req.as_ref())
             .send()
             .await
@@ -476,6 +480,7 @@ impl MetalDriver {
             .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(&req)
             .send()
             .await
@@ -566,6 +571,7 @@ impl MetalDriver {
         self.control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(&req)
             .send()
             .await
@@ -624,6 +630,7 @@ impl MetalDriver {
             .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .send()
             .await
             .with_context(|| format!("POST {url}"))?;
@@ -656,6 +663,7 @@ impl MetalDriver {
         self.control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .send()
             .await
             .with_context(|| format!("POST {url}"))?
@@ -684,6 +692,7 @@ impl MetalDriver {
                 .control_client()
                 .delete(&url)
                 .bearer_auth(&self.config.auth_token)
+                .with_trace_context()
                 .send()
                 .await
             {
@@ -758,6 +767,7 @@ impl MetalDriver {
             .post(&url)
             .timeout(R2_DISK_TRANSFER_HTTP_TIMEOUT)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(req)
             .send()
             .await
@@ -785,6 +795,7 @@ impl MetalDriver {
             .post(&url)
             .timeout(R2_DISK_TRANSFER_HTTP_TIMEOUT)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(req)
             .send()
             .await

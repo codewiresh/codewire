@@ -41,6 +41,12 @@ impl MetalVmManager {
     /// For real stream-speaking VMMs, spawns `vm.receive-migration` and the
     /// one-shot AES-256-GCM tunnel listener asynchronously so this RPC returns
     /// immediately with `cwmig://<advertise_ip>:<port>`.
+    #[tracing::instrument(
+        name = "metal_worker.migrate_prepare",
+        level = "debug",
+        skip_all,
+        fields(vm_id = %req.vm_id, migration_id = %req.migration_id)
+    )]
     pub async fn prepare_migration_target(
         &self,
         req: PrepareMigrationRequest,
@@ -246,6 +252,12 @@ impl MetalVmManager {
     ///
     /// If transfer fails before fencing, the VM cleanly rolls back from
     /// [`VmPhase::Migrating`] to [`VmPhase::Running`] without fencing the epoch.
+    #[tracing::instrument(
+        name = "metal_worker.migrate_transfer",
+        level = "debug",
+        skip_all,
+        fields(vm_id, migration_id = %req.migration_id)
+    )]
     pub async fn transfer_migration_source(
         &self,
         vm_id: &str,
@@ -422,6 +434,12 @@ impl MetalVmManager {
     /// Quiesce the source VM, record its final state digest, and permanently
     /// fence `expected_epoch` on this source node (killing the VMM, wiping
     /// scoped credentials, and recording the fenced epoch watermark).
+    #[tracing::instrument(
+        name = "metal_worker.migrate_quiesce_and_fence",
+        level = "debug",
+        skip_all,
+        fields(vm_id, migration_id = %req.migration_id)
+    )]
     pub async fn quiesce_and_fence_source(
         &self,
         vm_id: &str,
@@ -555,6 +573,12 @@ impl MetalVmManager {
 
     /// Verify cryptographic epoch fencing (Guardrail #4), confirm target stream
     /// reception completed cleanly, and unpause the staged target VM.
+    #[tracing::instrument(
+        name = "metal_worker.migrate_commit",
+        level = "debug",
+        skip_all,
+        fields(vm_id, migration_id = %req.migration_id)
+    )]
     pub async fn commit_migration_target(
         &self,
         vm_id: &str,
@@ -681,6 +705,12 @@ impl MetalVmManager {
 
     /// Abort and tear down a staged target VM if migration failed before
     /// overlay cutover. Refuses to abort an already-committed running VM.
+    #[tracing::instrument(
+        name = "metal_worker.migrate_abort",
+        level = "debug",
+        skip_all,
+        fields(vm_id, migration_id = %req.migration_id)
+    )]
     pub async fn abort_migration_target(
         &self,
         vm_id: &str,

@@ -2880,3 +2880,70 @@ async fn metal_driver_direct_udp_fails_closed_for_confidential_and_invalid_endpo
         );
     }
 }
+
+#[tokio::test]
+async fn metal_driver_propagates_w3c_traceparent_to_metal_worker_control_api() {
+    use codewire_server_core::obs::test_support::{SpanCapture, assert_no_secret_in_spans};
+    use tracing::Instrument as _;
+
+    let capture = SpanCapture::install("codewire-orchestration").await;
+    let secret_token = "test-metal-otel-bearer-secret";
+    let (_dir, base_url) = spawn_test_worker(secret_token).await;
+    let driver = MetalDriver::new(MetalDriverConfig {
+        endpoints: vec![MetalWorkerEndpoint {
+            node_name: "metal-v2-test-node-0".into(),
+            base_url,
+        }],
+        auth_token: secret_token.into(),
+        default_golden_snapshot_id: Some("std-v1".into()),
+        org_gate: MetalV2OrgGate::parse("org-otel").expect("parse gate"),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    })
+    .expect("build MetalDriver");
+
+    let runtime: Arc<dyn RuntimeDriver> = Arc::new(driver);
+    let placement = Placement::new("metal-v2");
+
+    let root_span = tracing::debug_span!(
+        "orchestration.create_environment",
+        otel.name = "CreateEnvironment",
+        otel.kind = "server",
+    );
+    let created = runtime
+        .claim_with_details(&placement, &sample_claim("org-otel", "env-otel-trace-1"))
+        .instrument(root_span)
+        .await
+        .expect("create metal-v2 claim");
+    assert!(created.freshly_created);
+
+    let spans = capture.spans();
+    let root = spans
+        .iter()
+        .find(|s| s.name == "CreateEnvironment")
+        .unwrap_or_else(|| panic!("missing orchestration CreateEnvironment span in {spans:?}"));
+    let worker_http = spans
+        .iter()
+        .find(|s| s.name == "POST /v1/vms")
+        .unwrap_or_else(|| panic!("missing cw-metal-worker POST /v1/vms span in {spans:?}"));
+    let worker_create = spans
+        .iter()
+        .find(|s| s.name == "metal_worker.create_vm")
+        .unwrap_or_else(|| panic!("missing metal_worker.create_vm span in {spans:?}"));
+
+    assert_eq!(
+        worker_http.trace_id, root.trace_id,
+        "cw-metal-worker HTTP span must share orchestration trace_id"
+    );
+    assert_eq!(
+        worker_http.parent_span_id, root.span_id,
+        "cw-metal-worker HTTP span must be a child of orchestration CreateEnvironment span"
+    );
+    assert_eq!(worker_create.trace_id, root.trace_id);
+    assert_eq!(worker_create.parent_span_id, worker_http.span_id);
+    assert_no_secret_in_spans(&spans, &[secret_token]);
+}

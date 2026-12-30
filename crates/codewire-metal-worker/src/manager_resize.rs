@@ -102,6 +102,12 @@ impl MetalVmManager {
     /// Resize a running VM's CPU and memory in place via Cloud Hypervisor
     /// `PUT /api/v1/vm.resize`, updating per-VM cgroup v2 `cpu.max` /
     /// `memory.max` and re-running admission checks with rollback on failure.
+    #[tracing::instrument(
+        name = "metal_worker.resize_vm",
+        level = "debug",
+        skip_all,
+        fields(vm_id)
+    )]
     pub async fn resize_vm(
         &self,
         vm_id: &str,
@@ -343,6 +349,12 @@ impl MetalVmManager {
     /// `state.raw` + ext4 before Cloud Hypervisor launches); running VMs
     /// attempt `VmmBackend::resize_disk` and fall back to staging
     /// `desired_resources.disk_gib` for offline expansion on member replacement.
+    #[tracing::instrument(
+        name = "metal_worker.grow_disk",
+        level = "debug",
+        skip_all,
+        fields(vm_id, disk_gib = req.disk_gib)
+    )]
     pub async fn grow_disk(
         &self,
         vm_id: &str,
@@ -460,6 +472,12 @@ impl MetalVmManager {
 
     /// Synchronously replace one exact VM incarnation (`expected_incarnation_uid`),
     /// applying any staged `desired_resources` and rotating `incarnation_uid`.
+    #[tracing::instrument(
+        name = "metal_worker.replace_vm",
+        level = "debug",
+        skip_all,
+        fields(vm_id)
+    )]
     pub async fn replace_vm(
         &self,
         vm_id: &str,

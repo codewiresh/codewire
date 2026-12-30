@@ -37,6 +37,10 @@ codewire-daemon = { workspace = true, optional = true }
 codewire-daemon-proto = { workspace = true, optional = true }
 codewire-local-vmm = { path = "../codewire-local-vmm", optional = true }
 codewire-proto = { workspace = true, optional = true }
+# `otel`: the unconfined cw-metal-worker daemon exports OpenTelemetry spans
+# when OTEL_EXPORTER_OTLP_ENDPOINT is set; confined VMM launcher and hosted
+# supervisor helper subcommands exit before tracing initialization.
+codewire-server-core = { workspace = true, features = ["otel"] }
 codewire-tailnet = { workspace = true, optional = true }
 codewire-tls = { workspace = true }
 codewire-vmm-guest-probe = { workspace = true }
@@ -68,6 +72,7 @@ zeroize = { workspace = true, features = ["derive"] }
 libc = "0.2"
 
 [dev-dependencies]
+codewire-server-core = { workspace = true, features = ["otel-test-support"] }
 codewire-tls = { path = "../codewire-tls", features = ["test-support"] }
 tempfile = { workspace = true }
 tower = { workspace = true }

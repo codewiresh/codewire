@@ -24,6 +24,7 @@ use reqwest::StatusCode;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::MetalDriver;
+use super::MetalTraceExt as _;
 use super::worker_pool::TunnelTrafficClass;
 use crate::runtime::RuntimeStream;
 
@@ -277,6 +278,7 @@ impl MetalDriver {
                 .h2_tunnel_client(traffic_class)
                 .post(&url)
                 .bearer_auth(&self.config.auth_token)
+                .with_trace_context()
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
                 .body(body)
                 .send();
@@ -358,6 +360,7 @@ impl MetalDriver {
             .get(&url)
             .version(reqwest::Version::HTTP_11)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .header(reqwest::header::CONNECTION, "upgrade")
             .header(reqwest::header::UPGRADE, METAL_TUNNEL_PROTOCOL)
             .send()

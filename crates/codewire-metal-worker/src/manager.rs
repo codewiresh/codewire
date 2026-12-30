@@ -1776,6 +1776,17 @@ impl MetalVmManager {
     }
 
     /// Create or `MAP_PRIVATE` CoW-fork a confined VM on this metal node.
+    #[tracing::instrument(
+        name = "metal_worker.create_vm",
+        level = "debug",
+        skip_all,
+        fields(
+            vm_id = %req.vm_id,
+            launch_mode = ?req.launch_mode,
+            vcpus = req.resources.vcpus,
+            memory_mib = req.resources.memory_mib,
+        )
+    )]
     pub async fn create_vm(&self, req: CreateVmRequest) -> Result<VmRecord, WorkerError> {
         if self.is_cordoned() {
             return Err(WorkerError::CapacityExhausted(format!(
@@ -2580,6 +2591,12 @@ impl MetalVmManager {
         Ok(record)
     }
 
+    #[tracing::instrument(
+        name = "metal_worker.stop_vm",
+        level = "debug",
+        skip_all,
+        fields(vm_id)
+    )]
     pub async fn stop_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
         match self.begin_stop_vm(vm_id)? {
             StopVmAcquisition::AlreadyStopped(record) => Ok(record),
@@ -2947,6 +2964,12 @@ impl MetalVmManager {
     /// Starts a stopped VM, optionally re-staging a freshly RVPS-authorized
     /// [`ConfidentialLaunchSpec`] (`CWINITD1` `init_data.raw` + `host_data_hex`)
     /// for confidential SEV-SNP VMs (#8399).
+    #[tracing::instrument(
+        name = "metal_worker.start_vm",
+        level = "debug",
+        skip_all,
+        fields(vm_id, confidential = confidential_override.is_some())
+    )]
     pub async fn start_vm_with_confidential(
         &self,
         vm_id: &str,
@@ -2995,6 +3018,12 @@ impl MetalVmManager {
         }
     }
 
+    #[tracing::instrument(
+        name = "metal_worker.suspend_vm",
+        level = "debug",
+        skip_all,
+        fields(vm_id)
+    )]
     pub async fn suspend_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
         let handle = {
             let shard = self
@@ -3054,6 +3083,12 @@ impl MetalVmManager {
         Ok(record)
     }
 
+    #[tracing::instrument(
+        name = "metal_worker.resume_vm",
+        level = "debug",
+        skip_all,
+        fields(vm_id)
+    )]
     pub async fn resume_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
         let (handle, already_running) = {
             let shard = self
@@ -3120,6 +3155,12 @@ impl MetalVmManager {
     /// Capture a sparse `shared=off` Cloud Hypervisor snapshot of a paused VM
     /// into `snapshot_root/{snapshot_id}` and report nominal vs disk-allocated
     /// memory bytes.
+    #[tracing::instrument(
+        name = "metal_worker.snapshot_vm",
+        level = "debug",
+        skip_all,
+        fields(vm_id, snapshot_id = %req.snapshot_id)
+    )]
     pub async fn snapshot_vm(
         &self,
         vm_id: &str,
@@ -3386,6 +3427,12 @@ impl MetalVmManager {
         }
     }
 
+    #[tracing::instrument(
+        name = "metal_worker.destroy_vm",
+        level = "debug",
+        skip_all,
+        fields(vm_id)
+    )]
     pub async fn destroy_vm(&self, vm_id: &str) -> Result<(), WorkerError> {
         let Some(mut managed) = self.take_vm_for_destroy(vm_id)? else {
             return Ok(());
@@ -3503,6 +3550,12 @@ impl MetalVmManager {
     /// teardown, UID slot release/quarantine, capacity release, netns destroy,
     /// state directory removal, and dm-thin LV removal onto `teardown_queue`.
     /// Confidential SEV-SNP VMs always run synchronously for zero residue.
+    #[tracing::instrument(
+        name = "metal_worker.destroy_vm_async",
+        level = "debug",
+        skip_all,
+        fields(vm_id)
+    )]
     pub async fn destroy_vm_async(self: &Arc<Self>, vm_id: &str) -> Result<bool, WorkerError> {
         let Some(mut managed) = self.take_vm_for_destroy(vm_id)? else {
             return Ok(false);

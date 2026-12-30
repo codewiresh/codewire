@@ -7,6 +7,7 @@ use anyhow::{Context as _, anyhow};
 use codewire_metal_worker::types::{SetRestoreGenerationRequest, VmRecord};
 
 use super::MetalDriver;
+use super::MetalTraceExt as _;
 use crate::runtime::{DirectVmSleepOutcome, RuntimeProbe};
 
 /// Per-request timeout for `POST /v1/vms/{vm_id}/stop` so an armed hibernate
@@ -47,6 +48,7 @@ impl MetalDriver {
             .post(&url)
             .timeout(DIRECT_SLEEP_HTTP_TIMEOUT)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .send()
             .await
             .with_context(|| format!("POST {url}"))?;
@@ -88,6 +90,7 @@ impl MetalDriver {
             .post(&url)
             .timeout(timeout)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .send()
             .await
             .with_context(|| format!("POST {url}"))?
@@ -122,7 +125,8 @@ impl MetalDriver {
             .control_client()
             .post(&url)
             .timeout(timeout)
-            .bearer_auth(&self.config.auth_token);
+            .bearer_auth(&self.config.auth_token)
+            .with_trace_context();
         if existing.confidential {
             let fresh_spec = self
                 .prepared_confidential
@@ -166,6 +170,7 @@ impl MetalDriver {
         self.control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(&SetRestoreGenerationRequest {
                 restore_generation: generation,
             })
@@ -206,6 +211,7 @@ impl MetalDriver {
                 .control_client()
                 .get(&url)
                 .bearer_auth(&self.config.auth_token)
+                .with_trace_context()
                 .send()
                 .await
             {
@@ -232,6 +238,7 @@ impl MetalDriver {
             .control_client()
             .get(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .send()
             .await
             .with_context(|| format!("GET {url}"))?
@@ -267,6 +274,7 @@ impl MetalDriver {
                 .control_client()
                 .get(&url)
                 .bearer_auth(&self.config.auth_token)
+                .with_trace_context()
                 .send()
                 .await
             {
@@ -295,6 +303,7 @@ impl MetalDriver {
             .control_client()
             .get(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .send()
             .await
             .with_context(|| format!("GET {url}"))?

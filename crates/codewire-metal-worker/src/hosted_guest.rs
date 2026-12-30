@@ -5740,6 +5740,12 @@ impl HostedGuestVmmBackend {
             .join("cloud-hypervisor")
     }
 
+    #[tracing::instrument(
+        name = "metal_worker.vmm_launch_confidential",
+        level = "debug",
+        skip_all,
+        fields(vm_id = %spec.vm_id)
+    )]
     async fn launch_confidential(
         &self,
         spec: &VmmLaunchSpec,
@@ -5924,6 +5930,17 @@ impl VmmBackend for HostedGuestVmmBackend {
             .map(|outcome| outcome.handle)
     }
 
+    #[tracing::instrument(
+        name = "metal_worker.vmm_launch",
+        level = "debug",
+        skip_all,
+        fields(
+            vm_id = %spec.vm_id,
+            launch_mode = ?spec.launch_mode,
+            vcpus = spec.resources.vcpus,
+            memory_mib = spec.resources.memory_mib,
+        )
+    )]
     async fn launch_with_claim_uid(
         &self,
         spec: &VmmLaunchSpec,
@@ -6783,6 +6800,12 @@ impl VmmBackend for HostedGuestVmmBackend {
         Ok(crate::vmm::DiskResizeOutcome::AppliedOnline)
     }
 
+    #[tracing::instrument(
+        name = "metal_worker.vmm_snapshot",
+        level = "debug",
+        skip_all,
+        fields(vm_id = _vm_id)
+    )]
     async fn snapshot(
         &self,
         _vm_id: &str,
@@ -7001,6 +7024,12 @@ impl VmmBackend for HostedGuestVmmBackend {
         false
     }
 
+    #[tracing::instrument(
+        name = "metal_worker.vmm_restore_uffd",
+        level = "debug",
+        skip_all,
+        fields(vm_id = _vm_id)
+    )]
     async fn restore_uffd(
         &self,
         _vm_id: &str,

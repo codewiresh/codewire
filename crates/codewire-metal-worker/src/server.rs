@@ -4,7 +4,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, MatchedPath, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -192,6 +192,54 @@ fn build_peer_snapshot_routes() -> Router<ServerState> {
         .route("/v1/erofs/layers/{digest}", get(get_peer_erofs_layer))
 }
 
+/// Paths that never start a trace: liveness/readiness probes, Prometheus
+/// scrapes, long-lived capacity watch streams, and background telemetry polls.
+fn is_untraced_metal_path(path: &str) -> bool {
+    codewire_server_core::obs::untraced_path(path)
+        || matches!(
+            path,
+            "/v1/healthz" | "/v1/readyz" | "/v1/capacity/watch" | "/v1/telemetry"
+        )
+}
+
+/// Per-request OpenTelemetry server span middleware for `cw-metal-worker`.
+///
+/// Uses Axum's [`MatchedPath`] for low-cardinality `otel.name` / `http.route`
+/// attributes (never raw paths containing VM IDs or query strings) and
+/// continues an incoming W3C `traceparent`/`tracestate` when trace export is
+/// active.
+async fn trace_http_request(req: Request, next: Next) -> Response {
+    use tracing::Instrument as _;
+
+    let path = req.uri().path();
+    if is_untraced_metal_path(path) {
+        return next.run(req).await;
+    }
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|matched| matched.as_str().to_owned())
+        .unwrap_or_else(|| path.to_owned());
+    let method = req.method().clone();
+    let span = tracing::debug_span!(
+        "metal_worker.http",
+        http.request.method = %method,
+        http.route = %route,
+        http.response.status_code = tracing::field::Empty,
+        otel.name = %format_args!("{method} {route}"),
+        otel.kind = "server",
+        otel.status_code = tracing::field::Empty,
+    );
+    codewire_server_core::obs::attach_http_parent(&span, req.headers());
+    let response = next.run(req).instrument(span.clone()).await;
+    let status = response.status();
+    span.record("http.response.status_code", i64::from(status.as_u16()));
+    if status.is_server_error() {
+        span.record("otel.status_code", "ERROR");
+    }
+    response
+}
+
 /// Build the `cw-metal-worker` HTTP router with mandatory mTLS client
 /// certificate verification and caller SAN role authorization on every control
 /// endpoint except `GET /v1/healthz` (which kubelet probes without a client
@@ -203,12 +251,14 @@ pub fn build_mtls_router(state: ServerState, authorizer: MtlsAuthorizer) -> Rout
             Arc::clone(&authorizer),
             require_control_plane_mtls,
         ))
+        .route_layer(middleware::from_fn(trace_http_request))
         .with_state(state.clone());
     let peer_snapshot = build_peer_snapshot_routes()
         .route_layer(middleware::from_fn_with_state(
             authorizer,
             require_peer_or_control_mtls,
         ))
+        .route_layer(middleware::from_fn(trace_http_request))
         .with_state(state.clone());
 
     Router::new()
@@ -278,6 +328,7 @@ pub fn build_router(state: ServerState) -> Router {
         .merge(
             build_control_plane_routes()
                 .merge(build_peer_snapshot_routes())
+                .route_layer(middleware::from_fn(trace_http_request))
                 .with_state(state),
         )
 }

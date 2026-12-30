@@ -59,6 +59,12 @@ impl MetalVmManager {
     ///
     /// When no `HolderBridge` is configured (direct-spawn mode), returns an
     /// empty [`AdoptionReport`] without modifying state.
+    #[tracing::instrument(
+        name = "metal_worker.adopt_from_holder",
+        level = "debug",
+        skip_all,
+        fields(node = %self.config.node_name)
+    )]
     pub async fn adopt_from_holder(&self) -> Result<AdoptionReport, WorkerError> {
         let Some(holder) = self.holder.as_ref().map(Arc::clone) else {
             return Ok(AdoptionReport::default());

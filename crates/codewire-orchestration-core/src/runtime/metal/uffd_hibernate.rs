@@ -28,6 +28,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::MetalDriver;
+use super::MetalTraceExt as _;
 use super::sleep::DIRECT_SLEEP_HTTP_TIMEOUT;
 use super::uffd_wake::{
     UffdLazyWakeReceipt, UffdLazyWakeRequest, UploadSnapshotR2Params, UploadSnapshotR2Response,
@@ -551,6 +552,7 @@ impl MetalDriver {
             .post(&url)
             .timeout(UFFD_SNAPSHOT_HTTP_TIMEOUT)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(&SnapshotVmRequest {
                 snapshot_id: snapshot_id.to_owned(),
             })
@@ -577,6 +579,7 @@ impl MetalDriver {
             .delete(&url)
             .timeout(DIRECT_SLEEP_HTTP_TIMEOUT)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .send()
             .await
             .with_context(|| format!("DELETE {url}"))?;
@@ -596,6 +599,7 @@ impl MetalDriver {
             .delete(&url)
             .timeout(DIRECT_SLEEP_HTTP_TIMEOUT)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .send()
             .await
             .with_context(|| format!("DELETE {url}"))?;

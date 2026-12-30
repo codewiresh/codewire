@@ -18,6 +18,7 @@ use codewire_metal_worker::types::{NodeCapacity, NodeCordonResponse, VmPhase, Vm
 use futures_util::stream::{self, StreamExt as _};
 
 use super::MetalDriver;
+use super::MetalTraceExt as _;
 use super::migration::LiveMigrationReceipt;
 
 /// Default per-node live migration concurrency during a Metal V2 node drain.
@@ -170,6 +171,7 @@ impl MetalDriver {
             .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .send()
             .await
             .with_context(|| format!("POST {url}"))?
@@ -195,6 +197,7 @@ impl MetalDriver {
             .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .send()
             .await
             .with_context(|| format!("POST {url}"))?
@@ -219,6 +222,7 @@ impl MetalDriver {
         self.control_client()
             .get(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .send()
             .await
             .with_context(|| format!("GET {url}"))?

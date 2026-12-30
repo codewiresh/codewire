@@ -187,6 +187,25 @@ pub(super) struct VmMigrationCredentials {
     pub(super) sandbox_api_token: Option<zeroize::Zeroizing<String>>,
 }
 
+/// Inject the active OpenTelemetry W3C `traceparent`/`tracestate` headers into
+/// an outgoing `reqwest::RequestBuilder` targeting `cw-metal-worker`. A no-op
+/// when trace export is off or no sampled span is active.
+pub(super) trait MetalTraceExt {
+    fn with_trace_context(self) -> Self;
+}
+
+impl MetalTraceExt for reqwest::RequestBuilder {
+    fn with_trace_context(self) -> Self {
+        let mut headers = reqwest::header::HeaderMap::new();
+        codewire_server_core::obs::inject_http_headers(&mut headers);
+        if headers.is_empty() {
+            self
+        } else {
+            self.headers(headers)
+        }
+    }
+}
+
 /// [`RuntimeDriver`] talking directly to `cw-metal-worker` DaemonSet nodes
 /// with zero Kubernetes API or kubelet calls on the create hot path.
 pub struct MetalDriver {
@@ -447,6 +466,7 @@ impl MetalDriver {
             .control_client()
             .get(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .send()
             .await
             .with_context(|| format!("GET {url}"))?;
@@ -523,6 +543,7 @@ impl MetalDriver {
                 .control_client()
                 .get(&url)
                 .bearer_auth(&self.config.auth_token)
+                .with_trace_context()
                 .send()
                 .await
                 .with_context(|| format!("GET {url}"))?
@@ -1213,6 +1234,7 @@ impl RuntimeLifecycle for MetalDriver {
             .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(&req)
             .send()
             .await
@@ -1244,6 +1266,7 @@ impl RuntimeLifecycle for MetalDriver {
             .control_client()
             .delete(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .send()
             .await
             .with_context(|| format!("DELETE {url} failed"))?;
@@ -1457,6 +1480,7 @@ impl RuntimeLifecycle for MetalDriver {
                 .control_client()
                 .get(&url)
                 .bearer_auth(&self.config.auth_token)
+                .with_trace_context()
                 .send()
                 .await
                 .with_context(|| format!("GET {url}"))?
@@ -1632,6 +1656,7 @@ impl RuntimeLifecycle for MetalDriver {
             self.control_client()
                 .delete(&url)
                 .bearer_auth(&self.config.auth_token)
+                .with_trace_context()
                 .send()
                 .await
                 .with_context(|| format!("DELETE {url}"))?

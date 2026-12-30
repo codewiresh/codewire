@@ -324,14 +324,25 @@ where
 }
 
 async fn async_main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .json()
-        .init();
+    let otlp_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok();
+    let tracing_guard = match codewire_server_core::obs::init_with_traces_for_service(
+        "codewire-metal-worker",
+        otlp_endpoint.as_deref(),
+        "info",
+    ) {
+        Ok(guard) => guard,
+        Err(err) => {
+            codewire_server_core::obs::init_logs();
+            return Err(err).context("initialize cw-metal-worker OpenTelemetry tracing");
+        }
+    };
 
+    let result = run_worker().await;
+    tracing_guard.shutdown().await;
+    result
+}
+
+async fn run_worker() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     spawn_pid1_orphan_zombie_reaper();
 

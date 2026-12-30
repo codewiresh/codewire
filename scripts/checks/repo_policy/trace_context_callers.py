@@ -17,6 +17,7 @@ CALLERS = (
     "crates/codewire-egress-node/src/orchestration.rs",
     "crates/codewire-orchestration-core/src/credential_relay_client.rs",
     "crates/codewire-orchestration-core/src/egress/leader_forward.rs",
+    "crates/codewire-orchestration-core/src/runtime/metal.rs",
 )
 NAME = re.compile(r"\binject_http_headers\b")
 DEFINITION = re.compile(r"\bfn\s+(inject_http_headers)\b")

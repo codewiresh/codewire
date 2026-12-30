@@ -326,6 +326,12 @@ impl MetalVmManager {
     /// Fast-path wake before dialing an inbound `daemon` or `ssh` tunnel:
     /// wakes the VM if it was directly paused via `suspend_vm` or if the
     /// supervisor reported it paused.
+    #[tracing::instrument(
+        name = "metal_worker.wake_vm_if_paused",
+        level = "debug",
+        skip_all,
+        fields(vm_id)
+    )]
     pub async fn wake_vm_if_paused(&self, vm_id: &str) -> Result<(), WorkerError> {
         let directly_paused = {
             let shard = self
@@ -351,6 +357,12 @@ impl MetalVmManager {
 
     /// Unconditional wake fallback when an inbound tunnel dial fails while a
     /// pause transition may have raced the fast-path flag.
+    #[tracing::instrument(
+        name = "metal_worker.wake_vm_force",
+        level = "debug",
+        skip_all,
+        fields(vm_id)
+    )]
     pub async fn wake_vm_force(&self, vm_id: &str) -> Result<(), WorkerError> {
         let directly_paused = {
             let shard = self

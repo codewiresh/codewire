@@ -11,8 +11,8 @@ use codewire_metal_worker::types::{
 };
 
 use super::{
-    FailedLiveResize, Incarnation, MemberReplacement, MetalDriver, ResizeState, VolumeGrowth,
-    VolumeIdentity, VolumeRef,
+    FailedLiveResize, Incarnation, MemberReplacement, MetalDriver, MetalTraceExt as _, ResizeState,
+    VolumeGrowth, VolumeIdentity, VolumeRef,
 };
 use crate::runtime::PodResizeInfeasible;
 use crate::sandbox::template::RUNTIME_PROFILE_METAL_V2;
@@ -159,6 +159,7 @@ impl MetalDriver {
             .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(&SetDesiredSizeRequest {
                 vcpus,
                 memory_mib,
@@ -205,6 +206,7 @@ impl MetalDriver {
             .post(&url)
             .timeout(timeout.max(self.config.request_timeout))
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(&ResizeVmRequest {
                 vcpus,
                 memory_mib,
@@ -340,6 +342,7 @@ impl MetalDriver {
             .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(&GrowDiskRequest {
                 disk_gib,
                 expected_claim_uid,
@@ -443,6 +446,7 @@ impl MetalDriver {
             .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
             .json(&ReplaceVmRequest {
                 expected_incarnation_uid: member.uid.clone(),
                 support_image: (!support_image.trim().is_empty()).then(|| support_image.to_owned()),

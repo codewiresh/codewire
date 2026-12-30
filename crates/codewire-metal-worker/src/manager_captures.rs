@@ -548,6 +548,16 @@ impl MetalVmManager {
             volume_mode = ?req.volume_mode,
         )
     )]
+    #[tracing::instrument(
+        name = "metal_worker.create_capture",
+        level = "debug",
+        skip_all,
+        fields(
+            capture_name = %req.capture_name,
+            source_vm_id = %req.source_vm_id,
+            stage = ?req.stage,
+        )
+    )]
     pub async fn create_capture(
         &self,
         req: CreateCaptureRequest,
@@ -1008,6 +1018,12 @@ impl MetalVmManager {
 
     /// Delete raw and clearing capture artifacts for `kept_name`, and also
     /// delete `{kept_name}` itself when `keep_kept` is `false`.
+    #[tracing::instrument(
+        name = "metal_worker.delete_capture",
+        level = "debug",
+        skip_all,
+        fields(capture_name = kept_name, keep_kept)
+    )]
     pub async fn delete_capture(
         &self,
         kept_name: &str,
@@ -1065,6 +1081,12 @@ impl MetalVmManager {
 
     /// Seal and upload a kept capture's sparse `state.raw` disk to Cloudflare R2
     /// using an orchestration-minted single-object presigned URL and ephemeral DEK.
+    #[tracing::instrument(
+        name = "metal_worker.upload_capture_disk_r2",
+        level = "debug",
+        skip_all,
+        fields(capture_name)
+    )]
     pub async fn upload_capture_disk_to_r2(
         &self,
         capture_name: &str,
@@ -1100,6 +1122,12 @@ impl MetalVmManager {
     /// local XFS storage under `snapshot_root/{capture_name}` as a read-only
     /// `Kept` capture. Idempotent when the kept capture already exists locally
     /// for the same organization.
+    #[tracing::instrument(
+        name = "metal_worker.hydrate_capture_disk_r2",
+        level = "debug",
+        skip_all,
+        fields(capture_name)
+    )]
     pub async fn hydrate_capture_disk_from_r2(
         &self,
         capture_name: &str,
