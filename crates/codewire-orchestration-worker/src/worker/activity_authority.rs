@@ -380,14 +380,15 @@ impl ActivityAuthority {
     }
 
     /// Claims an inline generation fence for a `destroy_gc` job
-    /// (`desired_state = 'destroyed'`, `state IN ('destroying', 'destroyed', 'error')`).
+    /// (`desired_state = 'destroyed'`, any environment state including
+    /// `running`/`stopped` set by TTL eviction or graced deletion).
     ///
-    /// Takes over an already-finished inline claim (`is_inline_done_claim`)
+    /// Takes over an already-finished inline claim (`is_inline_done_claim`) —
+    /// or any non-active leftover Temporal claim when `CODEWIRE_TEMPORAL_DISABLED=1` —
     /// without bumping `environment_operation_generation`, or allocates
     /// generation 1 if generation is 0. Returns `Ok(None)` without mutating
-    /// anything if a live Temporal workflow run (or another active inline op)
-    /// currently holds the generation so the caller can hand off to Temporal
-    /// without racing an active workflow.
+    /// anything if a live Temporal workflow run (while Temporal is enabled) or
+    /// another active inline op currently holds the generation.
     pub async fn claim_inline_destroying(
         pool: &PgPool,
         environment_id: &str,
@@ -397,16 +398,29 @@ impl ActivityAuthority {
             environment_id,
             "destroy",
             "destroyed",
-            &["destroying", "destroyed", "error"],
+            &[
+                "pending",
+                "creating",
+                "running",
+                "starting",
+                "stopping",
+                "stopped",
+                "resizing",
+                "restoring",
+                "destroying",
+                "destroyed",
+                "error",
+            ],
         )
         .await
     }
 
-    /// Claims an inline generation fence for an `r2_hibernate` job
-    /// (`desired_state = 'stopped'`, `state IN ('running', 'stopping')`).
+    /// Claims an inline generation fence for an `r2_hibernate` / native stop job
+    /// (`desired_state = 'stopped'`, any stoppable non-stopped, non-terminal state).
     ///
     /// Returns `Ok(None)` without mutating anything when a live Temporal
-    /// workflow (or another active inline op) currently holds the generation.
+    /// workflow (while Temporal is enabled) or another active inline op
+    /// currently holds the generation.
     pub async fn claim_inline_stopping(
         pool: &PgPool,
         environment_id: &str,
@@ -416,7 +430,16 @@ impl ActivityAuthority {
             environment_id,
             "hibernate",
             "stopped",
-            &["running", "stopping"],
+            &[
+                "pending",
+                "creating",
+                "starting",
+                "running",
+                "stopping",
+                "resizing",
+                "restoring",
+                "error",
+            ],
         )
         .await
     }
@@ -519,6 +542,25 @@ impl ActivityAuthority {
         required_desired_state: &str,
         allowed_states: &[&str],
     ) -> anyhow::Result<Option<Self>> {
+        Self::claim_inline_for_intent_with_mode(
+            pool,
+            environment_id,
+            op_kind,
+            required_desired_state,
+            allowed_states,
+            crate::worker::jobs::temporal_disabled(),
+        )
+        .await
+    }
+
+    pub(crate) async fn claim_inline_for_intent_with_mode(
+        pool: &PgPool,
+        environment_id: &str,
+        op_kind: &str,
+        required_desired_state: &str,
+        allowed_states: &[&str],
+        temporal_disabled: bool,
+    ) -> anyhow::Result<Option<Self>> {
         let active_run_id = inline_op_active_run_id(op_kind, environment_id);
         let mut tx = pool.begin().await?;
         let env_row: Option<(String, String, i64)> = sqlx::query_as(
@@ -550,10 +592,14 @@ impl ActivityAuthority {
         .await?;
 
         let claimed_generation = match holder.as_deref() {
-            Some(holder_run) if is_inline_done_claim(holder_run) => {
-                // Take over the completed inline claim in place with
-                // `scheduled_at_unix_nanos = 1` so any subsequent Temporal
-                // run can take over after `mark_inline_op_done` cleanly.
+            Some(holder_run)
+                if is_inline_done_claim(holder_run)
+                    || (temporal_disabled && !is_inline_active_claim(holder_run)) =>
+            {
+                // Take over a completed inline claim (or a leftover pre-cutover
+                // Temporal workflow run claim when Temporal is disabled) in
+                // place with `scheduled_at_unix_nanos = 1` so any subsequent
+                // Temporal run can still take over cleanly after rollback.
                 let updated = sqlx::query(
                     "UPDATE environment_operation_generation_claims
                         SET workflow_run_id = $3, scheduled_at_unix_nanos = 1
@@ -597,8 +643,23 @@ impl ActivityAuthority {
                 .await?;
                 next_gen
             }
-            // A live Temporal workflow run (or another active inline op) holds
-            // the current generation; decline inline takeover and defer to Temporal.
+            None if temporal_disabled && current_generation > 0 => {
+                sqlx::query(
+                    "INSERT INTO environment_operation_generation_claims
+                         (environment_id, workflow_run_id, generation, scheduled_at_unix_nanos)
+                     VALUES ($1, $2, $3, 1)",
+                )
+                .bind(environment_id)
+                .bind(&active_run_id)
+                .bind(current_generation)
+                .execute(&mut *tx)
+                .await?;
+                release_claimed_setup_owner(&mut tx, environment_id, current_generation).await?;
+                current_generation
+            }
+            // A live Temporal workflow run (while Temporal is enabled) or
+            // another active inline op holds the current generation; decline
+            // inline takeover so concurrent operations never race.
             _ => return Ok(None),
         };
         tx.commit().await?;

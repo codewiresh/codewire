@@ -65,7 +65,8 @@ async fn run_r2_hibernate_execute(ctx: &WorkerContext, environment_id: &str) -> 
     let needs_stop = load_env_state(&ctx.pool, environment_id)
         .await
         .is_some_and(|row| {
-            row.desired_state == "stopped" && matches!(row.state.as_str(), "running" | "stopping")
+            row.desired_state == "stopped"
+                && !matches!(row.state.as_str(), "stopped" | "destroying" | "destroyed")
         });
     if !needs_stop {
         return StepOutcome::Complete {
@@ -82,7 +83,7 @@ async fn run_r2_hibernate_execute(ctx: &WorkerContext, environment_id: &str) -> 
                     .await
                     .is_some_and(|row| {
                         row.desired_state == "stopped"
-                            && matches!(row.state.as_str(), "running" | "stopping")
+                            && !matches!(row.state.as_str(), "stopped" | "destroying" | "destroyed")
                     });
             if !still_pending {
                 return StepOutcome::Complete {

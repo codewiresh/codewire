@@ -1475,3 +1475,131 @@ async fn phase4_billing_kind_isolation_and_defer_without_burning_attempts() -> a
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn temporal_disabled_cutover_takeover_non_running_stop_destroy_and_crash_reclaim()
+-> anyhow::Result<()> {
+    let db = crate::test_database_support::TestDatabase::create().await?;
+    let pool = db.pool.clone();
+    let result = async {
+        // 1. Pre-cutover environment with a Temporal workflow run UUID in
+        //    environment_operation_generation_claims: blocked when Temporal is
+        //    enabled, taken over in place (same generation) when Temporal is
+        //    disabled, while active inline claims remain mutually exclusive.
+        let s1 = uuid::Uuid::new_v4().simple().to_string();
+        let (_, env_legacy) =
+            insert_test_environment(&pool, &s1, "running", "stopped", "standard").await?;
+        sqlx::query(
+            "UPDATE public.environments SET environment_operation_generation = 3 WHERE id = $1",
+        )
+        .bind(&env_legacy)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO public.environment_operation_generation_claims
+                 (environment_id, workflow_run_id, generation, scheduled_at_unix_nanos)
+             VALUES ($1, '019d-pre-cutover-temporal-run', 3, 1700000000000000000)",
+        )
+        .bind(&env_legacy)
+        .execute(&pool)
+        .await?;
+
+        assert!(
+            ActivityAuthority::claim_inline_for_intent_with_mode(
+                &pool,
+                &env_legacy,
+                "hibernate",
+                "stopped",
+                &["running", "stopping"],
+                false,
+            )
+            .await?
+            .is_none(),
+            "enabled Temporal must still decline taking over a Temporal run claim"
+        );
+
+        let taken_over = ActivityAuthority::claim_inline_for_intent_with_mode(
+            &pool,
+            &env_legacy,
+            "hibernate",
+            "stopped",
+            &["running", "stopping"],
+            true,
+        )
+        .await?
+        .expect("CODEWIRE_TEMPORAL_DISABLED=1 must take over pre-cutover Temporal claim in place");
+        assert_eq!(taken_over.operation_generation(), 3);
+
+        assert!(
+            ActivityAuthority::claim_inline_for_intent_with_mode(
+                &pool,
+                &env_legacy,
+                "hibernate",
+                "stopped",
+                &["running", "stopping"],
+                true,
+            )
+            .await?
+            .is_none(),
+            "active inline claim must still block concurrent takeover even when Temporal is disabled"
+        );
+        taken_over.mark_inline_op_done("hibernate").await?;
+
+        // 2. TTL eviction / graced deletion sets desired_state='destroyed' while
+        //    state is still 'running' or 'stopped'.
+        let s2 = uuid::Uuid::new_v4().simple().to_string();
+        let (_, env_ttl) =
+            insert_test_environment(&pool, &s2, "running", "destroyed", "standard").await?;
+        let ttl_auth = ActivityAuthority::claim_inline_destroying(&pool, &env_ttl)
+            .await?
+            .expect("claim_inline_destroying must claim running TTL-evicted environment");
+        ttl_auth.mark_inline_op_done("destroy").await?;
+
+        // 3. Stopping a non-running environment (e.g. 'starting' or 'error').
+        let s3 = uuid::Uuid::new_v4().simple().to_string();
+        let (_, env_starting_stop) =
+            insert_test_environment(&pool, &s3, "starting", "stopped", "standard").await?;
+        let stop_auth = ActivityAuthority::claim_inline_stopping(&pool, &env_starting_stop)
+            .await?
+            .expect("claim_inline_stopping must claim starting environment");
+
+        // 4. Crashed worker lease expiry releases orphaned inline-op-active claim.
+        let req = EnqueueJobRequest::new(JobKind::R2Hibernate, &env_starting_stop)
+            .with_environment_id(&env_starting_stop);
+        let EnqueueOutcome::Enqueued { job_id } = store::enqueue_job(&pool, &req).await? else {
+            anyhow::bail!("expected r2_hibernate enqueue");
+        };
+        let _claimed = store::claim_next_job(&pool, "crashed-worker", Duration::from_secs(30))
+            .await?
+            .expect("should claim r2_hibernate job");
+        sqlx::query(
+            "UPDATE public.orchestration_jobs
+                SET lease_expires_at = now() - interval '5 seconds'
+              WHERE id = $1",
+        )
+        .bind(&job_id)
+        .execute(&pool)
+        .await?;
+
+        // Drop stop_auth without calling mark_inline_op_done to simulate worker crash.
+        drop(stop_auth);
+        assert!(
+            ActivityAuthority::claim_inline_stopping(&pool, &env_starting_stop)
+                .await?
+                .is_none(),
+            "orphaned active claim blocks before lease reclaim"
+        );
+        let reclaimed = store::reclaim_expired_leases(&pool).await?;
+        assert_eq!(reclaimed, 1);
+
+        let recovered_auth = ActivityAuthority::claim_inline_stopping(&pool, &env_starting_stop)
+            .await?
+            .expect("reclaim_expired_leases must release orphaned inline-op-active claim");
+        recovered_auth.mark_inline_op_done("hibernate").await?;
+
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

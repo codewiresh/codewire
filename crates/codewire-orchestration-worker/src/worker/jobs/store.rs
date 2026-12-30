@@ -574,28 +574,68 @@ pub async fn latest_job_state(
 }
 
 /// Reclaim expired `running` job leases by moving them back to `pending` (or
-/// `failed` when `attempts >= max_attempts`) and notifying workers.
+/// `failed` when `attempts >= max_attempts`), releasing any orphaned
+/// `inline-op-active:*` generation claim on those environments when no other
+/// job is running for them, and notifying workers.
 pub async fn reclaim_expired_leases(pool: &PgPool) -> Result<u64, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let (reclaimed_total, reclaimed_pending): (i64, i64) = sqlx::query_as(
-        "WITH expired AS (
-             UPDATE public.orchestration_jobs
-                SET state = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
-                    lease_owner = NULL,
-                    lease_expires_at = NULL,
-                    run_after = now(),
-                    last_error = COALESCE(last_error, 'worker lease expired'),
-                    updated_at = now(),
-                    completed_at = CASE WHEN attempts >= max_attempts THEN now() ELSE NULL END
-              WHERE state = 'running'
-                AND lease_expires_at IS NOT NULL
-                AND lease_expires_at <= now()
-              RETURNING state
-         )
-         SELECT count(*), count(*) FILTER (WHERE state = 'pending') FROM expired",
+    let expired: Vec<(String, Option<String>)> = sqlx::query_as(
+        "UPDATE public.orchestration_jobs
+            SET state = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                run_after = now(),
+                last_error = COALESCE(last_error, 'worker lease expired'),
+                updated_at = now(),
+                completed_at = CASE WHEN attempts >= max_attempts THEN now() ELSE NULL END
+          WHERE state = 'running'
+            AND lease_expires_at IS NOT NULL
+            AND lease_expires_at <= now()
+          RETURNING state, environment_id",
     )
-    .fetch_one(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+
+    let reclaimed_total = expired.len();
+    let reclaimed_pending = expired
+        .iter()
+        .filter(|(state, _)| state == "pending")
+        .count();
+
+    let mut env_ids: Vec<String> = expired
+        .into_iter()
+        .filter_map(|(_, env_id)| env_id)
+        .collect();
+    env_ids.sort();
+    env_ids.dedup();
+    for env_id in env_ids {
+        let done_run_id =
+            crate::worker::activity_authority::inline_op_done_run_id("reclaimed", &env_id);
+        sqlx::query(
+            "UPDATE public.environment_operation_generation_claims c
+                SET workflow_run_id = $2
+               FROM public.environments e
+              WHERE c.environment_id = $1
+                AND e.id = c.environment_id
+                AND c.generation = e.environment_operation_generation
+                AND c.workflow_run_id LIKE $3
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM public.orchestration_jobs j
+                     WHERE j.environment_id = $1
+                       AND j.state = 'running'
+                )",
+        )
+        .bind(&env_id)
+        .bind(&done_run_id)
+        .bind(format!(
+            "{}%",
+            crate::worker::activity_authority::INLINE_OP_ACTIVE_PREFIX
+        ))
+        .execute(&mut *tx)
+        .await?;
+    }
+
     if reclaimed_pending > 0 {
         sqlx::query("SELECT pg_catalog.pg_notify($1, 'reclaimed')")
             .bind(ORCHESTRATION_JOBS_CHANNEL)

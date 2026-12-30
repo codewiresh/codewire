@@ -51,33 +51,49 @@ pub async fn reconcile_orchestration_jobs(ctx: &WorkerContext) -> anyhow::Result
     }
 
     // When D3B destroy_gc jobs are enabled, sweep stranded destroying
-    // environments whose external cleanup has not yet completed.
+    // environments whose external cleanup has not yet completed (and any
+    // environment with desired_state = 'destroyed' when Temporal is disabled,
+    // such as TTL evictions or graced deletions).
     if super::destroy_gc_jobs_enabled() {
-        let stranded_destroys: Vec<String> = sqlx::query_scalar(
-            "SELECT e.id
-               FROM public.environments e
-              WHERE e.desired_state = 'destroyed'
-                AND e.external_cleanup_completed_at IS NULL
-                AND e.state IN ('destroying', 'destroyed', 'error')
-                AND e.state_changed_at <= now() - make_interval(mins => $1)
-              LIMIT 100",
-        )
-        .bind(STRANDED_RESTORE_AFTER_MINUTES)
-        .fetch_all(&ctx.pool)
-        .await?;
+        let stranded_destroys: Vec<String> = if super::temporal_disabled() {
+            sqlx::query_scalar(
+                "SELECT e.id
+                   FROM public.environments e
+                  WHERE e.desired_state = 'destroyed'
+                    AND e.external_cleanup_completed_at IS NULL
+                    AND e.state_changed_at <= now() - make_interval(mins => $1)
+                  LIMIT 100",
+            )
+            .bind(STRANDED_RESTORE_AFTER_MINUTES)
+            .fetch_all(&ctx.pool)
+            .await?
+        } else {
+            sqlx::query_scalar(
+                "SELECT e.id
+                   FROM public.environments e
+                  WHERE e.desired_state = 'destroyed'
+                    AND e.external_cleanup_completed_at IS NULL
+                    AND e.state IN ('destroying', 'destroyed', 'error')
+                    AND e.state_changed_at <= now() - make_interval(mins => $1)
+                  LIMIT 100",
+            )
+            .bind(STRANDED_RESTORE_AFTER_MINUTES)
+            .fetch_all(&ctx.pool)
+            .await?
+        };
 
         enqueue_stranded(&ctx.pool, JobKind::DestroyGc, stranded_destroys).await;
     }
 
     // When D3B r2_hibernate jobs are enabled, sweep stranded hibernate stops
-    // (and any stranded stop when Temporal is disabled).
+    // (and any stranded stop from any stoppable state when Temporal is disabled).
     if super::r2_hibernate_jobs_enabled() {
         let stranded_hibernates: Vec<String> = if super::temporal_disabled() {
             sqlx::query_scalar(
                 "SELECT e.id
                    FROM public.environments e
                   WHERE e.desired_state = 'stopped'
-                    AND e.state IN ('running', 'stopping')
+                    AND e.state NOT IN ('stopped', 'destroying', 'destroyed')
                     AND e.state_changed_at <= now() - make_interval(mins => $1)
                   LIMIT 100",
             )
