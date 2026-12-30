@@ -261,12 +261,20 @@ impl MetalVmManager {
             })?;
             self.vmm.pause(vm_id, &handle).await?;
             paused = true;
-            let mut shard = self
-                .shard_for(vm_id)
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(ShardSlot::Ready(vm)) = shard.get_mut(vm_id) {
-                vm.record.phase = VmPhase::Paused;
+            let manifest = {
+                let mut shard = self
+                    .shard_for(vm_id)
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(ShardSlot::Ready(vm)) = shard.get_mut(vm_id) {
+                    vm.record.phase = VmPhase::Paused;
+                    Some(self.snapshot_control_manifest(vm))
+                } else {
+                    None
+                }
+            };
+            if let Some(manifest) = manifest {
+                self.persist_control_manifest(&manifest);
             }
         }
 
@@ -374,7 +382,7 @@ impl MetalVmManager {
             }
         }
 
-        let final_phase = {
+        let (final_phase, manifest) = {
             let mut shard = self
                 .shard_for(vm_id)
                 .lock()
@@ -383,8 +391,9 @@ impl MetalVmManager {
                 return Err(WorkerError::NotFound(vm_id.to_owned()));
             };
             vm.quarantined = false;
-            vm.record.phase
+            (vm.record.phase, self.snapshot_control_manifest(vm))
         };
+        self.persist_control_manifest(&manifest);
 
         self.telemetry_metrics
             .record_containment_action("unquarantine");

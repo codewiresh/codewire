@@ -185,6 +185,20 @@ impl VolumeStore {
             .any(|entry| entry.vm_id == vm_id)
     }
 
+    /// Return the sorted list of persistent volume IDs currently attached to `vm_id`.
+    pub fn attached_volume_ids_for_vm(&self, vm_id: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .attached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, entry)| entry.vm_id == vm_id)
+            .map(|(vol_id, _)| vol_id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     fn raw_volume_path(&self, volume_id: &str) -> Result<PathBuf, WorkerError> {
         validate_volume_id(volume_id)?;
         let path = self.volumes_dir.join(format!("{volume_id}.raw"));

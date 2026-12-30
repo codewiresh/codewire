@@ -217,6 +217,9 @@ impl MetalVmManager {
             receive_task,
             disk_receive_task,
         });
+        let manifest = self.snapshot_control_manifest(vm);
+        drop(shard);
+        self.persist_control_manifest(&manifest);
 
         let worker_ip = self.worker_ip.or(match self.migration_advertise_ip {
             std::net::IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
@@ -259,7 +262,7 @@ impl MetalVmManager {
             .checked_add(1)
             .ok_or_else(|| WorkerError::EpochFencingViolation("migration epoch overflow".into()))?;
 
-        let (handle, virtual_ip, vm_state_dir, uid_slot) = {
+        let (handle, virtual_ip, vm_state_dir, uid_slot, migrating_manifest) = {
             let mut shard = self
                 .shard_for(vm_id)
                 .lock()
@@ -309,8 +312,10 @@ impl MetalVmManager {
                 vm.record.virtual_ip,
                 vm.vm_state_dir.clone(),
                 vm.uid_slot,
+                self.snapshot_control_manifest(vm),
             )
         };
+        self.persist_control_manifest(&migrating_manifest);
 
         let stream_ctx = MigrationStreamContext {
             migration_id: req.migration_id.clone(),
@@ -377,14 +382,22 @@ impl MetalVmManager {
                 if paused_for_transfer {
                     let _ = self.vmm.resume(vm_id, &handle).await;
                 }
-                let mut shard = self
-                    .shard_for(vm_id)
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if let Some(ShardSlot::Ready(vm)) = shard.get_mut(vm_id)
-                    && vm.record.phase == VmPhase::Migrating
-                {
-                    vm.record.phase = VmPhase::Running;
+                let rollback_manifest = {
+                    let mut shard = self
+                        .shard_for(vm_id)
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(ShardSlot::Ready(vm)) = shard.get_mut(vm_id)
+                        && vm.record.phase == VmPhase::Migrating
+                    {
+                        vm.record.phase = VmPhase::Running;
+                        Some(self.snapshot_control_manifest(vm))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(manifest) = rollback_manifest {
+                    self.persist_control_manifest(&manifest);
                 }
                 return Err(err);
             }
@@ -490,6 +503,7 @@ impl MetalVmManager {
         // Permanently fence this epoch on the source node BEFORE returning
         // the fence receipt so source cannot replay or attest post-cutover.
         self.tap_ebpf.detach_vm(vm_id);
+        self.remove_control_manifest(vm_id);
         // Verify cgroup teardown before releasing the UID/GID slot; quarantine
         // on failure so no surviving process can collide with a future tenant.
         let cgroup_destroyed = match self.cgroups.destroy(&managed.cgroup) {
@@ -636,25 +650,32 @@ impl MetalVmManager {
             self.vmm.resume(vm_id, &handle).await?;
         }
 
-        let mut shard = self
-            .shard_for(vm_id)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let vm = match shard.get_mut(vm_id) {
-            Some(ShardSlot::Ready(vm)) => vm,
-            _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+        let (resp, manifest) = {
+            let mut shard = self
+                .shard_for(vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let vm = match shard.get_mut(vm_id) {
+                Some(ShardSlot::Ready(vm)) => vm,
+                _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+            };
+            vm.pending_migration = None;
+            vm.record.phase = VmPhase::Running;
+            vm.record.migration_epoch = req.certificate.epoch;
+            let manifest = self.snapshot_control_manifest(vm);
+            (
+                CommitMigrationResponse {
+                    active_epoch: vm.record.migration_epoch,
+                    tenant_vni: vm.record.tenant_vni,
+                    virtual_ip: vm.record.virtual_ip,
+                    record: vm.record.clone(),
+                    fenced_before_unpause: true,
+                },
+                manifest,
+            )
         };
-        vm.pending_migration = None;
-        vm.record.phase = VmPhase::Running;
-        vm.record.migration_epoch = req.certificate.epoch;
-
-        Ok(CommitMigrationResponse {
-            active_epoch: vm.record.migration_epoch,
-            tenant_vni: vm.record.tenant_vni,
-            virtual_ip: vm.record.virtual_ip,
-            record: vm.record.clone(),
-            fenced_before_unpause: true,
-        })
+        self.persist_control_manifest(&manifest);
+        Ok(resp)
     }
 
     /// Abort and tear down a staged target VM if migration failed before

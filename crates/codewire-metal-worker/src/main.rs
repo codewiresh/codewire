@@ -649,8 +649,28 @@ async fn async_main() -> anyhow::Result<()> {
         TapIsolationEnforcer::new(tap_config).context("initialize TAP eBPF isolation enforcer")?,
     );
 
-    codewire_metal_worker::vmm_teardown::scrub_orphaned_runtime_dirs(&config.state_root)
-        .context("scrub orphaned runtime and trash directories on startup")?;
+    let startup_scrub_exclusions =
+        match codewire_metal_worker::control_manifest::ControlManifestStore::open_existing(
+            &config.state_root,
+        )
+        .context("inspect persisted control manifests before startup scrub")?
+        {
+            Some(store) => {
+                let manifests = store
+                    .list_all()
+                    .context("load persisted control manifests before startup scrub")?;
+                codewire_metal_worker::vmm_teardown::StartupScrubExclusions::from_control_manifests(
+                    &manifests,
+                    &config.state_root,
+                )
+            }
+            None => codewire_metal_worker::vmm_teardown::StartupScrubExclusions::default(),
+        };
+    codewire_metal_worker::vmm_teardown::scrub_orphaned_runtime_dirs_excluding(
+        &config.state_root,
+        &startup_scrub_exclusions,
+    )
+    .context("scrub orphaned runtime and trash directories on startup")?;
 
     let cgroups = Arc::new(LinuxCgroupV2Manager::new(cgroup_root));
     #[cfg(feature = "hosted-guest")]

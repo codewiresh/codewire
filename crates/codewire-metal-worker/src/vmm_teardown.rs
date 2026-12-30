@@ -8,8 +8,9 @@
 //! bounded timeout before falling back to `SIGKILL` so KVM fds close cleanly in
 //! userspace while teardown can never hang.
 
+use std::collections::BTreeSet;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::Child;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,13 +20,67 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc};
 
 use crate::ch_api;
+use crate::control_manifest::VmControlManifest;
 use crate::error::WorkerError;
 
-/// Summary of orphaned directories removed by [`scrub_orphaned_runtime_dirs`].
+/// Summary of orphaned directories removed (and adopted/live directories
+/// preserved) by [`scrub_orphaned_runtime_dirs_excluding`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StartupScrubReport {
     pub removed_runtime_entries: usize,
+    pub preserved_runtime_entries: usize,
+    pub removed_vm_entries: usize,
+    pub preserved_vm_entries: usize,
     pub removed_trash_entries: usize,
+}
+
+/// Live or adopted VM directories excluded from startup orphan scrubbing so
+/// running VMs surviving a `cw-metal-worker` restart are never deleted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartupScrubExclusions {
+    /// Entry basenames under `<state_root>/r/` owned by live/adopted VMs.
+    pub runtime_dir_names: BTreeSet<String>,
+    /// VM IDs under `<state_root>/vms/` owned by live/adopted/retained VMs.
+    pub vm_ids: BTreeSet<String>,
+}
+
+impl StartupScrubExclusions {
+    /// Build startup scrub exclusions from persisted worker-only control
+    /// manifests under `<state_root>/control/vms/`.
+    pub fn from_control_manifests(manifests: &[VmControlManifest], state_root: &Path) -> Self {
+        let mut exclusions = Self::default();
+        let runtime_root = state_root.join("r");
+        for manifest in manifests {
+            if manifest.retains_vm_state_dir() {
+                exclusions.vm_ids.insert(manifest.vm_id.clone());
+            }
+            if manifest.is_live() {
+                if let Some(dir_name) = manifest
+                    .runtime_dir_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                {
+                    exclusions.runtime_dir_names.insert(dir_name.to_owned());
+                }
+                for path in [
+                    manifest.ch_api_socket.as_deref(),
+                    manifest.vsock_socket.as_deref(),
+                    manifest.disk_path.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Ok(rel) = path.strip_prefix(&runtime_root)
+                        && let Some(Component::Normal(first)) = rel.components().next()
+                        && let Some(name) = first.to_str()
+                    {
+                        exclusions.runtime_dir_names.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+        exclusions
+    }
 }
 
 /// Atomically move a VM's `engine_root` into `<state_root>/trash/<uuid>` on
@@ -62,15 +117,25 @@ pub fn move_engine_root_to_trash(
     }
 }
 
-fn scrub_dir_entries(dir: &Path) -> std::io::Result<usize> {
+fn scrub_dir_entries_excluding(
+    dir: &Path,
+    excluded_names: &BTreeSet<String>,
+) -> std::io::Result<(usize, usize)> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
         Err(err) => return Err(err),
     };
     let mut removed = 0usize;
+    let mut preserved = 0usize;
     for entry in entries {
         let entry = entry?;
+        if let Some(name) = entry.file_name().to_str()
+            && excluded_names.contains(name)
+        {
+            preserved += 1;
+            continue;
+        }
         let path = entry.path();
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(meta) => meta,
@@ -92,25 +157,53 @@ fn scrub_dir_entries(dir: &Path) -> std::io::Result<usize> {
         }
         removed += 1;
     }
-    Ok(removed)
+    Ok((removed, preserved))
 }
 
-/// Scrub all orphaned per-VM runtime directories under `<state_root>/r/` and
-/// unfinished async-delete directories under `<state_root>/trash/` on worker
-/// startup before serving traffic.
+/// Scrub all orphaned per-VM runtime directories under `<state_root>/r/`,
+/// orphaned VM state directories under `<state_root>/vms/`, and unfinished
+/// async-delete directories under `<state_root>/trash/` on worker startup.
 pub fn scrub_orphaned_runtime_dirs(state_root: &Path) -> std::io::Result<StartupScrubReport> {
-    let removed_runtime_entries = scrub_dir_entries(&state_root.join("r"))?;
-    let removed_trash_entries = scrub_dir_entries(&state_root.join("trash"))?;
-    if removed_runtime_entries > 0 || removed_trash_entries > 0 {
+    scrub_orphaned_runtime_dirs_excluding(state_root, &StartupScrubExclusions::default())
+}
+
+/// Scrub orphaned directories under `<state_root>/r/`, `<state_root>/vms/`,
+/// and `<state_root>/trash/` while preserving every entry owned by an
+/// adopted/live VM listed in `exclusions`.
+///
+/// Worker-owned sibling trees (`control/`, `runtime-cache/`, `golden/`,
+/// `oci-images/`, `volumes/`) are never modified.
+pub fn scrub_orphaned_runtime_dirs_excluding(
+    state_root: &Path,
+    exclusions: &StartupScrubExclusions,
+) -> std::io::Result<StartupScrubReport> {
+    let (removed_runtime_entries, preserved_runtime_entries) =
+        scrub_dir_entries_excluding(&state_root.join("r"), &exclusions.runtime_dir_names)?;
+    let (removed_vm_entries, preserved_vm_entries) =
+        scrub_dir_entries_excluding(&state_root.join("vms"), &exclusions.vm_ids)?;
+    let (removed_trash_entries, _) =
+        scrub_dir_entries_excluding(&state_root.join("trash"), &BTreeSet::new())?;
+    if removed_runtime_entries > 0
+        || preserved_runtime_entries > 0
+        || removed_vm_entries > 0
+        || preserved_vm_entries > 0
+        || removed_trash_entries > 0
+    {
         tracing::info!(
             state_root = %state_root.display(),
             removed_runtime_entries,
+            preserved_runtime_entries,
+            removed_vm_entries,
+            preserved_vm_entries,
             removed_trash_entries,
-            "scrubbed orphaned runtime and trash directories on worker startup"
+            "scrubbed orphaned runtime, vm, and trash directories on worker startup"
         );
     }
     Ok(StartupScrubReport {
         removed_runtime_entries,
+        preserved_runtime_entries,
+        removed_vm_entries,
+        preserved_vm_entries,
         removed_trash_entries,
     })
 }

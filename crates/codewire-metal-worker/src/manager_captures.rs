@@ -1597,6 +1597,7 @@ impl MetalVmManager {
             last_fstrim_io_sample: None,
         };
 
+        let manifest = self.snapshot_control_manifest(&managed);
         {
             let mut shard = self
                 .shard_for(&vm_id)
@@ -1604,6 +1605,7 @@ impl MetalVmManager {
                 .unwrap_or_else(PoisonError::into_inner);
             shard.insert(vm_id, ShardSlot::Ready(Box::new(managed)));
         }
+        self.persist_control_manifest(&manifest);
         guard.defuse();
         Ok(record)
     }

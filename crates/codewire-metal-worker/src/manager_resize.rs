@@ -583,7 +583,7 @@ impl MetalVmManager {
             let _ = self.vmm.stop(vm_id, &handle).await;
         }
 
-        {
+        let stopped_manifest = {
             let mut shard = self
                 .shard_for(vm_id)
                 .lock()
@@ -605,7 +605,9 @@ impl MetalVmManager {
                 self.release_compute(acq.old_resources.vcpus, acq.old_resources.memory_mib);
             }
             self.apply_pending_desired_resources_locked(vm)?;
-        }
+            self.snapshot_control_manifest(vm)
+        };
+        self.persist_control_manifest(&stopped_manifest);
 
         self.start_vm(vm_id).await
     }

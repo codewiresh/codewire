@@ -388,6 +388,7 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
             let _ = fs::remove_dir_all(&vm_state_dir);
         }
         if self.slot_reserved {
+            manager.remove_control_manifest(&self.vm_id);
             manager.release_provisioning_slot(&self.vm_id);
         }
         if let Some(uid_slot) = self.uid_slot.take() {
@@ -533,6 +534,12 @@ pub struct MetalVmManager {
     /// `/v1/capacity/watch` streams terminate immediately on worker shutdown
     /// without a 3 s reconnect window.
     shutdown_tx: tokio::sync::watch::Sender<u64>,
+    /// Worker-only atomic persisted VM control manifests under
+    /// `<state_root>/control/vms/<vm_id>.json` (#8109).
+    pub(crate) control_manifests: crate::control_manifest::ControlManifestStore,
+    /// Optional content-addressed `<sha256>` runtime artifact bundle staged
+    /// under `<state_root>/runtime-cache/<sha256>/` for newly launched VMs.
+    pub(crate) runtime_artifact_sha256: Option<String>,
 }
 
 impl MetalVmManager {
@@ -605,6 +612,8 @@ impl MetalVmManager {
             })),
         ));
         let volumes = crate::volumes::VolumeStore::new(&config.state_root, None)?;
+        let control_manifests =
+            crate::control_manifest::ControlManifestStore::new(&config.state_root)?;
         Ok(Self {
             config,
             uid_pool,
@@ -672,7 +681,62 @@ impl MetalVmManager {
             )),
             capacity_version_tx: tokio::sync::watch::channel(0_u64).0,
             shutdown_tx: tokio::sync::watch::channel(0_u64).0,
+            control_manifests,
+            runtime_artifact_sha256: None,
         })
+    }
+
+    /// Pin the content-addressed runtime artifact bundle SHA-256 recorded in
+    /// persisted VM control manifests so runtime-cache GC retains active bundles.
+    pub fn with_runtime_artifact_sha256(mut self, sha256: String) -> Self {
+        self.runtime_artifact_sha256 = Some(sha256);
+        self
+    }
+
+    /// Return the worker-only persisted control manifest store.
+    pub fn control_manifests(&self) -> &crate::control_manifest::ControlManifestStore {
+        &self.control_manifests
+    }
+
+    pub(crate) fn snapshot_control_manifest(
+        &self,
+        vm: &ManagedVm,
+    ) -> crate::control_manifest::VmControlManifest {
+        let attached_volumes = self.volumes.attached_volume_ids_for_vm(&vm.record.vm_id);
+        let dm_thin_lv = self
+            .dm_thin
+            .as_ref()
+            .and_then(|_| crate::dm_thin::vm_lv_name(&vm.record.vm_id).ok());
+        crate::control_manifest::VmControlManifest::from_managed_vm(
+            vm,
+            attached_volumes,
+            dm_thin_lv,
+            self.runtime_artifact_sha256.clone(),
+        )
+    }
+
+    pub(crate) fn persist_control_manifest(
+        &self,
+        manifest: &crate::control_manifest::VmControlManifest,
+    ) {
+        if let Err(err) = self.control_manifests.write_atomic(manifest) {
+            tracing::warn!(
+                vm_id = %manifest.vm_id,
+                phase = manifest.phase.as_str(),
+                error = %err,
+                "failed to persist atomic VM control manifest"
+            );
+        }
+    }
+
+    pub(crate) fn remove_control_manifest(&self, vm_id: &str) {
+        if let Err(err) = self.control_manifests.remove(vm_id) {
+            tracing::warn!(
+                vm_id,
+                error = %err,
+                "failed to remove VM control manifest"
+            );
+        }
     }
 
     /// Subscribe to event-driven capacity change notifications.
@@ -2353,22 +2417,26 @@ impl MetalVmManager {
             return Err(err);
         }
         self.volumes.detach_all_for_vm(vm_id);
-        let mut shard = self
-            .shard_for(vm_id)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let vm = match shard.get_mut(vm_id) {
-            Some(ShardSlot::Ready(vm)) => vm,
-            _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+        let (record, manifest) = {
+            let mut shard = self
+                .shard_for(vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let vm = match shard.get_mut(vm_id) {
+                Some(ShardSlot::Ready(vm)) => vm,
+                _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+            };
+            vm.stopping = false;
+            let was_stopped = vm.record.phase == VmPhase::Stopped;
+            vm.record.phase = VmPhase::Stopped;
+            vm.record.stopped_at = Some(OffsetDateTime::now_utc());
+            if !was_stopped {
+                self.release_compute(vm.record.resources.vcpus, vm.record.resources.memory_mib);
+            }
+            (vm.record.clone(), self.snapshot_control_manifest(vm))
         };
-        vm.stopping = false;
-        let was_stopped = vm.record.phase == VmPhase::Stopped;
-        vm.record.phase = VmPhase::Stopped;
-        vm.record.stopped_at = Some(OffsetDateTime::now_utc());
-        if !was_stopped {
-            self.release_compute(vm.record.resources.vcpus, vm.record.resources.memory_mib);
-        }
-        Ok(vm.record.clone())
+        self.persist_control_manifest(&manifest);
+        Ok(record)
     }
 
     pub async fn stop_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
@@ -2418,6 +2486,7 @@ impl MetalVmManager {
         let next_incarnation_uid = uuid::Uuid::new_v4().to_string();
         let (
             record,
+            creating_manifest,
             launch_spec,
             organization_id,
             cgroup,
@@ -2495,8 +2564,10 @@ impl MetalVmManager {
             vm.record.incarnation_uid = Some(next_incarnation_uid.clone());
             vm.record.phase = VmPhase::Creating;
             vm.record.restore_generation = vm.restore_generation;
+            let manifest = self.snapshot_control_manifest(vm);
             (
                 vm.record.clone(),
+                manifest,
                 VmmLaunchSpec {
                     vm_id: vm_id.to_owned(),
                     vm_state_dir: vm.vm_state_dir.clone(),
@@ -2546,6 +2617,7 @@ impl MetalVmManager {
 
         let claim_uid_path = launch_spec.vm_state_dir.join("claim.uid");
         let _ = fs::write(&claim_uid_path, next_incarnation_uid.as_bytes());
+        self.persist_control_manifest(&creating_manifest);
 
         Ok(StartVmAcquisition::Acquired(Box::new(StartVmJob {
             record,
@@ -2570,18 +2642,21 @@ impl MetalVmManager {
             .shard_for(vm_id)
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let released_here = if let Some(ShardSlot::Ready(vm)) = shard.get_mut(vm_id) {
+        let (released_here, manifest) = if let Some(ShardSlot::Ready(vm)) = shard.get_mut(vm_id) {
             vm.record.incarnation_uid = previous_incarnation_uid;
             if vm.record.phase == VmPhase::Creating {
                 vm.record.phase = VmPhase::Stopped;
-                true
+                (true, Some(self.snapshot_control_manifest(vm)))
             } else {
-                false
+                (false, None)
             }
         } else {
-            false
+            (false, None)
         };
         drop(shard);
+        if let Some(manifest) = manifest {
+            self.persist_control_manifest(&manifest);
+        }
         if released_here {
             self.release_compute(reserved_resources.vcpus, reserved_resources.memory_mib);
         }
@@ -2606,7 +2681,10 @@ impl MetalVmManager {
             }
         };
         let handle = outcome.handle;
-        let commit_result: Result<VmRecord, (WorkerError, bool)> = {
+        let commit_result: Result<
+            (VmRecord, crate::control_manifest::VmControlManifest),
+            (WorkerError, bool),
+        > = {
             let mut shard = self
                 .shard_for(vm_id)
                 .lock()
@@ -2687,7 +2765,7 @@ impl MetalVmManager {
                         vm.record.phase = VmPhase::Running;
                         vm.record.stopped_at = None;
                         vm.record.restore_generation = None;
-                        Ok(vm.record.clone())
+                        Ok((vm.record.clone(), self.snapshot_control_manifest(vm)))
                     }
                 }
                 _ => Err((WorkerError::NotFound(vm_id.to_owned()), false)),
@@ -2695,7 +2773,10 @@ impl MetalVmManager {
         };
 
         match commit_result {
-            Ok(record) => Ok(record),
+            Ok((record, manifest)) => {
+                self.persist_control_manifest(&manifest);
+                Ok(record)
+            }
             Err((err, should_rollback_record)) => {
                 if let Some(session) = &uffd_session {
                     session.cancel_and_abort();
@@ -2815,17 +2896,21 @@ impl MetalVmManager {
             }
             self.vmm.pause(vm_id, &handle).await?;
         }
-        let mut shard = self
-            .shard_for(vm_id)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let vm = match shard.get_mut(vm_id) {
-            Some(ShardSlot::Ready(vm)) => vm,
-            _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+        let (record, manifest) = {
+            let mut shard = self
+                .shard_for(vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let vm = match shard.get_mut(vm_id) {
+                Some(ShardSlot::Ready(vm)) => vm,
+                _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+            };
+            vm.record.phase = VmPhase::Paused;
+            vm.direct_sleep.record_paused();
+            (vm.record.clone(), self.snapshot_control_manifest(vm))
         };
-        vm.record.phase = VmPhase::Paused;
-        vm.direct_sleep.record_paused();
-        Ok(vm.record.clone())
+        self.persist_control_manifest(&manifest);
+        Ok(record)
     }
 
     pub async fn resume_vm(&self, vm_id: &str) -> Result<VmRecord, WorkerError> {
@@ -2874,17 +2959,21 @@ impl MetalVmManager {
         if let Some(handle) = handle {
             self.vmm.resume(vm_id, &handle).await?;
         }
-        let mut shard = self
-            .shard_for(vm_id)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let vm = match shard.get_mut(vm_id) {
-            Some(ShardSlot::Ready(vm)) => vm,
-            _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+        let (record, manifest) = {
+            let mut shard = self
+                .shard_for(vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let vm = match shard.get_mut(vm_id) {
+                Some(ShardSlot::Ready(vm)) => vm,
+                _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
+            };
+            vm.record.phase = VmPhase::Running;
+            vm.direct_sleep.record_resumed();
+            (vm.record.clone(), self.snapshot_control_manifest(vm))
         };
-        vm.record.phase = VmPhase::Running;
-        vm.direct_sleep.record_resumed();
-        Ok(vm.record.clone())
+        self.persist_control_manifest(&manifest);
+        Ok(record)
     }
 
     /// Capture a sparse `shared=off` Cloud Hypervisor snapshot of a paused VM
@@ -3127,6 +3216,7 @@ impl MetalVmManager {
             task.abort();
         }
         self.tap_ebpf.detach_vm(vm_id);
+        self.remove_control_manifest(vm_id);
         self.latest_telemetry
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
