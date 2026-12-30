@@ -1849,22 +1849,23 @@ jobs:
 
   # The standard workspace disk (#5602; docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md,
   # "Building the workspace disk in CI") is built on the KVM runner, then
-  # pushed and signed here, and never delivered: only a merged pin of
-  # SANDBOX_STANDARD_IMAGE_DISK decides what a deployment runs. Like the
-  # pod-runtime image it builds only on the run that holds the delivery turn,
-  # once its publish job has finished or been skipped, and nothing on the
-  # delivery path needs it. This job prepares the build's inputs where the
-  # registry login is, so the KVM job holds no credential.
+  # pushed and signed here. Like the pod-runtime image it runs only on the run
+  # that holds the delivery turn and consumes nothing from publish-runtime-images,
+  # so it starts in parallel right after dev-delivery-turn and sign-pod-runtime-image.
+  # When a verified, signed workspace disk already exists in Harbor for this
+  # commit's deterministic workspace-disk inputs fingerprint, this job emits its
+  # exact digest as reused_ref and skips building, pushing, and signing.
   prepare-workspace-disk-inputs:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this protected job receives only its job-scoped OIDC and allowlisted server-side capabilities.
     name: Prepare the workspace disk's build inputs
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     enable-openid-connect: true
     timeout-minutes: 60
-    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images, sign-pod-runtime-image]
+    needs: [deploy-selection, dev-delivery-turn, sign-pod-runtime-image]
     if: ${{ always() && needs.deploy-selection.result == 'success' && needs.dev-delivery-turn.result == 'success' && needs.dev-delivery-turn.outputs.turn == 'go' && needs.deploy-selection.outputs.workspace_disk_image_fingerprint != '' && (needs.sign-pod-runtime-image.result == 'success' || needs.sign-pod-runtime-image.result == 'skipped') }}
     outputs:
       inputs_sha256: ${{ steps.pack.outputs.sha256 }}
+      reused_ref: ${{ steps.existing.outputs.reused_ref }}
     env:
       OPENBAO_ROLE: codewire-source-dev-publisher
       CODEWIRE_OPENBAO_ADDR: ${{ vars.CODEWIRE_OPENBAO_ADDR }}
@@ -1881,9 +1882,20 @@ jobs:
         id: existing
         run: |
           set -euo pipefail
-          state="$(scripts/ci/images/check-fp-reuse.sh workspace-disk "$CODEWIRE_WORKSPACE_DISK_FINGERPRINT")"
+          ref_file="$RUNNER_TEMP/workspace-disk-reused.ref"
+          rm -f -- "$ref_file"
+          state="$(CODEWIRE_FP_REUSE_REF_FILE="$ref_file" scripts/ci/images/check-fp-reuse.sh workspace-disk "$CODEWIRE_WORKSPACE_DISK_FINGERPRINT")"
           echo "workspace disk for fingerprint $CODEWIRE_WORKSPACE_DISK_FINGERPRINT: $state"
           echo "state=$state" >>"$GITHUB_OUTPUT"
+          if [[ "$state" == "present" ]]; then
+            reused_ref="$(<"$ref_file")"
+            [[ "$reused_ref" =~ ^[^@[:space:]]+@sha256:[0-9a-f]{64}$ ]] || {
+              echo "::error::reused workspace-disk ref is malformed: $reused_ref" >&2
+              exit 1
+            }
+            echo "reused_ref=$reused_ref" >>"$GITHUB_OUTPUT"
+          fi
+          rm -f -- "$ref_file"
 
       # The proto build scripts need the pinned protoc; the job image's own is
       # too old for the options the protos use.
@@ -2188,7 +2200,7 @@ jobs:
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     enable-openid-connect: true
     timeout-minutes: 30
-    needs: [deploy-selection, dev-delivery-turn, build-service-images, build-daemon-image, publish-runtime-images, scan-runtime-images-os, sign-egress-image, sign-kvm-device-plugin-image, sign-metal-worker-image, sign-pod-runtime-image, sign-workspace-disk]
+    needs: [deploy-selection, dev-delivery-turn, build-service-images, build-daemon-image, publish-runtime-images, scan-runtime-images-os, sign-egress-image, sign-kvm-device-plugin-image, sign-metal-worker-image, sign-pod-runtime-image, prepare-workspace-disk-inputs, sign-workspace-disk]
     if: ${{ always() && needs.deploy-selection.result == 'success' && needs.dev-delivery-turn.result == 'success' && needs.dev-delivery-turn.outputs.turn == 'go' && needs.publish-runtime-images.result == 'success' && needs.publish-runtime-images.outputs.signed == 'true' && needs.scan-runtime-images-os.result == 'success' }}
     outputs:
       dispatched: ${{ steps.dispatch.outcome == 'success' && 'true' || 'false' }}
@@ -2247,6 +2259,7 @@ jobs:
           EGRESS_SIGNED_REF: ${{ needs.sign-egress-image.outputs.signed_ref }}
           KVM_DEVICE_PLUGIN_SIGNED_REF: ${{ needs.sign-kvm-device-plugin-image.outputs.signed_ref }}
           WORKSPACE_DISK_SIGNED_REF: ${{ needs.sign-workspace-disk.outputs.signed_ref }}
+          WORKSPACE_DISK_REUSED_REF: ${{ needs.prepare-workspace-disk-inputs.outputs.reused_ref }}
         run: |
           set -euo pipefail
           umask 077
@@ -2365,8 +2378,10 @@ jobs:
           }
 
           disk_built_digest = parse_optional_digest("WORKSPACE_DISK_SIGNED_REF", "workspace-disk")
+          disk_reused_digest = parse_optional_digest("WORKSPACE_DISK_REUSED_REF", "workspace-disk")
+          disk_target_digest = disk_built_digest or disk_reused_digest
           disk_res = verify_component(
-              "workspace-disk", os.environ["WORKSPACE_DISK_FP"], runtime_pub, digest=disk_built_digest
+              "workspace-disk", os.environ["WORKSPACE_DISK_FP"], runtime_pub, digest=disk_target_digest
           )
           if disk_built_digest is not None and disk_res["builtFromSha"] != head_sha:
               raise SystemExit(

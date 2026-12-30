@@ -3024,6 +3024,11 @@ class WorkspacePinCascadeTests(unittest.TestCase):
                 fingerprinted_paths(fp.document),
                 f"{unaffected} must not fingerprint {pin_file}",
             )
+            self.assertNotIn(
+                "crates/codewire-workspace-image/pin.sigstore.json",
+                fingerprinted_paths(fp.document),
+                f"{unaffected} must not fingerprint pin.sigstore.json",
+            )
         for affected in ("cw_cli_release_assets", "workspace_disk_image"):
             fp = planner.artifact_fingerprint(
                 affected, REPOSITORY_ROOT, PRODUCTION_GRAPH, None, tree_index, cache,
@@ -3033,6 +3038,27 @@ class WorkspacePinCascadeTests(unittest.TestCase):
                 pin_file,
                 fingerprinted_paths(fp.document),
                 f"{affected} must still fingerprint {pin_file}",
+            )
+        ws_disk_paths = fingerprinted_paths(
+            planner.artifact_fingerprint(
+                "workspace_disk_image", REPOSITORY_ROOT, PRODUCTION_GRAPH, None, tree_index, cache,
+                cargo_universes=universes,
+            ).document
+        )
+        self.assertIn("crates/codewire-local-vmm/src/image_disk.rs", ws_disk_paths)
+        self.assertIn("scripts/ci/images/workspace-disk.sh", ws_disk_paths)
+        self.assertIn("images/workspace-disk/Dockerfile", ws_disk_paths)
+        for runtime_only in (
+            "Cargo.lock",
+            "crates/codewire-daemon/src/service.rs",
+            "crates/codewire-access/src/lib.rs",
+            "crates/codewire-local-vmm/src/pod_runtime.rs",
+            "crates/codewire-workspace-image/pin.sigstore.json",
+        ):
+            self.assertNotIn(
+                runtime_only,
+                ws_disk_paths,
+                f"workspace_disk_image must not fingerprint runtime-only path {runtime_only}",
             )
 
 

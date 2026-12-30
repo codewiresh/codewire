@@ -1101,12 +1101,15 @@ signers="$(grep -l 'sign-runtime-image-set.sh' "$ROOT"/.gitea/workflows/*.yaml)"
 # waits for it.
 [[ -n "$disk_inputs_job" && -n "$disk_build_job" && -n "$disk_publish_job" && -n "$disk_sign_job" ]] ||
   fail 'a workspace disk job is missing'
-grep -Fxq '    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images, sign-pod-runtime-image]' <<<"$disk_inputs_job" &&
+grep -Fxq '    needs: [deploy-selection, dev-delivery-turn, sign-pod-runtime-image]' <<<"$disk_inputs_job" &&
   grep -Fq "needs.dev-delivery-turn.outputs.turn == 'go'" <<<"$disk_inputs_job" &&
   grep -Fq "needs.deploy-selection.outputs.workspace_disk_image_fingerprint != ''" <<<"$disk_inputs_job" ||
-  fail 'the workspace disk inputs do not wait for the delivery turn, publish job, sign-pod-runtime-image and a fingerprint'
+  fail 'the workspace disk inputs do not wait for the delivery turn, sign-pod-runtime-image and a fingerprint'
 grep -Fq 'scripts/ci/images/check-fp-reuse.sh workspace-disk' <<<"$disk_inputs_job" ||
   fail 'the workspace disk inputs do not look for a verified signed disk of these inputs first'
+grep -Fq 'reused_ref: ${{ steps.existing.outputs.reused_ref }}' <<<"$disk_inputs_job" &&
+  grep -Fq 'CODEWIRE_FP_REUSE_REF_FILE=' <<<"$disk_inputs_job" ||
+  fail 'the workspace disk inputs do not emit the verified reused_ref digest on fp-reuse hit'
 if grep -Fq 'deployments/k8s/orchestration/pod-runtime-image.digest' <<<"$disk_inputs_job"; then
   fail 'prepare-workspace-disk-inputs still reads stale pod-runtime-image.digest from git (#8904)'
 fi
@@ -1158,6 +1161,9 @@ tag_line="$(grep -n 'workspace-disk-image-tag.sh tag' <<<"$disk_sign_job" | cut 
 for job in prepare-workspace-disk-inputs build-workspace-disk publish-workspace-disk sign-workspace-disk; do
   waiting="$(grep -cE "^    needs:.*\b$job\b" "$WORKFLOW" || true)"
   expected=1
+  if [[ "$job" == "prepare-workspace-disk-inputs" ]]; then
+    expected=2
+  fi
   [[ "$waiting" -eq "$expected" ]] || fail "a job outside the workspace disk chain or additive manifest job waits for $job"
 done
 
@@ -1206,7 +1212,8 @@ for env_expr in \
   'METAL_WORKER_SIGNED_REF: ${{ needs.sign-metal-worker-image.outputs.signed_ref }}' \
   'EGRESS_SIGNED_REF: ${{ needs.sign-egress-image.outputs.signed_ref }}' \
   'KVM_DEVICE_PLUGIN_SIGNED_REF: ${{ needs.sign-kvm-device-plugin-image.outputs.signed_ref }}' \
-  'WORKSPACE_DISK_SIGNED_REF: ${{ needs.sign-workspace-disk.outputs.signed_ref }}'; do
+  'WORKSPACE_DISK_SIGNED_REF: ${{ needs.sign-workspace-disk.outputs.signed_ref }}' \
+  'WORKSPACE_DISK_REUSED_REF: ${{ needs.prepare-workspace-disk-inputs.outputs.reused_ref }}'; do
   grep -Fq "$env_expr" <<<"$manifest_publish_job" ||
     fail "publish-release-manifest is missing $env_expr"
 done

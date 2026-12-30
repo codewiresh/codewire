@@ -108,8 +108,12 @@ fi
 
 reusable="$(jq -r '.reusable // false' "$result_json" 2>/dev/null || echo false)"
 digest="$(jq -r '.digest // empty' "$result_json" 2>/dev/null || true)"
+ref="$(jq -r '.ref // empty' "$result_json" 2>/dev/null || true)"
 built_from="$(jq -r '.builtFromSha // empty' "$result_json" 2>/dev/null || true)"
-if [[ "$reusable" == "true" && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+if [[ "$reusable" == "true" && "$digest" =~ ^sha256:[0-9a-f]{64}$ && "$ref" == *@"$digest" ]]; then
+  if [[ -n "${CODEWIRE_FP_REUSE_REF_FILE:-}" ]]; then
+    printf '%s\n' "$ref" >"$CODEWIRE_FP_REUSE_REF_FILE"
+  fi
   printf '[check-fp-reuse] %s fp-%s -> present (%s, builtFromSha=%s)\n' \
     "$FAMILY" "$FINGERPRINT" "$digest" "$built_from" >&2
   printf 'present\n'

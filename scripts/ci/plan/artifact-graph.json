@@ -342,7 +342,10 @@
         "crates/codewire-udp-relay",
         "crates/codewire-workspace-hack"
       ],
-      "exclude_files": ["crates/codewire-workspace-image/src/pin.rs"]
+      "exclude_files": [
+        "crates/codewire-workspace-image/src/pin.rs",
+        "crates/codewire-workspace-image/pin.sigstore.json"
+      ]
     },
     "derp_image": {
       "kind": "file-set",
@@ -388,7 +391,10 @@
         "proto/**",
         "third_party/sqlx-sqlite-unused/**"
       ],
-      "exclude_files": ["crates/codewire-workspace-image/src/pin.rs"]
+      "exclude_files": [
+        "crates/codewire-workspace-image/src/pin.rs",
+        "crates/codewire-workspace-image/pin.sigstore.json"
+      ]
     },
     "egress_node_binary": {
       "kind": "rust-package",
@@ -614,35 +620,14 @@
         "scripts/ci/setup/fetch-openbao-harbor-credentials.sh"
       ]
     },
-    "local_vmm_smoke_binary": {
-      "kind": "rust-package",
-      "manifest": "Cargo.toml",
-      "package": "codewire-local-vmm",
-      "lockfile": "Cargo.lock",
-      "profiles": [
-        "runtime"
-      ],
-      "release_targets": [
-        "host"
-      ],
-      "package_inputs": {
-        "codewire-local-vmm": [
-          "crates/codewire-local-vmm/proto/**"
-        ]
-      },
-      "explicit_inputs": [
-        "rust-toolchain.toml",
-        "third_party/sqlx-sqlite-unused/**"
-      ]
-    },
     "workspace_disk_image": {
-      "kind": "composite",
-      "dependencies": [
-        "local_vmm_smoke_binary"
-      ],
+      "kind": "file-set",
       "inputs": [
         "crates/codewire-workspace-image/src/pin.rs",
-        "deployments/k8s/orchestration/pod-runtime-image.digest",
+        "crates/codewire-local-vmm/src/image_disk.rs",
+        "crates/codewire-local-vmm/src/oci/**",
+        "crates/codewire-local-vmm/src/bin/codewire-local-vmm-smoke/**",
+        "crates/codewire-ext4-scrub/**",
         "images/workspace-disk/**",
         "scripts/ci/images/workspace-disk.sh",
         "scripts/ci/images/workspace-disk-inputs.py",
