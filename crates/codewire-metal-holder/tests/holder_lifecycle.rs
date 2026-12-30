@@ -1,0 +1,489 @@
+#![cfg(target_os = "linux")]
+#![allow(clippy::unwrap_used)]
+
+use std::fs::{self, File};
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use codewire_metal_holder::client::linux::HolderClient;
+use codewire_metal_holder::error::HolderError;
+use codewire_metal_holder::peer_auth::PeerAuthPolicy;
+use codewire_metal_holder::procfs::{read_proc_start_ticks, read_proc_state_and_start_ticks};
+use codewire_metal_holder::protocol::{
+    CgroupLimits, DEFAULT_CPU_PERIOD_US, ErrorCode, FdDescriptor, PROTOCOL_VERSION, ProcessSpec,
+    SpawnVmRequest, VmRole, VmSignal,
+};
+use codewire_metal_holder::server::linux::{HolderConfig, HolderServer, ShutdownHandle};
+
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and cannot fail on Linux.
+    unsafe { libc::geteuid() }
+}
+
+fn spawn_test_server(
+    config: HolderConfig,
+) -> (
+    PathBuf,
+    ShutdownHandle,
+    thread::JoinHandle<Result<(), HolderError>>,
+) {
+    let sock_path = config.socket_path.clone();
+    let mut server = HolderServer::bind(config).expect("bind holder server");
+    let shutdown = server.shutdown_handle().expect("shutdown handle");
+    let handle = thread::spawn(move || server.run());
+    (sock_path, shutdown, handle)
+}
+
+#[test]
+fn spawn_survives_client_disconnect_and_reattaches_fds_via_scm_rights() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("holder.sock");
+    let cg_root = dir.path().join("cgroup");
+    let workdir = dir.path().join("vm-work");
+    let vsock_api_path = dir.path().join("vsock.sock_7785");
+    fs::create_dir_all(&cg_root).expect("mkdir cg_root");
+    fs::create_dir_all(&workdir).expect("mkdir workdir");
+
+    let (sock_path, shutdown, server_thread) = spawn_test_server(HolderConfig {
+        socket_path: sock_path,
+        cgroup_root: Some(cg_root.clone()),
+        peer_auth: PeerAuthPolicy::for_uid(current_euid()),
+    });
+
+    // Verify holder.sock permissions are strictly 0600.
+    let sock_mode = fs::metadata(&sock_path)
+        .expect("sock metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(sock_mode, 0o600);
+
+    // Client 1: connect, ping, spawn VM with supervisor + launcher + stdio + vsock listener.
+    let mut client1 = HolderClient::connect(&sock_path).expect("client1 connect");
+    let health = client1.ping().expect("ping");
+    assert_eq!(health.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(health.live_vms, 0);
+    assert!(health.ready);
+
+    let limits = CgroupLimits {
+        cpu_quota_us: 200_000,
+        cpu_period_us: DEFAULT_CPU_PERIOD_US,
+        memory_max_bytes: 512 * 1024 * 1024,
+        pids_max: 256,
+        io_weight: Some(150),
+    };
+
+    let spawned = client1
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-survive-1".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    "echo ready-stdout; echo ready-stderr >&2; trap '' USR1; sleep 60".to_owned(),
+                ],
+                env: vec![],
+                working_dir: workdir.clone(),
+                uid: None,
+                gid: None,
+            },
+            launcher: Some(ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), "trap '' USR1; sleep 60".to_owned()],
+                env: vec![],
+                working_dir: workdir.clone(),
+                uid: None,
+                gid: None,
+            }),
+            cgroup_limits: Some(limits),
+            direct_udp_port: Some(61042),
+            vsock_api_socket_path: Some(vsock_api_path.clone()),
+            capture_stdio: true,
+            runtime_artifact_sha256: Some("deadbeef".to_owned()),
+            image_disk_build_id: Some("build-42".to_owned()),
+        })
+        .expect("spawn_vm");
+
+    assert!(spawned.supervisor_pid > 0);
+    assert!(spawned.supervisor_start_ticks > 0);
+    let launcher_pid = spawned.launcher_pid.expect("launcher pid");
+    let launcher_ticks = spawned.launcher_start_ticks.expect("launcher start ticks");
+    assert!(launcher_pid > 0);
+    assert!(launcher_ticks > 0);
+
+    // Verify per-VM cgroup v2 control files were created with exact limits.
+    let cg_dir = spawned.cgroup_path.clone().expect("cgroup path");
+    assert_eq!(cg_dir, cg_root.join("vm-vm-survive-1"));
+    assert_eq!(
+        fs::read_to_string(cg_dir.join("cpu.max")).expect("cpu.max"),
+        "200000 100000\n"
+    );
+    assert_eq!(
+        fs::read_to_string(cg_dir.join("memory.max")).expect("memory.max"),
+        "536870912\n"
+    );
+    assert_eq!(
+        fs::read_to_string(cg_dir.join("pids.max")).expect("pids.max"),
+        "256\n"
+    );
+    assert_eq!(
+        fs::read_to_string(cg_dir.join("io.weight")).expect("io.weight"),
+        "default 150\n"
+    );
+
+    // Simulate cw-metal-worker restart: drop client1 completely.
+    drop(client1);
+    thread::sleep(Duration::from_millis(120));
+
+    // Both children must still be alive with identical start_ticks.
+    assert_eq!(
+        read_proc_start_ticks(spawned.supervisor_pid).expect("supervisor alive"),
+        spawned.supervisor_start_ticks
+    );
+    assert_eq!(
+        read_proc_start_ticks(launcher_pid).expect("launcher alive"),
+        launcher_ticks
+    );
+
+    // Connect a synthetic guest to vsock.sock_7785 while NO worker is connected:
+    // the holder-owned listening FD must accept the connection into the kernel
+    // backlog with zero ECONNREFUSED.
+    let mut guest_conn =
+        UnixStream::connect(&vsock_api_path).expect("guest connect during restart");
+    guest_conn
+        .write_all(b"guest-hello-across-restart")
+        .expect("guest write");
+
+    // Client 2 (new worker incarnation): reconnect, adopt inventory, reattach FDs.
+    let mut client2 = HolderClient::connect(&sock_path).expect("client2 connect");
+    let inv = client2.adopt_inventory().expect("adopt_inventory");
+    assert_eq!(inv.vms.len(), 1);
+    let entry = &inv.vms[0];
+    assert_eq!(entry.vm_id, "vm-survive-1");
+    assert_eq!(entry.holder_vm_token, spawned.holder_vm_token);
+    assert_eq!(entry.role, VmRole::Workload);
+    assert_eq!(entry.supervisor_pid, spawned.supervisor_pid);
+    assert_eq!(entry.supervisor_start_ticks, spawned.supervisor_start_ticks);
+    assert_eq!(entry.launcher_pid, Some(launcher_pid));
+    assert_eq!(entry.launcher_start_ticks, Some(launcher_ticks));
+    assert_eq!(entry.direct_udp_port, Some(61042));
+    assert!(entry.has_vsock_api_fd);
+    assert!(entry.has_log_fds);
+    assert_eq!(entry.runtime_artifact_sha256.as_deref(), Some("deadbeef"));
+    assert_eq!(entry.image_disk_build_id.as_deref(), Some("build-42"));
+
+    // Re-attach live stdio pipes and vsock.sock_7785 listener via SCM_RIGHTS.
+    let (meta, mut fds) = client2.reattach_fds("vm-survive-1").expect("reattach_fds");
+    assert_eq!(meta.holder_vm_token, spawned.holder_vm_token);
+    assert_eq!(
+        meta.fds,
+        vec![
+            FdDescriptor::SupervisorStdout,
+            FdDescriptor::SupervisorStderr,
+            FdDescriptor::VsockApiListener,
+        ]
+    );
+    assert_eq!(fds.len(), 3);
+
+    let vsock_listener = UnixListener::from(fds.pop().unwrap());
+    let mut stderr_file = File::from(fds.pop().unwrap());
+    let mut stdout_file = File::from(fds.pop().unwrap());
+
+    let mut out_buf = [0_u8; 13];
+    stdout_file.read_exact(&mut out_buf).expect("read stdout");
+    assert_eq!(&out_buf, b"ready-stdout\n");
+
+    let mut err_buf = [0_u8; 13];
+    stderr_file.read_exact(&mut err_buf).expect("read stderr");
+    assert_eq!(&err_buf, b"ready-stderr\n");
+
+    let (mut accepted_guest, _) = vsock_listener.accept().expect("accept queued guest conn");
+    let mut guest_buf = [0_u8; 26];
+    accepted_guest
+        .read_exact(&mut guest_buf)
+        .expect("read guest payload");
+    assert_eq!(&guest_buf, b"guest-hello-across-restart");
+
+    // SignalVm delivers SIGUSR1 to both tracked PIDs.
+    let sig_resp = client2
+        .signal_vm("vm-survive-1", VmSignal::Usr1)
+        .expect("signal_vm");
+    assert_eq!(
+        sig_resp.signaled_pids,
+        vec![spawned.supervisor_pid, launcher_pid]
+    );
+
+    // TeardownVm stops and reaps both processes and removes the VM from inventory.
+    let td = client2
+        .teardown_vm("vm-survive-1", Some(500))
+        .expect("teardown_vm");
+    assert_eq!(td.vm_id, "vm-survive-1");
+    assert!(!vsock_api_path.exists());
+
+    let inv_after = client2.adopt_inventory().expect("adopt after teardown");
+    assert!(inv_after.vms.is_empty());
+
+    drop(client2);
+    shutdown.trigger().expect("shutdown");
+    server_thread
+        .join()
+        .expect("join server")
+        .expect("server clean exit");
+}
+
+#[test]
+fn peer_auth_rejects_mismatched_uid_and_missing_selinux_context() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Case 1: UID mismatch via SO_PEERCRED.
+    let sock_uid = dir.path().join("holder-uid.sock");
+    let (sock_uid, shutdown_uid, handle_uid) = spawn_test_server(HolderConfig {
+        socket_path: sock_uid,
+        cgroup_root: None,
+        peer_auth: PeerAuthPolicy::for_uid(current_euid().saturating_add(1)),
+    });
+    let mut client = HolderClient::connect(&sock_uid).expect("connect");
+    assert!(
+        client.ping().is_err(),
+        "holder must reject peer with mismatched SO_PEERCRED uid"
+    );
+    drop(client);
+    shutdown_uid.trigger().expect("shutdown uid server");
+    handle_uid.join().expect("join").expect("clean exit");
+
+    // Case 2: Production policy requires uid==0 + metal_worker_t:s0:c412,c819.
+    let sock_prod = dir.path().join("holder-prod.sock");
+    let (sock_prod, shutdown_prod, handle_prod) = spawn_test_server(HolderConfig {
+        socket_path: sock_prod,
+        cgroup_root: None,
+        peer_auth: PeerAuthPolicy::production(),
+    });
+    let mut prod_client = HolderClient::connect(&sock_prod).expect("connect");
+    assert!(
+        prod_client.ping().is_err(),
+        "holder must fail closed when production SO_PEERCRED/SO_PEERSEC policy is not met"
+    );
+    drop(prod_client);
+    shutdown_prod.trigger().expect("shutdown prod server");
+    handle_prod.join().expect("join").expect("clean exit");
+}
+
+#[test]
+fn natural_child_exit_is_reaped_via_pidfd_and_removed_from_inventory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("holder.sock");
+    let workdir = dir.path().join("work");
+    fs::create_dir_all(&workdir).expect("mkdir");
+
+    let (sock_path, shutdown, server_thread) = spawn_test_server(HolderConfig {
+        socket_path: sock_path,
+        cgroup_root: None,
+        peer_auth: PeerAuthPolicy::for_uid(current_euid()),
+    });
+
+    let mut client = HolderClient::connect(&sock_path).expect("connect");
+    client
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-short-lived".to_owned(),
+            role: VmRole::Standby,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), "exit 0".to_owned()],
+                env: vec![],
+                working_dir: workdir,
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn short-lived");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let inv = client.adopt_inventory().expect("adopt");
+        if inv.vms.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "exited child was not reaped from holder inventory within 2s"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    drop(client);
+    shutdown.trigger().expect("shutdown");
+    server_thread.join().expect("join").expect("clean exit");
+}
+
+#[test]
+fn duplicate_vm_id_and_unknown_vm_return_typed_errors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("holder.sock");
+    let workdir = dir.path().join("work");
+    fs::create_dir_all(&workdir).expect("mkdir");
+
+    let (sock_path, shutdown, server_thread) = spawn_test_server(HolderConfig {
+        socket_path: sock_path,
+        cgroup_root: None,
+        peer_auth: PeerAuthPolicy::for_uid(current_euid()),
+    });
+
+    let mut client = HolderClient::connect(&sock_path).expect("connect");
+    let req = SpawnVmRequest {
+        vm_id: "vm-dup".to_owned(),
+        role: VmRole::Workload,
+        supervisor: ProcessSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_owned(), "sleep 30".to_owned()],
+            env: vec![],
+            working_dir: workdir,
+            uid: None,
+            gid: None,
+        },
+        launcher: None,
+        cgroup_limits: None,
+        direct_udp_port: None,
+        vsock_api_socket_path: None,
+        capture_stdio: false,
+        runtime_artifact_sha256: None,
+        image_disk_build_id: None,
+    };
+
+    client.spawn_vm(req.clone()).expect("first spawn");
+    let dup_err = client.spawn_vm(req).unwrap_err();
+    assert!(matches!(
+        dup_err,
+        HolderError::Remote {
+            code: ErrorCode::AlreadyExists,
+            ..
+        }
+    ));
+
+    let missing_reattach = client.reattach_fds("vm-does-not-exist").unwrap_err();
+    assert!(matches!(
+        missing_reattach,
+        HolderError::Remote {
+            code: ErrorCode::NotFound,
+            ..
+        }
+    ));
+
+    let missing_signal = client
+        .signal_vm("vm-does-not-exist", VmSignal::Term)
+        .unwrap_err();
+    assert!(matches!(
+        missing_signal,
+        HolderError::Remote {
+            code: ErrorCode::NotFound,
+            ..
+        }
+    ));
+
+    let missing_teardown = client.teardown_vm("vm-does-not-exist", None).unwrap_err();
+    assert!(matches!(
+        missing_teardown,
+        HolderError::Remote {
+            code: ErrorCode::NotFound,
+            ..
+        }
+    ));
+
+    client.teardown_vm("vm-dup", Some(200)).expect("cleanup");
+    drop(client);
+    shutdown.trigger().expect("shutdown");
+    server_thread.join().expect("join").expect("clean exit");
+}
+
+#[test]
+fn pdeathsig_kills_spawned_child_when_holder_process_dies() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("holder.sock");
+    let workdir = dir.path().join("work");
+    fs::create_dir_all(&workdir).expect("mkdir");
+
+    let euid = current_euid();
+    let mut holder_proc = std::process::Command::new(env!("CARGO_BIN_EXE_cw-metal-holder"))
+        .arg("--socket")
+        .arg(&sock_path)
+        .arg("--required-uid")
+        .arg(euid.to_string())
+        .arg("--allow-any-selinux")
+        .spawn()
+        .expect("spawn cw-metal-holder binary");
+
+    let connect_deadline = Instant::now() + Duration::from_secs(2);
+    let mut client = loop {
+        match HolderClient::connect(&sock_path) {
+            Ok(c) => break c,
+            Err(err) if Instant::now() < connect_deadline => {
+                let _ = err;
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                let _ = holder_proc.kill();
+                let _ = holder_proc.wait();
+                panic!("failed to connect to cw-metal-holder subprocess: {err}");
+            }
+        }
+    };
+
+    let spawned = client
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-pdeathsig".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), "exec sleep 60".to_owned()],
+                env: vec![],
+                working_dir: workdir,
+                uid: Some(euid),
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn_vm");
+
+    drop(client);
+    // Kill the holder process itself: PR_SET_PDEATHSIG(SIGKILL) must terminate
+    // the spawned child even after credential setup in pre_exec.
+    holder_proc.kill().expect("kill holder");
+    let _ = holder_proc.wait();
+
+    let death_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match read_proc_state_and_start_ticks(spawned.supervisor_pid) {
+            // In containers where PID 1 does not reap immediately, a SIGKILLed
+            // child transitions to zombie ('Z') or dead ('X'/'x') while
+            // retaining its original start_ticks in /proc/<pid>/stat.
+            Ok((state, ticks))
+                if ticks == spawned.supervisor_start_ticks && !matches!(state, 'Z' | 'X' | 'x') =>
+            {
+                assert!(
+                    Instant::now() < death_deadline,
+                    "child pid {} (state={state}) survived holder SIGKILL (PR_SET_PDEATHSIG disarmed)",
+                    spawned.supervisor_pid
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            _ => break,
+        }
+    }
+}

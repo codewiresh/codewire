@@ -143,6 +143,8 @@ map_token() {
       unobserved "$token" 'no retained suite requests codewire.sh/kvm yet' ;;
     # Runs only on dedicated, tainted bare-metal Talos metal-v2 nodes (#8109,
     # #8841); never co-scheduled in Kind.
+    rust_pkg_codewire_metal_holder)
+      unobserved "$token" 'dedicated bare-metal Talos metal-v2 nodes only; not deployed in Kind' ;;
     rust_pkg_codewire_metal_vmm_shim)
       unobserved "$token" 'dedicated bare-metal Talos metal-v2 nodes only; not deployed in Kind' ;;
     rust_pkg_codewire_metal_worker)

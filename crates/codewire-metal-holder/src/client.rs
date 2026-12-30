@@ -1,0 +1,143 @@
+//! Synchronous client for the `holder.sock` 6-RPC protocol.
+
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use std::os::fd::{AsFd as _, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use crate::error::HolderError;
+    use crate::protocol::{
+        AdoptInventoryResponse, HealthResponse, HolderRequest, HolderResponse, ReattachFdsRequest,
+        ReattachFdsResponse, SignalVmRequest, SignalVmResponse, SpawnVmRequest, SpawnVmResponse,
+        TeardownVmRequest, TeardownVmResponse, VmSignal,
+    };
+    use crate::wire::linux as wire_linux;
+
+    const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Synchronous Unix domain socket client for `cw-metal-holder`.
+    pub struct HolderClient {
+        stream: UnixStream,
+    }
+
+    impl HolderClient {
+        /// Connect to `holder.sock`.
+        pub fn connect(socket_path: &Path) -> Result<Self, HolderError> {
+            let stream = UnixStream::connect(socket_path)?;
+            stream.set_read_timeout(Some(DEFAULT_CLIENT_TIMEOUT))?;
+            stream.set_write_timeout(Some(DEFAULT_CLIENT_TIMEOUT))?;
+            Ok(Self { stream })
+        }
+
+        /// RPC 1: `Ping` / health check.
+        pub fn ping(&mut self) -> Result<HealthResponse, HolderError> {
+            match self.call(&HolderRequest::Ping)?.0 {
+                HolderResponse::Pong(resp) => Ok(resp),
+                other => Err(unexpected_response("Pong", other)),
+            }
+        }
+
+        /// RPC 2: `SpawnVm`.
+        pub fn spawn_vm(&mut self, req: SpawnVmRequest) -> Result<SpawnVmResponse, HolderError> {
+            match self.call(&HolderRequest::SpawnVm(Box::new(req)))?.0 {
+                HolderResponse::SpawnVm(resp) => Ok(resp),
+                other => Err(unexpected_response("SpawnVm", other)),
+            }
+        }
+
+        /// RPC 3: `AdoptInventory`.
+        pub fn adopt_inventory(&mut self) -> Result<AdoptInventoryResponse, HolderError> {
+            match self.call(&HolderRequest::AdoptInventory)?.0 {
+                HolderResponse::AdoptInventory(resp) => Ok(resp),
+                other => Err(unexpected_response("AdoptInventory", other)),
+            }
+        }
+
+        /// RPC 4: `ReattachFds` — returns descriptor metadata and matching
+        /// `SCM_RIGHTS` file descriptors in 1:1 order.
+        pub fn reattach_fds(
+            &mut self,
+            vm_id: impl Into<String>,
+        ) -> Result<(ReattachFdsResponse, Vec<OwnedFd>), HolderError> {
+            let (resp, fds) = self.call(&HolderRequest::ReattachFds(ReattachFdsRequest {
+                vm_id: vm_id.into(),
+            }))?;
+            match resp {
+                HolderResponse::ReattachFds(meta) => {
+                    if meta.fds.len() != fds.len() {
+                        return Err(HolderError::Protocol(format!(
+                            "ReattachFds metadata declared {} fds but SCM_RIGHTS delivered {}",
+                            meta.fds.len(),
+                            fds.len()
+                        )));
+                    }
+                    Ok((meta, fds))
+                }
+                other => Err(unexpected_response("ReattachFds", other)),
+            }
+        }
+
+        /// RPC 5: `SignalVm`.
+        pub fn signal_vm(
+            &mut self,
+            vm_id: impl Into<String>,
+            signal: VmSignal,
+        ) -> Result<SignalVmResponse, HolderError> {
+            match self
+                .call(&HolderRequest::SignalVm(SignalVmRequest {
+                    vm_id: vm_id.into(),
+                    signal,
+                }))?
+                .0
+            {
+                HolderResponse::SignalVm(resp) => Ok(resp),
+                other => Err(unexpected_response("SignalVm", other)),
+            }
+        }
+
+        /// RPC 6: `TeardownVm`.
+        pub fn teardown_vm(
+            &mut self,
+            vm_id: impl Into<String>,
+            grace_timeout_ms: Option<u64>,
+        ) -> Result<TeardownVmResponse, HolderError> {
+            match self
+                .call(&HolderRequest::TeardownVm(TeardownVmRequest {
+                    vm_id: vm_id.into(),
+                    grace_timeout_ms,
+                }))?
+                .0
+            {
+                HolderResponse::TeardownVm(resp) => Ok(resp),
+                other => Err(unexpected_response("TeardownVm", other)),
+            }
+        }
+
+        fn call(
+            &mut self,
+            request: &HolderRequest,
+        ) -> Result<(HolderResponse, Vec<OwnedFd>), HolderError> {
+            let bytes = serde_json::to_vec(request)
+                .map_err(|err| HolderError::Protocol(err.to_string()))?;
+            wire_linux::send_frame_with_fds(self.stream.as_fd(), &bytes, &[])?;
+            let Some((resp_bytes, fds)) = wire_linux::recv_frame_with_fds(self.stream.as_fd())?
+            else {
+                return Err(HolderError::Protocol(
+                    "holder closed connection without reply".to_owned(),
+                ));
+            };
+            let response: HolderResponse = serde_json::from_slice(&resp_bytes)
+                .map_err(|err| HolderError::Protocol(format!("invalid holder reply: {err}")))?;
+            if let HolderResponse::Error { code, message } = response {
+                return Err(HolderError::Remote { code, message });
+            }
+            Ok((response, fds))
+        }
+    }
+
+    fn unexpected_response(expected: &str, got: HolderResponse) -> HolderError {
+        HolderError::Protocol(format!("expected {expected} response, got {got:?}"))
+    }
+}

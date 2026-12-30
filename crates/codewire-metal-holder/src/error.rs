@@ -1,0 +1,43 @@
+use std::io;
+
+use thiserror::Error;
+
+/// Typed errors returned by the `cw-metal-holder` protocol, server, and client.
+#[derive(Debug, Error)]
+pub enum HolderError {
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+
+    #[error("protocol error: {0}")]
+    Protocol(String),
+
+    #[error("peer authentication denied: {0}")]
+    PeerAuthDenied(String),
+
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+
+    #[error("VM already exists: {0}")]
+    VmAlreadyExists(String),
+
+    #[error("VM not found: {0}")]
+    VmNotFound(String),
+
+    #[error("cgroup error: {0}")]
+    Cgroup(String),
+
+    #[error("process spawn error: {0}")]
+    Spawn(String),
+
+    #[error("message size {len} exceeds maximum {max} bytes")]
+    MessageTooLarge { len: usize, max: usize },
+
+    #[error("holder remote error ({code:?}): {message}")]
+    Remote {
+        code: crate::protocol::ErrorCode,
+        message: String,
+    },
+
+    #[error("codewire-metal-holder runtime is only supported on Linux")]
+    UnsupportedPlatform,
+}

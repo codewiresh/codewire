@@ -1,0 +1,32 @@
+[package]
+name = "codewire-metal-holder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license = "AGPL-3.0-only"
+description = "Thin zero-Tokio static VMM holder daemon and holder.sock protocol for zero-disruption cw-metal-worker upgrades"
+
+[lib]
+name = "codewire_metal_holder"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cw-metal-holder"
+path = "src/main.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+rustix = { workspace = true, features = ["event", "fs", "net", "process", "thread"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+codewire-workspace-hack.workspace = true
+
+[lints]
+workspace = true

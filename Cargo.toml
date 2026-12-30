@@ -38,6 +38,7 @@ members = [
     "crates/codewire-platform-credentials",
     "crates/codewire-local-vmm",
     "crates/codewire-mcp",
+    "crates/codewire-metal-holder",
     "crates/codewire-metal-vmm-shim",
     "crates/codewire-metal-worker",
     "crates/codewire-project",

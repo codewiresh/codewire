@@ -1,0 +1,450 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::HolderError;
+
+/// Wire protocol version spoken over `holder.sock`.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Maximum serialized JSON payload size for a single RPC frame (4 MiB, enough
+/// for `AdoptInventory` across 500+ VMs).
+pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum file descriptors transferred in a single `SCM_RIGHTS` message.
+pub const MAX_SCM_RIGHTS_FDS: usize = 8;
+
+/// Default cgroup v2 CPU period (100 ms in microseconds).
+pub const DEFAULT_CPU_PERIOD_US: u64 = 100_000;
+
+/// Default graceful teardown timeout before escalating from `SIGTERM` to
+/// `SIGKILL` + `cgroup.kill`.
+pub const DEFAULT_TEARDOWN_GRACE_MS: u64 = 2_000;
+
+/// Default SELinux context required on `holder.sock` peers in production
+/// (Talos `metal_worker_t` with dedicated MCS categories).
+pub const DEFAULT_REQUIRED_SELINUX_CONTEXT: &str = "metal_worker_t:s0:c412,c819";
+
+/// Default peer UID required on `holder.sock` in production.
+pub const DEFAULT_REQUIRED_UID: u32 = 0;
+
+/// Role of a holder-owned VM process group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmRole {
+    Workload,
+    Standby,
+}
+
+/// Closed set of POSIX signals the worker may ask the holder to deliver to a VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmSignal {
+    Term,
+    Kill,
+    Int,
+    Hup,
+    Usr1,
+    Usr2,
+}
+
+#[cfg(target_os = "linux")]
+impl VmSignal {
+    /// Convert to the corresponding Linux signal number.
+    pub const fn as_raw(self) -> libc::c_int {
+        match self {
+            Self::Term => libc::SIGTERM,
+            Self::Kill => libc::SIGKILL,
+            Self::Int => libc::SIGINT,
+            Self::Hup => libc::SIGHUP,
+            Self::Usr1 => libc::SIGUSR1,
+            Self::Usr2 => libc::SIGUSR2,
+        }
+    }
+}
+
+/// Bounded per-VM cgroup v2 resource limits applied by the holder at spawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CgroupLimits {
+    pub cpu_quota_us: u64,
+    #[serde(default = "default_cpu_period_us")]
+    pub cpu_period_us: u64,
+    pub memory_max_bytes: u64,
+    pub pids_max: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_weight: Option<u16>,
+}
+
+const fn default_cpu_period_us() -> u64 {
+    DEFAULT_CPU_PERIOD_US
+}
+
+impl CgroupLimits {
+    /// Reject zero or out-of-range cgroup v2 limits before writing control files.
+    pub fn validate(&self) -> Result<(), HolderError> {
+        if self.cpu_quota_us == 0 {
+            return Err(HolderError::InvalidRequest(
+                "cgroup cpu_quota_us must be > 0".to_owned(),
+            ));
+        }
+        if self.cpu_period_us == 0 {
+            return Err(HolderError::InvalidRequest(
+                "cgroup cpu_period_us must be > 0".to_owned(),
+            ));
+        }
+        if self.memory_max_bytes == 0 {
+            return Err(HolderError::InvalidRequest(
+                "cgroup memory_max_bytes must be > 0".to_owned(),
+            ));
+        }
+        if self.pids_max == 0 {
+            return Err(HolderError::InvalidRequest(
+                "cgroup pids_max must be > 0".to_owned(),
+            ));
+        }
+        if let Some(weight) = self.io_weight
+            && !(1..=10_000).contains(&weight)
+        {
+            return Err(HolderError::InvalidRequest(format!(
+                "cgroup io_weight {weight} out of valid range 1..=10000"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Process launch specification executed by `cw-metal-holder`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessSpec {
+    pub program: PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    pub working_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
+}
+
+impl ProcessSpec {
+    /// Validate that program and working directory paths are absolute.
+    pub fn validate(&self, label: &str) -> Result<(), HolderError> {
+        if !self.program.is_absolute() {
+            return Err(HolderError::InvalidRequest(format!(
+                "{label} program path must be absolute: {}",
+                self.program.display()
+            )));
+        }
+        if !self.working_dir.is_absolute() {
+            return Err(HolderError::InvalidRequest(format!(
+                "{label} working_dir must be absolute: {}",
+                self.working_dir.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Validate a VM identifier so it can safely name a per-VM cgroup directory.
+pub fn validate_vm_id(vm_id: &str) -> Result<(), HolderError> {
+    if vm_id.is_empty() || vm_id.len() > 128 {
+        return Err(HolderError::InvalidRequest(format!(
+            "vm_id length {} out of range 1..=128",
+            vm_id.len()
+        )));
+    }
+    if !vm_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(HolderError::InvalidRequest(format!(
+            "vm_id contains invalid characters: {vm_id:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Request to spawn a holder-owned VM process group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnVmRequest {
+    pub vm_id: String,
+    pub role: VmRole,
+    pub supervisor: ProcessSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<ProcessSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_limits: Option<CgroupLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_udp_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsock_api_socket_path: Option<PathBuf>,
+    #[serde(default)]
+    pub capture_stdio: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_artifact_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_disk_build_id: Option<String>,
+}
+
+impl SpawnVmRequest {
+    /// Validate all fields at the RPC boundary before creating OS resources.
+    pub fn validate(&self) -> Result<(), HolderError> {
+        validate_vm_id(&self.vm_id)?;
+        self.supervisor.validate("supervisor")?;
+        if let Some(launcher) = &self.launcher {
+            launcher.validate("launcher")?;
+        }
+        if let Some(limits) = &self.cgroup_limits {
+            limits.validate()?;
+        }
+        if let Some(path) = &self.vsock_api_socket_path
+            && !path.is_absolute()
+        {
+            return Err(HolderError::InvalidRequest(format!(
+                "vsock_api_socket_path must be absolute: {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Reply returned by `SpawnVm`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnVmResponse {
+    pub vm_id: String,
+    pub holder_vm_token: String,
+    pub supervisor_pid: u32,
+    pub supervisor_start_ticks: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_start_ticks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_path: Option<PathBuf>,
+}
+
+/// Single live VM inventory record returned by `AdoptInventory`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptedVmEntry {
+    pub vm_id: String,
+    pub holder_vm_token: String,
+    pub role: VmRole,
+    pub supervisor_pid: u32,
+    pub supervisor_start_ticks: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_start_ticks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ch_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ch_start_ticks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_udp_port: Option<u16>,
+    pub has_vsock_api_fd: bool,
+    pub has_log_fds: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_artifact_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_disk_build_id: Option<String>,
+}
+
+/// Reply returned by `AdoptInventory`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptInventoryResponse {
+    pub vms: Vec<AdoptedVmEntry>,
+}
+
+/// Request to re-attach live holder-owned FDs for `vm_id` via `SCM_RIGHTS`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReattachFdsRequest {
+    pub vm_id: String,
+}
+
+/// Semantic tag for each file descriptor passed in `SCM_RIGHTS` order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FdDescriptor {
+    SupervisorStdout,
+    SupervisorStderr,
+    VsockApiListener,
+}
+
+/// Reply returned by `ReattachFds` alongside the `SCM_RIGHTS` descriptor array.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReattachFdsResponse {
+    pub vm_id: String,
+    pub holder_vm_token: String,
+    pub fds: Vec<FdDescriptor>,
+}
+
+/// Request to deliver a POSIX signal to a holder-owned VM process group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalVmRequest {
+    pub vm_id: String,
+    pub signal: VmSignal,
+}
+
+/// Reply returned by `SignalVm`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalVmResponse {
+    pub vm_id: String,
+    pub signaled_pids: Vec<u32>,
+}
+
+/// Request to tear down a holder-owned VM process group and its cgroup.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeardownVmRequest {
+    pub vm_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_timeout_ms: Option<u64>,
+}
+
+/// Reply returned by `TeardownVm`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeardownVmResponse {
+    pub vm_id: String,
+    pub exited_cleanly: bool,
+    pub cgroup_killed: bool,
+}
+
+/// Reply returned by `Ping` (health check).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub protocol_version: u32,
+    pub holder_pid: u32,
+    pub uptime_secs: u64,
+    pub live_vms: usize,
+    pub ready: bool,
+}
+
+/// Structured error codes returned over `holder.sock`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    InvalidRequest,
+    AlreadyExists,
+    NotFound,
+    CgroupFailed,
+    SpawnFailed,
+    PeerAuthDenied,
+    Internal,
+}
+
+/// The 6-RPC request envelope spoken over `holder.sock`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", content = "payload", rename_all = "snake_case")]
+pub enum HolderRequest {
+    Ping,
+    SpawnVm(Box<SpawnVmRequest>),
+    AdoptInventory,
+    ReattachFds(ReattachFdsRequest),
+    SignalVm(SignalVmRequest),
+    TeardownVm(TeardownVmRequest),
+}
+
+/// The response envelope returned over `holder.sock`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", content = "payload", rename_all = "snake_case")]
+pub enum HolderResponse {
+    Pong(HealthResponse),
+    SpawnVm(SpawnVmResponse),
+    AdoptInventory(AdoptInventoryResponse),
+    ReattachFds(ReattachFdsResponse),
+    SignalVm(SignalVmResponse),
+    TeardownVm(TeardownVmResponse),
+    Error { code: ErrorCode, message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vm_id_validation_rejects_traversal_and_empty() {
+        assert!(validate_vm_id("vm-abc_123").is_ok());
+        assert!(validate_vm_id("").is_err());
+        assert!(validate_vm_id("../escape").is_err());
+        assert!(validate_vm_id("vm/sub").is_err());
+        assert!(validate_vm_id("vm id").is_err());
+    }
+
+    #[test]
+    fn cgroup_limits_validation_rejects_zero_and_bad_io_weight() {
+        let valid = CgroupLimits {
+            cpu_quota_us: 200_000,
+            cpu_period_us: DEFAULT_CPU_PERIOD_US,
+            memory_max_bytes: 512 * 1024 * 1024,
+            pids_max: 256,
+            io_weight: Some(100),
+        };
+        assert!(valid.validate().is_ok());
+
+        let zero_cpu = CgroupLimits {
+            cpu_quota_us: 0,
+            ..valid
+        };
+        assert!(zero_cpu.validate().is_err());
+
+        let zero_mem = CgroupLimits {
+            memory_max_bytes: 0,
+            ..valid
+        };
+        assert!(zero_mem.validate().is_err());
+
+        let zero_pids = CgroupLimits {
+            pids_max: 0,
+            ..valid
+        };
+        assert!(zero_pids.validate().is_err());
+
+        let bad_io = CgroupLimits {
+            io_weight: Some(10_001),
+            ..valid
+        };
+        assert!(bad_io.validate().is_err());
+    }
+
+    #[test]
+    fn request_and_response_json_roundtrip() {
+        let req = HolderRequest::SpawnVm(Box::new(SpawnVmRequest {
+            vm_id: "vm-01".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/true"),
+                args: vec!["--flag".to_owned()],
+                env: vec![("K".to_owned(), "V".to_owned())],
+                working_dir: PathBuf::from("/tmp"),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: Some(61001),
+            vsock_api_socket_path: Some(PathBuf::from("/tmp/vsock.sock_7785")),
+            capture_stdio: true,
+            runtime_artifact_sha256: Some("abc123".to_owned()),
+            image_disk_build_id: None,
+        }));
+        let encoded = serde_json::to_vec(&req).expect("encode request");
+        let decoded: HolderRequest = serde_json::from_slice(&encoded).expect("decode request");
+        assert_eq!(req, decoded);
+
+        let resp = HolderResponse::Pong(HealthResponse {
+            protocol_version: PROTOCOL_VERSION,
+            holder_pid: 42,
+            uptime_secs: 10,
+            live_vms: 2,
+            ready: true,
+        });
+        let encoded_resp = serde_json::to_vec(&resp).expect("encode response");
+        let decoded_resp: HolderResponse =
+            serde_json::from_slice(&encoded_resp).expect("decode response");
+        assert_eq!(resp, decoded_resp);
+    }
+}
