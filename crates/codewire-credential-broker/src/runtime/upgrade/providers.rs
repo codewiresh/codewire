@@ -182,7 +182,7 @@ where
                 let (mut cleaned, _redactor) = policy.begin(&headers).map_err(map_adapter_error)?;
                 cleaned.remove(header::SET_COOKIE);
                 Ok(BrokerUpgradeOutcome::Switched {
-                    headers: with_handshake(cleaned, &headers),
+                    headers: with_handshake(cleaned, &headers)?,
                     stream,
                     grant: Some(SocketGrant::Slot {
                         slot: request.slot,
@@ -941,7 +941,7 @@ fn finish_simple_upgrade<R>(
             let (mut cleaned, _redactor) = begin(&headers)?;
             cleaned.remove(header::SET_COOKIE);
             Ok(BrokerUpgradeOutcome::Switched {
-                headers: with_handshake(cleaned, &headers),
+                headers: with_handshake(cleaned, &headers)?,
                 stream,
                 grant: Some(grant),
             })

@@ -697,7 +697,7 @@ impl BrokerUpstreamTransport for Upstream {
         let mut reply = HeaderMap::new();
         reply.insert(
             "sec-websocket-accept",
-            HeaderValue::from_static("test-accept"),
+            HeaderValue::from_static("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
         );
         reply.insert("set-cookie", HeaderValue::from_static("provider-session=1"));
         reply.insert("connection", HeaderValue::from_static("upgrade"));

@@ -60,12 +60,18 @@ fn the_provider_request_is_framed_by_the_broker() {
 #[test]
 fn a_forwarded_101_keeps_its_headers_but_never_framing() {
     let mut raw = HeaderMap::new();
-    raw.insert(header::SEC_WEBSOCKET_ACCEPT, value("accept"));
+    raw.insert(
+        header::SEC_WEBSOCKET_ACCEPT,
+        value("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+    );
     raw.insert(header::SET_COOKIE, value("session=1"));
     raw.insert(header::CONNECTION, value("upgrade"));
     raw.insert(header::UPGRADE, value("websocket"));
-    let headers = with_handshake(without_framing(&raw), &raw);
-    assert_eq!(headers[header::SEC_WEBSOCKET_ACCEPT], "accept");
+    let headers = with_handshake(without_framing(&raw), &raw).unwrap();
+    assert_eq!(
+        headers[header::SEC_WEBSOCKET_ACCEPT],
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
     assert_eq!(headers[header::SET_COOKIE], "session=1");
     assert!(headers.get(header::UPGRADE).is_none());
     assert!(headers.get(header::CONNECTION).is_none());
@@ -194,4 +200,134 @@ fn only_allowlisted_provider_endpoints_may_upgrade() {
             "expected ({slot}, {host:?}, {route}, {path}) to be refused"
         );
     }
+}
+
+#[test]
+fn switched_headers_refuses_encoded_credential_echo_in_handshake_headers() {
+    let secret = r#"sk-live-ws-secret-value/with+chars="123\"#;
+    let bearer = format!("Bearer {secret}");
+    let injected = vec![
+        HeaderValue::from_str(&bearer).unwrap(),
+        HeaderValue::from_static(secret),
+    ];
+    let b64 = base64::engine::general_purpose::STANDARD.encode(secret.as_bytes());
+    let b64_bearer = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bearer.as_bytes());
+    let pct = "sk-live-ws-secret-value%2Fwith%2Bchars%3D%22123%5C";
+    let json_escaped = serde_json::to_string(secret).unwrap();
+    let json_inner = &json_escaped[1..json_escaped.len() - 1];
+
+    let cases: [(&str, HeaderName, String); 7] = [
+        (
+            "raw in sec-websocket-protocol",
+            header::SEC_WEBSOCKET_PROTOCOL,
+            secret.to_owned(),
+        ),
+        (
+            "base64 in sec-websocket-protocol",
+            header::SEC_WEBSOCKET_PROTOCOL,
+            b64.clone(),
+        ),
+        (
+            "url-safe base64 of Bearer in sec-websocket-protocol",
+            header::SEC_WEBSOCKET_PROTOCOL,
+            b64_bearer,
+        ),
+        (
+            "percent-encoded in sec-websocket-extensions",
+            header::SEC_WEBSOCKET_EXTENSIONS,
+            format!("ext={pct}"),
+        ),
+        (
+            "base64 in sec-websocket-extensions",
+            header::SEC_WEBSOCKET_EXTENSIONS,
+            format!("ext={b64}"),
+        ),
+        (
+            "json-escaped in sec-websocket-extensions",
+            header::SEC_WEBSOCKET_EXTENSIONS,
+            format!("ext={json_inner}"),
+        ),
+        (
+            "base64 in non-handshake header",
+            HeaderName::from_static("x-debug-token"),
+            b64,
+        ),
+    ];
+
+    for (label, header_name, leaked_value) in cases {
+        let mut raw = HeaderMap::new();
+        raw.insert(
+            header::SEC_WEBSOCKET_ACCEPT,
+            value("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        );
+        raw.insert(header_name, HeaderValue::from_str(&leaked_value).unwrap());
+        let policy = PreparedOpenAiResponse::transparent(
+            RedactionSet::new([secret.as_bytes(), format!("Bearer {secret}").as_bytes()]),
+            64 * 1024,
+        );
+        let err =
+            switched_headers(&raw, policy, &injected).expect_err(&format!("must refuse {label}"));
+        assert!(
+            matches!(err, BrokerRequestError::UpstreamFailed),
+            "expected UpstreamFailed for {label}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn with_handshake_refuses_invalid_or_mutated_handshake_headers() {
+    // Missing Sec-WebSocket-Accept
+    let missing = HeaderMap::new();
+    assert!(matches!(
+        with_handshake(HeaderMap::new(), &missing),
+        Err(BrokerRequestError::UpstreamFailed)
+    ));
+
+    // Malformed Sec-WebSocket-Accept (wrong length, non-base64, non-20-byte decoded)
+    for bad in [
+        "accept",
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo",
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo==",
+        "not-valid-base64-at-all-!!!!",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    ] {
+        let mut raw = HeaderMap::new();
+        raw.insert(header::SEC_WEBSOCKET_ACCEPT, HeaderValue::from_static(bad));
+        assert!(
+            matches!(
+                with_handshake(HeaderMap::new(), &raw),
+                Err(BrokerRequestError::UpstreamFailed)
+            ),
+            "expected invalid Sec-WebSocket-Accept {bad:?} to be rejected"
+        );
+    }
+
+    // Duplicate Sec-WebSocket-Accept
+    let mut dup = HeaderMap::new();
+    dup.append(
+        header::SEC_WEBSOCKET_ACCEPT,
+        value("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+    );
+    dup.append(
+        header::SEC_WEBSOCKET_ACCEPT,
+        value("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+    );
+    assert!(matches!(
+        with_handshake(HeaderMap::new(), &dup),
+        Err(BrokerRequestError::UpstreamFailed)
+    ));
+
+    // Kept handshake header altered by response redaction policy
+    let mut raw = HeaderMap::new();
+    raw.insert(
+        header::SEC_WEBSOCKET_ACCEPT,
+        value("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+    );
+    raw.insert(header::SEC_WEBSOCKET_PROTOCOL, value("proto-secret"));
+    let mut redacted = HeaderMap::new();
+    redacted.insert(header::SEC_WEBSOCKET_PROTOCOL, value("[REDACTED]"));
+    assert!(matches!(
+        with_handshake(redacted, &raw),
+        Err(BrokerRequestError::UpstreamFailed)
+    ));
 }

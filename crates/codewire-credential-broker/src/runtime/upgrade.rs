@@ -16,6 +16,8 @@
 mod bound;
 mod providers;
 
+use av_credential_proxy::RedactionSet;
+use base64::Engine as _;
 use bytes::Bytes;
 use codewire_access::{
     BrokerOperationId, BrokerRouteId, CapabilitySlot, CredentialId, FirstBindSecret,
@@ -535,7 +537,7 @@ where
         .map_err(map_upstream_error)?;
         Ok(match upgraded {
             BrokerUpstreamUpgrade::Switched { headers, stream } => BrokerUpgradeOutcome::Switched {
-                headers: with_handshake(without_framing(&headers), &headers),
+                headers: with_handshake(without_framing(&headers), &headers)?,
                 stream,
                 grant: None,
             },
@@ -592,19 +594,37 @@ pub(super) fn injected_credentials(headers: &HeaderMap) -> Vec<HeaderValue> {
         .collect()
 }
 
-/// Refuse a `101` whose headers echo any injected credential value.
+/// Refuse a `101` whose headers echo any injected credential value (raw,
+/// base64, percent-encoded, or JSON-escaped).
 pub(super) fn check_no_credential_echo(
     raw: &HeaderMap,
     injected: &[HeaderValue],
 ) -> Result<(), BrokerRequestError> {
+    let mut secrets: Vec<Bytes> = Vec::with_capacity(injected.len() * 2);
     for value in injected {
-        let secret = credential_value(value);
-        if !secret.is_empty()
-            && raw
-                .values()
-                .any(|candidate| contains(candidate.as_bytes(), &secret))
+        let full = value.as_bytes();
+        if !full.is_empty() {
+            secrets.push(Bytes::copy_from_slice(full));
+        }
+        let token = credential_value(value);
+        if !token.is_empty() && token.as_ref() != full {
+            secrets.push(token);
+        }
+    }
+    if secrets.is_empty() {
+        return Ok(());
+    }
+    let redaction = RedactionSet::new(secrets.iter().map(Bytes::as_ref));
+    for candidate in raw.values() {
+        if secrets
+            .iter()
+            .any(|secret| contains(candidate.as_bytes(), secret))
         {
             return Err(BrokerRequestError::UpstreamFailed);
+        }
+        match redaction.redact_header(candidate) {
+            Some(redacted) if redacted.as_bytes() == candidate.as_bytes() => {}
+            _ => return Err(BrokerRequestError::UpstreamFailed),
         }
     }
     Ok(())
@@ -620,22 +640,62 @@ pub(super) fn switched_headers(
     check_no_credential_echo(raw, injected)?;
     let (mut headers, _redactor) = policy.begin(raw).map_err(map_adapter_error)?;
     headers.remove(header::SET_COOKIE);
-    Ok(with_handshake(headers, raw))
+    with_handshake(headers, raw)
 }
 
 /// `headers` with the provider's handshake headers from `raw`. `Connection`
 /// and `Upgrade` never cross the bridge: the front door frames the client's
-/// `101` itself.
-pub(super) fn with_handshake(mut headers: HeaderMap, raw: &HeaderMap) -> HeaderMap {
+/// `101` itself. Fails closed if `Sec-WebSocket-Accept` is malformed or if
+/// response redaction altered a kept handshake header.
+pub(super) fn with_handshake(
+    mut headers: HeaderMap,
+    raw: &HeaderMap,
+) -> Result<HeaderMap, BrokerRequestError> {
+    validate_websocket_accept(raw)?;
     headers.remove(header::CONNECTION);
     headers.remove(header::UPGRADE);
     for name in HANDSHAKE_RESPONSE_HEADERS {
+        if headers.contains_key(&name) {
+            let kept: Vec<&[u8]> = headers
+                .get_all(&name)
+                .iter()
+                .map(HeaderValue::as_bytes)
+                .collect();
+            let orig: Vec<&[u8]> = raw
+                .get_all(&name)
+                .iter()
+                .map(HeaderValue::as_bytes)
+                .collect();
+            if kept != orig {
+                return Err(BrokerRequestError::UpstreamFailed);
+            }
+        }
         headers.remove(&name);
         for value in raw.get_all(&name) {
             headers.append(name.clone(), value.clone());
         }
     }
-    headers
+    Ok(headers)
+}
+
+fn validate_websocket_accept(raw: &HeaderMap) -> Result<(), BrokerRequestError> {
+    let mut values = raw.get_all(header::SEC_WEBSOCKET_ACCEPT).iter();
+    let Some(accept) = values.next() else {
+        return Err(BrokerRequestError::UpstreamFailed);
+    };
+    if values.next().is_some() || !is_valid_websocket_accept(accept.as_bytes()) {
+        return Err(BrokerRequestError::UpstreamFailed);
+    }
+    Ok(())
+}
+
+fn is_valid_websocket_accept(bytes: &[u8]) -> bool {
+    if bytes.len() != 28 {
+        return false;
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(bytes)
+        .is_ok_and(|decoded| decoded.len() == 20)
 }
 
 /// The credential in an `authorization` or API-key header value, without its

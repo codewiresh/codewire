@@ -293,7 +293,7 @@ impl BrokerUpstreamTransport for Arc<FakeUpstream> {
         let mut resp_headers = HeaderMap::new();
         resp_headers.insert(
             "sec-websocket-accept",
-            HeaderValue::from_static("bound-accept"),
+            HeaderValue::from_static("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
         );
         resp_headers.insert("set-cookie", HeaderValue::from_static("session=1"));
         resp_headers.insert("connection", HeaderValue::from_static("upgrade"));
@@ -1206,7 +1206,10 @@ async fn bound_credential_websocket_swaps_pins_destination_and_lapses_on_revocat
     else {
         panic!("bound credential upgrade should switch with a grant");
     };
-    assert_eq!(headers["sec-websocket-accept"], "bound-accept");
+    assert_eq!(
+        headers["sec-websocket-accept"],
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
     for gone in ["set-cookie", "connection", "upgrade"] {
         assert!(headers.get(gone).is_none(), "{gone} must be stripped");
     }
@@ -1233,12 +1236,27 @@ async fn bound_credential_websocket_swaps_pins_destination_and_lapses_on_revocat
     let revoked_broker = OpenAiBroker::new(revoked_leases, upstream.clone()).unwrap();
     assert!(!revoked_broker.socket_grant_holds(&socket_grant).await);
 
-    // A 101 that echoes the swapped secret must fail closed.
-    let echoing_upstream = Arc::new(FakeUpstream {
-        reply_headers: vec![("x-echo", std::str::from_utf8(VENDOR_SECRET).unwrap().into())],
-        ..FakeUpstream::default()
-    });
-    let echoing_broker = OpenAiBroker::new(leases, echoing_upstream).unwrap();
-    let echoed = echoing_broker.execute_front_door_upgrade(upgrade).await;
-    assert!(matches!(echoed, Err(BrokerRequestError::UpstreamFailed)));
+    // A 101 that echoes the swapped secret (raw or encoded in handshake headers)
+    // must fail closed.
+    let secret_str = std::str::from_utf8(VENDOR_SECRET).unwrap();
+    let secret_b64 = base64::engine::general_purpose::STANDARD.encode(VENDOR_SECRET);
+    let bearer_pct = format!("Bearer%20{secret_str}");
+    for (name, value) in [
+        ("x-echo", secret_str.to_owned()),
+        ("sec-websocket-protocol", secret_b64),
+        ("sec-websocket-extensions", format!("ext={bearer_pct}")),
+    ] {
+        let echoing_upstream = Arc::new(FakeUpstream {
+            reply_headers: vec![(name, value)],
+            ..FakeUpstream::default()
+        });
+        let echoing_broker = OpenAiBroker::new(leases.clone(), echoing_upstream).unwrap();
+        let echoed = echoing_broker
+            .execute_front_door_upgrade(upgrade.clone())
+            .await;
+        assert!(
+            matches!(echoed, Err(BrokerRequestError::UpstreamFailed)),
+            "expected UpstreamFailed when secret is echoed in {name}"
+        );
+    }
 }

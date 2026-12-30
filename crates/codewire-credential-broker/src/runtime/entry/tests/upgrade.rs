@@ -57,7 +57,10 @@ async fn codex_s_placeholder_on_the_handshake_is_swapped_and_the_101_is_cleaned(
         panic!("the handshake switches");
     };
     assert!(grant.is_some(), "a swapped socket is leased again");
-    assert_eq!(headers["sec-websocket-accept"], "test-accept");
+    assert_eq!(
+        headers["sec-websocket-accept"],
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
     for gone in ["set-cookie", "connection", "upgrade"] {
         assert!(headers.get(gone).is_none(), "{gone} reached the front door");
     }
@@ -179,7 +182,10 @@ async fn a_websocket_crosses_the_front_door_session_end_to_end() {
         panic!("the front door's handshake switches");
     };
     assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
-    assert_eq!(response.headers()["sec-websocket-accept"], "test-accept");
+    assert_eq!(
+        response.headers()["sec-websocket-accept"],
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
     let mut provider = recorded.sockets.lock().unwrap().pop().unwrap();
     socket.write_all(b"hello").await.unwrap();
     let mut got = [0_u8; 5];
@@ -413,7 +419,10 @@ async fn openai_api_key_placeholder_on_responses_and_realtime_handshakes_is_swap
             panic!("the {path} handshake switches");
         };
         assert!(grant.is_some(), "a swapped socket is leased again");
-        assert_eq!(headers["sec-websocket-accept"], "test-accept");
+        assert_eq!(
+            headers["sec-websocket-accept"],
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
         for gone in ["set-cookie", "connection", "upgrade"] {
             assert!(headers.get(gone).is_none(), "{gone} reached the front door");
         }
@@ -483,7 +492,10 @@ async fn an_openai_api_websocket_crosses_the_front_door_session_end_to_end() {
         panic!("the front door's handshake switches");
     };
     assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
-    assert_eq!(response.headers()["sec-websocket-accept"], "test-accept");
+    assert_eq!(
+        response.headers()["sec-websocket-accept"],
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
     let mut provider = recorded.sockets.lock().unwrap().pop().unwrap();
     socket.write_all(b"ping").await.unwrap();
     let mut got = [0_u8; 4];
@@ -634,7 +646,10 @@ async fn anthropic_gemini_amp_kimi_and_zai_upgrades_swap_clean_101_and_renew_gra
                 outcome.err()
             );
         };
-        assert_eq!(headers["sec-websocket-accept"], "test-accept");
+        assert_eq!(
+            headers["sec-websocket-accept"],
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
         for gone in ["set-cookie", "connection", "upgrade"] {
             assert!(headers.get(gone).is_none(), "{slot}: {gone} leaked");
         }

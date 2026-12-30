@@ -43,6 +43,8 @@ pub const DEFAULT_MAX_PASSTHROUGH_CONNECTIONS: usize = 128;
 const RESPONSE_200_ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 const RESPONSE_400_BAD_REQUEST: &[u8] =
     b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const RESPONSE_403_FORBIDDEN: &[u8] =
+    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 const RESPONSE_407_PROXY_AUTH: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\n\
 Proxy-Authenticate: Basic realm=\"cw-proxy\"\r\n\
 Content-Length: 0\r\n\
@@ -80,6 +82,10 @@ pub struct ConnectProxyConfig {
     /// Expected full `Proxy-Authorization` header value (for example,
     /// `"Basic <base64(cw:nonce)>"`). When `None`, no proxy auth is required.
     pub proxy_authorization: Option<String>,
+    /// Whether unbound passthrough dials may connect to non-public IPs or
+    /// protected hostnames (loopback, RFC1918, link-local, metadata, etc.).
+    /// Defaults to `false` (fail-closed).
+    pub allow_private_passthrough: bool,
     pub request_head_timeout: Duration,
     pub upstream_connect_timeout: Duration,
     pub max_request_head_bytes: usize,
@@ -91,6 +97,7 @@ impl Default for ConnectProxyConfig {
     fn default() -> Self {
         Self {
             proxy_authorization: None,
+            allow_private_passthrough: false,
             request_head_timeout: DEFAULT_REQUEST_HEAD_TIMEOUT,
             upstream_connect_timeout: DEFAULT_UPSTREAM_CONNECT_TIMEOUT,
             max_request_head_bytes: DEFAULT_MAX_REQUEST_HEAD_BYTES,
@@ -185,13 +192,22 @@ async fn handle_connection<B, L>(
         return;
     };
 
-    let mut lines = head_text.split("\r\n");
-    let Some(request_line) = lines.next() else {
+    let Some(raw_head) = head_text.strip_suffix("\r\n\r\n") else {
         let _ = stream.write_all(RESPONSE_400_BAD_REQUEST).await;
         return;
     };
 
-    let mut parts = request_line.split_whitespace();
+    let mut lines = raw_head.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        let _ = stream.write_all(RESPONSE_400_BAD_REQUEST).await;
+        return;
+    };
+    if contains_bare_line_break_or_nul(request_line) {
+        let _ = stream.write_all(RESPONSE_400_BAD_REQUEST).await;
+        return;
+    }
+
+    let mut parts = request_line.split(' ');
     let (Some(method), Some(target), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
@@ -199,20 +215,37 @@ async fn handle_connection<B, L>(
         return;
     };
 
-    if !version.starts_with("HTTP/1.") {
+    if method.is_empty() || target.is_empty() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         let _ = stream.write_all(RESPONSE_400_BAD_REQUEST).await;
         return;
     }
 
-    let headers: Vec<&str> = lines.take_while(|line| !line.is_empty()).collect();
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    for line in lines {
+        if contains_bare_line_break_or_nul(line) {
+            let _ = stream.write_all(RESPONSE_400_BAD_REQUEST).await;
+            return;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            let _ = stream.write_all(RESPONSE_400_BAD_REQUEST).await;
+            return;
+        };
+        if !is_valid_header_name(name) || !is_valid_header_value(value) {
+            let _ = stream.write_all(RESPONSE_400_BAD_REQUEST).await;
+            return;
+        }
+        headers.push((name, value));
+    }
 
     if let Some(expected_auth) = config.proxy_authorization.as_deref() {
-        let provided = headers.iter().find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.trim()
-                .eq_ignore_ascii_case("proxy-authorization")
-                .then(|| value.trim())
-        });
+        let mut auth_values = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("proxy-authorization"))
+            .map(|(_, value)| value.trim());
+        let provided = match (auth_values.next(), auth_values.next()) {
+            (Some(value), None) => Some(value),
+            _ => None,
+        };
         if !provided
             .is_some_and(|value| constant_time_eq(value.as_bytes(), expected_auth.as_bytes()))
         {
@@ -263,14 +296,23 @@ async fn handle_connection<B, L>(
             let _ = stream.write_all(RESPONSE_503_BUSY).await;
             return;
         };
-        let Ok(Ok(mut upstream)) = tokio::time::timeout(
+        let mut upstream = match dial_passthrough(
+            &host,
+            port,
+            config.allow_private_passthrough,
             config.upstream_connect_timeout,
-            TcpStream::connect((host.as_str(), port)),
         )
         .await
-        else {
-            let _ = stream.write_all(RESPONSE_502_BAD_GATEWAY).await;
-            return;
+        {
+            Ok(upstream) => upstream,
+            Err(PassthroughDialError::Denied) => {
+                let _ = stream.write_all(RESPONSE_403_FORBIDDEN).await;
+                return;
+            }
+            Err(PassthroughDialError::ConnectFailed) => {
+                let _ = stream.write_all(RESPONSE_502_BAD_GATEWAY).await;
+                return;
+            }
         };
         let _ = upstream.set_nodelay(true);
         if stream.write_all(RESPONSE_200_ESTABLISHED).await.is_err()
@@ -287,8 +329,14 @@ async fn handle_connection<B, L>(
     }
 
     // Plain HTTP proxy request (absolute-form target: http://host[:port]/path).
-    // Forward untouched without credential swapping.
+    // Forward a single framed request with proxy/hop-by-hop headers stripped
+    // and Connection: close so keep-alive or pipelined requests cannot leak
+    // Proxy-Authorization to upstream.
     let Some((host, port, origin_target)) = parse_http_absolute_target(target) else {
+        let _ = stream.write_all(RESPONSE_400_BAD_REQUEST).await;
+        return;
+    };
+    let Some(body_framing) = parse_http_body_framing(&headers) else {
         let _ = stream.write_all(RESPONSE_400_BAD_REQUEST).await;
         return;
     };
@@ -296,46 +344,60 @@ async fn handle_connection<B, L>(
         let _ = stream.write_all(RESPONSE_503_BUSY).await;
         return;
     };
-    let Ok(Ok(mut upstream)) = tokio::time::timeout(
+    let upstream = match dial_passthrough(
+        &host,
+        port,
+        config.allow_private_passthrough,
         config.upstream_connect_timeout,
-        TcpStream::connect((host.as_str(), port)),
     )
     .await
-    else {
-        let _ = stream.write_all(RESPONSE_502_BAD_GATEWAY).await;
-        return;
+    {
+        Ok(upstream) => upstream,
+        Err(PassthroughDialError::Denied) => {
+            let _ = stream.write_all(RESPONSE_403_FORBIDDEN).await;
+            return;
+        }
+        Err(PassthroughDialError::ConnectFailed) => {
+            let _ = stream.write_all(RESPONSE_502_BAD_GATEWAY).await;
+            return;
+        }
     };
     let _ = upstream.set_nodelay(true);
 
-    let mut rewritten = String::with_capacity(head_text.len());
+    let connection_nominated = collect_connection_tokens(&headers);
+    let mut rewritten = String::with_capacity(head_text.len() + 32);
     rewritten.push_str(method);
     rewritten.push(' ');
     rewritten.push_str(&origin_target);
     rewritten.push(' ');
     rewritten.push_str(version);
     rewritten.push_str("\r\n");
-    for line in headers {
-        if let Some((name, _)) = line.split_once(':') {
-            let trimmed = name.trim();
-            if trimmed.eq_ignore_ascii_case("proxy-authorization")
-                || trimmed.eq_ignore_ascii_case("proxy-connection")
-            {
-                continue;
-            }
+    for (name, value) in &headers {
+        if is_hop_by_hop_header(name, &connection_nominated) {
+            continue;
         }
-        rewritten.push_str(line);
+        rewritten.push_str(name);
+        rewritten.push(':');
+        rewritten.push_str(value);
         rewritten.push_str("\r\n");
     }
-    rewritten.push_str("\r\n");
+    rewritten.push_str("Connection: close\r\n\r\n");
 
-    if upstream.write_all(rewritten.as_bytes()).await.is_err() {
-        return;
-    }
-    if !trailing.is_empty() && upstream.write_all(&trailing).await.is_err() {
-        return;
-    }
     config.emit(ConnectEvent::Passthrough { host, port });
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+
+    let (mut client_read, mut client_write) = stream.into_split();
+    let (mut up_read, mut up_write) = upstream.into_split();
+    let send_req = async {
+        up_write.write_all(rewritten.as_bytes()).await?;
+        let mut body_reader = PrefixedStream::new(trailing, &mut client_read);
+        forward_http_body(&mut body_reader, &mut up_write, body_framing).await?;
+        up_write.shutdown().await
+    };
+    let recv_resp = async {
+        tokio::io::copy(&mut up_read, &mut client_write).await?;
+        client_write.shutdown().await
+    };
+    let _ = tokio::join!(send_req, recv_resp);
 }
 
 async fn read_request_head(
@@ -372,12 +434,290 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
+fn contains_bare_line_break_or_nul(line: &str) -> bool {
+    line.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+}
+
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
+}
+
+fn is_valid_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HttpBodyFraming {
+    None,
+    ContentLength(u64),
+    Chunked,
+}
+
+fn parse_http_body_framing(headers: &[(&str, &str)]) -> Option<HttpBodyFraming> {
+    let mut transfer_encodings = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+        .map(|(_, value)| value.trim());
+    let mut content_lengths = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.trim());
+
+    if let Some(te) = transfer_encodings.next() {
+        if transfer_encodings.next().is_some() || content_lengths.next().is_some() {
+            return None;
+        }
+        return te
+            .eq_ignore_ascii_case("chunked")
+            .then_some(HttpBodyFraming::Chunked);
+    }
+
+    let mut expected_len: Option<u64> = None;
+    for cl in content_lengths {
+        if cl.is_empty() || !cl.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let parsed = cl.parse::<u64>().ok()?;
+        if let Some(prev) = expected_len
+            && prev != parsed
+        {
+            return None;
+        }
+        expected_len = Some(parsed);
+    }
+
+    Some(match expected_len {
+        Some(0) | None => HttpBodyFraming::None,
+        Some(len) => HttpBodyFraming::ContentLength(len),
+    })
+}
+
+fn collect_connection_tokens(headers: &[(&str, &str)]) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("connection") {
+            for token in value.split(',') {
+                let trimmed = token.trim();
+                if !trimmed.is_empty() {
+                    tokens.push(trimmed.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    tokens
+}
+
+fn is_hop_by_hop_header(name: &str, connection_nominated: &[String]) -> bool {
+    const HOP_BY_HOP: [&str; 7] = [
+        "proxy-authorization",
+        "proxy-connection",
+        "connection",
+        "keep-alive",
+        "upgrade",
+        "te",
+        "trailer",
+    ];
+    HOP_BY_HOP.iter().any(|h| name.eq_ignore_ascii_case(h))
+        || connection_nominated
+            .iter()
+            .any(|token| name.eq_ignore_ascii_case(token))
+}
+
+async fn forward_http_body<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    framing: HttpBodyFraming,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    match framing {
+        HttpBodyFraming::None => Ok(()),
+        HttpBodyFraming::ContentLength(len) => {
+            let mut limited = reader.take(len);
+            let copied = tokio::io::copy(&mut limited, writer).await?;
+            if copied != len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated request body",
+                ));
+            }
+            Ok(())
+        }
+        HttpBodyFraming::Chunked => forward_chunked_body(reader, writer).await,
+    }
+}
+
+async fn forward_chunked_body<R, W>(reader: &mut R, writer: &mut W) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf_reader = tokio::io::BufReader::new(reader);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        read_crlf_line(&mut buf_reader, &mut line, 8192).await?;
+        writer.write_all(&line).await?;
+        let line_str = std::str::from_utf8(&line[..line.len() - 2])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk header"))?;
+        let size_hex = line_str.split(';').next().unwrap_or("").trim();
+        let chunk_size = u64::from_str_radix(size_hex, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+        if chunk_size == 0 {
+            loop {
+                line.clear();
+                read_crlf_line(&mut buf_reader, &mut line, 8192).await?;
+                writer.write_all(&line).await?;
+                if line == b"\r\n" {
+                    return Ok(());
+                }
+            }
+        }
+        let mut limited = (&mut buf_reader).take(chunk_size);
+        let copied = tokio::io::copy(&mut limited, writer).await?;
+        if copied != chunk_size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated chunk body",
+            ));
+        }
+        let mut crlf = [0u8; 2];
+        buf_reader.read_exact(&mut crlf).await?;
+        if &crlf != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing CRLF after chunk",
+            ));
+        }
+        writer.write_all(&crlf).await?;
+    }
+}
+
+async fn read_crlf_line<R>(reader: &mut R, out: &mut Vec<u8>, max_len: usize) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut byte = [0u8; 1];
+    while out.len() < max_len {
+        let n = reader.read(&mut byte).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF in chunked body",
+            ));
+        }
+        let b = byte[0];
+        out.push(b);
+        if b == b'\n' {
+            if out.len() >= 2 && out[out.len() - 2] == b'\r' {
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bare LF in chunked body",
+            ));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "chunk line too long",
+    ))
+}
+
+enum PassthroughDialError {
+    Denied,
+    ConnectFailed,
+}
+
+async fn dial_passthrough(
+    host: &str,
+    port: u16,
+    allow_private: bool,
+    timeout: Duration,
+) -> Result<TcpStream, PassthroughDialError> {
+    if allow_private {
+        let fut = async {
+            match host.parse::<std::net::IpAddr>() {
+                Ok(ip) => TcpStream::connect(std::net::SocketAddr::new(ip, port)).await,
+                Err(_) => TcpStream::connect((host, port)).await,
+            }
+        };
+        return tokio::time::timeout(timeout, fut)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(PassthroughDialError::ConnectFailed);
+    }
+
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err(PassthroughDialError::Denied);
+        }
+        return tokio::time::timeout(
+            timeout,
+            TcpStream::connect(std::net::SocketAddr::new(ip, port)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(PassthroughDialError::ConnectFailed);
+    }
+
+    if codewire_egress_policy::classify_protected_name(host).is_some() {
+        return Err(PassthroughDialError::Denied);
+    }
+
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(Iterator::collect)
+            .unwrap_or_default();
+
+    if addrs.is_empty() {
+        return Err(PassthroughDialError::ConnectFailed);
+    }
+
+    let mut chosen = None;
+    for addr in addrs {
+        let ip = addr.ip();
+        if !is_public_ip(ip) {
+            continue;
+        }
+        if ip.is_ipv4() {
+            chosen = Some(ip);
+            break;
+        }
+        if chosen.is_none() {
+            chosen = Some(ip);
+        }
+    }
+    let Some(pinned_ip) = chosen else {
+        return Err(PassthroughDialError::Denied);
+    };
+
+    tokio::time::timeout(
+        timeout,
+        TcpStream::connect(std::net::SocketAddr::new(pinned_ip, port)),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or(PassthroughDialError::ConnectFailed)
+}
+
 fn parse_authority(authority: &str, default_port: Option<u16>) -> Option<(String, u16)> {
     if authority.is_empty() || authority.contains('/') || authority.contains('@') {
         return None;
     }
-    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+    if let Some(rest) = authority.strip_prefix('[') {
         let (addr, after) = rest.split_once(']')?;
+        let ip: std::net::Ipv6Addr = addr.parse().ok()?;
         let port = if let Some(port_str) = after.strip_prefix(':') {
             port_str.parse::<u16>().ok()?
         } else if after.is_empty() {
@@ -385,8 +725,13 @@ fn parse_authority(authority: &str, default_port: Option<u16>) -> Option<(String
         } else {
             return None;
         };
-        (addr, port)
-    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if port == 0 {
+            return None;
+        }
+        return Some((ip.to_string(), port));
+    }
+
+    let (host, port) = if let Some((host, port_str)) = authority.rsplit_once(':') {
         let port = port_str.parse::<u16>().ok()?;
         (host, port)
     } else {
@@ -395,7 +740,11 @@ fn parse_authority(authority: &str, default_port: Option<u16>) -> Option<(String
     if host.is_empty() || port == 0 {
         return None;
     }
-    Some((host.to_ascii_lowercase(), port))
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Some((ip.to_string(), port));
+    }
+    let canonical = codewire_egress_policy::canonicalize_hostname(host).ok()?;
+    Some((canonical, port))
 }
 
 fn parse_http_absolute_target(target: &str) -> Option<(String, u16, String)> {
@@ -441,26 +790,7 @@ async fn resolve_public_ip(host: &str, port: u16, timeout: Duration) -> Option<s
 }
 
 fn is_public_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            !v4.is_private()
-                && !v4.is_loopback()
-                && !v4.is_link_local()
-                && !v4.is_broadcast()
-                && !v4.is_documentation()
-                && !v4.is_unspecified()
-                && !v4.is_multicast()
-                // CGNAT 100.64.0.0/10
-                && !(v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
-        }
-        std::net::IpAddr::V6(v6) => {
-            !v6.is_loopback()
-                && !v6.is_unspecified()
-                && !v6.is_multicast()
-                && !v6.is_unique_local()
-                && !v6.is_unicast_link_local()
-        }
-    }
+    codewire_egress_policy::classify_address(ip).is_none()
 }
 
 struct PrefixedStream<S> {
@@ -678,7 +1008,10 @@ mod tests {
         let server = tokio::spawn(serve_connect_listener(
             listener,
             door,
-            ConnectProxyConfig::default(),
+            ConnectProxyConfig {
+                allow_private_passthrough: true,
+                ..Default::default()
+            },
             stop.clone(),
         ));
 
@@ -736,6 +1069,7 @@ mod tests {
             door,
             ConnectProxyConfig {
                 proxy_authorization: Some("Basic Y3c6c2VjcmV0".to_owned()),
+                allow_private_passthrough: true,
                 ..Default::default()
             },
             stop.clone(),
@@ -756,6 +1090,359 @@ mod tests {
         assert!(resp.ends_with("ok"), "got: {resp}");
 
         upstream_task.await.unwrap();
+        stop.cancel();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn connect_trailing_dot_canonicalizes_and_intercepts_bound_host() {
+        let ca = EnvironmentCa::generate(["api.example.test"]).unwrap();
+        let ca_der = ca.certificate_der().clone();
+        let door = Arc::new(FrontDoor::new(ca, EchoBackend, FrontDoorConfig::default()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let stop = CancellationToken::new();
+
+        let server = tokio::spawn(serve_connect_listener(
+            listener,
+            door,
+            ConnectProxyConfig {
+                on_event: Some(Arc::new(move |e| events_sink.lock().unwrap().push(e))),
+                ..Default::default()
+            },
+            stop.clone(),
+        ));
+
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(
+            b"CONNECT API.Example.Test.:443 HTTP/1.1\r\n\
+              Host: API.Example.Test.:443\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut head = [0u8; 64];
+        let n = tcp.read(&mut head).await.unwrap();
+        assert!(
+            std::str::from_utf8(&head[..n])
+                .unwrap()
+                .starts_with("HTTP/1.1 200")
+        );
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_der).unwrap();
+        let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let mut tls = connector
+            .connect(ServerName::try_from("api.example.test").unwrap(), tcp)
+            .await
+            .unwrap();
+        tls.write_all(
+            b"GET /v1/trailing-dot HTTP/1.1\r\n\
+              Host: api.example.test\r\n\
+              Connection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut body = String::new();
+        tls.read_to_string(&mut body).await.unwrap();
+        assert!(
+            body.contains("intercepted:api.example.test:/v1/trailing-dot:none"),
+            "unexpected response: {body}"
+        );
+
+        stop.cancel();
+        let _ = server.await;
+        let recorded = events.lock().unwrap();
+        assert!(
+            !recorded
+                .iter()
+                .any(|e| matches!(e, ConnectEvent::Passthrough { .. })),
+            "trailing-dot host must never bypass FrontDoor: {recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn passthrough_blocks_loopback_private_metadata_and_ipv4_mapped_by_default() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let dialed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dialed_flag = Arc::clone(&dialed);
+        let upstream_task = tokio::spawn(async move {
+            if upstream.accept().await.is_ok() {
+                dialed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let ca = EnvironmentCa::generate(["api.example.test"]).unwrap();
+        let door = Arc::new(FrontDoor::new(ca, EchoBackend, FrontDoorConfig::default()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+
+        let server = tokio::spawn(serve_connect_listener(
+            listener,
+            door,
+            ConnectProxyConfig::default(),
+            stop.clone(),
+        ));
+
+        let blocked_requests = [
+            format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            format!("CONNECT [::1]:{port} HTTP/1.1\r\nHost: [::1]:{port}\r\n\r\n"),
+            format!(
+                "CONNECT [::ffff:127.0.0.1]:{port} HTTP/1.1\r\nHost: [::ffff:127.0.0.1]:{port}\r\n\r\n"
+            ),
+            "CONNECT 169.254.169.254:80 HTTP/1.1\r\nHost: 169.254.169.254:80\r\n\r\n".to_owned(),
+            format!("CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"),
+            "CONNECT metadata.google.internal:80 HTTP/1.1\r\nHost: metadata.google.internal:80\r\n\r\n"
+                .to_owned(),
+            format!("GET http://127.0.0.1:{port}/secret HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+            format!(
+                "GET http://[::ffff:127.0.0.1]:{port}/secret HTTP/1.1\r\nHost: [::ffff:127.0.0.1]:{port}\r\n\r\n"
+            ),
+            "GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n"
+                .to_owned(),
+        ];
+
+        for req in &blocked_requests {
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            tcp.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            tcp.read_to_string(&mut resp).await.unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden"),
+                "expected 403 for {req:?}, got {resp:?}"
+            );
+        }
+
+        assert!(
+            !dialed.load(std::sync::atomic::Ordering::SeqCst),
+            "blocked passthrough request must never dial upstream"
+        );
+
+        upstream_task.abort();
+        stop.cancel();
+        let _ = server.await;
+    }
+
+    #[test]
+    fn is_public_ip_rejects_non_public_ipv6_and_ipv4_ranges() {
+        let blocked = [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+            "::127.0.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::1.1.1.1",
+            "2002:7f00:1::",
+            "2001::1",
+            "2001:db8::1",
+            "fec0::1",
+            "fc00::1",
+            "fe80::1",
+            "3fff::1",
+            "5f00::1",
+        ];
+        for raw in blocked {
+            let ip: std::net::IpAddr = raw.parse().unwrap();
+            assert!(
+                !is_public_ip(ip),
+                "expected non-public IP to be blocked: {raw}"
+            );
+        }
+
+        assert!(
+            !is_public_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                168, 63, 129, 16
+            ))),
+            "expected reserved cloud metadata /32 to be blocked"
+        );
+
+        for allowed in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+            let ip: std::net::IpAddr = allowed.parse().unwrap();
+            assert!(
+                is_public_ip(ip),
+                "expected public IP to be allowed: {allowed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_http_proxy_blocks_keepalive_and_pipelined_proxy_authorization_leak() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+                if received.windows(4).any(|w| w == b"\r\n\r\n") {
+                    // Drain briefly to confirm no pipelined second request arrives.
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(50), sock.read(&mut buf)).await;
+                    break;
+                }
+            }
+            let req = String::from_utf8(received).unwrap();
+            assert!(req.starts_with("GET /first HTTP/1.1\r\n"), "got: {req}");
+            assert!(
+                !req.to_ascii_lowercase().contains("proxy-authorization"),
+                "leaked proxy-authorization: {req}"
+            );
+            assert!(
+                !req.to_ascii_lowercase().contains("y3c6c2vjcmv0"),
+                "leaked proxy credential value: {req}"
+            );
+            assert!(
+                !req.to_ascii_lowercase().contains("x-secret-hop"),
+                "failed to strip Connection-nominated header: {req}"
+            );
+            assert!(
+                !req.contains("/second"),
+                "pipelined second request must never reach upstream: {req}"
+            );
+            assert!(
+                req.to_ascii_lowercase().contains("connection: close\r\n"),
+                "expected Connection: close on upstream request: {req}"
+            );
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst")
+                .await
+                .unwrap();
+        });
+
+        let ca = EnvironmentCa::generate(["api.example.test"]).unwrap();
+        let door = Arc::new(FrontDoor::new(ca, EchoBackend, FrontDoorConfig::default()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+
+        let server = tokio::spawn(serve_connect_listener(
+            listener,
+            door,
+            ConnectProxyConfig {
+                proxy_authorization: Some("Basic Y3c6c2VjcmV0".to_owned()),
+                allow_private_passthrough: true,
+                ..Default::default()
+            },
+            stop.clone(),
+        ));
+
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        let pipelined = format!(
+            "GET http://127.0.0.1:{0}/first HTTP/1.1\r\n\
+             Host: 127.0.0.1:{0}\r\n\
+             Proxy-Authorization: Basic Y3c6c2VjcmV0\r\n\
+             Connection: keep-alive, x-secret-hop\r\n\
+             X-Secret-Hop: do-not-forward\r\n\r\n\
+             GET http://127.0.0.1:{0}/second HTTP/1.1\r\n\
+             Host: 127.0.0.1:{0}\r\n\
+             Proxy-Authorization: Basic Y3c6c2VjcmV0\r\n\r\n",
+            upstream_addr.port()
+        );
+        tcp.write_all(pipelined.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        tcp.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.ends_with("first"), "got: {resp}");
+
+        upstream_task.await.unwrap();
+        stop.cancel();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_bare_lf_bare_cr_and_cl_te_smuggling() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let dialed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dialed_flag = Arc::clone(&dialed);
+        let upstream_task = tokio::spawn(async move {
+            if upstream.accept().await.is_ok() {
+                dialed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let ca = EnvironmentCa::generate(["api.example.test"]).unwrap();
+        let door = Arc::new(FrontDoor::new(ca, EchoBackend, FrontDoorConfig::default()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+
+        let server = tokio::spawn(serve_connect_listener(
+            listener,
+            door,
+            ConnectProxyConfig {
+                allow_private_passthrough: true,
+                ..Default::default()
+            },
+            stop.clone(),
+        ));
+
+        let smuggled_requests = [
+            // Bare LF in CONNECT header
+            format!(
+                "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\nX-Smuggled: 1\r\n\r\n"
+            ),
+            // Bare LF in plain-HTTP header
+            format!(
+                "GET http://127.0.0.1:{port}/a HTTP/1.1\r\nHost: 127.0.0.1:{port}\nX-Smuggled: 1\r\n\r\n"
+            ),
+            // Bare CR in plain-HTTP header
+            format!(
+                "GET http://127.0.0.1:{port}/a HTTP/1.1\r\nHost: 127.0.0.1:{port}\rX-Smuggled: 1\r\n\r\n"
+            ),
+            // Conflicting Content-Length and Transfer-Encoding
+            format!(
+                "POST http://127.0.0.1:{port}/a HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Content-Length: 5\r\n\
+                 Transfer-Encoding: chunked\r\n\r\n"
+            ),
+            // Duplicate differing Content-Length
+            format!(
+                "POST http://127.0.0.1:{port}/a HTTP/1.1\r\n\
+                 Host: 127.0.0.1:{port}\r\n\
+                 Content-Length: 5\r\n\
+                 Content-Length: 10\r\n\r\n"
+            ),
+        ];
+
+        for req in &smuggled_requests {
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            tcp.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            tcp.read_to_string(&mut resp).await.unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 400 Bad Request"),
+                "expected 400 for {req:?}, got {resp:?}"
+            );
+        }
+
+        assert!(
+            !dialed.load(std::sync::atomic::Ordering::SeqCst),
+            "smuggled request must never dial upstream"
+        );
+
+        upstream_task.abort();
         stop.cancel();
         let _ = server.await;
     }

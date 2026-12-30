@@ -434,7 +434,7 @@ where
         .map_err(map_upstream_error)?;
         Ok(match upgraded {
             BrokerUpstreamUpgrade::Switched { headers, stream } => BrokerUpgradeOutcome::Switched {
-                headers: with_handshake(without_framing(&headers), &headers),
+                headers: with_handshake(without_framing(&headers), &headers)?,
                 stream,
                 grant: None,
             },
