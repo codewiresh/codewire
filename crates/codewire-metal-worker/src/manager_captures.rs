@@ -1555,11 +1555,14 @@ impl MetalVmManager {
             confidential.is_some(),
         );
         let direct_udp = self.activate_vm_direct_udp(
-            &vm_id,
-            record.pod_uid(),
-            &vm_state_dir,
-            &credentials,
-            confidential.is_some(),
+            crate::manager::DirectUdpActivation {
+                vm_id: &vm_id,
+                pod_uid: record.pod_uid(),
+                vm_state_dir: &vm_state_dir,
+                uid_slot: &uid_slot,
+                credentials: &credentials,
+                is_confidential: confidential.is_some(),
+            },
             direct_udp_lease,
         );
         if direct_udp.is_none() {

@@ -57,6 +57,16 @@ use crate::uffd_snapshot::{
 use crate::uid_pool::{UidPool, UidSlot};
 use crate::vmm::{DiskIoLimits, VmmBackend, VmmHandle, VmmLaunchSpec};
 
+/// Inputs for activating a VM's host-terminated direct-UDP tailnet.
+pub(crate) struct DirectUdpActivation<'a> {
+    pub vm_id: &'a str,
+    pub pod_uid: &'a str,
+    pub vm_state_dir: &'a Path,
+    pub uid_slot: &'a UidSlot,
+    pub credentials: &'a ScopedVmCredentials,
+    pub is_confidential: bool,
+}
+
 /// Confined host-side hybrid-vsock connection target for a running VM.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmVsockTarget {
@@ -733,13 +743,17 @@ impl MetalVmManager {
 
     pub(crate) fn activate_vm_direct_udp(
         &self,
-        vm_id: &str,
-        pod_uid: &str,
-        vm_state_dir: &Path,
-        credentials: &ScopedVmCredentials,
-        is_confidential: bool,
+        activation: DirectUdpActivation<'_>,
         lease: Option<crate::direct_udp::DirectUdpLease>,
     ) -> Option<crate::direct_udp::MetalDirectUdpHandle> {
+        let DirectUdpActivation {
+            vm_id,
+            pod_uid,
+            vm_state_dir,
+            uid_slot,
+            credentials,
+            is_confidential,
+        } = activation;
         if is_confidential {
             return None;
         }
@@ -757,16 +771,12 @@ impl MetalVmManager {
                     return Some(crate::direct_udp::MetalDirectUdpHandle::from_lease(lease));
                 }
             };
-            let vsock_socket = self
-                .vmm
-                .vsock_socket(vm_id)
-                .map(|(sock, _, _)| sock)
-                .unwrap_or_else(|| vm_state_dir.join("vsock.sock"));
+            let vsock_target = self.resolve_vm_vsock_target(vm_id, vm_state_dir, uid_slot.uid);
             match crate::direct_udp::spawn_vm_direct_udp_tailnet(
                 tailnet_cfg,
                 vm_id,
                 pod_uid,
-                vsock_socket,
+                vsock_target,
                 daemon_token,
                 lease,
             ) {
@@ -782,7 +792,7 @@ impl MetalVmManager {
             }
         }
         #[cfg(not(feature = "hosted-guest"))]
-        let _ = (vm_id, pod_uid, vm_state_dir, credentials);
+        let _ = (vm_id, pod_uid, vm_state_dir, uid_slot, credentials);
         Some(crate::direct_udp::MetalDirectUdpHandle::from_lease(lease))
     }
 
@@ -870,7 +880,7 @@ impl MetalVmManager {
         let (vsock_socket, owner_uid) = self
             .vmm
             .vsock_socket(vm_id)
-            .map(|(sock, _, uid)| (sock, uid))
+            .map(|(_, sock, uid)| (sock, uid))
             .unwrap_or_else(|| (vm_state_dir.join("vsock.sock"), uid_slot.uid));
         match crate::api_proxy::spawn_vm_api_proxy(
             config,
@@ -2627,11 +2637,14 @@ impl MetalVmManager {
                             .as_ref()
                             .map(|lease| lease.advertise_endpoint().to_owned());
                         vm.direct_udp = self.activate_vm_direct_udp(
-                            vm_id,
-                            vm.record.pod_uid(),
-                            &vm.vm_state_dir,
-                            &vm.credentials,
-                            vm.confidential.is_some(),
+                            DirectUdpActivation {
+                                vm_id,
+                                pod_uid: vm.record.pod_uid(),
+                                vm_state_dir: &vm.vm_state_dir,
+                                uid_slot: &vm.uid_slot,
+                                credentials: &vm.credentials,
+                                is_confidential: vm.confidential.is_some(),
+                            },
                             direct_udp_lease,
                         );
                         if vm.direct_udp.is_none() {
@@ -3440,12 +3453,21 @@ impl MetalVmManager {
                 action: "connect",
             });
         }
+        Ok(self.resolve_vm_vsock_target(vm_id, &vm.vm_state_dir, vm.uid_slot.uid))
+    }
+
+    fn resolve_vm_vsock_target(
+        &self,
+        vm_id: &str,
+        vm_state_dir: &Path,
+        fallback_uid: u32,
+    ) -> VmVsockTarget {
         let (root_dir, socket_path, owner_uid) =
             self.vmm.vsock_socket(vm_id).unwrap_or_else(|| {
                 (
-                    vm.vm_state_dir.clone(),
-                    vm.vm_state_dir.join("vsock.sock"),
-                    vm.uid_slot.uid,
+                    vm_state_dir.to_path_buf(),
+                    vm_state_dir.join("vsock.sock"),
+                    fallback_uid,
                 )
             });
         #[cfg(target_os = "linux")]
@@ -3459,11 +3481,11 @@ impl MetalVmManager {
         #[cfg(not(target_os = "linux"))]
         let expected_uid = owner_uid;
 
-        Ok(VmVsockTarget {
+        VmVsockTarget {
             root_dir,
             socket_path,
             expected_uid,
-        })
+        }
     }
 
     /// Resolve the host-side Cloud Hypervisor hybrid vsock Unix socket path
@@ -6083,5 +6105,193 @@ mod tests {
             fs::metadata(restore_dir.join("state.json")).unwrap().ino(),
             "sealed 0o400 state.json must be copied privately instead of hardlinked"
         );
+    }
+
+    #[tokio::test]
+    async fn vsock_socket_override_resolves_socket_path_not_root_dir_for_tailnet_and_api_proxy() {
+        struct OverrideVsockVmm {
+            inner: crate::vmm::InProcessVmmBackend,
+            root_dir: PathBuf,
+            socket_path: PathBuf,
+            owner_uid: u32,
+        }
+
+        #[async_trait::async_trait]
+        impl VmmBackend for OverrideVsockVmm {
+            async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+                self.inner.launch(spec).await
+            }
+            async fn pause(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
+                self.inner.pause(vm_id, handle).await
+            }
+            async fn resume(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
+                self.inner.resume(vm_id, handle).await
+            }
+            async fn resize(
+                &self,
+                vm_id: &str,
+                handle: &VmmHandle,
+                desired_vcpus: Option<u32>,
+                desired_memory_mib: Option<u32>,
+            ) -> Result<(), WorkerError> {
+                self.inner
+                    .resize(vm_id, handle, desired_vcpus, desired_memory_mib)
+                    .await
+            }
+            async fn resize_balloon(
+                &self,
+                vm_id: &str,
+                handle: &VmmHandle,
+                desired_balloon_bytes: u64,
+            ) -> Result<(), WorkerError> {
+                self.inner
+                    .resize_balloon(vm_id, handle, desired_balloon_bytes)
+                    .await
+            }
+            async fn resize_disk(
+                &self,
+                vm_id: &str,
+                handle: &VmmHandle,
+                disk_gib: u32,
+            ) -> Result<crate::vmm::DiskResizeOutcome, WorkerError> {
+                self.inner.resize_disk(vm_id, handle, disk_gib).await
+            }
+            async fn snapshot(
+                &self,
+                vm_id: &str,
+                handle: &VmmHandle,
+                dest_dir: &Path,
+            ) -> Result<(), WorkerError> {
+                self.inner.snapshot(vm_id, handle, dest_dir).await
+            }
+            async fn receive_migration(
+                &self,
+                vm_id: &str,
+                handle: &VmmHandle,
+                receiver_url: &crate::ch_api::MigrationTransportUrl,
+            ) -> Result<(), WorkerError> {
+                self.inner
+                    .receive_migration(vm_id, handle, receiver_url)
+                    .await
+            }
+            async fn send_migration(
+                &self,
+                vm_id: &str,
+                handle: &VmmHandle,
+                destination_url: &crate::ch_api::MigrationTransportUrl,
+            ) -> Result<crate::vmm::MigrationTransferStats, WorkerError> {
+                self.inner
+                    .send_migration(vm_id, handle, destination_url)
+                    .await
+            }
+            async fn stop(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
+                self.inner.stop(vm_id, handle).await
+            }
+            async fn destroy(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
+                self.inner.destroy(vm_id, handle).await
+            }
+            async fn counters(
+                &self,
+                vm_id: &str,
+                handle: &VmmHandle,
+            ) -> Result<crate::ch_api::VmCounters, WorkerError> {
+                self.inner.counters(vm_id, handle).await
+            }
+            fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+                self.inner.verify_pagemap()
+            }
+            fn vsock_socket(&self, _vm_id: &str) -> Option<(PathBuf, PathBuf, u32)> {
+                Some((
+                    self.root_dir.clone(),
+                    self.socket_path.clone(),
+                    self.owner_uid,
+                ))
+            }
+        }
+
+        struct NoopSource;
+
+        #[async_trait::async_trait]
+        impl crate::api_proxy::SandboxApiTokenSource for NoopSource {
+            async fn issue(
+                &self,
+            ) -> Result<
+                crate::api_proxy::IssuedSandboxApiToken,
+                crate::api_proxy::SandboxApiMintError,
+            > {
+                Err(crate::api_proxy::SandboxApiMintError::Unavailable)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let vsock_root = tmp.path().join("cw-210042");
+        fs::create_dir_all(&vsock_root).unwrap();
+        let vsock_sock = vsock_root.join("vsock.sock");
+        let uid = crate::fs_guard::current_euid();
+
+        let vmm = Arc::new(OverrideVsockVmm {
+            inner: crate::vmm::InProcessVmmBackend::default(),
+            root_dir: vsock_root.clone(),
+            socket_path: vsock_sock.clone(),
+            owner_uid: uid,
+        });
+        let proxy_cfg = Arc::new(crate::api_proxy::MetalApiProxyConfig::with_source_factory(
+            None,
+            None,
+            Arc::new(|_vm_id, _tok| Ok(Arc::new(NoopSource))),
+        ));
+        let manager = MetalVmManager::new(
+            WorkerConfig {
+                node_name: "node-override-vsock".into(),
+                state_root: tmp.path().to_path_buf(),
+                snapshot_root: tmp.path().join("snaps"),
+                kernel_path: tmp.path().join("vmlinux"),
+                total_vcpus: 4,
+                total_memory_mib: 8192,
+                max_vms: 4,
+                uid_base: 200_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm,
+        )
+        .unwrap()
+        .with_sandbox_api_proxy(proxy_cfg);
+
+        let vm_state_dir = tmp.path().join("vms").join("sandbox-override-1");
+        fs::create_dir_all(&vm_state_dir).unwrap();
+        let target = manager.resolve_vm_vsock_target("sandbox-override-1", &vm_state_dir, 200001);
+        assert_eq!(target.root_dir, vsock_root);
+        assert_eq!(
+            target.socket_path, vsock_sock,
+            "resolve_vm_vsock_target must use socket_path (tuple element 1), not root_dir (element 0)"
+        );
+
+        let slot = UidSlot {
+            uid,
+            gid: uid,
+            slot_index: 0,
+        };
+        let creds = ScopedVmCredentials::materialize_with_sandbox_api_token(
+            &vm_state_dir,
+            "tok",
+            "egress-tok",
+            Some("cwsb_override"),
+            uid,
+            uid,
+        )
+        .unwrap();
+        let proxy = manager
+            .spawn_vm_api_proxy("sandbox-override-1", &vm_state_dir, &slot, &creds, false)
+            .expect("api proxy must bind against vsock socket_path");
+        assert!(
+            vsock_root.join("vsock.sock_7785").exists(),
+            "vsock:7785 listener must be bound at <socket_path>_7785 inside root_dir"
+        );
+        assert!(
+            !tmp.path().join("cw-210042_7785").exists(),
+            "vsock:7785 listener must not be bound at <root_dir>_7785"
+        );
+        drop(proxy);
     }
 }

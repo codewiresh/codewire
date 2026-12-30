@@ -727,7 +727,7 @@ mod host_tailnet {
     }
 
     struct MetalTailnetSshSplice {
-        vsock_socket: PathBuf,
+        vsock_target: crate::manager::VmVsockTarget,
         joins: Arc<Semaphore>,
         shutdown: watch::Receiver<bool>,
     }
@@ -743,15 +743,15 @@ mod host_tailnet {
                 _ = shutdown.wait_for(|stopped| *stopped) => return,
                 connected = tokio::time::timeout(
                     HOSTED_INGRESS_CONNECT,
-                    codewire_local_vmm::hybrid_vsock::connect_hybrid_vsock(
-                        &self.vsock_socket,
+                    crate::server::open_hybrid_vsock(
+                        &self.vsock_target,
                         HOSTED_SSH_INGRESS_VSOCK_PORT,
                     ),
                 ) => match connected {
                     Ok(Ok(guest)) => guest,
                     Ok(Err(error)) => {
                         tracing::warn!(
-                            vsock_socket = %self.vsock_socket.display(),
+                            vsock_socket = %self.vsock_target.socket_path.display(),
                             error = %error,
                             "metal host tailnet could not reach guest SSH ingress"
                         );
@@ -759,7 +759,7 @@ mod host_tailnet {
                     }
                     Err(_) => {
                         tracing::warn!(
-                            vsock_socket = %self.vsock_socket.display(),
+                            vsock_socket = %self.vsock_target.socket_path.display(),
                             "metal host tailnet timed out connecting to guest SSH ingress"
                         );
                         return;
@@ -777,12 +777,12 @@ mod host_tailnet {
 
     /// Spawns the host-terminated direct-UDP workspace tailnet for one
     /// non-confidential VM, binding its exclusively leased UDP socket and
-    /// splicing authenticated tailnet TCP `:22` into `vsock_socket:7782`.
+    /// splicing authenticated tailnet TCP `:22` into `vsock_target:7782`.
     pub fn spawn_vm_direct_udp_tailnet(
         cfg: &MetalTailnetConfig,
         vm_id: &str,
         pod_uid: &str,
-        vsock_socket: PathBuf,
+        vsock_target: crate::manager::VmVsockTarget,
         daemon_token: Zeroizing<String>,
         lease: DirectUdpLease,
     ) -> anyhow::Result<MetalDirectUdpHandle> {
@@ -819,7 +819,7 @@ mod host_tailnet {
                 platform,
                 coordinator_extra_roots_dir,
                 pod_uid_owned,
-                vsock_socket,
+                vsock_target,
                 udp_listen_addr,
                 udp_socket,
                 shutdown_rx,
@@ -847,7 +847,7 @@ mod host_tailnet {
         platform: Option<DaemonPlatform>,
         coordinator_extra_roots_dir: PathBuf,
         pod_uid: String,
-        vsock_socket: PathBuf,
+        vsock_target: crate::manager::VmVsockTarget,
         udp_listen_addr: SocketAddr,
         udp_socket: Arc<std::net::UdpSocket>,
         mut shutdown: watch::Receiver<bool>,
@@ -883,7 +883,7 @@ mod host_tailnet {
             coordinator = coordinator.on_platform(platform);
         }
         let ssh = Arc::new(MetalTailnetSshSplice {
-            vsock_socket,
+            vsock_target,
             joins: Arc::new(Semaphore::new(HOSTED_INGRESS_MAX_JOINS)),
             shutdown: shutdown.clone(),
         });
@@ -1024,5 +1024,68 @@ mod tests {
                 "expected invalid endpoint {bad:?} to fail closed"
             );
         }
+    }
+
+    #[cfg(all(feature = "hosted-guest", target_os = "linux"))]
+    #[tokio::test]
+    async fn host_tailnet_ssh_splice_connects_hybrid_vsock_and_preserves_banner() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("cw-210042");
+        std::fs::create_dir(&root_dir).unwrap();
+        let socket_path = root_dir.join("vsock.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut req = [0_u8; 13];
+            peer.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"CONNECT 7782\n");
+            // Reply with hybrid-vsock OK and an immediately queued SSH banner
+            // in the same write to ensure the handshake does not consume it.
+            peer.write_all(b"OK 7782\nSSH-2.0-OpenSSH_9.6\r\n")
+                .await
+                .unwrap();
+            let mut ping = [0_u8; 4];
+            peer.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"ping");
+            // Keep listener alive for the mismatched-UID check.
+            listener
+        });
+
+        let target = crate::manager::VmVsockTarget {
+            root_dir: root_dir.clone(),
+            socket_path: socket_path.clone(),
+            expected_uid: crate::fs_guard::current_euid(),
+        };
+        let mut guest =
+            crate::server::open_hybrid_vsock(&target, crate::types::HOSTED_SSH_INGRESS_VSOCK_PORT)
+                .await
+                .expect("confined hybrid-vsock SSH ingress must succeed");
+
+        let mut banner = [0_u8; 21];
+        guest.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner, b"SSH-2.0-OpenSSH_9.6\r\n");
+        guest.write_all(b"ping").await.unwrap();
+        let _listener = server.await.unwrap();
+
+        // Regression guard: passing a mismatched peer UID must fail closed.
+        let wrong_uid = crate::manager::VmVsockTarget {
+            root_dir,
+            socket_path,
+            expected_uid: crate::fs_guard::current_euid().wrapping_add(1),
+        };
+        let err = crate::server::open_hybrid_vsock(
+            &wrong_uid,
+            crate::types::HOSTED_SSH_INGRESS_VSOCK_PORT,
+        )
+        .await
+        .expect_err("mismatched peer UID must be rejected");
+        assert!(
+            err.to_string().contains("UID") || err.to_string().contains("uid"),
+            "unexpected error: {err}"
+        );
     }
 }

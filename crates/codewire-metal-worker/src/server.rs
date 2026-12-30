@@ -1120,7 +1120,10 @@ async fn get_peer_erofs_layer(
 const VSOCK_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_VSOCK_HANDSHAKE_LINE_BYTES: usize = 128;
 
-async fn open_hybrid_vsock(target: &VmVsockTarget, port: u32) -> Result<UnixStream, WorkerError> {
+pub(crate) async fn open_hybrid_vsock(
+    target: &VmVsockTarget,
+    port: u32,
+) -> Result<UnixStream, WorkerError> {
     #[cfg(target_os = "linux")]
     crate::fs_guard::verify_path_within_root_no_symlinks(&target.root_dir, &target.socket_path)?;
 
