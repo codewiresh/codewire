@@ -781,9 +781,10 @@ fn universal_warm_standby_credit_uses_canonical_standby_memory_not_requested_sha
     vmm.set_warm_hints(vec![WarmPoolSlotHint {
         vcpus: 1,
         memory_mib: 1_024,
-        disk_gib: 120,
+        disk_gib: 32,
         max_vcpus: Some(32),
         max_memory_mib: Some(32_768),
+        max_disk_gib: Some(120),
         image_ref: None,
         nested_kvm: false,
         ready_count: 4,

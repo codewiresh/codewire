@@ -118,6 +118,7 @@ fn pressure_evictor_enforces_hysteresis_and_strict_tier_order_and_metrics() {
     let config = NvmeEvictorConfig {
         high_watermark_pct: 85,
         low_watermark_pct: 75,
+        admission_reject_pct: 85,
         min_free_bytes: 5 * GIB,
         poll_interval: Duration::from_secs(30),
     };
@@ -221,6 +222,7 @@ fn min_free_bytes_floor_triggers_eviction_even_below_high_watermark_pct() {
     let config = NvmeEvictorConfig {
         high_watermark_pct: 85,
         low_watermark_pct: 75,
+        admission_reject_pct: 85,
         min_free_bytes: 10 * GIB,
         poll_interval: Duration::from_secs(30),
     };
@@ -265,6 +267,7 @@ fn real_uffd_cache_tier_evicts_lru_chunks_under_pressure() {
     let config = NvmeEvictorConfig {
         high_watermark_pct: 85,
         low_watermark_pct: 75,
+        admission_reject_pct: 85,
         min_free_bytes: 0,
         poll_interval: Duration::from_secs(30),
     };
@@ -316,6 +319,7 @@ fn pressure_evictor_continues_to_next_tier_when_statvfs_recovers_less_than_repor
     let config = NvmeEvictorConfig {
         high_watermark_pct: 85,
         low_watermark_pct: 75,
+        admission_reject_pct: 85,
         min_free_bytes: 0,
         poll_interval: Duration::from_secs(30),
     };
@@ -399,6 +403,7 @@ fn multi_root_probe_triggers_on_most_pressured_root() {
     let config = NvmeEvictorConfig {
         high_watermark_pct: 85,
         low_watermark_pct: 75,
+        admission_reject_pct: 85,
         min_free_bytes: 0,
         poll_interval: Duration::from_secs(30),
     };
@@ -425,6 +430,7 @@ fn concurrent_eviction_passes_serialize_and_do_not_double_evict() {
     let config = NvmeEvictorConfig {
         high_watermark_pct: 85,
         low_watermark_pct: 75,
+        admission_reject_pct: 85,
         min_free_bytes: 0,
         poll_interval: Duration::from_secs(30),
     };
@@ -469,6 +475,7 @@ fn pressure_evictor_advances_to_next_tier_on_zero_statvfs_delta() {
     let config = NvmeEvictorConfig {
         high_watermark_pct: 85,
         low_watermark_pct: 75,
+        admission_reject_pct: 85,
         min_free_bytes: 0,
         poll_interval: Duration::from_secs(30),
     };
@@ -585,6 +592,7 @@ fn multi_mount_eviction_scopes_tiers_to_pressured_st_dev() {
     let config = NvmeEvictorConfig {
         high_watermark_pct: 85,
         low_watermark_pct: 75,
+        admission_reject_pct: 85,
         min_free_bytes: 0,
         poll_interval: Duration::from_secs(30),
     };
@@ -648,6 +656,7 @@ async fn check_and_evict_if_pressured_async_runs_on_blocking_pool() {
     let config = NvmeEvictorConfig {
         high_watermark_pct: 85,
         low_watermark_pct: 75,
+        admission_reject_pct: 85,
         min_free_bytes: 0,
         poll_interval: Duration::from_secs(30),
     };
@@ -674,4 +683,133 @@ async fn check_and_evict_if_pressured_async_runs_on_blocking_pool() {
         ran_on, caller_thread,
         "eviction must run off the Tokio async worker thread via spawn_blocking"
     );
+}
+
+#[tokio::test]
+async fn admission_gate_fails_closed_above_85_pct_after_eviction_and_reports_disk_pressure() {
+    use crate::cgroup::InMemoryCgroupManager;
+    use crate::manager::{MetalVmManager, WorkerConfig};
+    use crate::netns::InMemoryNetnsManager;
+    use crate::types::{CreateVmRequest, LaunchMode, VmResources};
+    use crate::vmm::InProcessVmmBackend;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let total = 100 * GIB;
+    // 88% used (12 GiB free) with NO evictable cache entries -> remains >85% after eviction!
+    let probe = Arc::new(SimulatedFsProbe::new(total, 12 * GIB));
+    let config = NvmeEvictorConfig {
+        high_watermark_pct: 85,
+        low_watermark_pct: 75,
+        admission_reject_pct: 85,
+        min_free_bytes: 0,
+        poll_interval: Duration::from_secs(30),
+    };
+    let worker_cfg = WorkerConfig {
+        node_name: "metal-node-nvme-gate".into(),
+        state_root: dir.path().join("state"),
+        kernel_path: dir.path().join("vmlinux"),
+        snapshot_root: dir.path().join("snapshots"),
+        total_vcpus: 32,
+        total_memory_mib: 32_768,
+        max_vms: 32,
+        uid_base: 100_000,
+    };
+    let mgr = MetalVmManager::new(
+        worker_cfg,
+        Arc::new(InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        Arc::new(InProcessVmmBackend::new()),
+    )
+    .unwrap();
+    let evictor = Arc::new(NvmePressureEvictor::with_probe(
+        config,
+        vec![dir.path().join("state")],
+        Arc::clone(&probe) as Arc<dyn FsSpaceProbe>,
+        mgr.nvme_evictor_metrics(),
+    ));
+    let mgr = mgr.with_nvme_evictor(Arc::clone(&evictor));
+
+    let make_req = |vm_id: &str| CreateVmRequest {
+        vm_id: vm_id.to_owned(),
+        environment_id: format!("env-{vm_id}"),
+        organization_id: "org-nvme".into(),
+        claim_uid: format!("claim-{vm_id}"),
+        operation_generation: 1,
+        resources: VmResources {
+            vcpus: 1,
+            memory_mib: 1_024,
+            disk_gib: 32,
+        },
+        launch_mode: LaunchMode::ColdBoot,
+        daemon_token: "d".repeat(48),
+        egress_token: "e".repeat(48),
+        sandbox_api_token: None,
+        image_digest: None,
+        image_ref: None,
+        virtual_ip: None,
+        tenant_vni: None,
+        migration_epoch: None,
+        dedicated_cpu: false,
+        inline_binding: None,
+        confidential: None,
+        nested_kvm: false,
+        volumes: Vec::new(),
+    };
+
+    // 1. At 88% used: capacity advertises disk_pressured = true, create_vm refuses fail-closed.
+    let cap_pressured = mgr.capacity();
+    assert!(cap_pressured.disk_pressured);
+    assert_eq!(cap_pressured.nvme_used_percent, Some(88));
+    assert_eq!(cap_pressured.nvme_available_bytes, Some(12 * GIB));
+
+    let err = mgr.create_vm(make_req("vm-refused")).await.unwrap_err();
+    assert!(
+        matches!(err, WorkerError::CapacityExhausted(_)),
+        "expected CapacityExhausted, got {err:?}"
+    );
+    assert_eq!(evictor.metrics().admission_rejections(), 1);
+    let prom = mgr.render_metrics().unwrap();
+    assert!(prom.contains("metal_worker_nvme_admission_rejections_total 1"));
+    assert!(prom.contains("metal_worker_nvme_disk_pressured 1"));
+
+    // 2. Once space recovers to 80% used (20 GiB free <= 85%): capacity clears
+    //    disk_pressured and create_vm succeeds.
+    probe.set_available(20 * GIB);
+    let cap_healthy = mgr.capacity();
+    assert!(!cap_healthy.disk_pressured);
+    assert_eq!(cap_healthy.nvme_used_percent, Some(80));
+    mgr.create_vm(make_req("vm-admitted"))
+        .await
+        .expect("VM placement must succeed once NVMe recovers below 85%");
+}
+
+#[test]
+fn admission_gate_fails_closed_when_statvfs_probe_errors() {
+    struct FailingProbe;
+    impl FsSpaceProbe for FailingProbe {
+        fn probe(&self, _path: &Path) -> Result<FsSpaceStats, WorkerError> {
+            Err(WorkerError::Io(std::io::Error::other("simulated EIO")))
+        }
+        fn dev_id(&self, _path: &Path) -> Option<u64> {
+            None
+        }
+    }
+
+    let metrics = Arc::new(NvmeEvictorMetrics::new().unwrap());
+    let evictor = NvmePressureEvictor::with_probe(
+        NvmeEvictorConfig::default(),
+        vec![PathBuf::from("/var/lib/cw-metal-worker")],
+        Arc::new(FailingProbe),
+        Arc::clone(&metrics),
+    );
+    let snap = evictor.disk_pressure_snapshot();
+    assert!(snap.pressured);
+    assert!(snap.probe_failed);
+    assert!(snap.stats.is_none());
+
+    let report = evictor.check_and_evict_if_pressured("vm_create");
+    assert!(report.admission_denied);
+    assert!(report.probe_failed);
+    assert_eq!(metrics.admission_rejections(), 1);
 }

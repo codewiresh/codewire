@@ -65,6 +65,7 @@ use codewire_network_session::{
 mod bootstrap;
 mod cpu_hotplug;
 mod daemon_log;
+mod disk_resize;
 mod disks;
 mod docker_daemon;
 mod docker_root;

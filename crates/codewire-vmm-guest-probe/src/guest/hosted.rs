@@ -562,6 +562,15 @@ impl HostedState {
                     super::trim::trim_for_capture(std::time::Duration::from_millis(trim.budget_ms));
                 return Ok(());
             }
+            HostedMessage::ResizeStateFilesystem(resize) => {
+                ensure!(
+                    !self.is_confidential(),
+                    "online state filesystem resize is forbidden in confidential SEV-SNP mode"
+                );
+                drop(received);
+                super::disk_resize::resize_state_filesystem_online(resize.target_bytes)?;
+                return Ok(());
+            }
         }
         self.changed.notify_all();
         Ok(())
@@ -3799,6 +3808,15 @@ mod tests {
         assert!(
             state.accept(trim).is_err(),
             "confidential SEV-SNP must refuse TrimFilesystems"
+        );
+        let resize = HostedMessage::ResizeStateFilesystem(
+            crate::hosted_control::HostedResizeStateFilesystem {
+                target_bytes: 120 * 1024 * 1024 * 1024,
+            },
+        );
+        assert!(
+            state.accept(resize).is_err(),
+            "confidential SEV-SNP must refuse ResizeStateFilesystem"
         );
     }
 }

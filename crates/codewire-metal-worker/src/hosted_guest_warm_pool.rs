@@ -15,14 +15,29 @@ use crate::memory_budget::{idle_warm_slot_footprint_mib, proportional_vmm_overhe
 use crate::types::VmResources;
 use crate::vmm::WarmStandbyEvictionPreserve;
 
+/// Base sparse virtual disk ceiling (GiB) for universal XFS warm standbys and
+/// small shapes (#9109). Expands seamlessly on demand via Cloud Hypervisor
+/// `vm.resize-disk` + guest online `resize2fs` up to
+/// [`UNIVERSAL_WARM_POOL_MAX_DISK_GIB`] (120 GiB).
+pub const UNIVERSAL_WARM_POOL_BASE_DISK_GIB: u32 = 32;
+
+/// Maximum sparse virtual disk size (GiB) supported by grow-on-demand on a
+/// universal XFS warm standby (120 GiB).
+pub const UNIVERSAL_WARM_POOL_MAX_DISK_GIB: u32 = 120;
+
+/// Cloud Hypervisor virtio-blk disk ID for the writable workspace disk
+/// (`state.raw`, serial `CWSTATE1`).
+pub const STATE_DISK_CH_ID: &str = "cw-state";
+
 /// Canonical base shape for the universal XFS warm pool and golden snapshots.
-/// Every standard Cloud Hypervisor VM boots with `max_vcpus = 32` and
-/// `hotplug_method=virtio-mem,hotplug_size=31744M`, allowing a single `1c/1G`
-/// standby pool to satisfy any standard shape up to `32c/32G` on claim (#9041).
+/// Every standard Cloud Hypervisor VM boots with `max_vcpus = 32`,
+/// `hotplug_method=virtio-mem,hotplug_size=31744M`, and a 32 GiB sparse
+/// `state.raw`, allowing a single `1c/1G/32G` standby pool to satisfy any
+/// standard shape up to `32c/32G/120G` on claim (#9041, #9109).
 pub const UNIVERSAL_WARM_POOL_BASE_SHAPE: WarmPoolShape = WarmPoolShape {
     vcpus: 1,
     memory_mib: 1_024,
-    disk_gib: 120,
+    disk_gib: UNIVERSAL_WARM_POOL_BASE_DISK_GIB,
 };
 
 /// Maximum vCPUs supported by live CPU hotplug on a universal warm standby.
@@ -55,14 +70,16 @@ pub(crate) fn parse_warm_pool_refill_concurrency(raw: Option<&str>) -> usize {
         )
 }
 
-/// Returns `true` when `shape` can be satisfied by hotplugging vCPUs and
-/// `virtio-mem` RAM on top of [`UNIVERSAL_WARM_POOL_BASE_SHAPE`].
+/// Returns `true` when `shape` can be satisfied by hotplugging vCPUs,
+/// `virtio-mem` RAM, and grow-on-demand disk on top of
+/// [`UNIVERSAL_WARM_POOL_BASE_SHAPE`].
 pub const fn is_universal_warm_pool_eligible(shape: WarmPoolShape) -> bool {
     shape.vcpus >= UNIVERSAL_WARM_POOL_BASE_SHAPE.vcpus
         && shape.vcpus <= UNIVERSAL_WARM_POOL_MAX_VCPUS
         && shape.memory_mib >= UNIVERSAL_WARM_POOL_BASE_SHAPE.memory_mib
         && shape.memory_mib <= UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB
-        && shape.disk_gib == UNIVERSAL_WARM_POOL_BASE_SHAPE.disk_gib
+        && shape.disk_gib >= UNIVERSAL_WARM_POOL_BASE_DISK_GIB
+        && shape.disk_gib <= UNIVERSAL_WARM_POOL_MAX_DISK_GIB
 }
 
 /// Map a requested shape to the canonical universal base shape when
@@ -123,9 +140,6 @@ pub const fn standby_shape_satisfies_request(
     req_memory_mib: u32,
     req_disk_gib: u32,
 ) -> bool {
-    if standby_shape.disk_gib != req_disk_gib {
-        return false;
-    }
     if universal_enabled
         && standby_shape.vcpus == UNIVERSAL_WARM_POOL_BASE_SHAPE.vcpus
         && standby_shape.memory_mib == UNIVERSAL_WARM_POOL_BASE_SHAPE.memory_mib
@@ -134,16 +148,20 @@ pub const fn standby_shape_satisfies_request(
         return req_vcpus >= UNIVERSAL_WARM_POOL_BASE_SHAPE.vcpus
             && req_vcpus <= UNIVERSAL_WARM_POOL_MAX_VCPUS
             && req_memory_mib >= UNIVERSAL_WARM_POOL_BASE_SHAPE.memory_mib
-            && req_memory_mib <= UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB;
+            && req_memory_mib <= UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB
+            && req_disk_gib >= UNIVERSAL_WARM_POOL_BASE_DISK_GIB
+            && req_disk_gib <= UNIVERSAL_WARM_POOL_MAX_DISK_GIB;
     }
-    standby_shape.vcpus == req_vcpus && standby_shape.memory_mib == req_memory_mib
+    standby_shape.vcpus == req_vcpus
+        && standby_shape.memory_mib == req_memory_mib
+        && standby_shape.disk_gib == req_disk_gib
 }
 
-/// Hotplug vCPUs and/or `virtio-mem` RAM on a claimed universal standby (or
-/// canonical golden restore) via Cloud Hypervisor `PUT /api/v1/vm.resize`,
-/// then poll `GET /api/v1/vm.info` until `memory_actual_size` reflects the
-/// requested guest RAM so guest kernel memory auto-online is verified before
-/// returning `Ready` (#9041).
+/// Hotplug vCPUs, `virtio-mem` RAM, and/or grow the sparse `cw-state` disk on
+/// a claimed universal standby (or canonical golden restore) via Cloud
+/// Hypervisor `PUT /api/v1/vm.resize` and `PUT /api/v1/vm.resize-disk`,
+/// polling `GET /api/v1/vm.info` until `memory_actual_size` reflects the
+/// requested guest RAM (#9041, #9109).
 pub(crate) async fn resize_standby_for_claim(
     api_socket: &Path,
     base_shape: WarmPoolShape,
@@ -163,10 +181,20 @@ pub(crate) async fn resize_standby_for_claim(
     } else {
         None
     };
-    if desired_vcpus.is_none() && desired_ram_bytes.is_none() {
+    let desired_disk_bytes = if target.disk_gib > base_shape.disk_gib {
+        Some(u64::from(target.disk_gib).saturating_mul(1024 * 1024 * 1024))
+    } else {
+        None
+    };
+    if desired_vcpus.is_none() && desired_ram_bytes.is_none() && desired_disk_bytes.is_none() {
         return Ok(());
     }
-    ch_api::vm_resize(api_socket, desired_vcpus, desired_ram_bytes, timeout).await?;
+    if desired_vcpus.is_some() || desired_ram_bytes.is_some() {
+        ch_api::vm_resize(api_socket, desired_vcpus, desired_ram_bytes, timeout).await?;
+    }
+    if let Some(target_disk_bytes) = desired_disk_bytes {
+        ch_api::vm_resize_disk(api_socket, STATE_DISK_CH_ID, target_disk_bytes, timeout).await?;
+    }
     if let Some(target_ram_bytes) = desired_ram_bytes
         && target.memory_mib > base_shape.memory_mib
     {
@@ -176,10 +204,10 @@ pub(crate) async fn resize_standby_for_claim(
 }
 
 /// Update the standby's cgroup limits (off the Tokio reactor via
-/// `spawn_blocking`) and then hotplug vCPUs/`virtio-mem` RAM via
-/// [`resize_standby_for_claim`], preserving the safety invariant that
-/// `memory.max`/`cpu.max` are raised strictly before `PUT /api/v1/vm.resize`
-/// hotplugs guest RAM (#9041).
+/// `spawn_blocking`) and then hotplug vCPUs/`virtio-mem` RAM and/or grow the
+/// `cw-state` virtual disk via [`resize_standby_for_claim`], preserving the
+/// safety invariant that `memory.max`/`cpu.max` are raised strictly before
+/// `PUT /api/v1/vm.resize` hotplugs guest RAM (#9041, #9109).
 pub(crate) async fn update_standby_cgroup_and_resize_for_claim(
     standby_cgroup: Option<CgroupHandle>,
     cgroup_manager: Option<Arc<dyn CgroupManager>>,
@@ -188,9 +216,10 @@ pub(crate) async fn update_standby_cgroup_and_resize_for_claim(
     target: VmResources,
     timeout: Duration,
 ) -> Result<Option<CgroupHandle>, WorkerError> {
-    let needs_resize =
+    let needs_compute_resize =
         target.vcpus != base_shape.vcpus || target.memory_mib != base_shape.memory_mib;
-    let updated_cgroup = if needs_resize
+    let needs_disk_grow = target.disk_gib > base_shape.disk_gib;
+    let updated_cgroup = if needs_compute_resize
         && let (Some(cg), Some(mgr)) = (standby_cgroup.as_ref(), cgroup_manager)
     {
         let cg_clone = cg.clone();
@@ -202,7 +231,9 @@ pub(crate) async fn update_standby_cgroup_and_resize_for_claim(
     } else {
         standby_cgroup
     };
-    if needs_resize && let Some(socket) = api_socket {
+    if (needs_compute_resize || needs_disk_grow)
+        && let Some(socket) = api_socket
+    {
         resize_standby_for_claim(socket, base_shape, target, timeout).await?;
     }
     Ok(updated_cgroup)
@@ -333,6 +364,7 @@ pub(crate) struct WarmQueueEvictionCandidate<K> {
     pub disk_gib: u32,
     pub max_vcpus: Option<u32>,
     pub max_memory_mib: Option<u32>,
+    pub max_disk_gib: Option<u32>,
     pub is_custom_oci: bool,
     pub image_ref: Option<String>,
     pub nested_kvm: bool,
@@ -341,12 +373,13 @@ pub(crate) struct WarmQueueEvictionCandidate<K> {
 
 impl<K> WarmQueueEvictionCandidate<K> {
     fn matches_preserve(&self, preserve: &WarmStandbyEvictionPreserve) -> bool {
-        if self.disk_gib != preserve.disk_gib
-            || self.image_ref != preserve.image_ref
-            || self.nested_kvm != preserve.nested_kvm
-        {
+        if self.image_ref != preserve.image_ref || self.nested_kvm != preserve.nested_kvm {
             return false;
         }
+        let disk_ok = match self.max_disk_gib {
+            Some(max_disk) => preserve.disk_gib >= self.disk_gib && preserve.disk_gib <= max_disk,
+            None => self.disk_gib == preserve.disk_gib,
+        };
         let vcpu_ok = match self.max_vcpus {
             Some(max_vcpus) => preserve.vcpus >= self.vcpus && preserve.vcpus <= max_vcpus,
             None => self.vcpus == preserve.vcpus,
@@ -357,7 +390,7 @@ impl<K> WarmQueueEvictionCandidate<K> {
             }
             None => self.memory_mib == preserve.memory_mib,
         };
-        vcpu_ok && mem_ok
+        disk_ok && vcpu_ok && mem_ok
     }
 }
 
@@ -440,6 +473,7 @@ mod tests {
                 disk_gib: 120,
                 max_vcpus: None,
                 max_memory_mib: None,
+                max_disk_gib: None,
                 is_custom_oci: false,
                 image_ref: None,
                 nested_kvm: false,
@@ -452,6 +486,7 @@ mod tests {
                 disk_gib: 120,
                 max_vcpus: None,
                 max_memory_mib: None,
+                max_disk_gib: None,
                 is_custom_oci: false,
                 image_ref: None,
                 nested_kvm: false,
@@ -464,6 +499,7 @@ mod tests {
                 disk_gib: 120,
                 max_vcpus: None,
                 max_memory_mib: None,
+                max_disk_gib: None,
                 is_custom_oci: true,
                 image_ref: Some("ubuntu:24.04".into()),
                 nested_kvm: false,
@@ -503,6 +539,7 @@ mod tests {
                 disk_gib: 120,
                 max_vcpus: None,
                 max_memory_mib: None,
+                max_disk_gib: None,
                 is_custom_oci: false,
                 image_ref: None,
                 nested_kvm: false,
@@ -515,6 +552,7 @@ mod tests {
                 disk_gib: 120,
                 max_vcpus: None,
                 max_memory_mib: None,
+                max_disk_gib: None,
                 is_custom_oci: false,
                 image_ref: None,
                 nested_kvm: false,
@@ -576,13 +614,22 @@ mod tests {
                     disk_gib: 120,
                 },
             },
-            // Outlier: non-standard disk_gib != 120 must remain separate.
+            // Outlier: disk_gib below base ceiling (32 GiB) must remain separate.
             WarmPoolTarget {
                 count: 1,
                 shape: WarmPoolShape {
                     vcpus: 2,
                     memory_mib: 4_096,
-                    disk_gib: 40,
+                    disk_gib: 20,
+                },
+            },
+            // Outlier: disk_gib above max universal ceiling (120 GiB) must remain separate.
+            WarmPoolTarget {
+                count: 1,
+                shape: WarmPoolShape {
+                    vcpus: 4,
+                    memory_mib: 8_192,
+                    disk_gib: 200,
                 },
             },
             // Outlier: > 32 GiB RAM must remain separate.
@@ -609,7 +656,15 @@ mod tests {
                     shape: WarmPoolShape {
                         vcpus: 2,
                         memory_mib: 4_096,
-                        disk_gib: 40,
+                        disk_gib: 20,
+                    },
+                },
+                WarmPoolTarget {
+                    count: 1,
+                    shape: WarmPoolShape {
+                        vcpus: 4,
+                        memory_mib: 8_192,
+                        disk_gib: 200,
                     },
                 },
                 WarmPoolTarget {
@@ -635,21 +690,42 @@ mod tests {
         let ok_min = WarmPoolShape {
             vcpus: 1,
             memory_mib: 1_024,
-            disk_gib: 120,
+            disk_gib: UNIVERSAL_WARM_POOL_BASE_DISK_GIB,
         };
         let ok_mid = WarmPoolShape {
             vcpus: 8,
             memory_mib: 16_384,
-            disk_gib: 120,
+            disk_gib: 64,
         };
         let ok_max = WarmPoolShape {
             vcpus: 32,
             memory_mib: 32_768,
-            disk_gib: 120,
+            disk_gib: UNIVERSAL_WARM_POOL_MAX_DISK_GIB,
         };
         assert!(is_universal_warm_pool_eligible(ok_min));
         assert!(is_universal_warm_pool_eligible(ok_mid));
         assert!(is_universal_warm_pool_eligible(ok_max));
+        assert!(standby_shape_satisfies_request(
+            UNIVERSAL_WARM_POOL_BASE_SHAPE,
+            true,
+            8,
+            16_384,
+            120,
+        ));
+        assert!(!standby_shape_satisfies_request(
+            UNIVERSAL_WARM_POOL_BASE_SHAPE,
+            true,
+            8,
+            16_384,
+            20,
+        ));
+        assert!(!standby_shape_satisfies_request(
+            UNIVERSAL_WARM_POOL_BASE_SHAPE,
+            true,
+            8,
+            16_384,
+            200,
+        ));
         assert_eq!(
             canonical_warm_pool_shape(ok_mid, true),
             UNIVERSAL_WARM_POOL_BASE_SHAPE
@@ -681,6 +757,11 @@ mod tests {
                 vcpus: 2,
                 memory_mib: 4_096,
                 disk_gib: 20,
+            },
+            WarmPoolShape {
+                vcpus: 2,
+                memory_mib: 4_096,
+                disk_gib: 121,
             },
         ] {
             assert!(!is_universal_warm_pool_eligible(bad), "{bad:?}");
@@ -715,9 +796,10 @@ mod tests {
                 key: "universal-default",
                 vcpus: 1,
                 memory_mib: 1_024,
-                disk_gib: 120,
+                disk_gib: UNIVERSAL_WARM_POOL_BASE_DISK_GIB,
                 max_vcpus: Some(32),
                 max_memory_mib: Some(32_768),
+                max_disk_gib: Some(UNIVERSAL_WARM_POOL_MAX_DISK_GIB),
                 is_custom_oci: false,
                 image_ref: None,
                 nested_kvm: false,
@@ -727,9 +809,10 @@ mod tests {
                 key: "universal-nested",
                 vcpus: 1,
                 memory_mib: 1_024,
-                disk_gib: 120,
+                disk_gib: UNIVERSAL_WARM_POOL_BASE_DISK_GIB,
                 max_vcpus: Some(32),
                 max_memory_mib: Some(32_768),
+                max_disk_gib: Some(UNIVERSAL_WARM_POOL_MAX_DISK_GIB),
                 is_custom_oci: false,
                 image_ref: None,
                 nested_kvm: true,
@@ -765,8 +848,11 @@ mod tests {
 
         let resize_bodies: Arc<std::sync::Mutex<Vec<String>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resize_disk_bodies: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
         let info_calls = Arc::new(AtomicUsize::new(0));
         let resize_bodies_srv = Arc::clone(&resize_bodies);
+        let resize_disk_bodies_srv = Arc::clone(&resize_disk_bodies);
         let info_calls_srv = Arc::clone(&info_calls);
 
         let server = tokio::spawn(async move {
@@ -775,6 +861,7 @@ mod tests {
                     break;
                 };
                 let resize_bodies = Arc::clone(&resize_bodies_srv);
+                let resize_disk_bodies = Arc::clone(&resize_disk_bodies_srv);
                 let info_calls = Arc::clone(&info_calls_srv);
                 tokio::spawn(async move {
                     let mut buf = vec![0_u8; 4096];
@@ -786,6 +873,13 @@ mod tests {
                         if req.starts_with("PUT /api/v1/vm.resize ") {
                             if let Some((_, body)) = req.split_once("\r\n\r\n") {
                                 resize_bodies.lock().unwrap().push(body.to_owned());
+                            }
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        } else if req.starts_with("PUT /api/v1/vm.resize-disk ") {
+                            if let Some((_, body)) = req.split_once("\r\n\r\n") {
+                                resize_disk_bodies.lock().unwrap().push(body.to_owned());
                             }
                             let _ = stream
                                 .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
@@ -814,23 +908,25 @@ mod tests {
             }
         });
 
-        // 1. No-op when target matches base shape -> 0 requests.
+        // 1. No-op when target matches base shape (1c/1G/32G) -> 0 requests.
         resize_standby_for_claim(
             &sock_path,
             UNIVERSAL_WARM_POOL_BASE_SHAPE,
             VmResources {
                 vcpus: 1,
                 memory_mib: 1_024,
-                disk_gib: 120,
+                disk_gib: UNIVERSAL_WARM_POOL_BASE_DISK_GIB,
             },
             Duration::from_secs(2),
         )
         .await
         .expect("no-op resize succeeds");
         assert!(resize_bodies.lock().unwrap().is_empty());
+        assert!(resize_disk_bodies.lock().unwrap().is_empty());
         assert_eq!(info_calls.load(Ordering::SeqCst), 0);
 
-        // 2. Scaling 1c/1G -> 4c/8G sends vm.resize and polls vm.info until >= 8 GiB.
+        // 2. Scaling 1c/1G/32G -> 4c/8G/120G sends vm.resize + vm.resize-disk
+        //    and polls vm.info until >= 8 GiB.
         resize_standby_for_claim(
             &sock_path,
             UNIVERSAL_WARM_POOL_BASE_SHAPE,
@@ -842,13 +938,18 @@ mod tests {
             Duration::from_secs(2),
         )
         .await
-        .expect("resize + virtio-mem convergence succeeds");
+        .expect("resize + disk grow + virtio-mem convergence succeeds");
 
         let bodies = resize_bodies.lock().unwrap();
         assert_eq!(bodies.len(), 1);
         let parsed: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
         assert_eq!(parsed["desired_vcpus"], 4);
         assert_eq!(parsed["desired_ram"], 8_192_u64 * 1024 * 1024);
+        let disk_bodies = resize_disk_bodies.lock().unwrap();
+        assert_eq!(disk_bodies.len(), 1);
+        let disk_parsed: serde_json::Value = serde_json::from_str(&disk_bodies[0]).unwrap();
+        assert_eq!(disk_parsed["id"], STATE_DISK_CH_ID);
+        assert_eq!(disk_parsed["desired_size"], 120_u64 * 1024 * 1024 * 1024);
         assert!(info_calls.load(Ordering::SeqCst) >= 2);
 
         server.abort();
@@ -899,7 +1000,7 @@ mod tests {
             VmResources {
                 vcpus: 4,
                 memory_mib: 8_192,
-                disk_gib: 120,
+                disk_gib: UNIVERSAL_WARM_POOL_BASE_DISK_GIB,
             },
             Duration::from_millis(80),
         )
@@ -977,6 +1078,10 @@ mod tests {
                             let _ = stream
                                 .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
                                 .await;
+                        } else if req.starts_with("PUT /api/v1/vm.resize-disk ") {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                                .await;
                         } else if req.starts_with("GET /api/v1/vm.info ") {
                             let payload = r#"{"state":"Running","memory_actual_size":8589934592}"#;
                             let resp = format!(
@@ -1030,7 +1135,7 @@ mod tests {
             VmResources {
                 vcpus: 1,
                 memory_mib: 1_024,
-                disk_gib: 120,
+                disk_gib: UNIVERSAL_WARM_POOL_BASE_DISK_GIB,
             },
             Duration::from_secs(2),
         )

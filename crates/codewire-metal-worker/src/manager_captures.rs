@@ -1593,6 +1593,8 @@ impl MetalVmManager {
             api_proxy,
             direct_udp,
             balloon_target_mib: 0,
+            last_fstrim_at: None,
+            last_fstrim_io_sample: None,
         };
 
         {

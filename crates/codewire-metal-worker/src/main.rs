@@ -851,15 +851,21 @@ async fn async_main() -> anyhow::Result<()> {
     let manager = Arc::new(manager);
     {
         let periodic_evictor = Arc::clone(&nvme_evictor);
+        let periodic_manager = Arc::clone(&manager);
         let poll_interval = periodic_evictor.config().poll_interval;
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(poll_interval);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_pressured = false;
             loop {
                 interval.tick().await;
-                let _ = periodic_evictor
+                let report = periodic_evictor
                     .check_and_evict_if_pressured_async("periodic")
                     .await;
+                if report.admission_denied != last_pressured || report.triggered {
+                    last_pressured = report.admission_denied;
+                    periodic_manager.notify_capacity_changed();
+                }
             }
         });
     }
@@ -891,6 +897,28 @@ async fn async_main() -> anyhow::Result<()> {
             loop {
                 interval.tick().await;
                 let _ = balloon_manager.reclaim_balloon_once(&balloon_cfg).await;
+            }
+        });
+    }
+    let periodic_fstrim_config =
+        codewire_metal_worker::periodic_fstrim::PeriodicFstrimConfig::from_env();
+    if periodic_fstrim_config.enabled {
+        let fstrim_manager = Arc::clone(&manager);
+        let fstrim_cfg = periodic_fstrim_config.clone();
+        tracing::info!(
+            poll_interval_secs = fstrim_cfg.poll_interval.as_secs(),
+            per_vm_cooldown_secs = fstrim_cfg.per_vm_cooldown.as_secs(),
+            min_vm_age_secs = fstrim_cfg.min_vm_age.as_secs(),
+            budget_ms = fstrim_cfg.budget.as_millis(),
+            max_vms_per_tick = fstrim_cfg.max_vms_per_tick,
+            "starting periodic low-impact idle guest fstrim scheduler"
+        );
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(fstrim_cfg.poll_interval);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let _ = fstrim_manager.run_periodic_fstrim_once(&fstrim_cfg).await;
             }
         });
     }

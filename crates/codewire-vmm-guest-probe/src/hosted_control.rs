@@ -591,6 +591,12 @@ pub const HOSTED_MESSAGE_KIND_ATTACH_VOLUMES: u16 = 6;
 pub const HOSTED_MESSAGE_KIND_DETACH_VOLUMES: u16 = 7;
 /// Wire message kind for [`HostedMessage::TrimFilesystems`].
 pub const HOSTED_MESSAGE_KIND_TRIM_FILESYSTEMS: u16 = 8;
+/// Wire message kind for [`HostedMessage::ResizeStateFilesystem`].
+pub const HOSTED_MESSAGE_KIND_RESIZE_STATE_FILESYSTEM: u16 = 9;
+/// Minimum target byte size accepted by [`HostedResizeStateFilesystem`] (1 GiB).
+pub const MIN_RESIZE_STATE_FILESYSTEM_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum target byte size accepted by [`HostedResizeStateFilesystem`] (16 TiB).
+pub const MAX_RESIZE_STATE_FILESYSTEM_BYTES: u64 = 16_384 * 1024 * 1024 * 1024;
 /// Upper bound on the wall-clock budget for a single [`HostedTrimFilesystems`]
 /// request (10 s).
 pub const MAX_TRIM_FILESYSTEMS_BUDGET_MS: u64 = 10_000;
@@ -708,6 +714,30 @@ pub enum HostedMessage {
     /// guest mounts before sparse snapshot capture or idle suspend (#9045).
     /// Strictly refused in confidential SEV-SNP mode.
     TrimFilesystems(HostedTrimFilesystems),
+    /// Expand the mounted `/state` (`CWSTATE1`) ext4 filesystem online after
+    /// host-side Cloud Hypervisor `PUT /api/v1/vm.resize-disk` (#9109).
+    /// Strictly refused in confidential SEV-SNP mode.
+    ResizeStateFilesystem(HostedResizeStateFilesystem),
+}
+
+/// Online `/state` ext4 expansion request after host-side `vm.resize-disk` (#9109).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedResizeStateFilesystem {
+    /// Expected minimum block-device size in bytes after `vm.resize-disk`
+    /// (`1 GiB..=16 TiB`).
+    pub target_bytes: u64,
+}
+
+impl HostedResizeStateFilesystem {
+    pub fn validate(&self) -> Result<(), HostedControlError> {
+        if self.target_bytes < MIN_RESIZE_STATE_FILESYSTEM_BYTES
+            || self.target_bytes > MAX_RESIZE_STATE_FILESYSTEM_BYTES
+        {
+            return Err(HostedControlError::InvalidContent);
+        }
+        Ok(())
+    }
 }
 
 /// Bounded pre-capture / pre-suspend guest filesystem discard request (#9045).
@@ -1467,6 +1497,7 @@ impl HostedMessage {
             Self::AttachVolumes(_) => HOSTED_MESSAGE_KIND_ATTACH_VOLUMES,
             Self::DetachVolumes(_) => HOSTED_MESSAGE_KIND_DETACH_VOLUMES,
             Self::TrimFilesystems(_) => HOSTED_MESSAGE_KIND_TRIM_FILESYSTEMS,
+            Self::ResizeStateFilesystem(_) => HOSTED_MESSAGE_KIND_RESIZE_STATE_FILESYSTEM,
         }
     }
 
@@ -1517,6 +1548,10 @@ impl HostedMessage {
             Self::TrimFilesystems(trim) => {
                 trim.validate()?;
                 serde_json::to_vec(trim)
+            }
+            Self::ResizeStateFilesystem(resize) => {
+                resize.validate()?;
+                serde_json::to_vec(resize)
             }
         }
         .map_err(|_| HostedControlError::InvalidContent)?;
@@ -1604,6 +1639,9 @@ impl HostedMessage {
             HOSTED_MESSAGE_KIND_TRIM_FILESYSTEMS => Self::TrimFilesystems(
                 serde_json::from_slice(payload).map_err(|_| HostedControlError::InvalidContent)?,
             ),
+            HOSTED_MESSAGE_KIND_RESIZE_STATE_FILESYSTEM => Self::ResizeStateFilesystem(
+                serde_json::from_slice(payload).map_err(|_| HostedControlError::InvalidContent)?,
+            ),
             _ => return Err(HostedControlError::InvalidFraming),
         };
         match &message {
@@ -1616,6 +1654,7 @@ impl HostedMessage {
             Self::DetachVolumes(detach) => crate::volumes::validate_volume_detach(detach)
                 .map_err(|_| HostedControlError::InvalidContent)?,
             Self::TrimFilesystems(trim) => trim.validate()?,
+            Self::ResizeStateFilesystem(resize) => resize.validate()?,
         }
         Ok(message)
     }
@@ -2613,6 +2652,41 @@ mod tests {
         assert_eq!(
             HostedMessage::TrimFilesystems(HostedTrimFilesystems {
                 budget_ms: MAX_TRIM_FILESYSTEMS_BUDGET_MS + 1,
+            })
+            .encode(&key(1), &challenge),
+            Err(HostedControlError::InvalidContent)
+        );
+    }
+
+    #[test]
+    fn resize_state_filesystem_round_trips_and_validates_bounds() {
+        let challenge = [0x66_u8; HOSTED_CHALLENGE_LEN];
+        let target_bytes = 120 * 1024 * 1024 * 1024;
+        let msg =
+            HostedMessage::ResizeStateFilesystem(HostedResizeStateFilesystem { target_bytes });
+        let frame = msg.encode(&key(1), &challenge).unwrap();
+        assert_eq!(
+            HostedMessage::peek_kind(&frame[..HOSTED_REQUEST_HEADER_LEN]).unwrap(),
+            HOSTED_MESSAGE_KIND_RESIZE_STATE_FILESYSTEM
+        );
+        assert_eq!(
+            HostedMessage::decode(&frame, &key(1), &challenge).unwrap(),
+            msg
+        );
+        assert_eq!(
+            HostedMessage::decode(&frame, &key(2), &challenge),
+            Err(HostedControlError::InvalidTag)
+        );
+        assert_eq!(
+            HostedMessage::ResizeStateFilesystem(HostedResizeStateFilesystem {
+                target_bytes: MIN_RESIZE_STATE_FILESYSTEM_BYTES - 1,
+            })
+            .encode(&key(1), &challenge),
+            Err(HostedControlError::InvalidContent)
+        );
+        assert_eq!(
+            HostedMessage::ResizeStateFilesystem(HostedResizeStateFilesystem {
+                target_bytes: MAX_RESIZE_STATE_FILESYSTEM_BYTES + 1,
             })
             .encode(&key(1), &challenge),
             Err(HostedControlError::InvalidContent)

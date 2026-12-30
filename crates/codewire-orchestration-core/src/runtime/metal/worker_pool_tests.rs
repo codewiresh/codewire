@@ -46,6 +46,9 @@ fn sample_capacity(node_name: &str) -> NodeCapacity {
         cached_oci_images: Vec::new(),
         active_vms_by_org: BTreeMap::new(),
         cordoned: false,
+        disk_pressured: false,
+        nvme_used_percent: None,
+        nvme_available_bytes: None,
         transport_zone: None,
     }
 }

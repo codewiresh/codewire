@@ -504,6 +504,12 @@ impl MetalHostedVm {
         hosted::trim_filesystems(&self.running, budget).await
     }
 
+    /// Expands the guest `/state` (`CWSTATE1`) ext4 filesystem online after
+    /// host-side Cloud Hypervisor `PUT /api/v1/vm.resize-disk` (#9109).
+    pub async fn resize_state_filesystem(&self, target_bytes: u64) -> Result<(), PodRuntimeError> {
+        hosted::resize_state_filesystem(&self.running, target_bytes).await
+    }
+
     /// Whether the guest daemon has armed hibernate-on-stop.
     pub fn is_hibernate_armed(&self) -> bool {
         self.sleep.is_hibernate_armed()

@@ -238,6 +238,12 @@ pub(crate) struct ManagedVm {
     /// Last applied `virtio-balloon` target size (MiB) from the closed-loop
     /// memory reclaimer (#9046). Always `0` for confidential SEV-SNP VMs.
     pub(crate) balloon_target_mib: u32,
+    /// Monotonic timestamp of the most recent periodic idle guest `fstrim`
+    /// attempt on this VM (#9109).
+    pub(crate) last_fstrim_at: Option<std::time::Instant>,
+    /// Previous `(timestamp, block_write_bytes)` virtio-blk counter sample
+    /// used to skip active-I/O VMs during periodic idle `fstrim` (#9109).
+    pub(crate) last_fstrim_io_sample: Option<(std::time::Instant, u64)>,
 }
 
 pub(crate) struct LaunchingVm {
@@ -427,6 +433,7 @@ pub struct MetalVmManager {
     pub(crate) warm_pool_metrics: Arc<crate::warm_pool_metrics::WarmPoolMetrics>,
     pub(crate) memory_budget_metrics: Arc<MemoryBudgetMetrics>,
     pub(crate) nvme_evictor_metrics: Arc<NvmeEvictorMetrics>,
+    pub(crate) periodic_fstrim_metrics: Arc<crate::periodic_fstrim::PeriodicFstrimMetrics>,
     pub(crate) nvme_evictor: Option<Arc<NvmePressureEvictor>>,
     pub(crate) inline_binding_metrics: Arc<InlineBindingMetrics>,
     pub(crate) latest_telemetry: Mutex<HashMap<String, VmTelemetrySnapshot>>,
@@ -569,6 +576,8 @@ impl MetalVmManager {
         let warm_pool_metrics = Arc::new(crate::warm_pool_metrics::WarmPoolMetrics::new()?);
         let memory_budget_metrics = Arc::new(MemoryBudgetMetrics::new()?);
         let nvme_evictor_metrics = Arc::new(NvmeEvictorMetrics::new()?);
+        let periodic_fstrim_metrics =
+            Arc::new(crate::periodic_fstrim::PeriodicFstrimMetrics::new()?);
         let inline_binding_metrics = Arc::new(InlineBindingMetrics::new()?);
         let disk_snapshots = Arc::new(SparseSnapshotStore::new(config.snapshot_root.clone()));
         let initial_effective_total =
@@ -608,6 +617,7 @@ impl MetalVmManager {
             warm_pool_metrics,
             memory_budget_metrics,
             nvme_evictor_metrics,
+            periodic_fstrim_metrics,
             nvme_evictor: None,
             inline_binding_metrics,
             latest_telemetry: Mutex::new(HashMap::new()),
@@ -1159,7 +1169,13 @@ impl MetalVmManager {
         out.push_str(&inline_binding_metrics);
         let nvme_evictor_metrics = self.nvme_evictor_metrics.render_prometheus()?;
         out.push_str(&nvme_evictor_metrics);
+        let periodic_fstrim_metrics = self.periodic_fstrim_metrics.render_prometheus()?;
+        out.push_str(&periodic_fstrim_metrics);
         Ok(out)
+    }
+
+    pub fn periodic_fstrim_metrics(&self) -> Arc<crate::periodic_fstrim::PeriodicFstrimMetrics> {
+        Arc::clone(&self.periodic_fstrim_metrics)
     }
 
     pub fn with_nvme_evictor(mut self, evictor: Arc<NvmePressureEvictor>) -> Self {
@@ -1565,9 +1581,25 @@ impl MetalVmManager {
             )));
         }
         if let Some(evictor) = &self.nvme_evictor {
-            let _ = evictor
+            let report = evictor
                 .check_and_evict_if_pressured_async("vm_create")
                 .await;
+            if report.admission_denied {
+                self.notify_capacity_changed();
+                if report.probe_failed {
+                    return Err(WorkerError::CapacityExhausted(format!(
+                        "node {} NVMe statvfs admission probe failed; refusing new VM placement fail-closed",
+                        self.config.node_name,
+                    )));
+                }
+                return Err(WorkerError::CapacityExhausted(format!(
+                    "node {} NVMe storage pressured ({}% used, {} MiB free exceeds {}% admission gate after cache eviction); refusing new VM placement",
+                    self.config.node_name,
+                    report.after.used_percent(),
+                    report.after.available_bytes / (1024 * 1024),
+                    evictor.config().admission_reject_pct,
+                )));
+            }
         }
         let warm_credit_key = self.warm_credit_key_for(&req);
         let (prepared, guard) = match self
@@ -2295,6 +2327,8 @@ impl MetalVmManager {
         }
         let handle = vm.vmm.take();
         vm.balloon_target_mib = 0;
+        vm.last_fstrim_at = None;
+        vm.last_fstrim_io_sample = None;
         Ok(StopVmAcquisition::Acquired {
             record: vm.record.clone(),
             handle,
@@ -3616,6 +3650,17 @@ impl MetalVmManager {
                 }
             }
         }
+        let disk_pressure = self
+            .nvme_evictor
+            .as_ref()
+            .map(|evictor| evictor.disk_pressure_snapshot());
+        let disk_pressured = disk_pressure.is_some_and(|snap| snap.pressured);
+        let nvme_used_percent = disk_pressure
+            .and_then(|snap| snap.stats)
+            .and_then(|stats| u8::try_from(stats.used_percent()).ok());
+        let nvme_available_bytes = disk_pressure
+            .and_then(|snap| snap.stats)
+            .map(|stats| stats.available_bytes);
         NodeCapacity {
             node_name: self.config.node_name.clone(),
             total_vcpus: self.config.total_vcpus,
@@ -3640,6 +3685,9 @@ impl MetalVmManager {
             cached_oci_images,
             active_vms_by_org,
             cordoned: self.is_cordoned(),
+            disk_pressured,
+            nvme_used_percent,
+            nvme_available_bytes,
             transport_zone: self.transport_zone.clone(),
         }
     }

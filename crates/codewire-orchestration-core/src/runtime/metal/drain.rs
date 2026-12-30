@@ -88,7 +88,7 @@ fn plan_peer_assignments(
 ) -> (Vec<(String, String)>, Vec<String>, Vec<String>) {
     let mut peers: Vec<PeerHeadroom> = peer_caps
         .iter()
-        .filter(|cap| cap.node_name != source_node && !cap.cordoned)
+        .filter(|cap| cap.node_name != source_node && !cap.cordoned && !cap.disk_pressured)
         .map(PeerHeadroom::from_capacity)
         .collect();
 
@@ -343,6 +343,9 @@ mod tests {
             cached_oci_images: Vec::new(),
             active_vms_by_org: BTreeMap::new(),
             cordoned,
+            disk_pressured: false,
+            nvme_used_percent: None,
+            nvme_available_bytes: None,
             transport_zone: None,
         }
     }

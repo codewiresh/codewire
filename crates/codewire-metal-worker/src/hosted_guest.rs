@@ -78,11 +78,11 @@ use crate::hosted_guest_sleep::{
     read_supervisor_reply_capturing_records,
 };
 use crate::hosted_guest_warm_pool::{
-    CW_METAL_WARM_POOL_REFILL_CONCURRENCY_ENV, UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
-    UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB, UNIVERSAL_WARM_POOL_MAX_VCPUS, canonical_warm_pool_shape,
-    collapse_universal_warm_pool_targets, is_universal_warm_pool_eligible,
-    parse_warm_pool_refill_concurrency, resize_standby_for_claim, standby_shape_satisfies_request,
-    update_standby_cgroup_and_resize_for_claim,
+    CW_METAL_WARM_POOL_REFILL_CONCURRENCY_ENV, STATE_DISK_CH_ID, UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
+    UNIVERSAL_WARM_POOL_MAX_DISK_GIB, UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB,
+    UNIVERSAL_WARM_POOL_MAX_VCPUS, canonical_warm_pool_shape, collapse_universal_warm_pool_targets,
+    is_universal_warm_pool_eligible, parse_warm_pool_refill_concurrency, resize_standby_for_claim,
+    standby_shape_satisfies_request, update_standby_cgroup_and_resize_for_claim,
 };
 use crate::nvme_evictor::{
     NvmeCacheEvictionTier, NvmeEvictionTier, NvmePressureEvictor, TierEvictionOutcome,
@@ -316,6 +316,7 @@ pub(crate) enum HostedSupervisorReply {
     Woke,
     VolumesDetached,
     FilesystemsTrimmed,
+    StateFilesystemResized,
     ResourcesUpdated,
     Error {
         message: String,
@@ -603,6 +604,22 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                                         }
                                     }
                                 }
+                                HostedSupervisorLiveCommand::ResizeStateFilesystem {
+                                    target_bytes,
+                                } => match vm.resize_state_filesystem(target_bytes).await {
+                                    Ok(()) => {
+                                        let _ = write_supervisor_reply(
+                                            &HostedSupervisorReply::StateFilesystemResized,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        let _ = write_supervisor_reply(
+                                            &HostedSupervisorReply::Error {
+                                                message: err.to_string(),
+                                            },
+                                        );
+                                    }
+                                },
                                 HostedSupervisorLiveCommand::UpdateResources {
                                     vcpus,
                                     memory_mib,
@@ -4311,9 +4328,10 @@ impl HostedGuestVmmBackend {
             }
         };
 
-        let resized_after_golden =
+        let resized_compute_after_golden =
             spec.resources.vcpus != shape.vcpus || spec.resources.memory_mib != shape.memory_mib;
-        if resized_after_golden
+        let grew_disk_after_golden = spec.resources.disk_gib > shape.disk_gib;
+        if (resized_compute_after_golden || grew_disk_after_golden)
             && let Err(err) = resize_standby_for_claim(
                 &api_socket,
                 shape,
@@ -4334,7 +4352,17 @@ impl HostedGuestVmmBackend {
             reader,
             Arc::clone(&self.runtime_logs),
         );
-        if resized_after_golden
+        if grew_disk_after_golden {
+            let target_disk_bytes =
+                u64::from(spec.resources.disk_gib).saturating_mul(1024 * 1024 * 1024);
+            if let Err(err) = live.resize_state_filesystem(target_disk_bytes).await {
+                stop_supervisor_child(child).await;
+                cleanup_dm_thin_on_err(&self.dm_thin);
+                let _ = fs::remove_dir_all(&engine_root);
+                return Some(Err(err));
+            }
+        }
+        if resized_compute_after_golden
             && let Err(err) = live
                 .update_resources(Some(spec.resources.vcpus), Some(spec.resources.memory_mib))
                 .await
@@ -5968,8 +5996,10 @@ impl VmmBackend for HostedGuestVmmBackend {
                 );
                 if let Some(standby) = self.take_warm_standby(&warm_key) {
                     let base_shape = standby.base_shape;
+                    let needs_disk_grow = spec.resources.disk_gib > base_shape.disk_gib;
                     let needs_resize = spec.resources.vcpus != base_shape.vcpus
-                        || spec.resources.memory_mib != base_shape.memory_mib;
+                        || spec.resources.memory_mib != base_shape.memory_mib
+                        || needs_disk_grow;
                     let prebooted_claim_uid = standby.claim_uid.clone();
                     let activate_claim_uid = select_standby_activate_claim_uid(
                         prebooted_claim_uid.as_deref(),
@@ -6208,57 +6238,101 @@ impl VmmBackend for HostedGuestVmmBackend {
                                         stdout,
                                         Arc::clone(&self.runtime_logs),
                                     );
-                                    let claim_uid_override = finalize_standby_claim_uid_override(
-                                        prebooted_claim_uid,
-                                        tokens_ack.inline_bound,
-                                        on_claim_uid_selected.as_ref(),
-                                    );
-                                    let effective_claim_uid =
-                                        claim_uid_override.as_deref().unwrap_or(claim_uid.as_str());
-                                    let handle = VmmHandle { pid, api_socket };
-                                    let log_buf = child.log_buffer();
-                                    log_buf.push_line(b"metal-v2: vm ready (mode=warm-standby)");
-                                    self.vm_logs.attach(&spec.vm_id, log_buf);
-                                    self.standby_uid_slots
-                                        .lock()
-                                        .unwrap_or_else(PoisonError::into_inner)
-                                        .insert(spec.vm_id.clone(), uid_slot);
-                                    self.engine_roots
-                                        .lock()
-                                        .unwrap_or_else(PoisonError::into_inner)
-                                        .insert(spec.vm_id.clone(), (engine_root, owner_uid));
-                                    self.vms
-                                        .lock()
-                                        .unwrap_or_else(PoisonError::into_inner)
-                                        .insert(
-                                            spec.vm_id.clone(),
-                                            ActiveHostedVm {
-                                                child,
-                                                vmm_pid: pid,
-                                                vsock_root,
-                                                vsock_socket,
-                                                owner_uid,
-                                                live,
-                                                has_attached_volumes: false,
-                                            },
-                                        );
-                                    tracing::info!(
-                                        vm_id = %spec.vm_id,
-                                        claim_uid = %effective_claim_uid,
-                                        inline_bound = tokens_ack.inline_bound,
-                                        ?shape,
-                                        ?requested_shape,
-                                        resized_on_claim = needs_resize,
-                                        adopted_standby_cgroup = adopted_cgroup.is_some(),
-                                        "claimed pre-booted warm-pool standby VM"
-                                    );
-                                    return Ok(crate::vmm::VmmLaunchOutcome {
-                                        handle,
-                                        claim_uid_override,
-                                        tokens_ack,
-                                        inline_binding_fallback: capability_fallback,
-                                        adopted_cgroup,
-                                    });
+                                    let disk_resize_res = if needs_disk_grow {
+                                        let target_disk_bytes = u64::from(spec.resources.disk_gib)
+                                            .saturating_mul(1024 * 1024 * 1024);
+                                        live.resize_state_filesystem(target_disk_bytes).await
+                                    } else {
+                                        Ok(())
+                                    };
+                                    match disk_resize_res {
+                                        Err(err) => {
+                                            if let Some(cb) = &on_claim_uid_selected {
+                                                cb(&claim_uid);
+                                            }
+                                            if let Some(pool) = warm_uid_pool {
+                                                teardown_standby_resources(
+                                                    Some(child),
+                                                    engine_root,
+                                                    adopted_cgroup,
+                                                    uid_slot,
+                                                    pool,
+                                                    self.cgroup_manager(),
+                                                )
+                                                .await;
+                                            } else {
+                                                stop_supervisor_child(child).await;
+                                                let _ = fs::remove_dir_all(&engine_root);
+                                            }
+                                            tracing::warn!(
+                                                vm_id = %spec.vm_id,
+                                                base_disk_gib = base_shape.disk_gib,
+                                                target_disk_gib = spec.resources.disk_gib,
+                                                error = %err,
+                                                "warm-pool standby guest online resize2fs failed; falling back to golden/cold boot"
+                                            );
+                                        }
+                                        Ok(()) => {
+                                            let claim_uid_override =
+                                                finalize_standby_claim_uid_override(
+                                                    prebooted_claim_uid,
+                                                    tokens_ack.inline_bound,
+                                                    on_claim_uid_selected.as_ref(),
+                                                );
+                                            let effective_claim_uid = claim_uid_override
+                                                .as_deref()
+                                                .unwrap_or(claim_uid.as_str());
+                                            let handle = VmmHandle { pid, api_socket };
+                                            let log_buf = child.log_buffer();
+                                            log_buf.push_line(
+                                                b"metal-v2: vm ready (mode=warm-standby)",
+                                            );
+                                            self.vm_logs.attach(&spec.vm_id, log_buf);
+                                            self.standby_uid_slots
+                                                .lock()
+                                                .unwrap_or_else(PoisonError::into_inner)
+                                                .insert(spec.vm_id.clone(), uid_slot);
+                                            self.engine_roots
+                                                .lock()
+                                                .unwrap_or_else(PoisonError::into_inner)
+                                                .insert(
+                                                    spec.vm_id.clone(),
+                                                    (engine_root, owner_uid),
+                                                );
+                                            self.vms
+                                                .lock()
+                                                .unwrap_or_else(PoisonError::into_inner)
+                                                .insert(
+                                                    spec.vm_id.clone(),
+                                                    ActiveHostedVm {
+                                                        child,
+                                                        vmm_pid: pid,
+                                                        vsock_root,
+                                                        vsock_socket,
+                                                        owner_uid,
+                                                        live,
+                                                        has_attached_volumes: false,
+                                                    },
+                                                );
+                                            tracing::info!(
+                                                vm_id = %spec.vm_id,
+                                                claim_uid = %effective_claim_uid,
+                                                inline_bound = tokens_ack.inline_bound,
+                                                ?shape,
+                                                ?requested_shape,
+                                                resized_on_claim = needs_resize,
+                                                adopted_standby_cgroup = adopted_cgroup.is_some(),
+                                                "claimed pre-booted warm-pool standby VM"
+                                            );
+                                            return Ok(crate::vmm::VmmLaunchOutcome {
+                                                handle,
+                                                claim_uid_override,
+                                                tokens_ack,
+                                                inline_binding_fallback: capability_fallback,
+                                                adopted_cgroup,
+                                            });
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -6589,6 +6663,54 @@ impl VmmBackend for HostedGuestVmmBackend {
             },
         )
         .await
+    }
+
+    async fn resize_disk(
+        &self,
+        vm_id: &str,
+        handle: &VmmHandle,
+        disk_gib: u32,
+    ) -> Result<crate::vmm::DiskResizeOutcome, WorkerError> {
+        // dm-thin volumes resize offline via LVM2 lvextend + e2fsck + resize2fs.
+        if self.dm_thin.is_some() {
+            return Ok(crate::vmm::DiskResizeOutcome::RequiresRestart);
+        }
+        let live = self
+            .vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .map(|vm| Arc::clone(&vm.live));
+        let Some(live) = live else {
+            return Ok(crate::vmm::DiskResizeOutcome::RequiresRestart);
+        };
+        let target_bytes = u64::from(disk_gib).saturating_mul(1024 * 1024 * 1024);
+        if let Err(err) = ch_api::vm_resize_disk(
+            &handle.api_socket,
+            STATE_DISK_CH_ID,
+            target_bytes,
+            ch_api::DEFAULT_CH_API_TIMEOUT,
+        )
+        .await
+        {
+            tracing::warn!(
+                vm_id = %vm_id,
+                disk_gib,
+                error = %err,
+                "Cloud Hypervisor vm.resize-disk failed; falling back to offline disk resize on restart"
+            );
+            return Ok(crate::vmm::DiskResizeOutcome::RequiresRestart);
+        }
+        if let Err(err) = live.resize_state_filesystem(target_bytes).await {
+            tracing::warn!(
+                vm_id = %vm_id,
+                disk_gib,
+                error = %err,
+                "guest online resize2fs failed after vm.resize-disk; falling back to offline disk resize on restart"
+            );
+            return Ok(crate::vmm::DiskResizeOutcome::RequiresRestart);
+        }
+        Ok(crate::vmm::DiskResizeOutcome::AppliedOnline)
     }
 
     async fn snapshot(
@@ -6999,14 +7121,15 @@ impl VmmBackend for HostedGuestVmmBackend {
                     if let Some(ref img) = image_ref {
                         warm_pool_images.push(img.clone());
                     }
-                    let (max_vcpus, max_memory_mib) =
+                    let (max_vcpus, max_memory_mib, max_disk_gib) =
                         if pool.universal_enabled && is_universal_warm_pool_eligible(key.shape) {
                             (
                                 Some(UNIVERSAL_WARM_POOL_MAX_VCPUS),
                                 Some(UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB),
+                                Some(UNIVERSAL_WARM_POOL_MAX_DISK_GIB),
                             )
                         } else {
-                            (None, None)
+                            (None, None, None)
                         };
                     warm_pool.push(crate::types::WarmPoolSlotHint {
                         vcpus: key.shape.vcpus,
@@ -7014,6 +7137,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                         disk_gib: key.shape.disk_gib,
                         max_vcpus,
                         max_memory_mib,
+                        max_disk_gib,
                         image_ref,
                         nested_kvm: key.nested_kvm,
                         ready_count: u32::try_from(queue.len()).unwrap_or(u32::MAX),
@@ -7091,14 +7215,15 @@ impl VmmBackend for HostedGuestVmmBackend {
                                     .map(|s| (*s).to_owned())
                             })
                     });
-                    let (max_vcpus, max_memory_mib) =
+                    let (max_vcpus, max_memory_mib, max_disk_gib) =
                         if pool.universal_enabled && is_universal_warm_pool_eligible(key.shape) {
                             (
                                 Some(UNIVERSAL_WARM_POOL_MAX_VCPUS),
                                 Some(UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB),
+                                Some(UNIVERSAL_WARM_POOL_MAX_DISK_GIB),
                             )
                         } else {
-                            (None, None)
+                            (None, None, None)
                         };
                     crate::hosted_guest_warm_pool::WarmQueueEvictionCandidate {
                         key: key.clone(),
@@ -7107,6 +7232,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                         disk_gib: key.shape.disk_gib,
                         max_vcpus,
                         max_memory_mib,
+                        max_disk_gib,
                         is_custom_oci: key.oci_build_id.is_some(),
                         image_ref,
                         nested_kvm: key.nested_kvm,

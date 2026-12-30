@@ -286,10 +286,9 @@ impl MetalScheduler {
             .iter()
             .filter(|snapshot| {
                 !snapshot.unhealthy_until.is_some_and(|until| now < until)
-                    && snapshot
-                        .capacity
-                        .as_ref()
-                        .is_some_and(|cap| cap.sev_snp_capable && !cap.cordoned)
+                    && snapshot.capacity.as_ref().is_some_and(|cap| {
+                        cap.sev_snp_capable && !cap.cordoned && !cap.disk_pressured
+                    })
             })
             .count();
         u32::try_from(count).unwrap_or(u32::MAX)
@@ -310,11 +309,18 @@ impl MetalScheduler {
                 .last_local_commit
                 .is_some_and(|at| now.duration_since(at) < Duration::from_millis(500))
                 && slot.capacity.as_ref().is_some_and(|prev| {
-                    cap.cordoned == prev.cordoned && cap.active_vms < prev.active_vms
+                    cap.cordoned == prev.cordoned
+                        && cap.disk_pressured == prev.disk_pressured
+                        && cap.active_vms < prev.active_vms
                 });
             if in_flight_create {
                 match slot.capacity.as_mut() {
-                    Some(prev) => prev.cordoned = cap.cordoned,
+                    Some(prev) => {
+                        prev.cordoned = cap.cordoned;
+                        prev.disk_pressured = cap.disk_pressured;
+                        prev.nvme_used_percent = cap.nvme_used_percent;
+                        prev.nvme_available_bytes = cap.nvme_available_bytes;
+                    }
                     None => slot.capacity = Some(cap),
                 }
             } else if !stale_after_commit {
@@ -510,7 +516,7 @@ impl MetalScheduler {
             let Some(cap) = snapshot.capacity.as_ref() else {
                 continue;
             };
-            if cap.cordoned {
+            if cap.cordoned || cap.disk_pressured {
                 continue;
             }
             if require_sev_snp && !cap.sev_snp_capable {
@@ -729,7 +735,12 @@ fn apply_refreshed_capacity(slot: &mut NodeSnapshot, cap: NodeCapacity, now: Ins
     // creates on this or sibling nodes can never be double-booked.
     if slot.reserved_vms > 0 {
         match slot.capacity.as_mut() {
-            Some(prev) => prev.cordoned = cap.cordoned,
+            Some(prev) => {
+                prev.cordoned = cap.cordoned;
+                prev.disk_pressured = cap.disk_pressured;
+                prev.nvme_used_percent = cap.nvme_used_percent;
+                prev.nvme_available_bytes = cap.nvme_available_bytes;
+            }
             None => slot.capacity = Some(cap),
         }
     } else {

@@ -559,6 +559,8 @@ impl MetalVmManager {
         vm.replacing = true;
         let old_handle = vm.vmm.take();
         vm.balloon_target_mib = 0;
+        vm.last_fstrim_at = None;
+        vm.last_fstrim_io_sample = None;
         Ok(ReplaceOutcome::Acquired(Box::new(ReplaceAcquisition {
             record: vm.record.clone(),
             old_handle,

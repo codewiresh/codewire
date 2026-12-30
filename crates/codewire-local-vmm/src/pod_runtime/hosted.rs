@@ -561,6 +561,20 @@ pub(super) async fn trim_filesystems(
     Ok(())
 }
 
+/// Sends an authenticated [`HostedMessage::ResizeStateFilesystem`] request to
+/// a running guest so PID 1 expands `/state` (`CWSTATE1`) online after
+/// host-side Cloud Hypervisor `PUT /api/v1/vm.resize-disk` (#9109).
+pub(super) async fn resize_state_filesystem(
+    running: &RunningVm,
+    target_bytes: u64,
+) -> Result<(), PodRuntimeError> {
+    let msg = HostedMessage::ResizeStateFilesystem(
+        codewire_vmm_guest_probe::hosted_control::HostedResizeStateFilesystem { target_bytes },
+    );
+    running.send_hosted(&msg).await?;
+    Ok(())
+}
+
 /// Guest-to-host control channels: vsock `7784` (suspend, hibernate,
 /// `rebind-ok`, `bound`) and guest log forwarding. Opened immediately on both
 /// cold and restored boots without opening Pod TCP ports `7777`/`2222`.

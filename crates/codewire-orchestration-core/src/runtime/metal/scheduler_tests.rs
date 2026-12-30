@@ -245,6 +245,7 @@ async fn two_node_scheduler_prefers_warm_standby_and_cached_oci_hits() {
             disk_gib: 20,
             max_vcpus: None,
             max_memory_mib: None,
+            max_disk_gib: None,
             image_ref: None,
             nested_kvm: false,
             ready_count: 1,
@@ -317,6 +318,7 @@ async fn two_node_scheduler_fails_over_on_503_to_healthy_second_node() {
             disk_gib: 20,
             max_vcpus: None,
             max_memory_mib: None,
+            max_disk_gib: None,
             image_ref: None,
             nested_kvm: false,
             ready_count: 2,
@@ -406,6 +408,7 @@ async fn two_node_scheduler_fails_over_when_first_node_is_unreachable() {
             disk_gib: 20,
             max_vcpus: None,
             max_memory_mib: None,
+            max_disk_gib: None,
             image_ref: None,
             nested_kvm: false,
             ready_count: 1,
@@ -458,6 +461,7 @@ async fn two_node_scheduler_skips_warm_pool_saturated_16gib_node_for_12gib_vm() 
             disk_gib: 120,
             max_vcpus: None,
             max_memory_mib: None,
+            max_disk_gib: None,
             image_ref: None,
             nested_kvm: false,
             ready_count: 8,
@@ -622,6 +626,7 @@ async fn confidential_create_schedules_strictly_on_sev_snp_node_with_zero_fallba
             disk_gib: 20,
             max_vcpus: None,
             max_memory_mib: None,
+            max_disk_gib: None,
             image_ref: None,
             nested_kvm: false,
             ready_count: 4,
@@ -811,6 +816,7 @@ async fn multishape_scheduler_routes_large_8c_16g_and_4c_8g_to_warm_standby_with
             disk_gib: 20,
             max_vcpus: None,
             max_memory_mib: None,
+            max_disk_gib: None,
             image_ref: None,
             nested_kvm: false,
             ready_count: 1,
@@ -824,6 +830,7 @@ async fn multishape_scheduler_routes_large_8c_16g_and_4c_8g_to_warm_standby_with
             disk_gib: 20,
             max_vcpus: None,
             max_memory_mib: None,
+            max_disk_gib: None,
             image_ref: None,
             nested_kvm: false,
             ready_count: 1,
@@ -882,6 +889,7 @@ async fn cow_scheduler_avoids_overpacking_warm_node_whose_active_ram_cannot_abso
             disk_gib: 20,
             max_vcpus: None,
             max_memory_mib: None,
+            max_disk_gib: None,
             image_ref: None,
             nested_kvm: false,
             ready_count: 2,
@@ -921,6 +929,7 @@ fn warm_slot_matches_universal_envelope_and_preserves_legacy_exact_match() {
         disk_gib: 120,
         max_vcpus: Some(32),
         max_memory_mib: Some(32_768),
+        max_disk_gib: None,
         image_ref: None,
         nested_kvm: false,
         ready_count: 5,
@@ -1018,6 +1027,7 @@ fn warm_slot_matches_universal_envelope_and_preserves_legacy_exact_match() {
         disk_gib: 120,
         max_vcpus: None,
         max_memory_mib: None,
+        max_disk_gib: None,
         image_ref: None,
         nested_kvm: false,
         ready_count: 2,
@@ -1452,6 +1462,9 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
             sev_snp_capable: false,
             inline_async_access: true,
             cordoned: false,
+            disk_pressured: false,
+            nvme_used_percent: None,
+            nvme_available_bytes: None,
             transport_zone: None,
             active_vms_by_org: BTreeMap::new(),
             warm_pool: Vec::new(),
@@ -1477,6 +1490,9 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
             sev_snp_capable: false,
             inline_async_access: true,
             cordoned: false,
+            disk_pressured: false,
+            nvme_used_percent: None,
+            nvme_available_bytes: None,
             transport_zone: None,
             active_vms_by_org: BTreeMap::new(),
             warm_pool: Vec::new(),
@@ -1626,6 +1642,9 @@ fn mock_node_capacity(
         sev_snp_capable: false,
         inline_async_access: true,
         cordoned: false,
+        disk_pressured: false,
+        nvme_used_percent: None,
+        nvme_available_bytes: None,
         transport_zone: None,
         active_vms_by_org,
         warm_pool: Vec::new(),
@@ -2198,5 +2217,85 @@ async fn scheduler_respects_overcommit_spillover_sev_snp_clamp_and_proportional_
             .is_node_eligible(&client, &config, 1, "org-1", vm_32g, None, false, false)
             .await,
         "node with exact 33_056 MiB free must admit 32 GiB VM"
+    );
+}
+
+#[tokio::test]
+async fn scheduler_routes_around_disk_pressured_nodes_and_matches_grow_on_demand_warm_standbys() {
+    let client = reqwest::Client::new();
+    let config = MetalDriverConfig {
+        endpoints: vec![
+            MetalWorkerEndpoint {
+                node_name: "node-pressured".into(),
+                base_url: "http://127.0.0.1:1".into(),
+            },
+            MetalWorkerEndpoint {
+                node_name: "node-healthy".into(),
+                base_url: "http://127.0.0.1:2".into(),
+            },
+        ],
+        auth_token: "test-token".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-1").unwrap(),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    };
+    let sched = scheduler::MetalScheduler::with_valkey(2, Duration::from_secs(60), None);
+
+    let mut cap0 = mock_node_capacity("node-pressured", 64, 4, 65_536, 4_096, 2, BTreeMap::new());
+    cap0.disk_pressured = true;
+    cap0.nvme_used_percent = Some(88);
+    cap0.nvme_available_bytes = Some(800 * 1024 * 1024 * 1024);
+
+    let mut cap1 = mock_node_capacity("node-healthy", 64, 16, 65_536, 16_384, 8, BTreeMap::new());
+    cap1.nvme_used_percent = Some(52);
+    cap1.warm_pool = vec![WarmPoolSlotHint {
+        vcpus: 1,
+        memory_mib: 1_024,
+        disk_gib: 32,
+        max_vcpus: Some(32),
+        max_memory_mib: Some(32_768),
+        max_disk_gib: Some(120),
+        image_ref: None,
+        nested_kvm: false,
+        ready_count: 2,
+    }];
+
+    sched.apply_pushed_capacity(0, cap0.clone());
+    sched.apply_pushed_capacity(1, cap1.clone());
+
+    let req_120g = VmResources {
+        vcpus: 4,
+        memory_mib: 8_192,
+        disk_gib: 120,
+    };
+
+    // Universal 32 GiB warm standby with max_disk_gib = Some(120) matches 120 GiB requests.
+    assert!(cap1.warm_pool[0].matches_shape(4, 8_192, 120, false));
+    assert!(!cap1.warm_pool[0].matches_shape(4, 8_192, 200, false));
+
+    // Disk-pressured node 0 is excluded; scheduler routes exclusively to healthy node 1.
+    let ranked = sched
+        .rank_candidates(&client, &config, "org-1", req_120g, None, false, false, 0)
+        .await;
+    assert_eq!(ranked, vec![1]);
+    assert!(
+        !sched
+            .is_node_eligible(&client, &config, 0, "org-1", req_120g, None, false, false)
+            .await
+    );
+
+    // Once NVMe pressure clears on node 0, it becomes eligible again.
+    cap0.disk_pressured = false;
+    cap0.nvme_used_percent = Some(72);
+    sched.apply_pushed_capacity(0, cap0);
+    assert!(
+        sched
+            .is_node_eligible(&client, &config, 0, "org-1", req_120g, None, false, false)
+            .await
     );
 }

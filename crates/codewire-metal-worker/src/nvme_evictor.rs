@@ -37,10 +37,12 @@ pub const CW_METAL_NVME_EVICT_LOW_WATERMARK_PCT_ENV: &str = "CW_METAL_NVME_EVICT
 pub const CW_METAL_NVME_EVICT_MIN_FREE_BYTES_ENV: &str = "CW_METAL_NVME_EVICT_MIN_FREE_BYTES";
 pub const CW_METAL_NVME_EVICT_POLL_INTERVAL_SECS_ENV: &str =
     "CW_METAL_NVME_EVICT_POLL_INTERVAL_SECS";
+pub const CW_METAL_NVME_ADMISSION_REJECT_PCT_ENV: &str = "CW_METAL_NVME_ADMISSION_REJECT_PCT";
 
-/// Safe default thresholds matching #9039.
+/// Safe default thresholds matching #9039 and #9109.
 pub const DEFAULT_NVME_HIGH_WATERMARK_PCT: u8 = 85;
 pub const DEFAULT_NVME_LOW_WATERMARK_PCT: u8 = 75;
+pub const DEFAULT_NVME_ADMISSION_REJECT_PCT: u8 = 85;
 pub const DEFAULT_NVME_MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
 pub const DEFAULT_NVME_POLL_INTERVAL_SECS: u64 = 30;
 
@@ -51,6 +53,9 @@ pub const NVME_PRESSURE_EVICTED_BYTES_TOTAL_METRIC: &str =
 pub const NVME_FREE_BYTES_METRIC: &str = "metal_worker_nvme_free_bytes";
 pub const NVME_TOTAL_BYTES_METRIC: &str = "metal_worker_nvme_total_bytes";
 pub const NVME_USED_PERCENT_METRIC: &str = "metal_worker_nvme_used_percent";
+pub const NVME_ADMISSION_REJECTIONS_TOTAL_METRIC: &str =
+    "metal_worker_nvme_admission_rejections_total";
+pub const NVME_DISK_PRESSURED_METRIC: &str = "metal_worker_nvme_disk_pressured";
 
 /// Closed set of cache eviction tiers, ordered from cheapest-to-rebuild to
 /// most-expensive-to-rebuild.
@@ -81,11 +86,13 @@ impl NvmeEvictionTier {
     ];
 }
 
-/// Configurable high/low watermark and minimum-free-bytes thresholds.
+/// Configurable high/low watermark, fail-closed admission ceiling, and
+/// minimum-free-bytes thresholds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NvmeEvictorConfig {
     pub high_watermark_pct: u8,
     pub low_watermark_pct: u8,
+    pub admission_reject_pct: u8,
     pub min_free_bytes: u64,
     pub poll_interval: Duration,
 }
@@ -95,6 +102,7 @@ impl Default for NvmeEvictorConfig {
         Self {
             high_watermark_pct: DEFAULT_NVME_HIGH_WATERMARK_PCT,
             low_watermark_pct: DEFAULT_NVME_LOW_WATERMARK_PCT,
+            admission_reject_pct: DEFAULT_NVME_ADMISSION_REJECT_PCT,
             min_free_bytes: DEFAULT_NVME_MIN_FREE_BYTES,
             poll_interval: Duration::from_secs(DEFAULT_NVME_POLL_INTERVAL_SECS),
         }
@@ -104,11 +112,14 @@ impl Default for NvmeEvictorConfig {
 impl NvmeEvictorConfig {
     /// Parse configuration from environment variables with safe clamping.
     pub fn from_env() -> Self {
-        Self::from_raw(
+        Self::from_raw_with_admission(
             std::env::var(CW_METAL_NVME_EVICT_HIGH_WATERMARK_PCT_ENV)
                 .ok()
                 .as_deref(),
             std::env::var(CW_METAL_NVME_EVICT_LOW_WATERMARK_PCT_ENV)
+                .ok()
+                .as_deref(),
+            std::env::var(CW_METAL_NVME_ADMISSION_REJECT_PCT_ENV)
                 .ok()
                 .as_deref(),
             std::env::var(CW_METAL_NVME_EVICT_MIN_FREE_BYTES_ENV)
@@ -126,6 +137,16 @@ impl NvmeEvictorConfig {
         min_free_raw: Option<&str>,
         poll_secs_raw: Option<&str>,
     ) -> Self {
+        Self::from_raw_with_admission(high_raw, low_raw, None, min_free_raw, poll_secs_raw)
+    }
+
+    pub fn from_raw_with_admission(
+        high_raw: Option<&str>,
+        low_raw: Option<&str>,
+        admission_raw: Option<&str>,
+        min_free_raw: Option<&str>,
+        poll_secs_raw: Option<&str>,
+    ) -> Self {
         let high_watermark_pct = high_raw
             .and_then(|s| s.trim().parse::<u8>().ok())
             .unwrap_or(DEFAULT_NVME_HIGH_WATERMARK_PCT)
@@ -135,6 +156,11 @@ impl NvmeEvictorConfig {
             .and_then(|s| s.trim().parse::<u8>().ok())
             .unwrap_or(DEFAULT_NVME_LOW_WATERMARK_PCT)
             .clamp(10, max_low);
+        let admission_reject_pct = admission_raw
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(DEFAULT_NVME_ADMISSION_REJECT_PCT)
+            .clamp(50, 98)
+            .max(high_watermark_pct);
         let min_free_bytes = min_free_raw
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_NVME_MIN_FREE_BYTES);
@@ -145,9 +171,26 @@ impl NvmeEvictorConfig {
         Self {
             high_watermark_pct,
             low_watermark_pct,
+            admission_reject_pct,
             min_free_bytes,
             poll_interval: Duration::from_secs(poll_secs),
         }
+    }
+
+    /// Returns `true` when real NVMe usage strictly exceeds the fail-closed
+    /// admission gate (`> admission_reject_pct`, default >85%) or available
+    /// bytes fall below `min_free_bytes` (#9109).
+    pub fn is_admission_pressured(&self, stats: FsSpaceStats) -> bool {
+        if stats.total_bytes == 0 {
+            return false;
+        }
+        if stats.available_bytes < self.min_free_bytes {
+            return true;
+        }
+        let used_bytes = u128::from(stats.used_bytes());
+        let total_bytes = u128::from(stats.total_bytes);
+        used_bytes.saturating_mul(100)
+            > total_bytes.saturating_mul(u128::from(self.admission_reject_pct))
     }
 
     /// Returns `true` when filesystem space exceeds the high watermark or
@@ -339,10 +382,24 @@ impl NvmeCacheEvictionTier for UffdChunkEvictionTier {
     }
 }
 
+/// Real-time NVMe disk-pressure snapshot evaluated by `statvfs` for
+/// `NodeCapacity` reporting and fail-closed admission (#9109).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskPressureSnapshot {
+    pub pressured: bool,
+    pub probe_failed: bool,
+    pub stats: Option<FsSpaceStats>,
+}
+
 /// Summary of one pressure-eviction pass across monitored roots.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PressureEvictionReport {
     pub triggered: bool,
+    /// True when real NVMe usage remains above the fail-closed admission gate
+    /// after cache eviction (or `statvfs` failed on all monitored roots).
+    pub admission_denied: bool,
+    /// True when `statvfs` failed on every monitored root (fail-closed).
+    pub probe_failed: bool,
     pub before: FsSpaceStats,
     pub after: FsSpaceStats,
     pub evicted_entries_total: usize,
@@ -358,8 +415,11 @@ pub struct NvmeEvictorMetrics {
     free_bytes_gauge: IntGauge,
     total_bytes_gauge: IntGauge,
     used_percent_gauge: IntGauge,
+    admission_rejections_total: prometheus::IntCounter,
+    disk_pressured_gauge: IntGauge,
     evictions_count_atomic: AtomicU64,
     evicted_bytes_atomic: AtomicU64,
+    admission_rejections_atomic: AtomicU64,
 }
 
 impl NvmeEvictorMetrics {
@@ -402,6 +462,18 @@ impl NvmeEvictorMetrics {
         ))
         .map_err(|err| WorkerError::Vmm(format!("register nvme evictor metric: {err}")))?;
 
+        let admission_rejections_total = prometheus::IntCounter::with_opts(Opts::new(
+            NVME_ADMISSION_REJECTIONS_TOTAL_METRIC,
+            "Total VM create requests rejected by the fail-closed NVMe statvfs admission gate",
+        ))
+        .map_err(|err| WorkerError::Vmm(format!("register nvme evictor metric: {err}")))?;
+
+        let disk_pressured_gauge = IntGauge::with_opts(Opts::new(
+            NVME_DISK_PRESSURED_METRIC,
+            "1 when real NVMe usage exceeds the fail-closed admission gate (>85%) or statvfs fails, 0 otherwise",
+        ))
+        .map_err(|err| WorkerError::Vmm(format!("register nvme evictor metric: {err}")))?;
+
         // Pre-initialize all 4 bounded tier series to 0 so Prometheus scrape
         // always exposes the full tier schema from boot.
         for tier in NvmeEvictionTier::ALL {
@@ -415,6 +487,8 @@ impl NvmeEvictorMetrics {
             Box::new(free_bytes_gauge.clone()),
             Box::new(total_bytes_gauge.clone()),
             Box::new(used_percent_gauge.clone()),
+            Box::new(admission_rejections_total.clone()),
+            Box::new(disk_pressured_gauge.clone()),
         ] {
             registry
                 .register(collector)
@@ -428,8 +502,11 @@ impl NvmeEvictorMetrics {
             free_bytes_gauge,
             total_bytes_gauge,
             used_percent_gauge,
+            admission_rejections_total,
+            disk_pressured_gauge,
             evictions_count_atomic: AtomicU64::new(0),
             evicted_bytes_atomic: AtomicU64::new(0),
+            admission_rejections_atomic: AtomicU64::new(0),
         })
     }
 
@@ -440,6 +517,20 @@ impl NvmeEvictorMetrics {
             .set(i64::try_from(stats.total_bytes).unwrap_or(i64::MAX));
         self.used_percent_gauge
             .set(i64::try_from(stats.used_percent()).unwrap_or(100));
+    }
+
+    pub fn set_disk_pressured(&self, pressured: bool) {
+        self.disk_pressured_gauge.set(i64::from(pressured));
+    }
+
+    pub fn record_admission_rejection(&self) {
+        self.admission_rejections_total.inc();
+        self.admission_rejections_atomic
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn admission_rejections(&self) -> u64 {
+        self.admission_rejections_atomic.load(Ordering::Acquire)
     }
 
     pub fn record_eviction(&self, tier: NvmeEvictionTier, entries: usize, bytes: u64) {
@@ -571,19 +662,67 @@ impl NvmePressureEvictor {
             .unwrap_or_default()
     }
 
+    /// Probe monitored roots and return a real-time [`DiskPressureSnapshot`]
+    /// for `NodeCapacity` reporting. Fails closed (`pressured = true`) when
+    /// monitored roots are configured but every `statvfs` probe fails.
+    pub fn disk_pressure_snapshot(&self) -> DiskPressureSnapshot {
+        if self.monitored_roots.is_empty() {
+            return DiskPressureSnapshot::default();
+        }
+        let Some((_, stats)) = self.probe_most_pressured() else {
+            self.metrics.set_disk_pressured(true);
+            return DiskPressureSnapshot {
+                pressured: true,
+                probe_failed: true,
+                stats: None,
+            };
+        };
+        let pressured = self.config.is_admission_pressured(stats);
+        self.metrics.record_space(stats);
+        self.metrics.set_disk_pressured(pressured);
+        DiskPressureSnapshot {
+            pressured,
+            probe_failed: false,
+            stats: Some(stats),
+        }
+    }
+
     /// Evaluate NVMe free space across monitored roots; if above the high
     /// watermark (or below `min_free_bytes`), progressively evict unreferenced
     /// cache entries across tiers until free space recovers to the low
     /// watermark or all tiers are exhausted.
     pub fn check_and_evict_if_pressured(&self, trigger: &'static str) -> PressureEvictionReport {
-        let Some((root, before)) = self.probe_most_pressured() else {
+        if self.monitored_roots.is_empty() {
             return PressureEvictionReport::default();
+        }
+        let Some((root, before)) = self.probe_most_pressured() else {
+            self.metrics.set_disk_pressured(true);
+            if trigger == "vm_create" {
+                self.metrics.record_admission_rejection();
+            }
+            tracing::warn!(
+                trigger,
+                "NVMe statvfs probe failed on all monitored roots; failing closed for admission"
+            );
+            return PressureEvictionReport {
+                triggered: false,
+                admission_denied: true,
+                probe_failed: true,
+                ..PressureEvictionReport::default()
+            };
         };
         self.metrics.record_space(before);
 
         if !self.config.is_above_high_watermark(before) {
+            let admission_denied = self.config.is_admission_pressured(before);
+            self.metrics.set_disk_pressured(admission_denied);
+            if admission_denied && trigger == "vm_create" {
+                self.metrics.record_admission_rejection();
+            }
             return PressureEvictionReport {
                 triggered: false,
+                admission_denied,
+                probe_failed: false,
                 before,
                 after: before,
                 evicted_entries_total: 0,
@@ -605,8 +744,15 @@ impl NvmePressureEvictor {
         self.metrics.record_space(before);
         let target_reclaim = self.config.bytes_to_reclaim(before);
         if target_reclaim == 0 {
+            let admission_denied = self.config.is_admission_pressured(before);
+            self.metrics.set_disk_pressured(admission_denied);
+            if admission_denied && trigger == "vm_create" {
+                self.metrics.record_admission_rejection();
+            }
             return PressureEvictionReport {
                 triggered: false,
+                admission_denied,
+                probe_failed: false,
                 before,
                 after: before,
                 evicted_entries_total: 0,
@@ -670,6 +816,11 @@ impl NvmePressureEvictor {
 
         let after = self.probe.probe(&root).unwrap_or(before);
         self.metrics.record_space(after);
+        let admission_denied = self.config.is_admission_pressured(after);
+        self.metrics.set_disk_pressured(admission_denied);
+        if admission_denied && trigger == "vm_create" {
+            self.metrics.record_admission_rejection();
+        }
 
         if evicted_entries_total > 0 {
             tracing::warn!(
@@ -681,6 +832,8 @@ impl NvmePressureEvictor {
                 after_free_bytes = after.available_bytes,
                 high_watermark_pct = self.config.high_watermark_pct,
                 low_watermark_pct = self.config.low_watermark_pct,
+                admission_reject_pct = self.config.admission_reject_pct,
+                admission_denied,
                 evicted_entries_total,
                 reclaimed_bytes_total,
                 "NVMe free-space watermark pressure eviction completed"
@@ -692,12 +845,16 @@ impl NvmePressureEvictor {
                 used_pct = after.used_percent(),
                 free_bytes = after.available_bytes,
                 high_watermark_pct = self.config.high_watermark_pct,
+                admission_reject_pct = self.config.admission_reject_pct,
+                admission_denied,
                 "NVMe free space above high watermark but no unreferenced cache entries available to evict"
             );
         }
 
         PressureEvictionReport {
             triggered: true,
+            admission_denied,
+            probe_failed: false,
             before,
             after,
             evicted_entries_total,

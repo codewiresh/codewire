@@ -392,6 +392,11 @@ pub struct WarmPoolSlotHint {
     /// claim via `virtio-mem` hotplug (`None` means exact-shape match only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_memory_mib: Option<u32>,
+    /// Maximum workspace disk size (GiB) this warm standby can expand to
+    /// in-place on claim via `vm.resize-disk` + guest online `resize2fs`
+    /// (`None` means exact-disk match only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_disk_gib: Option<u32>,
     /// `None` for the baked default workspace image; `Some(ref)` for a cached
     /// custom OCI image reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -420,9 +425,13 @@ impl WarmPoolSlotHint {
         disk_gib: u32,
         nested_kvm: bool,
     ) -> bool {
-        if self.ready_count == 0 || self.disk_gib != disk_gib || self.nested_kvm != nested_kvm {
+        if self.ready_count == 0 || self.nested_kvm != nested_kvm {
             return false;
         }
+        let disk_ok = match self.max_disk_gib {
+            Some(max_disk_gib) => disk_gib >= self.disk_gib && disk_gib <= max_disk_gib,
+            None => self.disk_gib == disk_gib,
+        };
         let vcpu_ok = match self.max_vcpus {
             Some(max_vcpus) => vcpus >= self.vcpus && vcpus <= max_vcpus,
             None => self.vcpus == vcpus,
@@ -431,7 +440,7 @@ impl WarmPoolSlotHint {
             Some(max_memory_mib) => memory_mib >= self.memory_mib && memory_mib <= max_memory_mib,
             None => self.memory_mib == memory_mib,
         };
-        vcpu_ok && mem_ok
+        disk_ok && vcpu_ok && mem_ok
     }
 }
 
@@ -494,6 +503,19 @@ pub struct NodeCapacity {
     /// refusing new non-migration VM placement (#8109 M2).
     #[serde(default)]
     pub cordoned: bool,
+    /// True when real NVMe filesystem usage remains above the fail-closed
+    /// admission gate (>85% after cache eviction), refusing new VM placement
+    /// and signaling `MetalScheduler` to route creates to healthier nodes (#9109).
+    #[serde(default)]
+    pub disk_pressured: bool,
+    /// Highest real NVMe filesystem used percentage (`0..=100`) observed across
+    /// monitored worker roots via `statvfs`, when available (#9109).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nvme_used_percent: Option<u8>,
+    /// Available NVMe bytes on the most-pressured monitored worker root, when
+    /// available (#9109).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nvme_available_bytes: Option<u64>,
     /// Runtime transport zone configured on this worker node (e.g. `example-zone`)
     /// so `MetalDriver::member_transport_zone` resolves regional UDP relay peers
     /// without Kubernetes API calls (#8109).

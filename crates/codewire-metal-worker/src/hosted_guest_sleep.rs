@@ -37,6 +37,9 @@ pub(crate) enum HostedSupervisorLiveCommand {
     /// Run a bounded `syncfs` + `FITRIM` pass inside the guest before sparse
     /// snapshot capture or direct suspend (#9045).
     TrimFilesystems { budget_ms: u64 },
+    /// Expand the guest `/state` (`CWSTATE1`) ext4 filesystem online after
+    /// host-side Cloud Hypervisor `PUT /api/v1/vm.resize-disk` (#9109).
+    ResizeStateFilesystem { target_bytes: u64 },
     /// Update the supervisor's recorded live vCPU and memory shape after an
     /// in-place `PUT /api/v1/vm.resize` hotplug so subsequent checkpoints and
     /// hibernations record the active topology (#9041).
@@ -60,6 +63,9 @@ const TRIM_FILESYSTEMS_REPLY_SLACK: Duration = Duration::from_millis(500);
 /// Bounded timeout waiting for the supervisor child to acknowledge a live
 /// resource metadata update over the local stdin/stdout pipe.
 const UPDATE_RESOURCES_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded timeout waiting for guest online `/state` ext4 expansion after
+/// host-side `vm.resize-disk` (#9109).
+const RESIZE_STATE_FILESYSTEM_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Bounded timeout for sending a fire-and-forget `Destroy` command over stdin.
 const DESTROY_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -343,6 +349,7 @@ pub(crate) struct SupervisorLiveBridge {
     wake_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
     detach_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
     trim_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
+    resize_fs_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
     resources_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
     may_be_paused: Arc<AtomicBool>,
     hibernate_armed: Arc<AtomicBool>,
@@ -361,6 +368,8 @@ impl SupervisorLiveBridge {
         let detach_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> =
             Arc::new(Mutex::new(VecDeque::new()));
         let trim_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let resize_fs_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
         let resources_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> =
             Arc::new(Mutex::new(VecDeque::new()));
         let may_be_paused = Arc::new(AtomicBool::new(false));
@@ -370,6 +379,7 @@ impl SupervisorLiveBridge {
         let waiters_bg = Arc::clone(&wake_waiters);
         let detach_bg = Arc::clone(&detach_waiters);
         let trim_bg = Arc::clone(&trim_waiters);
+        let resize_fs_bg = Arc::clone(&resize_fs_waiters);
         let resources_bg = Arc::clone(&resources_waiters);
         let paused_bg = Arc::clone(&may_be_paused);
         let armed_bg = Arc::clone(&hibernate_armed);
@@ -430,6 +440,17 @@ impl SupervisorLiveBridge {
                                     let _ = tx.send(Ok(()));
                                 }
                             }
+                            Ok(
+                                super::hosted_guest::HostedSupervisorReply::StateFilesystemResized,
+                            ) => {
+                                if let Some(tx) = resize_fs_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .pop_front()
+                                {
+                                    let _ = tx.send(Ok(()));
+                                }
+                            }
                             Ok(super::hosted_guest::HostedSupervisorReply::ResourcesUpdated) => {
                                 if let Some(tx) = resources_bg
                                     .lock()
@@ -453,6 +474,12 @@ impl SupervisorLiveBridge {
                                 {
                                     let _ = tx.send(Err(message));
                                 } else if let Some(tx) = trim_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .pop_front()
+                                {
+                                    let _ = tx.send(Err(message));
+                                } else if let Some(tx) = resize_fs_bg
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
                                     .pop_front()
@@ -484,6 +511,10 @@ impl SupervisorLiveBridge {
             while let Some(tx) = pending_trim.pop_front() {
                 let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
             }
+            let mut pending_resize_fs = resize_fs_bg.lock().unwrap_or_else(PoisonError::into_inner);
+            while let Some(tx) = pending_resize_fs.pop_front() {
+                let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
+            }
             let mut pending_resources = resources_bg.lock().unwrap_or_else(PoisonError::into_inner);
             while let Some(tx) = pending_resources.pop_front() {
                 let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
@@ -495,6 +526,7 @@ impl SupervisorLiveBridge {
             wake_waiters,
             detach_waiters,
             trim_waiters,
+            resize_fs_waiters,
             resources_waiters,
             may_be_paused,
             hibernate_armed,
@@ -702,6 +734,63 @@ impl SupervisorLiveBridge {
             )),
             Err(_) => Err(WorkerError::Vmm(
                 "timed out waiting for supervisor trim_filesystems".to_owned(),
+            )),
+        }
+    }
+
+    /// Sends a `ResizeStateFilesystem` command to the supervisor child so the
+    /// guest expands `/state` (`CWSTATE1`) online via `resize2fs` /
+    /// `EXT4_IOC_RESIZE_FS` after host-side `vm.resize-disk` (#9109).
+    pub(crate) async fn resize_state_filesystem(
+        &self,
+        target_bytes: u64,
+    ) -> Result<(), WorkerError> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut stdin = self.stdin.lock().await;
+            self.resize_fs_waiters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_back(tx);
+            let mut payload =
+                serde_json::to_string(&HostedSupervisorLiveCommand::ResizeStateFilesystem {
+                    target_bytes,
+                })
+                .map_err(|err| {
+                    WorkerError::Vmm(format!("encode supervisor resize_state_filesystem: {err}"))
+                })?;
+            payload.push('\n');
+            if let Err(err) = stdin.write_all(payload.as_bytes()).await {
+                let _ = self
+                    .resize_fs_waiters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_back();
+                return Err(WorkerError::Vmm(format!(
+                    "write supervisor resize_state_filesystem: {err}"
+                )));
+            }
+            if let Err(err) = stdin.flush().await {
+                let _ = self
+                    .resize_fs_waiters
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_back();
+                return Err(WorkerError::Vmm(format!(
+                    "flush supervisor resize_state_filesystem: {err}"
+                )));
+            }
+        }
+        match tokio::time::timeout(RESIZE_STATE_FILESYSTEM_TIMEOUT, rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(message))) => Err(WorkerError::Vmm(format!(
+                "supervisor resize_state_filesystem failed: {message}"
+            ))),
+            Ok(Err(_)) => Err(WorkerError::Vmm(
+                "supervisor resize_state_filesystem reply channel closed".to_owned(),
+            )),
+            Err(_) => Err(WorkerError::Vmm(
+                "timed out waiting for supervisor resize_state_filesystem".to_owned(),
             )),
         }
     }
