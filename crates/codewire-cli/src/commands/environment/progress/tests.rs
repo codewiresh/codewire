@@ -1096,7 +1096,8 @@ async fn follow_resumes_silently_when_the_call_deadline_rotates_a_healthy_stream
     assert_eq!(
         output(view),
         "  ◐ Request accepted\n\
-         \x20 ! Log stream interrupted (deadline exceeded); resuming, attempt 1 of 3\n"
+         \x20 ! Log stream interrupted (deadline exceeded); resuming, attempt 1 of 3\n\
+         \x20 ✓ Request accepted  30s\n"
     );
 }
 
@@ -2593,4 +2594,148 @@ fn subsecond_server_timestamps_render_millisecond_and_tenths_durations_without_d
          \x20 ◐ Syncing\n\
          \x20 ✓ Synced  0ms\n"
     );
+}
+
+#[test]
+fn unclosed_create_claim_is_not_dropped_and_finalizing_accounts_for_wall_clock() {
+    let began = Instant::now();
+    let mut view = live_view(began);
+    view.progress = view
+        .progress
+        .with_request_elapsed(Some(Duration::from_millis(435)));
+
+    // Simulate a server that emits `create_claim` started (without a matching
+    // `create_claim` completed row), followed by `access_ready` (569ms),
+    // `configure_environment` (359ms), and `complete`, with 1,738ms total
+    // wall-clock elapsed.
+    let t_claim = began + Duration::from_millis(435);
+    let t_start = began + Duration::from_millis(1004);
+    let t_setup = began + Duration::from_millis(1363);
+    let t_done = began + Duration::from_millis(1738);
+
+    view.apply(
+        &row(
+            "1",
+            "create_claim",
+            "started",
+            "Requesting sandbox",
+            "2026-09-29T10:00:00.000Z",
+            None,
+        ),
+        t_claim,
+    )
+    .unwrap();
+    view.apply(
+        &row(
+            "2",
+            "access_ready",
+            "completed",
+            "",
+            "2026-09-29T10:00:00.569Z",
+            Some(json!({ "duration_ms": 569 })),
+        ),
+        t_start,
+    )
+    .unwrap();
+    view.apply(
+        &row(
+            "3",
+            "configure_environment",
+            "completed",
+            "Configuring environment",
+            "2026-09-29T10:00:00.928Z",
+            Some(json!({ "duration_ms": 359 })),
+        ),
+        t_setup,
+    )
+    .unwrap();
+    view.apply(&complete_row("4"), t_done).unwrap();
+    view.finalize_wall_clock(t_done).unwrap();
+    view.finish().unwrap();
+
+    // 435ms + 569ms + 359ms + 375ms = 1,738ms total wall-clock time.
+    assert_eq!(
+        permanent_lines(&output(view)),
+        vec![
+            "  ✓ Request accepted  435ms",
+            "  ✓ Starting the sandbox  569ms",
+            "  ✓ Configuring environment  359ms",
+            "  ✓ Finalizing  375ms",
+        ]
+    );
+}
+
+#[test]
+fn request_elapsed_is_folded_into_completed_create_claim_and_omits_tiny_finalizing() {
+    let began = Instant::now();
+    let mut view = plain_view(began);
+    view.progress = view
+        .progress
+        .with_request_elapsed(Some(Duration::from_millis(120)));
+
+    let t_claim = began + Duration::from_millis(200);
+    let t_start = began + Duration::from_millis(700);
+    let t_done = began + Duration::from_millis(720);
+
+    view.apply(
+        &row(
+            "1",
+            "create_claim",
+            "completed",
+            "",
+            "2026-09-29T10:00:00.080Z",
+            Some(json!({ "duration_ms": 80 })),
+        ),
+        t_claim,
+    )
+    .unwrap();
+    view.apply(
+        &row(
+            "2",
+            "access_ready",
+            "completed",
+            "",
+            "2026-09-29T10:00:00.580Z",
+            Some(json!({ "duration_ms": 500 })),
+        ),
+        t_start,
+    )
+    .unwrap();
+    view.apply(&complete_row("3"), t_done).unwrap();
+    view.finalize_wall_clock(t_done).unwrap();
+
+    let rendered = output(view);
+    // Piped plain output has no ANSI escape sequences.
+    assert!(!rendered.contains('\x1b'));
+    // 120ms RPC + 80ms server claim = 200ms Request accepted; 20ms remaining is
+    // below FINALIZE_MIN_DURATION (50ms), so no noisy Finalizing row is added.
+    assert_eq!(
+        rendered,
+        "  ✓ Request accepted  200ms\n\
+         \x20 ✓ Starting the sandbox  500ms\n"
+    );
+}
+
+#[test]
+fn finalize_wall_clock_is_noop_in_bookkeeping_logs_mode() {
+    let began = Instant::now();
+    let out = CapturedOutput::default();
+    let mut view =
+        StartProgress::for_logs(out.clone(), &caps(TerminalFacts::default(), &[]), began, "");
+    view.apply(
+        &row(
+            "1",
+            "access_ready",
+            "completed",
+            "SSH access ready",
+            "2026-09-29T10:00:01Z",
+            Some(json!({ "duration_ms": 100 })),
+        ),
+        began + Duration::from_millis(100),
+    )
+    .unwrap();
+    view.finalize_wall_clock(began + Duration::from_secs(5))
+        .unwrap();
+    drop(view);
+    assert_eq!(out.text(), "  ✓ SSH access ready  100ms\n");
 }

@@ -2051,6 +2051,7 @@ async fn run_environment_create(
                     defaults_generation,
                     daemon_ready,
                     setup_completed: false,
+                    needs_durable_setup: false,
                     inline_claim_marked_done: false,
                     api_snapshot: None,
                     pod_marks: deferred_pod_marks,
@@ -2198,6 +2199,10 @@ pub struct CreateHandover {
     /// create's final transition transaction (TX3) so callers skip the
     /// redundant post-create setup round-trip.
     setup_completed: bool,
+    /// Whether the environment's `project_spec` has real setup work (repos,
+    /// install command, startup script, or skills) that inline setup always
+    /// defers to Temporal, so callers skip `run_setup`'s 3 serial DB reads.
+    needs_durable_setup: bool,
     /// Whether an active inline warm-create generation claim was already
     /// marked `inline-create-done:*` atomically inside TX3.
     inline_claim_marked_done: bool,
@@ -2272,6 +2277,13 @@ impl CreateHandover {
     /// `setup_complete = true`) atomically inside create's final transaction.
     pub fn setup_completed(&self) -> bool {
         self.setup_completed
+    }
+
+    /// Whether the environment has setup work that inline setup always defers
+    /// to Temporal, letting inline callers hand off directly without probing
+    /// setup tables in Postgres.
+    pub fn needs_durable_setup(&self) -> bool {
+        self.needs_durable_setup
     }
 
     /// Whether an active inline warm-create claim was already transitioned to
@@ -3984,6 +3996,7 @@ mod tests {
             defaults_generation: None,
             daemon_ready: false,
             setup_completed: false,
+            needs_durable_setup: false,
             inline_claim_marked_done: false,
             api_snapshot: None,
             pod_marks: None,
@@ -4009,6 +4022,7 @@ mod tests {
             defaults_generation: written,
             daemon_ready: true,
             setup_completed: false,
+            needs_durable_setup: false,
             inline_claim_marked_done: false,
             api_snapshot: None,
             pod_marks: None,

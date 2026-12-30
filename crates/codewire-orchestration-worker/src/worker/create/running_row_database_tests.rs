@@ -1017,7 +1017,8 @@ async fn db_commit_direct_create_tx3_folds_inline_claim_and_org_lease_release() 
         )
         .await?;
         ensure!(!out_real.handover.setup_completed());
-        ensure!(!out_real.handover.inline_claim_marked_done());
+        ensure!(out_real.handover.needs_durable_setup());
+        ensure!(out_real.handover.inline_claim_marked_done());
         ensure!(!out_real.org_mutation_lease_released);
         ensure!(!out_real.created_audit_recorded);
         let audit_real_count: i64 = sqlx::query_scalar(
@@ -1035,7 +1036,7 @@ async fn db_commit_direct_create_tx3_folds_inline_claim_and_org_lease_release() 
         .bind(env_real)
         .fetch_one(&db.pool)
         .await?;
-        ensure!(claim_run_real == format!("inline-create-active:{env_real}"));
+        ensure!(claim_run_real == format!("inline-create-done:{env_real}"));
         let lease_state_real: String = sqlx::query_scalar(
             "SELECT state FROM organization_mutation_leases WHERE id = $1",
         )
@@ -1184,6 +1185,7 @@ async fn db_plain_metal_inline_bound_tx3_records_ssh_host_key_and_prunes_release
                     node_name: Some("metal-test-node-0".to_owned()),
                 },
                 proven_pod_uid: POD_PLAIN.to_owned(),
+                create_claim_meta: None,
                 gateway_meta: None,
                 daemon_ready: true,
                 defaults_generation: Some(1),
@@ -1387,6 +1389,7 @@ async fn db_credentialed_metal_inline_precommit_release_and_tx3_host_key() -> Re
                     node_name: Some("metal-test-node-1".to_owned()),
                 },
                 proven_pod_uid: POD_PRE_ACTIVE.to_owned(),
+                create_claim_meta: None,
                 gateway_meta: None,
                 daemon_ready: true,
                 defaults_generation: Some(1),

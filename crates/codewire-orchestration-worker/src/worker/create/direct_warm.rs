@@ -1957,7 +1957,7 @@ mod tests {
         let accepted = Some(Duration::from_millis(420));
 
         // Real setup path stops at publish_setup and leaves setup phases for setup runner.
-        let real = DirectCreateCommitEntries::build(None, None, accepted, false, None);
+        let real = DirectCreateCommitEntries::build(None, None, None, accepted, false, None);
         assert_eq!(
             real.log_phases,
             vec![
@@ -1973,8 +1973,22 @@ mod tests {
         assert!(real.log_noop_only.iter().all(|&flag| !flag));
         assert!(real.journal_noop_only.iter().all(|&flag| !flag));
 
+        // Metal V2 inline path includes `create_claim` completed before `access_ready`.
+        let with_claim = DirectCreateCommitEntries::build(
+            Some(serde_json::json!({ "duration_ms": 569 })),
+            None,
+            None,
+            accepted,
+            false,
+            None,
+        );
+        assert_eq!(with_claim.log_phases[0], "create_claim");
+        assert_eq!(with_claim.log_statuses[0], "completed");
+        assert_eq!(with_claim.log_phases[1], "access_ready");
+        assert_eq!(with_claim.log_phases.len(), real.log_phases.len() + 1);
+
         // No-op fast path with TTL appends all setup logs and mirrored checkpoints + shutdown_at.
-        let noop = DirectCreateCommitEntries::build(None, None, accepted, true, Some(1800));
+        let noop = DirectCreateCommitEntries::build(None, None, None, accepted, true, Some(1800));
         assert_eq!(noop.log_noop_only.len(), noop.log_phases.len());
         assert_eq!(noop.journal_noop_only.len(), noop.journal_phases.len());
         assert_eq!(

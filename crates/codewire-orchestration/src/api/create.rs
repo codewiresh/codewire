@@ -2799,6 +2799,7 @@ pub(crate) async fn create_environment_with_withheld_core(
                             state,
                             &env,
                             &inline_runtime_profile,
+                            !body.volumes.is_empty(),
                             prefetch,
                             Some(org_mutation_lease.as_ref()),
                             pending_audit,

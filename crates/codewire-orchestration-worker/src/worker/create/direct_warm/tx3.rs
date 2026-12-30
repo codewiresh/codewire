@@ -192,6 +192,7 @@ pub(super) struct DirectCreateCommitEntries {
 
 impl DirectCreateCommitEntries {
     pub(super) fn build(
+        create_claim_meta: Option<serde_json::Value>,
         gateway_meta: Option<serde_json::Value>,
         daemon_msg_meta: Option<(String, serde_json::Value)>,
         accepted: Option<Duration>,
@@ -205,43 +206,64 @@ impl DirectCreateCommitEntries {
         });
         let started_meta = serde_json::json!({ "kind": "started_at" });
 
+        let mut log_ids = Vec::with_capacity(6);
+        let mut log_phases = Vec::with_capacity(6);
+        let mut log_statuses = Vec::with_capacity(6);
+        let mut log_messages = Vec::with_capacity(6);
+        let mut log_metadatas = Vec::with_capacity(6);
+        let mut log_noop_only = Vec::with_capacity(6);
+        if let Some(claim_meta) = create_claim_meta {
+            log_ids.push(uuid::Uuid::new_v4().simple().to_string());
+            log_phases.push("create_claim");
+            log_statuses.push("completed");
+            log_messages.push(String::new());
+            log_metadatas.push(Some(claim_meta));
+            log_noop_only.push(false);
+        }
+        log_ids.extend([
+            uuid::Uuid::new_v4().simple().to_string(),
+            uuid::Uuid::new_v4().simple().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().simple().to_string(),
+        ]);
+        log_phases.extend([
+            "access_ready",
+            "store_backend",
+            "lifecycle_transition",
+            "lifecycle_checkpoint",
+            "mark_running",
+        ]);
+        log_statuses.extend([
+            "completed",
+            "completed",
+            "completed",
+            "completed",
+            "completed",
+        ]);
+        log_messages.extend([
+            String::new(),
+            "Backend updated".to_owned(),
+            "state transition creating -> running".to_owned(),
+            "started timestamp recorded".to_owned(),
+            "Sandbox running".to_owned(),
+        ]);
+        log_metadatas.extend([
+            gateway_meta,
+            None,
+            Some(transition_meta.clone()),
+            Some(started_meta.clone()),
+            None,
+        ]);
+        log_noop_only.extend([false, false, false, false, false]);
+
         let mut entries = Self {
-            log_ids: vec![
-                uuid::Uuid::new_v4().simple().to_string(),
-                uuid::Uuid::new_v4().simple().to_string(),
-                uuid::Uuid::new_v4().to_string(),
-                uuid::Uuid::new_v4().to_string(),
-                uuid::Uuid::new_v4().simple().to_string(),
-            ],
-            log_phases: vec![
-                "access_ready",
-                "store_backend",
-                "lifecycle_transition",
-                "lifecycle_checkpoint",
-                "mark_running",
-            ],
-            log_statuses: vec![
-                "completed",
-                "completed",
-                "completed",
-                "completed",
-                "completed",
-            ],
-            log_messages: vec![
-                String::new(),
-                "Backend updated".to_owned(),
-                "state transition creating -> running".to_owned(),
-                "started timestamp recorded".to_owned(),
-                "Sandbox running".to_owned(),
-            ],
-            log_metadatas: vec![
-                gateway_meta,
-                None,
-                Some(transition_meta.clone()),
-                Some(started_meta.clone()),
-                None,
-            ],
-            log_noop_only: vec![false, false, false, false, false],
+            log_ids,
+            log_phases,
+            log_statuses,
+            log_messages,
+            log_metadatas,
+            log_noop_only,
             journal_ids: vec![
                 uuid::Uuid::new_v4().to_string(),
                 uuid::Uuid::new_v4().to_string(),
@@ -447,6 +469,7 @@ pub(in super::super) struct SinglePassCreateTarget {
 pub(in super::super) struct SinglePassCreateTx3Input {
     pub target: SinglePassCreateTarget,
     pub proven_pod_uid: String,
+    pub create_claim_meta: Option<serde_json::Value>,
     pub gateway_meta: Option<serde_json::Value>,
     pub daemon_ready: bool,
     pub defaults_generation: Option<i64>,
@@ -516,6 +539,7 @@ pub(in super::super) async fn commit_direct_create_tx3(
         SinglePassCreateTx3Input {
             target,
             proven_pod_uid: input.proven_pod_uid,
+            create_claim_meta: None,
             gateway_meta: input.gateway_meta,
             daemon_ready: input.daemon_ready,
             defaults_generation: input.defaults_generation,
@@ -710,11 +734,15 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
         input.daemon_ready,
         input.defaults_generation,
     );
+    let needs_durable_setup = !eligible_noop_setup
+        && final_env.desired_state == "started"
+        && super::super::super::setup::project_spec_has_setup(&final_env.project_spec);
     let positive_ttl = eligible_noop_setup
         .then_some(final_env.ttl_seconds)
         .flatten()
         .filter(|ttl| *ttl > 0);
     let mut entries = DirectCreateCommitEntries::build(
+        input.create_claim_meta,
         input.gateway_meta,
         input.daemon_msg_meta,
         input.accepted,
@@ -731,7 +759,7 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
         );
     }
 
-    let inline_claim_done = if eligible_noop_setup {
+    let inline_claim_done = if eligible_noop_setup || needs_durable_setup {
         authority
             .inline_create_done_transition()
             .map(|(generation, active, done)| (generation, active.to_owned(), done))
@@ -856,7 +884,7 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
                   AND environment_id = $3
                   AND generation = $27
                   AND workflow_run_id = $28
-                  AND EXISTS(SELECT 1 FROM env_upd WHERE complete_noop_setup)
+                  AND EXISTS(SELECT 1 FROM env_upd WHERE complete_noop_setup OR $32::bool)
                RETURNING environment_id
            ),
            lease_rel AS (
@@ -947,6 +975,7 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
     .bind(inline_claim_done.as_ref().map(|(_, _, done)| done.as_str()))
     .bind(fold_org_lease_id)
     .bind(node_name.as_deref())
+    .bind(needs_durable_setup)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(commit_row) = commit_row else {
@@ -1009,6 +1038,7 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
             defaults_generation: input.defaults_generation,
             daemon_ready: input.daemon_ready,
             setup_completed: setup_completed_inline,
+            needs_durable_setup: !setup_completed_inline && needs_durable_setup,
             inline_claim_marked_done: commit_row.claim_done,
             api_snapshot: Some(api_snapshot),
             pod_marks: None,

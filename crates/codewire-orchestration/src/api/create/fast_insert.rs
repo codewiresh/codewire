@@ -535,8 +535,13 @@ pub(super) async fn try_combined_plain_metal_v2_insert(
            SELECT e.id, e.state, e.desired_state, e.recoverable, e.state_changed_at,
                   e.retry_count, e.environment_operation_generation, e.shutdown_at,
                   e.total_running_seconds, e.created_at, e.protected,
+                  u.git_name AS creator_git_name,
+                  u.git_email AS creator_git_email,
+                  u.name AS creator_name,
+                  u.email AS creator_email,
                   (SELECT 1 FROM (SELECT pg_notify('environment_logs', e.id)) AS _n) AS _notified
-             FROM env_ins e"#;
+             FROM env_ins e
+             LEFT JOIN users u ON u.id = $3"#;
 
     let row = sqlx::query(SQL)
         .bind(env_id)
@@ -606,6 +611,25 @@ pub(super) async fn try_combined_plain_metal_v2_insert(
         idle_hibernate_seconds,
         inline_row.dedicated_cpu || p.isolation_tier == "confidential",
     )?;
+    let creator_git_identity =
+        crate::worker::create::metal_inline::resolve_creator_git_identity_from_fields(
+            row.try_get::<Option<String>, _>("creator_git_name")
+                .ok()
+                .flatten()
+                .as_deref(),
+            row.try_get::<Option<String>, _>("creator_git_email")
+                .ok()
+                .flatten()
+                .as_deref(),
+            row.try_get::<Option<String>, _>("creator_name")
+                .ok()
+                .flatten()
+                .as_deref(),
+            row.try_get::<Option<String>, _>("creator_email")
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
     inline_row.state = "creating".to_owned();
     inline_row.operation_generation = 1;
 
@@ -616,6 +640,7 @@ pub(super) async fn try_combined_plain_metal_v2_insert(
             run_id,
             preset_template_config: None,
             precommitted_binding: None,
+            creator_git_identity: Some(creator_git_identity),
         })),
     })
 }
@@ -741,8 +766,13 @@ pub(super) async fn try_combined_credentialed_metal_v2_insert(
            SELECT e.id, e.state, e.desired_state, e.recoverable, e.state_changed_at,
                   e.retry_count, e.environment_operation_generation, e.shutdown_at,
                   e.total_running_seconds, e.created_at, e.protected,
+                  u.git_name AS creator_git_name,
+                  u.git_email AS creator_git_email,
+                  u.name AS creator_name,
+                  u.email AS creator_email,
                   (SELECT 1 FROM (SELECT pg_notify('environment_logs', e.id)) AS _n) AS _notified
-             FROM env_ins e"#;
+             FROM env_ins e
+             LEFT JOIN users u ON u.id = $3"#;
 
     let row = sqlx::query(SQL)
         .bind(env_id)
@@ -800,6 +830,26 @@ pub(super) async fn try_combined_credentialed_metal_v2_insert(
         .fetch_one(&mut **transaction)
         .await
         .map_err(insert_refused)?;
+
+    let creator_git_identity =
+        crate::worker::create::metal_inline::resolve_creator_git_identity_from_fields(
+            row.try_get::<Option<String>, _>("creator_git_name")
+                .ok()
+                .flatten()
+                .as_deref(),
+            row.try_get::<Option<String>, _>("creator_git_email")
+                .ok()
+                .flatten()
+                .as_deref(),
+            row.try_get::<Option<String>, _>("creator_name")
+                .ok()
+                .flatten()
+                .as_deref(),
+            row.try_get::<Option<String>, _>("creator_email")
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
 
     let environment = build_plain_inserted_environment_with_selection(
         &row,
@@ -907,6 +957,7 @@ pub(super) async fn try_combined_credentialed_metal_v2_insert(
             run_id,
             preset_template_config: None,
             precommitted_binding,
+            creator_git_identity: Some(creator_git_identity),
         })),
         prepared_sources.withheld_credentials,
     ))

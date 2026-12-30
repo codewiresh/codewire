@@ -134,6 +134,7 @@ pub(super) async fn handle_platform_env_create(
         &request,
     ))
     .await?;
+    let request_accepted_at = Instant::now();
     let environment = created.environment;
     let create_withheld = created.withheld_credentials;
     let operation_id = created.operation_id;
@@ -239,6 +240,8 @@ pub(super) async fn handle_platform_env_create(
                 // so profile lookups never add serial WAN RTTs before output.
                 // Boxed: this command's future stays small enough for a
                 // thread's default stack.
+                let request_elapsed = (environment.state != "running")
+                    .then(|| request_accepted_at.saturating_duration_since(began));
                 let (setup_result, withheld) = Box::pin(
                     super::super::lifecycle_output::unless_interrupted(true, async {
                         tokio::join!(
@@ -247,6 +250,7 @@ pub(super) async fn handle_platform_env_create(
                                 &environment.org_id,
                                 &environment,
                                 began,
+                                request_elapsed,
                                 &caps,
                                 platform.sandbox_api_socket.is_some(),
                             ),
@@ -521,6 +525,7 @@ mod tests {
             &org_id,
             &environment,
             Instant::now(),
+            None,
             &caps,
             true,
         )

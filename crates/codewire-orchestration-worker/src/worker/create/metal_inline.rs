@@ -97,6 +97,12 @@ pub struct PrecommittedMetalBinding {
 pub struct MetalInlineCreateContext<'a> {
     pub prefetched_row: Option<EnvironmentRow>,
     pub prefetched_template_config: Option<(String, String)>,
+    /// Creator's `(email, name)` prefetched inside `fast_insert`'s `env_ins`
+    /// CTE (`Some(identity)` skips the extra `users` join RTT before boot).
+    pub prefetched_creator_git_identity: Option<Option<(String, String)>>,
+    /// Whether the create request attached any persistent volumes; when
+    /// `false`, skips the `environment_volumes` query before `POST /v1/vms`.
+    pub has_volumes: bool,
     pub precommitted_binding: Option<PrecommittedMetalBinding>,
     pub org_mutation_lease: Option<&'a OrganizationMutationLeaseHandle>,
     pub created_audit: Option<InlineCreatedAudit>,
@@ -162,6 +168,7 @@ pub async fn try_metal_v2_inline_create(
 
     let has_credentials = row.project_spec.credentials.is_some();
     let wants_interception = has_credentials && ctx.front_doors.is_some();
+    let prefetched_git_identity = inline.prefetched_creator_git_identity;
     let (template_cfg_res, creator_git_identity) = tokio::join!(
         async {
             match resolve_environment_template_config_in_memory(
@@ -180,7 +187,12 @@ pub async fn try_metal_v2_inline_create(
                 }
             }
         },
-        resolve_creator_git_identity(&ctx.pool, env_id),
+        async {
+            match prefetched_git_identity {
+                Some(identity) => identity,
+                None => resolve_creator_git_identity(&ctx.pool, env_id).await,
+            }
+        },
     );
     let (image_ref, template_base) = match template_cfg_res {
         Ok(cfg) => cfg,
@@ -215,7 +227,9 @@ pub async fn try_metal_v2_inline_create(
         &row,
         authority.operation_generation(),
     );
-    super::populate_claim_opts_volumes(&ctx.pool, env_id, &mut claim_opts).await?;
+    if inline.has_volumes {
+        super::populate_claim_opts_volumes(&ctx.pool, env_id, &mut claim_opts).await?;
+    }
     // Build unsigned inline binding inputs so `MetalDriver` can sign a
     // `SignedInlineBinding` (bound to the per-VM `daemon_token`) and deliver
     // it over `HostedMessage::Tokens` on warm claims (#8109).
@@ -385,6 +399,7 @@ pub async fn try_metal_v2_inline_create(
         .await?;
     }
     let claim_elapsed = claim_started.elapsed();
+    let claim_since_accepted = Some(inline.accepted_at.elapsed());
     let claimed_node_name = created.node_name.clone().filter(|n| !n.trim().is_empty());
     let inline_daemon_readiness = inline_daemon_readiness_from_claim(&created);
     let vm_id = created.claim.name;
@@ -635,6 +650,13 @@ pub async fn try_metal_v2_inline_create(
         );
     }
 
+    let create_claim_meta = with_since_accepted(
+        Some(serde_json::json!({
+            "duration_ms": duration_ms(claim_elapsed),
+            "namespace": RUNTIME_PROFILE_METAL_V2,
+        })),
+        claim_since_accepted,
+    );
     let gateway_meta = with_since_accepted(
         Some(serde_json::json!({
             "duration_ms": duration_ms(gateway_elapsed),
@@ -688,6 +710,7 @@ pub async fn try_metal_v2_inline_create(
                 node_name: claimed_node_name,
             },
             proven_pod_uid,
+            create_claim_meta,
             gateway_meta,
             daemon_ready,
             defaults_generation,
@@ -741,6 +764,26 @@ struct CreatorGitIdentityRow {
     email: String,
 }
 
+/// Resolves the creator's non-secret Git author `(email, name)` from user row
+/// fields, shared between `fast_insert` (zero extra RTTs) and the DB fallback.
+pub fn resolve_creator_git_identity_from_fields(
+    git_name: Option<&str>,
+    git_email: Option<&str>,
+    name: Option<&str>,
+    email: Option<&str>,
+) -> Option<(String, String)> {
+    let email = email?;
+    let resolved_name = crate::workspace_binding::store::resolve_git_field(git_name, name, email);
+    let resolved_email = match git_email {
+        Some(git_email) if !git_email.is_empty() => git_email.to_owned(),
+        _ => email.to_owned(),
+    };
+    if resolved_email.is_empty() || resolved_name.is_empty() {
+        return None;
+    }
+    Some((resolved_email, resolved_name))
+}
+
 /// Resolves the creator's non-secret Git author `(email, name)` in one indexed
 /// join query so `SignedInlineBinding` can apply Git identity in-guest at bind
 /// time without a 131ms post-create workspace exec (#8109).
@@ -758,19 +801,12 @@ pub(super) async fn resolve_creator_git_identity(
     .fetch_optional(pool)
     .await
     .ok()??;
-    let resolved_name = crate::workspace_binding::store::resolve_git_field(
+    resolve_creator_git_identity_from_fields(
         row.git_name.as_deref(),
+        row.git_email.as_deref(),
         row.name.as_deref(),
-        &row.email,
-    );
-    let resolved_email = match row.git_email.as_deref() {
-        Some(email) if !email.is_empty() => email.to_owned(),
-        _ => row.email,
-    };
-    if resolved_email.is_empty() || resolved_name.is_empty() {
-        return None;
-    }
-    Some((resolved_email, resolved_name))
+        Some(row.email.as_str()),
+    )
 }
 
 impl PrecommittedMetalBinding {
@@ -1584,5 +1620,31 @@ mod tests {
             None,
             Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKey"),
         ));
+    }
+
+    #[test]
+    fn resolve_creator_git_identity_from_fields_prefers_git_overrides_and_falls_back() {
+        assert_eq!(
+            resolve_creator_git_identity_from_fields(
+                Some("Git Name"),
+                Some("git@example.com"),
+                Some("Display Name"),
+                Some("user@example.com"),
+            ),
+            Some(("git@example.com".to_owned(), "Git Name".to_owned()))
+        );
+        assert_eq!(
+            resolve_creator_git_identity_from_fields(
+                None,
+                Some(""),
+                Some("Display Name"),
+                Some("user@example.com"),
+            ),
+            Some(("user@example.com".to_owned(), "Display Name".to_owned()))
+        );
+        assert_eq!(
+            resolve_creator_git_identity_from_fields(None, None, None, None),
+            None
+        );
     }
 }

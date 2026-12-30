@@ -77,6 +77,11 @@ use crate::presentation::{EnvironmentDaemonStatus, EnvironmentLog};
 const DAEMON_STAGE_KEY: &str = "cli:daemon_ready";
 const DAEMON_WAIT_LABEL: &str = "Waiting for the workspace daemon";
 const DAEMON_READY_LABEL: &str = "Workspace daemon ready";
+const REQUEST_ACCEPTED_LABEL: &str = "Request accepted";
+const FINALIZE_LABEL: &str = "Finalizing";
+/// Minimum unaccounted wall-clock gap before rendering a `Finalizing` row,
+/// avoiding noisy single-digit millisecond rows from formatting rounding.
+const FINALIZE_MIN_DURATION: Duration = Duration::from_millis(50);
 
 pub(crate) struct PlatformLogFeed<'a> {
     pub(crate) client: &'a EnvironmentClient,
@@ -137,6 +142,8 @@ struct OpenStage {
     label: String,
     /// Indent depth: 0 for a phase, 1 for a per-repository stage.
     depth: usize,
+    /// Whether this stage represents a hidden server bookkeeping step.
+    hidden: bool,
     started_at: Option<OffsetDateTime>,
     /// Local instant the stage was first seen; the live row ticks from it so
     /// a skewed local clock cannot distort it.
@@ -191,6 +198,14 @@ pub(crate) struct StartProgress<W: Write> {
     /// A hidden step that ended well, so the next hidden step with the same
     /// name carries on its clock instead of starting again at 0 s.
     last_hidden: Option<OpenStage>,
+    /// Client-observed `CreateEnvironment` RPC duration when the environment
+    /// was not yet `running` on return, folded into `Request accepted`.
+    request_elapsed: Option<Duration>,
+    /// Sum of top-level (`depth == 0`) completed stage durations rendered so
+    /// far, used to report any remaining wall-clock overhead honestly.
+    accounted: Duration,
+    /// Whether `Request accepted` (`create_claim`) has been rendered.
+    saw_request_accepted: bool,
 }
 
 impl<W: Write> StartProgress<W> {
@@ -219,7 +234,18 @@ impl<W: Write> StartProgress<W> {
             pod_breakdown: None,
             bookkeeping: false,
             last_hidden: None,
+            request_elapsed: None,
+            accounted: Duration::ZERO,
+            saw_request_accepted: false,
         }
+    }
+
+    /// Attaches the client-observed `CreateEnvironment` RPC wait so `Request
+    /// accepted` includes network, auth, and admission time before server
+    /// stages begin.
+    pub(crate) fn with_request_elapsed(mut self, elapsed: Option<Duration>) -> Self {
+        self.request_elapsed = elapsed;
+        self
     }
 
     /// The view both `cw logs` paths render with: every server step as it
@@ -313,6 +339,7 @@ impl<W: Write> StartProgress<W> {
                     key,
                     label,
                     depth,
+                    hidden: hidden.is_some(),
                     started_at: resumed.as_ref().map_or_else(
                         || parse_log_time(&event.created_at),
                         |previous| previous.started_at,
@@ -339,6 +366,7 @@ impl<W: Write> StartProgress<W> {
                                 key,
                                 label: stage_label,
                                 depth,
+                                hidden: hidden.is_some(),
                                 started_at: parse_log_time(&event.created_at),
                                 anchor: received,
                                 detail: None,
@@ -362,7 +390,9 @@ impl<W: Write> StartProgress<W> {
                     .iter()
                     .rposition(|stage| stage.key == key)
                     .map(|index| self.open.remove(index));
-                let elapsed = stage_elapsed(event, stage.as_ref());
+                let measured = stage_duration(event, stage.as_ref());
+                let elapsed =
+                    measured.map(|(duration, precise)| format_duration(duration, precise));
                 // A hidden step's warning or failure names its stage in user
                 // terms even when no row opened it.
                 let stage_label = stage
@@ -377,12 +407,7 @@ impl<W: Write> StartProgress<W> {
                             && event.phase == "complete"
                             && label == "Setup complete" => {}
                     "completed" => {
-                        self.status.record(
-                            depth,
-                            Some(Status::Done),
-                            &label,
-                            elapsed.as_deref(),
-                        )?;
+                        self.record_completed_stage(event, depth, &label, measured, received)?;
                     }
                     "warning" => {
                         let text = labelled(stage_label.as_deref(), &message, &label);
@@ -420,6 +445,7 @@ impl<W: Write> StartProgress<W> {
             _ => self.status.record(depth, None, &label, None)?,
         }
         if event.phase == "complete" {
+            self.flush_unclosed_before_complete(event, received)?;
             self.open.retain(|stage| stage.key.starts_with("cli:"));
         }
         self.refresh()?;
@@ -442,6 +468,7 @@ impl<W: Write> StartProgress<W> {
             key: key.to_owned(),
             label: label.to_owned(),
             depth: 0,
+            hidden: false,
             started_at: None,
             anchor: now,
             detail: None,
@@ -456,15 +483,149 @@ impl<W: Write> StartProgress<W> {
         now: Instant,
     ) -> std::io::Result<()> {
         self.set_now(now);
-        let elapsed = self
+        let duration = self
             .open
             .iter()
             .rposition(|stage| stage.key == key)
             .map(|index| self.open.remove(index))
-            .map(|stage| format_duration(now.saturating_duration_since(stage.anchor), true));
+            .map(|stage| now.saturating_duration_since(stage.anchor));
+        if let Some(duration) = duration {
+            self.accounted = self.accounted.saturating_add(duration);
+        }
+        let elapsed = duration.map(|d| format_duration(d, true));
         self.status
             .record(0, Some(Status::Done), label, elapsed.as_deref())?;
         self.refresh()
+    }
+
+    /// Ensures the rendered top-level stages account for the full wall-clock
+    /// elapsed time since `began`, emitting a `Finalizing` row when meaningful
+    /// post-boot, stream, or admission overhead remains unaccounted.
+    pub(crate) fn finalize_wall_clock(&mut self, now: Instant) -> std::io::Result<()> {
+        if self.bookkeeping {
+            return Ok(());
+        }
+        self.set_now(now);
+        if !self.saw_request_accepted
+            && let Some(rpc_elapsed) = self.request_elapsed.take()
+        {
+            self.accounted = self.accounted.saturating_add(rpc_elapsed);
+            self.saw_request_accepted = true;
+            let text = format_duration(rpc_elapsed, true);
+            self.status
+                .record(0, Some(Status::Done), REQUEST_ACCEPTED_LABEL, Some(&text))?;
+        }
+        let total = now.saturating_duration_since(self.began);
+        let remaining = total.saturating_sub(self.accounted);
+        if remaining >= FINALIZE_MIN_DURATION {
+            self.accounted = self.accounted.saturating_add(remaining);
+            let text = format_duration(remaining, true);
+            self.status
+                .record(0, Some(Status::Done), FINALIZE_LABEL, Some(&text))?;
+        }
+        Ok(())
+    }
+
+    fn record_completed_stage(
+        &mut self,
+        event: &EnvironmentLog,
+        depth: usize,
+        label: &str,
+        measured: Option<(Duration, bool)>,
+        received: Instant,
+    ) -> std::io::Result<()> {
+        if !self.bookkeeping
+            && depth == 0
+            && event.phase != "create_claim"
+            && event.phase != "complete"
+        {
+            let current_dur = measured.map(|(d, _)| d).unwrap_or(Duration::ZERO);
+            self.close_unclosed_stage("create_claim", event, current_dur, received)?;
+        }
+        let adjusted = if !self.bookkeeping && depth == 0 && event.phase == "create_claim" {
+            self.saw_request_accepted = true;
+            match (measured, self.request_elapsed.take()) {
+                (Some((d, _)), Some(rpc_d)) => Some((d.saturating_add(rpc_d), true)),
+                (None, Some(rpc_d)) => Some((rpc_d, true)),
+                (other, None) => other,
+            }
+        } else {
+            measured
+        };
+        if depth == 0
+            && let Some((duration, _)) = adjusted
+        {
+            self.accounted = self.accounted.saturating_add(duration);
+        }
+        let elapsed = adjusted.map(|(d, precise)| format_duration(d, precise));
+        self.status
+            .record(depth, Some(Status::Done), label, elapsed.as_deref())
+    }
+
+    fn close_unclosed_stage(
+        &mut self,
+        key: &str,
+        closing_event: &EnvironmentLog,
+        closing_stage_duration: Duration,
+        received: Instant,
+    ) -> std::io::Result<()> {
+        let Some(pos) = self
+            .open
+            .iter()
+            .position(|stage| stage.key == key && !stage.hidden && stage.depth == 0)
+        else {
+            return Ok(());
+        };
+        let stage = self.open.remove(pos);
+        let duration = if key == "create_claim"
+            && let Some(rpc_d) = self.request_elapsed.take()
+        {
+            rpc_d
+        } else if let (Some(started), Some(ended)) =
+            (stage.started_at, parse_log_time(&closing_event.created_at))
+        {
+            Duration::try_from(ended - started)
+                .unwrap_or(Duration::ZERO)
+                .saturating_sub(closing_stage_duration)
+        } else {
+            received.saturating_duration_since(stage.anchor)
+        };
+        if key == "create_claim" {
+            self.saw_request_accepted = true;
+        }
+        self.accounted = self.accounted.saturating_add(duration);
+        let text = format_duration(duration, true);
+        self.status
+            .record(0, Some(Status::Done), &stage.label, Some(&text))
+    }
+
+    fn flush_unclosed_before_complete(
+        &mut self,
+        complete_event: &EnvironmentLog,
+        received: Instant,
+    ) -> std::io::Result<()> {
+        if self.bookkeeping {
+            return Ok(());
+        }
+        let pending_keys: Vec<String> = self
+            .open
+            .iter()
+            .filter(|stage| !stage.hidden && stage.depth == 0 && !stage.key.starts_with("cli:"))
+            .map(|stage| stage.key.clone())
+            .collect();
+        for key in pending_keys {
+            self.close_unclosed_stage(&key, complete_event, self.accounted, received)?;
+        }
+        if !self.saw_request_accepted
+            && let Some(rpc_elapsed) = self.request_elapsed.take()
+        {
+            self.accounted = self.accounted.saturating_add(rpc_elapsed);
+            self.saw_request_accepted = true;
+            let text = format_duration(rpc_elapsed, true);
+            self.status
+                .record(0, Some(Status::Done), REQUEST_ACCEPTED_LABEL, Some(&text))?;
+        }
+        Ok(())
     }
 
     /// Ends the open stage `key`, or the newest one, with a failure line
@@ -670,6 +831,7 @@ where
     let waited = setup::await_setup(feed, view, policy, setup_guard, daemon_ready).await;
     match waited {
         Ok(SetupEnd::Ready) => {
+            view.finalize_wall_clock(Instant::now())?;
             view.finish()?;
             Ok(())
         }
@@ -1219,17 +1381,17 @@ fn labelled(stage: Option<&str>, message: &str, fallback: &str) -> String {
     }
 }
 
-/// Stage duration from `duration_ms` metadata, else from the `started` row's
-/// server timestamp.
-fn stage_elapsed(event: &EnvironmentLog, stage: Option<&OpenStage>) -> Option<String> {
+/// Stage duration and whether it has sub-second precision, from `duration_ms`
+/// metadata else from the `started` row's server timestamp.
+fn stage_duration(event: &EnvironmentLog, stage: Option<&OpenStage>) -> Option<(Duration, bool)> {
     if let Some(millis) = reported_duration_ms(event.metadata.as_ref()) {
-        return Some(format_duration(Duration::from_millis(millis), true));
+        return Some((Duration::from_millis(millis), true));
     }
     let started = stage?.started_at?;
     let ended = parse_log_time(&event.created_at)?;
     let elapsed = Duration::try_from(ended - started).unwrap_or(Duration::ZERO);
     let precise = started.nanosecond() != 0 || ended.nanosecond() != 0;
-    Some(format_duration(elapsed, precise))
+    Some((elapsed, precise))
 }
 
 /// `67ms` (`0ms` for zero, `<1ms` for non-zero sub-millisecond durations) when

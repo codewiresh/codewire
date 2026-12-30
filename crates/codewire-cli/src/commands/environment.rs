@@ -3025,6 +3025,7 @@ fn wait_for_platform_environment_setup<'a>(
     org_id: &'a str,
     environment: &'a Environment,
     began: Instant,
+    request_elapsed: Option<Duration>,
     caps: &'a crate::output::Capabilities,
     sandbox_api_socket: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + 'a>> {
@@ -3042,6 +3043,7 @@ fn wait_for_platform_environment_setup<'a>(
             org_id,
             environment,
             began,
+            request_elapsed,
             caps,
         ))
     }
@@ -3074,10 +3076,12 @@ async fn wait_for_streamed_environment_setup(
     org_id: &str,
     environment: &Environment,
     began: Instant,
+    request_elapsed: Option<Duration>,
     caps: &crate::output::Capabilities,
 ) -> anyhow::Result<()> {
     let environment_id = environment.id.as_str();
-    let mut view = StartProgress::new(std::io::stderr(), caps, began, "Starting");
+    let mut view = StartProgress::new(std::io::stderr(), caps, began, "Starting")
+        .with_request_elapsed(request_elapsed);
     let feed = progress::PlatformLogFeed {
         client,
         org_id,

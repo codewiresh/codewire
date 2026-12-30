@@ -250,6 +250,7 @@ pub(crate) enum InlineWarmPrefetch {
         run_id: String,
         preset_template_config: Option<(String, String)>,
         precommitted_binding: Option<PrecommittedMetalBinding>,
+        creator_git_identity: Option<Option<(String, String)>>,
     },
     /// Metal V2 local CoW snapshot restore (`source_snapshot_id.is_some()`)
     /// routed into `try_metal_v2_inline_snapshot_restore` (#8839).
@@ -292,12 +293,14 @@ impl InlineWarmPrefetch {
                 row,
                 run_id,
                 precommitted_binding,
+                creator_git_identity,
                 ..
             }) => Some(Box::new(Self::PreClaimedMetal {
                 row,
                 run_id,
                 preset_template_config,
                 precommitted_binding,
+                creator_git_identity,
             })),
             Some(Self::MetalSnapshotRestore { .. }) => Some(Box::new(Self::MetalSnapshotRestore {
                 preset_template_config,
@@ -488,10 +491,12 @@ fn is_inline_metal_v2_candidate(
     is_inline_metal_v2_eligible(env, runtime_profile, has_metal_driver, org_allowed)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn try_inline_warm_create(
     state: &ApiState,
     env: &Environment,
     runtime_profile: &str,
+    has_volumes: bool,
     prefetch: Option<Box<InlineWarmPrefetch>>,
     org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
     pending_audit: Option<PendingCreatedAudit>,
@@ -503,6 +508,7 @@ pub(crate) async fn try_inline_warm_create(
         return try_inline_metal_create_boxed(
             wctx,
             env,
+            has_volumes,
             prefetch,
             org_mutation_lease,
             pending_audit,
@@ -522,6 +528,7 @@ pub(crate) async fn try_inline_warm_create(
 fn try_inline_metal_create_boxed<'a>(
     wctx: &'a WorkerContext,
     env: &'a Environment,
+    has_volumes: bool,
     prefetch: Option<Box<InlineWarmPrefetch>>,
     org_mutation_lease: Option<&'a OrganizationMutationLeaseHandle>,
     pending_audit: Option<PendingCreatedAudit>,
@@ -529,6 +536,7 @@ fn try_inline_metal_create_boxed<'a>(
     Box::pin(try_inline_metal_create_inner(
         wctx,
         env,
+        has_volumes,
         prefetch,
         org_mutation_lease,
         pending_audit,
@@ -560,6 +568,7 @@ fn start_metal_inline_snapshot_restore<'a>(
 async fn try_inline_metal_create_inner(
     wctx: &WorkerContext,
     env: &Environment,
+    has_volumes: bool,
     prefetch: Option<Box<InlineWarmPrefetch>>,
     org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
     pending_audit: Option<PendingCreatedAudit>,
@@ -570,6 +579,7 @@ async fn try_inline_metal_create_inner(
         prefetched_template_config,
         preclaimed_run_id,
         precommitted_binding,
+        prefetched_creator_git_identity,
         is_snapshot_restore,
     ) = match prefetch.map(|b| *b) {
         Some(InlineWarmPrefetch::PreClaimedMetal {
@@ -577,21 +587,30 @@ async fn try_inline_metal_create_inner(
             run_id,
             preset_template_config,
             precommitted_binding,
+            creator_git_identity,
         }) => (
             Some(*row),
             preset_template_config,
             Some(run_id),
             precommitted_binding,
+            creator_git_identity,
             false,
         ),
         Some(InlineWarmPrefetch::MetalSnapshotRestore {
             preset_template_config,
-        }) => (None, preset_template_config, None, None, true),
+        }) => (None, preset_template_config, None, None, None, true),
         Some(InlineWarmPrefetch::Standard {
             row,
             preset_template_config,
-        }) => (row.map(|r| *r), preset_template_config, None, None, false),
-        _ => (None, None, None, None, false),
+        }) => (
+            row.map(|r| *r),
+            preset_template_config,
+            None,
+            None,
+            None,
+            false,
+        ),
+        _ => (None, None, None, None, None, false),
     };
     let created_audit = pending_audit.and_then(|pending| pending.into_inline(env));
 
@@ -653,6 +672,8 @@ async fn try_inline_metal_create_inner(
         let inline = MetalInlineCreateContext {
             prefetched_row,
             prefetched_template_config,
+            prefetched_creator_git_identity,
+            has_volumes,
             precommitted_binding,
             org_mutation_lease,
             created_audit,
@@ -901,6 +922,10 @@ async fn finalize_inline_create_outcome(
             tx3_api_snapshot = handover.api_snapshot().cloned();
             InlineWarmOutcome::Completed(None)
         }
+        Ok(Ok(Some(handover))) if handover.needs_durable_setup() => {
+            inline_claim_done_in_tx3 = handover.inline_claim_marked_done();
+            InlineWarmOutcome::NeedsSetup
+        }
         Ok(Ok(Some(handover))) => {
             let setup_payload = JobPayload {
                 action: "environment.setup".to_owned(),
@@ -977,7 +1002,7 @@ async fn finalize_inline_create_outcome(
             }
         }
     }
-    if let Err(error) = authority.mark_inline_create_done().await {
+    if !inline_claim_done_in_tx3 && let Err(error) = authority.mark_inline_create_done().await {
         tracing::warn!(env = %env.id, error = %format!("{error:#}"), "failed to mark inline warm create done");
     }
     outcome
@@ -1056,7 +1081,7 @@ mod tests {
         std::mem::size_of::<R>()
     }
 
-    fn size_of_return6<A, B, C, D, E, F, R>(_: fn(A, B, C, D, E, F) -> R) -> usize {
+    fn size_of_return7<A, B, C, D, E, F, G, R>(_: fn(A, B, C, D, E, F, G) -> R) -> usize {
         std::mem::size_of::<R>()
     }
 
@@ -1067,7 +1092,7 @@ mod tests {
     #[test]
     fn inline_warm_and_create_futures_stay_bounded_on_the_stack() {
         let create_core_bytes = size_of_return4(crate::api::create::create_environment_core);
-        let inline_bytes = size_of_return6(try_inline_warm_create);
+        let inline_bytes = size_of_return7(try_inline_warm_create);
         assert!(
             create_core_bytes < 16 * 1024,
             "create_environment_core future grew to {create_core_bytes} bytes"
