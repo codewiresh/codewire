@@ -1350,7 +1350,12 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         .with_unary_connect_routes_internal_service(
             codewire_orchestration::environment_mesh::environment_mesh_router(pool.clone()),
             codewire_orchestration::environment_mesh::internal_service_layer(&cfg.session_secret)?,
-        );
+        )
+        // Internal Rex gateway discovery and tsnet-proxied WebSocket routes
+        // must never be exposed on the public 8084 listener.
+        .with_routes(codewire_orchestration::api::rex_gateway::router(
+            api_state.clone(),
+        ));
     let internal_app = egress::mount(
         codewire_orchestration::audit_reports::mount(internal_app, &api_state),
         egress::EgressMountContext {
@@ -1557,9 +1562,6 @@ async fn serve_orchestration() -> anyhow::Result<()> {
         // CONNECT_TESTING_SURFACE=1 (dev-stack/CI/kind only).
         .with_connect_testing_surface(auth.clone())
         .with_routes(codewire_orchestration::api::router(api_state.clone(), auth))
-        .with_routes(codewire_orchestration::api::rex_gateway::router(
-            api_state.clone(),
-        ))
         .with_routes(codewire_mcp::router(codewire_mcp::McpConfig {
             public_origin: std::env::var("PUBLIC_OIDC_ISSUER_URL")
                 .ok()

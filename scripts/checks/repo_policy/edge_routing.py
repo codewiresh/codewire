@@ -995,6 +995,14 @@ def assert_internal_connect_listener_boundary(
         if router in sections["workspace-binding"]:
             fail(f"{service} is prohibited from the workspace-binding 8087 app")
 
+    rex_gateway_router = "codewire_orchestration::api::rex_gateway::router"
+    if rex_gateway_router not in internal_section:
+        fail("rex_gateway is not mounted on the internal-connect app")
+    if rex_gateway_router in public_section:
+        fail("rex_gateway is prohibited from the public 8084 app")
+    if rex_gateway_router in sections["workspace-binding"]:
+        fail("rex_gateway is prohibited from the workspace-binding 8087 app")
+
     deployment = reader("deployments/k8s/orchestration/deployment.yaml")
     if not re.search(r"containerPort:\s*8084\s*\n\s*name:\s*http", deployment):
         fail("orchestration Deployment must preserve named public http container port 8084")
@@ -1409,6 +1417,16 @@ def internal_connect_listener_self_test() -> None:
             'let app = AppBuilder::new("codewire-orchestration")',
             'let app = AppBuilder::new("codewire-orchestration")\n'
             '        .with_connect_routes(egress::mount(app, &api_state, url)?)',
+        ),
+    )
+    expect_rejection(
+        "rex gateway mounted on the public app",
+        "rex_gateway is prohibited from the public 8084 app",
+        replacement=(
+            "crates/codewire-orchestration/src/main.rs",
+            'let app = AppBuilder::new("codewire-orchestration")',
+            'let app = AppBuilder::new("codewire-orchestration")\n'
+            "        .with_routes(codewire_orchestration::api::rex_gateway::router(api_state.clone()))",
         ),
     )
     expect_rejection(

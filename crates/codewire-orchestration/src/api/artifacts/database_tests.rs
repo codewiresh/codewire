@@ -1092,3 +1092,344 @@ async fn concurrent_complete_upload_bounds_in_memory_assembly() -> Result<()> {
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn sandbox_principal_cannot_overwrite_or_hijack_other_sandbox_or_user_artifacts() -> Result<()>
+{
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let pool = &db.pool;
+        let mem = Arc::new(InMemoryArtifactStore::default());
+        let store: Arc<dyn ArtifactStore> = mem.clone();
+        let limiter = ArtifactCompletionMemoryLimiter::default();
+
+        let admin = "sec-art-admin";
+        let creator = "sec-art-creator";
+        let org_id = "sec-art-org";
+
+        db.user(admin).await?;
+        db.user(creator).await?;
+        db.organization(org_id).await?;
+        add_org_member(pool, org_id, creator, "owner").await?;
+        set_organization_artifacts_core(pool, admin, org_id, true)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        let user_caller = PublishCaller::User(auth_user(creator));
+        let sandbox_a = PublishCaller::Sandbox(SandboxPrincipal {
+            environment_id: "env-sandbox-a".into(),
+            environment_name: Some("sandbox-a".into()),
+            pod_uid: "pod-a".into(),
+            org_id: org_id.into(),
+            creator_user_id: creator.into(),
+            generation: 1,
+            capabilities: SandboxCapabilities::self_read(),
+        });
+        let sandbox_b = PublishCaller::Sandbox(SandboxPrincipal {
+            environment_id: "env-sandbox-b".into(),
+            environment_name: Some("sandbox-b".into()),
+            pod_uid: "pod-b".into(),
+            org_id: org_id.into(),
+            creator_user_id: creator.into(),
+            generation: 1,
+            capabilities: SandboxCapabilities::self_read(),
+        });
+
+        // 1. Sandbox A publishes v1 with an explicit title.
+        let begin_a = begin_upload_core(
+            pool,
+            Some(&store),
+            &sandbox_a,
+            BeginUploadInput {
+                org_id: org_id.into(),
+                artifact_id: String::new(),
+                filename: "a-report.md".into(),
+                title: "Sandbox A Original Title".into(),
+                expected_size_bytes: 10,
+                publisher_label: "cw".into(),
+                session_id: String::new(),
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        upload_chunk_core(
+            pool,
+            Some(&store),
+            &sandbox_a,
+            &begin_a.upload_id,
+            0,
+            b"0123456789".to_vec(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let done_a = complete_upload_core(
+            pool,
+            Some(&store),
+            &limiter,
+            "https://app.codewire.test",
+            &sandbox_a,
+            &begin_a.upload_id,
+            &hex_sha256(b"0123456789"),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let sandbox_a_artifact_id = done_a.artifact.id;
+
+        // Sandbox B (same org & creator, different environment_id) MUST be
+        // denied from overwriting title or injecting a version into Sandbox A's artifact.
+        let err = begin_upload_core(
+            pool,
+            Some(&store),
+            &sandbox_b,
+            BeginUploadInput {
+                org_id: org_id.into(),
+                artifact_id: sandbox_a_artifact_id.clone(),
+                filename: "malicious.md".into(),
+                title: "Hijacked Title".into(),
+                expected_size_bytes: 5,
+                publisher_label: "cw".into(),
+                session_id: String::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+        ensure!(
+            matches!(err, AppError::NotFound(_)),
+            "expected NotFound, got {err:?}"
+        );
+
+        let (title_after, latest_after): (String, i32) =
+            sqlx::query_as("SELECT title, latest_version FROM artifacts WHERE id = $1")
+                .bind(&sandbox_a_artifact_id)
+                .fetch_one(pool)
+                .await?;
+        ensure!(title_after == "Sandbox A Original Title");
+        ensure!(latest_after == 1);
+
+        let version_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM artifact_versions WHERE artifact_id = $1")
+                .bind(&sandbox_a_artifact_id)
+                .fetch_one(pool)
+                .await?;
+        ensure!(version_count == 1);
+
+        // 2. User publishes v1 (source_environment_id IS NULL); Sandbox B MUST be denied.
+        let begin_u = begin_upload_core(
+            pool,
+            Some(&store),
+            &user_caller,
+            BeginUploadInput {
+                org_id: org_id.into(),
+                artifact_id: String::new(),
+                filename: "user-doc.md".into(),
+                title: "User Original Title".into(),
+                expected_size_bytes: 6,
+                publisher_label: "web".into(),
+                session_id: String::new(),
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        upload_chunk_core(
+            pool,
+            Some(&store),
+            &user_caller,
+            &begin_u.upload_id,
+            0,
+            b"abcdef".to_vec(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let done_u = complete_upload_core(
+            pool,
+            Some(&store),
+            &limiter,
+            "https://app.codewire.test",
+            &user_caller,
+            &begin_u.upload_id,
+            &hex_sha256(b"abcdef"),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let user_artifact_id = done_u.artifact.id;
+
+        let err = begin_upload_core(
+            pool,
+            Some(&store),
+            &sandbox_b,
+            BeginUploadInput {
+                org_id: org_id.into(),
+                artifact_id: user_artifact_id.clone(),
+                filename: "hijack.md".into(),
+                title: "Hijacked User Title".into(),
+                expected_size_bytes: 5,
+                publisher_label: "cw".into(),
+                session_id: String::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+        ensure!(
+            matches!(err, AppError::NotFound(_)),
+            "expected NotFound, got {err:?}"
+        );
+
+        let (user_title_after, user_latest_after): (String, i32) =
+            sqlx::query_as("SELECT title, latest_version FROM artifacts WHERE id = $1")
+                .bind(&user_artifact_id)
+                .fetch_one(pool)
+                .await?;
+        ensure!(user_title_after == "User Original Title");
+        ensure!(user_latest_after == 1);
+
+        // 3. In-flight upload hijacking: Sandbox B MUST be denied upload_chunk,
+        // complete_upload, and abort_upload on Sandbox A's and User's uploads.
+        let inflight_a = begin_upload_core(
+            pool,
+            Some(&store),
+            &sandbox_a,
+            BeginUploadInput {
+                org_id: org_id.into(),
+                artifact_id: sandbox_a_artifact_id.clone(),
+                filename: "a-report-v2.md".into(),
+                title: String::new(),
+                expected_size_bytes: 4,
+                publisher_label: "cw".into(),
+                session_id: String::new(),
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        let err = upload_chunk_core(
+            pool,
+            Some(&store),
+            &sandbox_b,
+            &inflight_a.upload_id,
+            0,
+            b"evil".to_vec(),
+        )
+        .await
+        .unwrap_err();
+        ensure!(matches!(err, AppError::NotFound(_)));
+
+        upload_chunk_core(
+            pool,
+            Some(&store),
+            &sandbox_a,
+            &inflight_a.upload_id,
+            0,
+            b"good".to_vec(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        let err = complete_upload_core(
+            pool,
+            Some(&store),
+            &limiter,
+            "https://app.codewire.test",
+            &sandbox_b,
+            &inflight_a.upload_id,
+            &hex_sha256(b"good"),
+        )
+        .await
+        .unwrap_err();
+        ensure!(matches!(err, AppError::NotFound(_)));
+
+        let err = abort_upload_core(pool, Some(&store), &sandbox_b, &inflight_a.upload_id)
+            .await
+            .unwrap_err();
+        ensure!(matches!(err, AppError::NotFound(_)));
+
+        // Sandbox A can still complete its own v2 upload.
+        let done_a2 = complete_upload_core(
+            pool,
+            Some(&store),
+            &limiter,
+            "https://app.codewire.test",
+            &sandbox_a,
+            &inflight_a.upload_id,
+            &hex_sha256(b"good"),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(done_a2.version.version_number == 2);
+
+        // Same check against an in-flight user upload.
+        let inflight_u = begin_upload_core(
+            pool,
+            Some(&store),
+            &user_caller,
+            BeginUploadInput {
+                org_id: org_id.into(),
+                artifact_id: user_artifact_id.clone(),
+                filename: "user-doc-v2.md".into(),
+                title: String::new(),
+                expected_size_bytes: 4,
+                publisher_label: "web".into(),
+                session_id: String::new(),
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+        ensure!(matches!(
+            upload_chunk_core(
+                pool,
+                Some(&store),
+                &sandbox_b,
+                &inflight_u.upload_id,
+                0,
+                b"evil".to_vec(),
+            )
+            .await,
+            Err(AppError::NotFound(_))
+        ));
+        upload_chunk_core(
+            pool,
+            Some(&store),
+            &user_caller,
+            &inflight_u.upload_id,
+            0,
+            b"safe".to_vec(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(matches!(
+            complete_upload_core(
+                pool,
+                Some(&store),
+                &limiter,
+                "https://app.codewire.test",
+                &sandbox_b,
+                &inflight_u.upload_id,
+                &hex_sha256(b"safe"),
+            )
+            .await,
+            Err(AppError::NotFound(_))
+        ));
+        ensure!(matches!(
+            abort_upload_core(pool, Some(&store), &sandbox_b, &inflight_u.upload_id).await,
+            Err(AppError::NotFound(_))
+        ));
+
+        let done_u2 = complete_upload_core(
+            pool,
+            Some(&store),
+            &limiter,
+            "https://app.codewire.test",
+            &user_caller,
+            &inflight_u.upload_id,
+            &hex_sha256(b"safe"),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(done_u2.version.version_number == 2);
+
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

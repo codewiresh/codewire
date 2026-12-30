@@ -463,6 +463,27 @@ pub async fn begin_upload_core(
         if row_org_id != org_id || row_creator_id != creator_user_id {
             return Err(AppError::NotFound("artifact not found".into()));
         }
+        // A SandboxPrincipal may only append versions to or retitle artifacts
+        // exclusively produced by its own environment.
+        if let PublishCaller::Sandbox(sandbox) = caller {
+            let owned_by_sandbox: bool = sqlx::query_scalar(
+                "SELECT COUNT(*) > 0 \
+                        AND BOOL_AND(source_environment_id IS NOT NULL AND source_environment_id = $2) \
+                 FROM artifact_versions \
+                 WHERE artifact_id = $1",
+            )
+            .bind(existing_id)
+            .bind(&sandbox.environment_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "artifacts: failed to verify sandbox artifact ownership");
+                AppError::InternalMsg("failed to verify artifact ownership".into())
+            })?;
+            if !owned_by_sandbox {
+                return Err(AppError::NotFound("artifact not found".into()));
+            }
+        }
         let next_version: i32 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(version_number), 0) + 1 FROM artifact_versions WHERE artifact_id = $1",
         )
@@ -536,6 +557,33 @@ pub async fn begin_upload_core(
     })
 }
 
+async fn authorize_upload_version_caller(
+    pool: &PgPool,
+    caller: &PublishCaller,
+    org_id: &str,
+    owner_user_id: &str,
+    source_environment_id: Option<&str>,
+) -> AppResult<()> {
+    if owner_user_id != caller.user_id() {
+        return Err(AppError::NotFound("artifact upload not found".into()));
+    }
+    match caller {
+        PublishCaller::Sandbox(sandbox) => {
+            if sandbox.org_id != org_id
+                || source_environment_id != Some(sandbox.environment_id.as_str())
+            {
+                return Err(AppError::NotFound("artifact upload not found".into()));
+            }
+        }
+        PublishCaller::User(user) => {
+            user_org_role(pool, user, org_id)
+                .await?
+                .ok_or_else(|| AppError::NotFound("artifact upload not found".into()))?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn upload_chunk_core(
     pool: &PgPool,
     store: Option<&Arc<dyn ArtifactStore>>,
@@ -557,7 +605,8 @@ pub async fn upload_chunk_core(
     }
 
     let row = sqlx::query(
-        "SELECT org_id, created_by_user_id, state, size_bytes, expected_size_bytes, object_key \
+        "SELECT org_id, created_by_user_id, source_environment_id, state, size_bytes, \
+                expected_size_bytes, object_key \
          FROM artifact_versions WHERE id = $1",
     )
     .bind(upload_id)
@@ -573,26 +622,22 @@ pub async fn upload_chunk_core(
 
     let org_id: String = row.try_get("org_id").map_err(AppError::from)?;
     let owner_user_id: String = row.try_get("created_by_user_id").map_err(AppError::from)?;
+    let source_environment_id: Option<String> = row
+        .try_get("source_environment_id")
+        .map_err(AppError::from)?;
     let state: String = row.try_get("state").map_err(AppError::from)?;
     let current_size: i64 = row.try_get("size_bytes").map_err(AppError::from)?;
     let expected_size_bytes: i64 = row.try_get("expected_size_bytes").map_err(AppError::from)?;
     let object_key: String = row.try_get("object_key").map_err(AppError::from)?;
 
-    if owner_user_id != caller.user_id() {
-        return Err(AppError::NotFound("artifact upload not found".into()));
-    }
-    match caller {
-        PublishCaller::Sandbox(sandbox) => {
-            if sandbox.org_id != org_id {
-                return Err(AppError::NotFound("artifact upload not found".into()));
-            }
-        }
-        PublishCaller::User(user) => {
-            user_org_role(pool, user, &org_id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("artifact upload not found".into()))?;
-        }
-    }
+    authorize_upload_version_caller(
+        pool,
+        caller,
+        &org_id,
+        &owner_user_id,
+        source_environment_id.as_deref(),
+    )
+    .await?;
     require_org_artifacts_enabled(pool, &org_id).await?;
 
     if state != "uploading" {
@@ -667,7 +712,7 @@ pub async fn complete_upload_core(
 
     let row = sqlx::query(
         "SELECT artifact_id, org_id, version_number, state, filename, size_bytes, \
-                expected_size_bytes, object_key, created_by_user_id \
+                expected_size_bytes, object_key, created_by_user_id, source_environment_id \
          FROM artifact_versions WHERE id = $1",
     )
     .bind(upload_id)
@@ -690,22 +735,18 @@ pub async fn complete_upload_core(
     let expected_size_bytes: i64 = row.try_get("expected_size_bytes").map_err(AppError::from)?;
     let object_key: String = row.try_get("object_key").map_err(AppError::from)?;
     let owner_user_id: String = row.try_get("created_by_user_id").map_err(AppError::from)?;
+    let source_environment_id: Option<String> = row
+        .try_get("source_environment_id")
+        .map_err(AppError::from)?;
 
-    if owner_user_id != caller.user_id() {
-        return Err(AppError::NotFound("artifact upload not found".into()));
-    }
-    match caller {
-        PublishCaller::Sandbox(sandbox) => {
-            if sandbox.org_id != org_id {
-                return Err(AppError::NotFound("artifact upload not found".into()));
-            }
-        }
-        PublishCaller::User(user) => {
-            user_org_role(pool, user, &org_id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("artifact upload not found".into()))?;
-        }
-    }
+    authorize_upload_version_caller(
+        pool,
+        caller,
+        &org_id,
+        &owner_user_id,
+        source_environment_id.as_deref(),
+    )
+    .await?;
     require_org_artifacts_enabled(pool, &org_id).await?;
 
     if state != "uploading" {
@@ -919,7 +960,7 @@ pub async fn abort_upload_core(
     upload_id: &str,
 ) -> AppResult<()> {
     let row = sqlx::query(
-        "SELECT org_id, created_by_user_id, state, size_bytes, object_key \
+        "SELECT org_id, created_by_user_id, source_environment_id, state, size_bytes, object_key \
          FROM artifact_versions WHERE id = $1",
     )
     .bind(upload_id)
@@ -934,25 +975,21 @@ pub async fn abort_upload_core(
     };
     let org_id: String = row.try_get("org_id").map_err(AppError::from)?;
     let owner_user_id: String = row.try_get("created_by_user_id").map_err(AppError::from)?;
+    let source_environment_id: Option<String> = row
+        .try_get("source_environment_id")
+        .map_err(AppError::from)?;
     let state: String = row.try_get("state").map_err(AppError::from)?;
     let size_bytes: i64 = row.try_get("size_bytes").map_err(AppError::from)?;
     let object_key: String = row.try_get("object_key").map_err(AppError::from)?;
 
-    if owner_user_id != caller.user_id() {
-        return Err(AppError::NotFound("artifact upload not found".into()));
-    }
-    match caller {
-        PublishCaller::Sandbox(sandbox) => {
-            if sandbox.org_id != org_id {
-                return Err(AppError::NotFound("artifact upload not found".into()));
-            }
-        }
-        PublishCaller::User(user) => {
-            user_org_role(pool, user, &org_id)
-                .await?
-                .ok_or_else(|| AppError::NotFound("artifact upload not found".into()))?;
-        }
-    }
+    authorize_upload_version_caller(
+        pool,
+        caller,
+        &org_id,
+        &owner_user_id,
+        source_environment_id.as_deref(),
+    )
+    .await?;
     if state != "uploading" {
         return Ok(());
     }

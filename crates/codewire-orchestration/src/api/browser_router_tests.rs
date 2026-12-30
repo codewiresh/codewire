@@ -109,6 +109,23 @@ async fn app_builder_serves_browser_and_mcp_routes_together() {
         assert_never_shared_cached(&response);
     }
 
+    for internal_rex_path in [
+        "/api/rex/internal/targets",
+        "/api/rex/org/org-1/mesh/mesh-1/api/control",
+        "/api/rex/org/org-1/mesh/mesh-1/api/data",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(internal_rex_path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "internal rex route must never be mounted on the public router: {internal_rex_path}"
+        );
+    }
+
     let metadata = app
         .clone()
         .oneshot(

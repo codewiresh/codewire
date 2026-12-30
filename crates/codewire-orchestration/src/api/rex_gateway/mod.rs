@@ -220,6 +220,10 @@ struct InternalTargetsResponse {
 
 fn verify_internal_secret(headers: &HeaderMap) -> Result<(), StatusCode> {
     let expected = std::env::var("REX_GATEWAY_INTERNAL_SECRET").unwrap_or_default();
+    verify_internal_secret_against(headers, &expected)
+}
+
+fn verify_internal_secret_against(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
     if expected.is_empty() {
         return Err(StatusCode::UNAUTHORIZED);
     }
@@ -258,6 +262,7 @@ async fn list_internal_targets(
                    ON c.id = m.tailscale_connection_id
                   AND c.org_id = m.org_id
            WHERE o.rex_hub_enabled = true
+             AND o.suspended_at IS NULL
              AND m.enabled = true
            ORDER BY m.org_id ASC, m.network_id ASC"#,
     )
@@ -344,11 +349,42 @@ async fn authenticate_rex_caller(
     network_id: &str,
     ext_user: Option<AuthUser>,
 ) -> Result<AuthUser, StatusCode> {
+    let expected_secret = std::env::var("REX_GATEWAY_INTERNAL_SECRET").unwrap_or_default();
+    authenticate_rex_caller_with_secret(
+        state,
+        headers,
+        &expected_secret,
+        org_id,
+        network_id,
+        ext_user,
+    )
+    .await
+}
+
+async fn authenticate_rex_caller_with_secret(
+    state: &ApiState,
+    headers: &HeaderMap,
+    expected_secret: &str,
+    org_id: &str,
+    network_id: &str,
+    ext_user: Option<AuthUser>,
+) -> Result<AuthUser, StatusCode> {
     let user = if let Some(u) = ext_user {
+        let active_user: Option<bool> = sqlx::query_scalar(
+            "SELECT (COALESCE(enabled, FALSE) AND suspended_at IS NULL AND COALESCE(email_verified, FALSE)) \
+             FROM users WHERE id = $1",
+        )
+        .bind(&u.user_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if active_user != Some(true) {
+            return Err(StatusCode::FORBIDDEN);
+        }
         u
     } else {
         // Internal tsnet front-end path: require matching shared secret and verified WhoIs email.
-        verify_internal_secret(headers)?;
+        verify_internal_secret_against(headers, expected_secret)?;
         let login = headers
             .get("x-tailscale-user-login")
             .and_then(|v| v.to_str().ok())
@@ -356,7 +392,11 @@ async fn authenticate_rex_caller(
             .filter(|s| !s.is_empty())
             .ok_or(StatusCode::FORBIDDEN)?;
         let user_id: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM users WHERE LOWER(email) = LOWER($1) AND disabled_at IS NULL",
+            "SELECT id FROM users \
+             WHERE LOWER(email) = LOWER($1) \
+               AND COALESCE(enabled, FALSE) = TRUE \
+               AND suspended_at IS NULL \
+               AND COALESCE(email_verified, FALSE) = TRUE",
         )
         .bind(login)
         .fetch_optional(&state.pool)
@@ -1198,13 +1238,15 @@ async fn is_rex_stream_still_authorized(
     org_id: &str,
     network_id: &str,
 ) -> bool {
-    let active_user: Option<bool> =
-        sqlx::query_scalar("SELECT disabled_at IS NULL FROM users WHERE id = $1")
-            .bind(&user.user_id)
-            .fetch_optional(&state.pool)
-            .await
-            .ok()
-            .flatten();
+    let active_user: Option<bool> = sqlx::query_scalar(
+        "SELECT (COALESCE(enabled, FALSE) AND suspended_at IS NULL AND COALESCE(email_verified, FALSE)) \
+         FROM users WHERE id = $1",
+    )
+    .bind(&user.user_id)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten();
     if active_user != Some(true) {
         return false;
     }
@@ -1650,4 +1692,34 @@ mod tests {
         );
         assert_eq!(rt.tickets.lock().unwrap().len(), 1);
     }
+
+    #[test]
+    fn verify_internal_secret_fails_closed() {
+        let empty_headers = HeaderMap::new();
+        assert_eq!(
+            verify_internal_secret_against(&empty_headers, ""),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            verify_internal_secret_against(&empty_headers, "expected-secret"),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+
+        let mut wrong = HeaderMap::new();
+        wrong.insert("x-rex-gateway-secret", "wrong-secret".parse().unwrap());
+        assert_eq!(
+            verify_internal_secret_against(&wrong, "expected-secret"),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+
+        let mut valid = HeaderMap::new();
+        valid.insert("x-rex-gateway-secret", "expected-secret".parse().unwrap());
+        assert_eq!(
+            verify_internal_secret_against(&valid, "expected-secret"),
+            Ok(())
+        );
+    }
 }
+
+#[cfg(test)]
+mod database_tests;
