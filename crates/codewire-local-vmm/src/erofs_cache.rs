@@ -317,6 +317,7 @@ impl ErofsUploadReceiver {
         key: ErofsUploadKey,
         staging_dir: PathBuf,
         pre_cached_keys: BTreeSet<String>,
+        allowed_upload_keys: Option<BTreeSet<String>>,
         max_layer_bytes: u64,
     ) -> io::Result<Self> {
         fs::create_dir_all(&staging_dir)?;
@@ -343,6 +344,7 @@ impl ErofsUploadReceiver {
                             &key,
                             &staging_dir,
                             &pre_cached_keys,
+                            allowed_upload_keys.as_ref(),
                             &mut uploaded_keys,
                             &mut total_uploaded_bytes,
                             max_layer_bytes,
@@ -389,11 +391,13 @@ impl Drop for ErofsUploadReceiver {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_upload_connection(
     mut stream: UnixStream,
     key: &ErofsUploadKey,
     staging_dir: &Path,
     pre_cached_keys: &BTreeSet<String>,
+    allowed_upload_keys: Option<&BTreeSet<String>>,
     uploaded_keys: &mut BTreeSet<String>,
     total_uploaded_bytes: &mut u64,
     max_layer_bytes: u64,
@@ -417,6 +421,16 @@ async fn handle_upload_connection(
                 return Ok(None);
             }
         };
+
+        // Reject any guest-declared layer key outside the host-precomputed
+        // allowlist before touching disk so a compromised Phase-1 VM cannot
+        // stage arbitrary digests for shared cache promotion.
+        if let Some(allowed) = allowed_upload_keys
+            && !allowed.contains(&digest)
+        {
+            let _ = stream.write_all(EROFS_UPLOAD_ACK_ERR).await;
+            return Ok(None);
+        }
 
         // Defense-in-depth: cap both distinct uploaded layer count (<= 8) and
         // cumulative uploaded bytes across the entire pull session before
@@ -524,14 +538,16 @@ mod tests {
         let staging = dir.path().join("staging");
         let key = ErofsUploadKey::derive("test-token-1234567890", Uuid::new_v4(), 1).unwrap();
 
-        let pre_cached = erofs_layer_cache_key(&[Sha256Value::calculate(b"base")]).to_string();
-        let uploaded = erofs_layer_cache_key(&[Sha256Value::calculate(b"app")]).to_string();
+        let pre_cached =
+            erofs_layer_cache_key(&[Sha256Value::calculate(b"base")], false).to_string();
+        let uploaded = erofs_layer_cache_key(&[Sha256Value::calculate(b"app")], true).to_string();
 
         let receiver = ErofsUploadReceiver::bind(
             sock.clone(),
             key.clone(),
             staging.clone(),
             BTreeSet::from([pre_cached.clone()]),
+            Some(BTreeSet::from([uploaded.clone()])),
             16 * 1024 * 1024,
         )
         .unwrap();
@@ -574,6 +590,7 @@ mod tests {
             key.clone(),
             staging.clone(),
             BTreeSet::new(),
+            None,
             (MAX_EROFS_LAYER_DISKS as u64) * 4096,
         )
         .unwrap();
@@ -582,9 +599,11 @@ mod tests {
         fs::write(&src_blob, vec![0x33_u8; 4096]).unwrap();
 
         for idx in 0..MAX_EROFS_LAYER_DISKS {
-            let digest =
-                erofs_layer_cache_key(&[Sha256Value::calculate(format!("l{idx}").as_bytes())])
-                    .to_string();
+            let digest = erofs_layer_cache_key(
+                &[Sha256Value::calculate(format!("l{idx}").as_bytes())],
+                idx > 0,
+            )
+            .to_string();
             let mut s = UnixStream::connect(&sock).await.unwrap();
             send_erofs_layer_stream(&mut s, &key, &digest, &src_blob)
                 .await
@@ -592,7 +611,7 @@ mod tests {
         }
 
         // A 9th distinct layer must be rejected and never written to staging.
-        let ninth = erofs_layer_cache_key(&[Sha256Value::calculate(b"l9")]).to_string();
+        let ninth = erofs_layer_cache_key(&[Sha256Value::calculate(b"l9")], true).to_string();
         let mut s9 = UnixStream::connect(&sock).await.unwrap();
         assert!(
             send_erofs_layer_stream(&mut s9, &key, &ninth, &src_blob)
@@ -610,14 +629,15 @@ mod tests {
             key.clone(),
             staging2.clone(),
             BTreeSet::new(),
+            None,
             12_288,
         )
         .unwrap();
         let two_blocks = dir.path().join("two-blocks.erofs");
         fs::write(&two_blocks, vec![0x44_u8; 8192]).unwrap();
 
-        let d1 = erofs_layer_cache_key(&[Sha256Value::calculate(b"b1")]).to_string();
-        let d2 = erofs_layer_cache_key(&[Sha256Value::calculate(b"b2")]).to_string();
+        let d1 = erofs_layer_cache_key(&[Sha256Value::calculate(b"b1")], false).to_string();
+        let d2 = erofs_layer_cache_key(&[Sha256Value::calculate(b"b2")], true).to_string();
         let mut sb1 = UnixStream::connect(&sock2).await.unwrap();
         send_erofs_layer_stream(&mut sb1, &key, &d1, &two_blocks)
             .await
@@ -632,8 +652,53 @@ mod tests {
         let _ = receiver2.finish().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn receiver_rejects_unplanned_guest_declared_layer_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("vsock-allowlist.sock_7787");
+        let staging = dir.path().join("staging-allowlist");
+        let key = ErofsUploadKey::derive("allowlist-token-12345", Uuid::new_v4(), 1).unwrap();
+
+        let planned =
+            erofs_layer_cache_key(&[Sha256Value::calculate(b"planned")], true).to_string();
+        let forged =
+            erofs_layer_cache_key(&[Sha256Value::calculate(b"victim-base")], false).to_string();
+
+        let receiver = ErofsUploadReceiver::bind(
+            sock.clone(),
+            key.clone(),
+            staging.clone(),
+            BTreeSet::new(),
+            Some(BTreeSet::from([planned.clone()])),
+            16 * 1024 * 1024,
+        )
+        .unwrap();
+
+        let src_blob = dir.path().join("forged.erofs");
+        fs::write(&src_blob, vec![0x99_u8; 4096]).unwrap();
+
+        // A compromised Phase-1 VM attempting to upload a forged digest outside
+        // the host-precomputed allowlist must be rejected and never written.
+        let mut s_forged = UnixStream::connect(&sock).await.unwrap();
+        assert!(
+            send_erofs_layer_stream(&mut s_forged, &key, &forged, &src_blob)
+                .await
+                .is_err()
+        );
+        assert!(!staging.join(format!("{forged}.erofs")).exists());
+
+        // Planned digest still succeeds.
+        let mut s_ok = UnixStream::connect(&sock).await.unwrap();
+        send_erofs_layer_stream(&mut s_ok, &key, &planned, &src_blob)
+            .await
+            .unwrap();
+        assert!(staging.join(format!("{planned}.erofs")).exists());
+        let _ = receiver.finish().await.unwrap();
+    }
+
     fn write_sealed_opaque_layer(dir: &Path, label: &str, blocks: usize, age_secs: u64) -> String {
-        let digest = erofs_layer_cache_key(&[Sha256Value::calculate(label.as_bytes())]).to_string();
+        let digest =
+            erofs_layer_cache_key(&[Sha256Value::calculate(label.as_bytes())], false).to_string();
         let path = dir.join(format!("{digest}.erofs"));
         // Opaque non-EROFS bytes prove the host never parses `.erofs` contents.
         fs::write(&path, vec![0x5a_u8; blocks * 4096]).unwrap();

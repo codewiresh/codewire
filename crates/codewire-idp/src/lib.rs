@@ -47,6 +47,7 @@ pub mod operational_notice;
 pub mod operator_notice;
 pub mod organization_admin_delete;
 pub mod password_add;
+mod password_hasher;
 pub mod private_api;
 pub mod provisioning;
 mod refresh_metrics;

@@ -11,7 +11,7 @@ use tokio::net::TcpListener;
 use super::*;
 
 fn layer_key(label: &str) -> String {
-    erofs_layer_cache_key(&[Sha256Value::calculate(label.as_bytes())]).to_string()
+    erofs_layer_cache_key(&[Sha256Value::calculate(label.as_bytes())], false).to_string()
 }
 
 fn write_sealed_erofs_layer(cache_dir: &Path, key: &str, fill_byte: u8) {
@@ -333,8 +333,8 @@ async fn resolve_zot_erofs_layer_keys_resolves_multi_arch_index_and_fails_open()
     assert_eq!(
         resolved,
         vec![
-            erofs_layer_cache_key(&[diff_1]).to_string(),
-            erofs_layer_cache_key(&[diff_2]).to_string(),
+            erofs_layer_cache_key(&[diff_1], false).to_string(),
+            erofs_layer_cache_key(&[diff_2], true).to_string(),
         ]
     );
 

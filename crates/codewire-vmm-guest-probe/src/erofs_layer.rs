@@ -71,7 +71,7 @@ pub const EROFS_UPLOAD_ACK_ERR: &[u8; 4] = b"ERR\n";
 /// `magic (8) + key_hex (64) + size_bytes (8) + hmac (32) = 112`.
 pub const EROFS_LAYER_HEADER_LEN: usize = 8 + 64 + 8 + 32;
 
-const EROFS_LAYER_KEY_DOMAIN: &[u8] = b"codewire-erofs-layer-v1\0";
+const EROFS_LAYER_KEY_DOMAIN: &[u8] = b"codewire-erofs-layer-v2\0";
 const EROFS_UPLOAD_KEY_DOMAIN: &[u8] = b"codewire-erofs-upload-key-v1\0";
 const EROFS_UPLOAD_LAYER_MAC_DOMAIN: &[u8] = b"codewire-erofs-upload-layer-v1\0";
 const EROFS_UPLOAD_MANIFEST_MAC_DOMAIN: &[u8] = b"codewire-erofs-upload-manifest-v1\0";
@@ -112,9 +112,19 @@ pub fn is_valid_layer_digest(value: &str) -> bool {
 
 /// Deterministic content-addressed cache key for an `.erofs` blob built from
 /// one OCI layer diff-ID or a flattened upper-layer group of diff-IDs.
-pub fn erofs_layer_cache_key(diff_ids: &[Sha256Value]) -> Sha256Value {
+///
+/// `preserve_lower_whiteouts` MUST be included in the key because base layers
+/// (`group_idx == 0`, `false`) strip OCI whiteout entries while upper layers
+/// (`group_idx > 0`, `true`) emit overlayfs whiteout markers. Omitting it
+/// allows a base-layer pull to collide with and poison an upper layer's cache
+/// entry, resurrecting deleted files from lower layers.
+pub fn erofs_layer_cache_key(
+    diff_ids: &[Sha256Value],
+    preserve_lower_whiteouts: bool,
+) -> Sha256Value {
     let mut hasher = Sha256::new();
     hasher.update(EROFS_LAYER_KEY_DOMAIN);
+    hasher.update([u8::from(preserve_lower_whiteouts)]);
     let count = u32::try_from(diff_ids.len()).unwrap_or(u32::MAX);
     hasher.update(count.to_le_bytes());
     for diff_id in diff_ids {
@@ -429,16 +439,37 @@ mod tests {
     }
 
     #[test]
-    fn layer_cache_key_binds_order_and_count() {
+    fn layer_cache_key_binds_order_count_and_whiteout_mode() {
         let a = Sha256Value::calculate(b"layer-a");
         let b = Sha256Value::calculate(b"layer-b");
-        assert_eq!(erofs_layer_cache_key(&[a]), erofs_layer_cache_key(&[a]));
-        assert_ne!(erofs_layer_cache_key(&[a]), erofs_layer_cache_key(&[b]));
-        assert_ne!(
-            erofs_layer_cache_key(&[a, b]),
-            erofs_layer_cache_key(&[b, a])
+        assert_eq!(
+            erofs_layer_cache_key(&[a], false),
+            erofs_layer_cache_key(&[a], false)
         );
-        assert_ne!(erofs_layer_cache_key(&[a]), erofs_layer_cache_key(&[a, b]));
+        assert_ne!(
+            erofs_layer_cache_key(&[a], false),
+            erofs_layer_cache_key(&[b], false)
+        );
+        assert_ne!(
+            erofs_layer_cache_key(&[a, b], true),
+            erofs_layer_cache_key(&[b, a], true)
+        );
+        assert_ne!(
+            erofs_layer_cache_key(&[a], false),
+            erofs_layer_cache_key(&[a, b], false)
+        );
+        // Negative-security invariant: identical diff_ids in base-layer
+        // (whiteout-stripping) vs upper-layer (whiteout-preserving) mode MUST
+        // produce distinct cache keys so a base pull can never poison an upper
+        // layer and resurrect deleted files.
+        assert_ne!(
+            erofs_layer_cache_key(&[a], false),
+            erofs_layer_cache_key(&[a], true)
+        );
+        assert_ne!(
+            erofs_layer_cache_key(&[a, b], false),
+            erofs_layer_cache_key(&[a, b], true)
+        );
     }
 
     #[test]
@@ -447,7 +478,7 @@ mod tests {
         let hex = key.to_hex();
         let restored = ErofsUploadKey::from_hex(&hex).unwrap();
 
-        let digest = erofs_layer_cache_key(&[Sha256Value::calculate(b"l0")]).to_string();
+        let digest = erofs_layer_cache_key(&[Sha256Value::calculate(b"l0")], false).to_string();
         let mut header = restored.encode_layer_header(&digest, 8192).unwrap();
         let (parsed_digest, parsed_size) = key.verify_layer_header(&header, 1024 * 1024).unwrap();
         assert_eq!(parsed_digest, digest);
@@ -462,7 +493,7 @@ mod tests {
 
         let keys = vec![
             digest.clone(),
-            erofs_layer_cache_key(&[Sha256Value::calculate(b"l1")]).to_string(),
+            erofs_layer_cache_key(&[Sha256Value::calculate(b"l1")], true).to_string(),
         ];
         let frame = restored.encode_manifest_frame(&keys).unwrap();
         assert_eq!(&frame[..8], &EROFS_UPLOAD_MANIFEST_MAGIC);

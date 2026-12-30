@@ -5,6 +5,7 @@
 //! bounded concurrency semaphore so N concurrent cold OCI pulls start in
 //! <50 ms with 0 idle RAM.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -128,19 +129,33 @@ impl GoldenPullVmConfig {
     }
 }
 
+/// Policy governing whether staged Phase-1 `.erofs` blobs may enter the
+/// cross-tenant shared `erofs-layer-cache` directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ErofsPromotionPolicy {
+    /// Untrusted tenant pull (or pull without host-precomputed keys): refuse
+    /// any promotion of guest-produced `.erofs` blobs into the shared cache.
+    DenyUntrusted,
+    /// Trusted preseed/allowlisted pull: promote only `.erofs` blobs whose
+    /// digest appears in the host-precomputed `planned_keys` set.
+    AllowPlanned(BTreeSet<String>),
+}
+
 /// Verify, seal (`chown target_owner`, `chmod 0444`), and atomically move any
 /// newly uploaded opaque `<digest>.erofs` layer blobs out of
 /// `staged_out_dir/erofs-layers` into `shared_erofs_cache_dir`, then remove
 /// the staging subdirectory so `seal_oci_cache_dir_for_publish` sees only
 /// `image.raw` and `record.json`.
 ///
-/// The host never parses or mounts any `.erofs` file; it verifies only file
-/// type (regular, no symlink, `nlink == 1`), digest filename, read-only mode,
-/// and 4 KiB block alignment.
+/// The host never parses or mounts any `.erofs` file; it verifies file type
+/// (regular, no symlink, `nlink == 1`), digest filename, read-only mode, 4 KiB
+/// block alignment, and enforces `policy` before promoting any blob into the
+/// shared cross-tenant cache.
 pub(crate) fn promote_staged_erofs_layers(
     staged_out_dir: &Path,
     shared_erofs_cache_dir: &Path,
     target_owner: Option<(u32, u32)>,
+    policy: &ErofsPromotionPolicy,
 ) -> Result<usize, WorkerError> {
     let staged_layers_dir =
         staged_out_dir.join(codewire_local_vmm::erofs_cache::STAGED_EROFS_LAYERS_DIR);
@@ -156,6 +171,54 @@ pub(crate) fn promote_staged_erofs_layers(
         false,
         None,
     )?;
+
+    let allowed_keys = match policy {
+        ErofsPromotionPolicy::DenyUntrusted => {
+            let _ = fs::remove_dir_all(&staged_layers_dir);
+            if !seen.is_empty() {
+                return Err(WorkerError::Vmm(format!(
+                    "refused to promote {} untrusted Phase-1 EROFS layer blob(s) into shared cache",
+                    seen.len()
+                )));
+            }
+            return Ok(0);
+        }
+        ErofsPromotionPolicy::AllowPlanned(allowed) => allowed,
+    };
+
+    // Validate the entire staged batch against the host-precomputed allowlist
+    // and file admission rules BEFORE promoting any blob into the shared cache,
+    // so a misbehaving Phase-1 VM cannot partially poison shared storage.
+    let mut validated_files: Vec<String> = Vec::with_capacity(seen.len());
+    for filename in seen {
+        let Some(digest) = filename.strip_suffix(".erofs") else {
+            let _ = fs::remove_dir_all(&staged_layers_dir);
+            return Err(WorkerError::Vmm(format!(
+                "unexpected non-erofs entry in staged erofs-layers: {filename}"
+            )));
+        };
+        if !codewire_vmm_guest_probe::erofs_layer::is_valid_layer_digest(digest) {
+            let _ = fs::remove_dir_all(&staged_layers_dir);
+            return Err(WorkerError::Vmm(format!(
+                "invalid EROFS layer filename in staged erofs-layers: {filename}"
+            )));
+        }
+        if !allowed_keys.contains(digest) {
+            let _ = fs::remove_dir_all(&staged_layers_dir);
+            return Err(WorkerError::Vmm(format!(
+                "refused to promote unplanned guest-declared EROFS layer {digest} into shared cache"
+            )));
+        }
+        let src = staged_layers_dir.join(&filename);
+        if let Err(err) = codewire_local_vmm::erofs_cache::admit_erofs_layer_file(&src) {
+            let _ = fs::remove_dir_all(&staged_layers_dir);
+            return Err(WorkerError::Vmm(format!(
+                "staged EROFS layer {} failed admission: {err}",
+                src.display()
+            )));
+        }
+        validated_files.push(filename);
+    }
 
     fs::create_dir_all(shared_erofs_cache_dir).map_err(|err| {
         WorkerError::Vmm(format!(
@@ -173,24 +236,8 @@ pub(crate) fn promote_staged_erofs_layers(
     )?;
 
     let mut promoted = 0usize;
-    for filename in seen {
-        let Some(digest) = filename.strip_suffix(".erofs") else {
-            return Err(WorkerError::Vmm(format!(
-                "unexpected non-erofs entry in staged erofs-layers: {filename}"
-            )));
-        };
-        if !codewire_vmm_guest_probe::erofs_layer::is_valid_layer_digest(digest) {
-            return Err(WorkerError::Vmm(format!(
-                "invalid EROFS layer filename in staged erofs-layers: {filename}"
-            )));
-        }
+    for filename in validated_files {
         let src = staged_layers_dir.join(&filename);
-        codewire_local_vmm::erofs_cache::admit_erofs_layer_file(&src).map_err(|err| {
-            WorkerError::Vmm(format!(
-                "staged EROFS layer {} failed admission: {err}",
-                src.display()
-            ))
-        })?;
         let dst = shared_erofs_cache_dir.join(&filename);
         // Atomic write-once promotion: `hard_link` fails with `AlreadyExists` if
         // a concurrent pull already promoted this exact digest, guaranteeing zero

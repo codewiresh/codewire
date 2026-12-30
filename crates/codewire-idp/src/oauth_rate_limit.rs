@@ -34,6 +34,22 @@ pub const DEFAULT_DEVICE_AUTH_GLOBAL_PER_MINUTE: usize = 120;
 pub const DEFAULT_REGISTER_IP_PER_MINUTE: usize = 10;
 /// Default global requests/minute (per replica) for `/api/oauth/register`.
 pub const DEFAULT_REGISTER_GLOBAL_PER_MINUTE: usize = 20;
+/// Default per-IP requests/minute for `/api/oauth/token`.
+pub const DEFAULT_TOKEN_IP_PER_MINUTE: usize = 60;
+/// Default global requests/minute (per replica) for `/api/oauth/token`.
+pub const DEFAULT_TOKEN_GLOBAL_PER_MINUTE: usize = 600;
+/// Default per-IP requests/minute for `/api/oauth/introspect`.
+pub const DEFAULT_INTROSPECT_IP_PER_MINUTE: usize = 60;
+/// Default global requests/minute (per replica) for `/api/oauth/introspect`.
+pub const DEFAULT_INTROSPECT_GLOBAL_PER_MINUTE: usize = 600;
+/// Default per-IP requests/minute for `/api/oauth/revoke`.
+pub const DEFAULT_REVOKE_IP_PER_MINUTE: usize = 30;
+/// Default global requests/minute (per replica) for `/api/oauth/revoke`.
+pub const DEFAULT_REVOKE_GLOBAL_PER_MINUTE: usize = 300;
+/// Default per-IP requests/minute for `/api/auth/sign-in`.
+pub const DEFAULT_SIGN_IN_IP_PER_MINUTE: usize = 20;
+/// Default global requests/minute (per replica) for `/api/auth/sign-in`.
+pub const DEFAULT_SIGN_IN_GLOBAL_PER_MINUTE: usize = 200;
 
 /// Per-endpoint sliding-window quotas (requests per minute).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +60,7 @@ pub struct EndpointQuota {
     pub global_per_minute: usize,
 }
 
-/// Configurable rate limits for OAuth initiation and registration endpoints.
+/// Configurable rate limits for OAuth endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OAuthInitiationRateLimits {
     /// Limits for `GET|POST /api/oauth/authorize`.
@@ -53,6 +69,12 @@ pub struct OAuthInitiationRateLimits {
     pub device_authorization: EndpointQuota,
     /// Limits for `POST /api/oauth/register`.
     pub register: EndpointQuota,
+    /// Limits for `POST /api/oauth/token`.
+    pub token: EndpointQuota,
+    /// Limits for `POST /api/oauth/introspect`.
+    pub introspect: EndpointQuota,
+    /// Limits for `POST /api/oauth/revoke`.
+    pub revoke: EndpointQuota,
 }
 
 impl Default for OAuthInitiationRateLimits {
@@ -69,6 +91,18 @@ impl Default for OAuthInitiationRateLimits {
             register: EndpointQuota {
                 per_ip_per_minute: DEFAULT_REGISTER_IP_PER_MINUTE,
                 global_per_minute: DEFAULT_REGISTER_GLOBAL_PER_MINUTE,
+            },
+            token: EndpointQuota {
+                per_ip_per_minute: DEFAULT_TOKEN_IP_PER_MINUTE,
+                global_per_minute: DEFAULT_TOKEN_GLOBAL_PER_MINUTE,
+            },
+            introspect: EndpointQuota {
+                per_ip_per_minute: DEFAULT_INTROSPECT_IP_PER_MINUTE,
+                global_per_minute: DEFAULT_INTROSPECT_GLOBAL_PER_MINUTE,
+            },
+            revoke: EndpointQuota {
+                per_ip_per_minute: DEFAULT_REVOKE_IP_PER_MINUTE,
+                global_per_minute: DEFAULT_REVOKE_GLOBAL_PER_MINUTE,
             },
         }
     }
@@ -102,6 +136,25 @@ impl OAuthInitiationRateLimits {
         if let Some(v) = parse_positive_usize(&mut value, "IDP_OAUTH_REGISTER_GLOBAL_PER_MINUTE")? {
             limits.register.global_per_minute = v;
         }
+        if let Some(v) = parse_positive_usize(&mut value, "IDP_OAUTH_TOKEN_IP_PER_MINUTE")? {
+            limits.token.per_ip_per_minute = v;
+        }
+        if let Some(v) = parse_positive_usize(&mut value, "IDP_OAUTH_TOKEN_GLOBAL_PER_MINUTE")? {
+            limits.token.global_per_minute = v;
+        }
+        if let Some(v) = parse_positive_usize(&mut value, "IDP_OAUTH_INTROSPECT_IP_PER_MINUTE")? {
+            limits.introspect.per_ip_per_minute = v;
+        }
+        if let Some(v) = parse_positive_usize(&mut value, "IDP_OAUTH_INTROSPECT_GLOBAL_PER_MINUTE")?
+        {
+            limits.introspect.global_per_minute = v;
+        }
+        if let Some(v) = parse_positive_usize(&mut value, "IDP_OAUTH_REVOKE_IP_PER_MINUTE")? {
+            limits.revoke.per_ip_per_minute = v;
+        }
+        if let Some(v) = parse_positive_usize(&mut value, "IDP_OAUTH_REVOKE_GLOBAL_PER_MINUTE")? {
+            limits.revoke.global_per_minute = v;
+        }
         Ok(limits)
     }
 }
@@ -130,6 +183,9 @@ pub(crate) enum OAuthInitiationEndpoint {
     Authorize,
     DeviceAuthorization,
     Register,
+    Token,
+    Introspect,
+    Revoke,
 }
 
 impl OAuthInitiationEndpoint {
@@ -138,6 +194,9 @@ impl OAuthInitiationEndpoint {
             "/api/oauth/authorize" => Some(Self::Authorize),
             "/api/oauth/device_authorization" => Some(Self::DeviceAuthorization),
             "/api/oauth/register" => Some(Self::Register),
+            "/api/oauth/token" => Some(Self::Token),
+            "/api/oauth/introspect" => Some(Self::Introspect),
+            "/api/oauth/revoke" => Some(Self::Revoke),
             _ => None,
         }
     }
@@ -147,6 +206,9 @@ impl OAuthInitiationEndpoint {
             Self::Authorize => "authorize",
             Self::DeviceAuthorization => "device_authorization",
             Self::Register => "register",
+            Self::Token => "token",
+            Self::Introspect => "introspect",
+            Self::Revoke => "revoke",
         }
     }
 }
@@ -255,12 +317,15 @@ fn retry_after_secs(oldest: Option<Instant>, now: Instant) -> u64 {
     remaining.as_secs().max(1)
 }
 
-/// Shared in-memory limiter state for the OAuth initiation middleware.
+/// Shared in-memory limiter state for the OAuth rate-limit middleware.
 #[derive(Clone)]
 pub struct OAuthInitiationRateLimiter {
     authorize: Arc<Mutex<EndpointWindow>>,
     device_authorization: Arc<Mutex<EndpointWindow>>,
     register: Arc<Mutex<EndpointWindow>>,
+    token: Arc<Mutex<EndpointWindow>>,
+    introspect: Arc<Mutex<EndpointWindow>>,
+    revoke: Arc<Mutex<EndpointWindow>>,
 }
 
 impl OAuthInitiationRateLimiter {
@@ -272,6 +337,9 @@ impl OAuthInitiationRateLimiter {
                 limits.device_authorization,
             ))),
             register: Arc::new(Mutex::new(EndpointWindow::new(limits.register))),
+            token: Arc::new(Mutex::new(EndpointWindow::new(limits.token))),
+            introspect: Arc::new(Mutex::new(EndpointWindow::new(limits.introspect))),
+            revoke: Arc::new(Mutex::new(EndpointWindow::new(limits.revoke))),
         }
     }
 
@@ -285,8 +353,41 @@ impl OAuthInitiationRateLimiter {
             OAuthInitiationEndpoint::Authorize => &self.authorize,
             OAuthInitiationEndpoint::DeviceAuthorization => &self.device_authorization,
             OAuthInitiationEndpoint::Register => &self.register,
+            OAuthInitiationEndpoint::Token => &self.token,
+            OAuthInitiationEndpoint::Introspect => &self.introspect,
+            OAuthInitiationEndpoint::Revoke => &self.revoke,
         };
         let mut window = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        window.check(ip, now)
+    }
+}
+
+/// Shared in-memory per-IP and global sliding-window limiter for
+/// `POST /api/auth/sign-in`, protecting Argon2id verification against
+/// single-account or credential-stuffing DoS.
+#[derive(Clone)]
+pub(crate) struct SignInRateLimiter {
+    window: Arc<Mutex<EndpointWindow>>,
+}
+
+impl Default for SignInRateLimiter {
+    fn default() -> Self {
+        Self::new(EndpointQuota {
+            per_ip_per_minute: DEFAULT_SIGN_IN_IP_PER_MINUTE,
+            global_per_minute: DEFAULT_SIGN_IN_GLOBAL_PER_MINUTE,
+        })
+    }
+}
+
+impl SignInRateLimiter {
+    pub(crate) fn new(quota: EndpointQuota) -> Self {
+        Self {
+            window: Arc::new(Mutex::new(EndpointWindow::new(quota))),
+        }
+    }
+
+    pub(crate) fn check(&self, ip: Option<IpAddr>, now: Instant) -> Result<(), u64> {
+        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
         window.check(ip, now)
     }
 }
@@ -489,5 +590,48 @@ mod tests {
             (key == "IDP_OAUTH_DEVICE_AUTH_IP_PER_MINUTE").then(|| "abc".into())
         });
         assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn oauth_token_introspect_revoke_and_sign_in_endpoints_are_rate_limited() {
+        assert_eq!(
+            OAuthInitiationEndpoint::from_path("/api/oauth/token"),
+            Some(OAuthInitiationEndpoint::Token)
+        );
+        assert_eq!(
+            OAuthInitiationEndpoint::from_path("/api/oauth/introspect"),
+            Some(OAuthInitiationEndpoint::Introspect)
+        );
+        assert_eq!(
+            OAuthInitiationEndpoint::from_path("/api/oauth/revoke"),
+            Some(OAuthInitiationEndpoint::Revoke)
+        );
+
+        let limiter = OAuthInitiationRateLimiter::new(OAuthInitiationRateLimits {
+            token: EndpointQuota {
+                per_ip_per_minute: 1,
+                global_per_minute: 5,
+            },
+            ..Default::default()
+        });
+        let ip: IpAddr = "203.0.113.55".parse().unwrap();
+        let now = Instant::now();
+        assert!(
+            limiter
+                .check(OAuthInitiationEndpoint::Token, Some(ip), now)
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check(OAuthInitiationEndpoint::Token, Some(ip), now)
+                .is_err()
+        );
+
+        let sign_in = SignInRateLimiter::new(EndpointQuota {
+            per_ip_per_minute: 1,
+            global_per_minute: 5,
+        });
+        assert!(sign_in.check(Some(ip), now).is_ok());
+        assert!(sign_in.check(Some(ip), now).is_err());
     }
 }

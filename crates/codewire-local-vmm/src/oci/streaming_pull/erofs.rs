@@ -138,25 +138,26 @@ pub(super) async fn pull_and_convert_erofs_layers(
     let mut download_senders = Vec::new();
     let mut uncached_groups = Vec::new();
     // Deduplicate identical uncached groups within a single image (e.g.
-    // repeated empty layers with identical diff_id) so we download, convert,
-    // and upload each unique EROFS blob only once while keeping every slot in
-    // `ordered_keys`.
-    let mut planned_uncached_keys: BTreeSet<(String, bool)> = BTreeSet::new();
+    // repeated empty layers with identical diff_id and whiteout mode) so we
+    // download, convert, and upload each unique EROFS blob only once while
+    // keeping every slot in `ordered_keys`.
+    let mut planned_uncached_keys: BTreeSet<String> = BTreeSet::new();
 
     for (group_idx, range) in groups.iter().enumerate() {
         let mut group_diff_ids = Vec::with_capacity(range.len());
         for layer_idx in range.clone() {
             group_diff_ids.push(sha256_value(&plan.diff_ids[layer_idx])?);
         }
-        let group_key = erofs_layer_cache_key(&group_diff_ids).to_string();
+        let preserve_lower_whiteouts = group_idx > 0;
+        let group_key =
+            erofs_layer_cache_key(&group_diff_ids, preserve_lower_whiteouts).to_string();
         ordered_keys.push(group_key.clone());
 
         if options.cached_layers.contains(&group_key) {
             cache_hits += 1;
             continue;
         }
-        let preserve_lower_whiteouts = group_idx > 0;
-        if !planned_uncached_keys.insert((group_key.clone(), preserve_lower_whiteouts)) {
+        if !planned_uncached_keys.insert(group_key.clone()) {
             cache_hits += 1;
             continue;
         }
@@ -713,6 +714,7 @@ mod tests {
             key.clone(),
             staging.clone(),
             BTreeSet::new(),
+            None,
             64 * 1024 * 1024,
         )
         .unwrap();
@@ -743,9 +745,9 @@ mod tests {
         assert_no_temp_erofs_files(image_dir.path());
 
         let expected_keys: Vec<String> = (0..7)
-            .map(|i| erofs_layer_cache_key(&[diff_values[i]]).to_string())
+            .map(|i| erofs_layer_cache_key(&[diff_values[i]], i > 0).to_string())
             .chain(std::iter::once(
-                erofs_layer_cache_key(&diff_values[7..10]).to_string(),
+                erofs_layer_cache_key(&diff_values[7..10], true).to_string(),
             ))
             .collect();
         let manifest_keys = receiver.finish().await.unwrap().unwrap();
@@ -842,6 +844,7 @@ mod tests {
             key.clone(),
             staging1,
             BTreeSet::new(),
+            None,
             64 * 1024 * 1024,
         )
         .unwrap();
@@ -950,6 +953,7 @@ mod tests {
             key.clone(),
             staging2,
             BTreeSet::new(),
+            None,
             64 * 1024 * 1024,
         )
         .unwrap();
@@ -1082,6 +1086,7 @@ mod tests {
             key_a.clone(),
             shared_cache.clone(),
             BTreeSet::new(),
+            None,
             64 * 1024 * 1024,
         )
         .unwrap();
@@ -1131,6 +1136,7 @@ mod tests {
             key_b.clone(),
             shared_cache.clone(),
             cached_hints.clone(),
+            None,
             64 * 1024 * 1024,
         )
         .unwrap();
@@ -1147,16 +1153,17 @@ mod tests {
         let manifest_b = receiver_b.finish().await.unwrap().unwrap();
         let expected_b: Vec<String> = diffs_b
             .iter()
-            .map(|d| erofs_layer_cache_key(&[*d]).to_string())
+            .enumerate()
+            .map(|(idx, d)| erofs_layer_cache_key(&[*d], idx > 0).to_string())
             .collect();
         assert_eq!(manifest_b, expected_b);
         assert_eq!(
             manifest_b[0],
-            erofs_layer_cache_key(&[diffs_a[0]]).to_string()
+            erofs_layer_cache_key(&[diffs_a[0]], false).to_string()
         );
         assert_eq!(
             manifest_b[1],
-            erofs_layer_cache_key(&[diffs_a[1]]).to_string()
+            erofs_layer_cache_key(&[diffs_a[1]], true).to_string()
         );
         assert_eq!(manifest_b[2], manifest_b[4]);
         for digest in &manifest_b {

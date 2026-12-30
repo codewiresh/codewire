@@ -140,6 +140,7 @@ pub(super) fn build_pull_request(
         network_worker_executable: None,
         erofs_enabled: false,
         erofs_cached_layers: Vec::new(),
+        erofs_allowed_upload_keys: Some(Vec::new()),
     })
 }
 

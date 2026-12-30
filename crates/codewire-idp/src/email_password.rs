@@ -19,9 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgPool, Postgres, Transaction};
 
-use crate::auth_session::{
-    hash_password, hex_id, hex_token, log_audit, request_info, validate_password,
-};
+use crate::auth_session::{hex_id, hex_token, log_audit, request_info, validate_password};
 use crate::oauth::Provider;
 
 #[derive(Clone)]
@@ -752,8 +750,19 @@ async fn reset_password(
         return Err(bad_request("Reset token has expired"));
     }
 
-    let hash = hash_password(&req.new_password)
-        .map_err(|_| AppError::InternalMsg("Failed to reset password".into()))?;
+    let hash = crate::password_hasher::hash_password_async(req.new_password.clone())
+        .await
+        .map_err(|err| match err {
+            crate::password_hasher::PasswordHashError::Busy => {
+                AppError::ServiceUnavailable("Authentication service is temporarily busy".into())
+            }
+            crate::password_hasher::PasswordHashError::TooLong => {
+                AppError::BadRequest("password must contain at most 128 characters".into())
+            }
+            crate::password_hasher::PasswordHashError::Internal(_) => {
+                AppError::InternalMsg("Failed to reset password".into())
+            }
+        })?;
     let failed = |e: sqlx::Error| {
         tracing::error!(error = %e, "failed to reset password");
         AppError::InternalMsg("Failed to reset password".into())

@@ -21,7 +21,7 @@ use crate::server::{ServerState, build_mtls_router, build_router};
 use crate::vmm::InProcessVmmBackend;
 
 fn test_digest(label: &str) -> String {
-    erofs_layer_cache_key(&[Sha256Value::calculate(label.as_bytes())]).to_string()
+    erofs_layer_cache_key(&[Sha256Value::calculate(label.as_bytes())], false).to_string()
 }
 
 fn write_sealed_layer(cache_dir: &Path, digest: &str, bytes: &[u8]) -> String {

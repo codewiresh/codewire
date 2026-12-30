@@ -1750,6 +1750,7 @@ mod tests {
             key.clone(),
             staging.clone(),
             BTreeSet::new(),
+            None,
             64 * 1024 * 1024,
         )
         .unwrap();
@@ -1789,6 +1790,7 @@ mod tests {
             key.clone(),
             staging2.clone(),
             cached_set.clone(),
+            None,
             64 * 1024 * 1024,
         )
         .unwrap();

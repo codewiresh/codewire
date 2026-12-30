@@ -377,7 +377,10 @@ pub(crate) async fn resolve_zot_erofs_layer_keys(
                 if !groups.is_empty() {
                     return groups
                         .into_iter()
-                        .map(|range| erofs_layer_cache_key(&diff_shas[range]).to_string())
+                        .enumerate()
+                        .map(|(group_idx, range)| {
+                            erofs_layer_cache_key(&diff_shas[range], group_idx > 0).to_string()
+                        })
                         .collect();
                 }
             }

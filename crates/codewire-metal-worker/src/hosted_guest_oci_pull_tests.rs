@@ -158,7 +158,8 @@ fn promote_staged_erofs_layers_seals_and_moves_valid_blobs() {
     let blob_path = staged_layers.join(format!("{digest}.erofs"));
     fs::write(&blob_path, vec![0x42_u8; 4096]).unwrap();
 
-    let promoted = promote_staged_erofs_layers(&staged_out, &shared_cache, None).unwrap();
+    let policy = ErofsPromotionPolicy::AllowPlanned(BTreeSet::from([digest.clone()]));
+    let promoted = promote_staged_erofs_layers(&staged_out, &shared_cache, None, &policy).unwrap();
     assert_eq!(promoted, 1);
     assert!(!staged_layers.exists());
     let final_blob = shared_cache.join(format!("{digest}.erofs"));
@@ -166,6 +167,68 @@ fn promote_staged_erofs_layers_seals_and_moves_valid_blobs() {
     assert_eq!(
         fs::metadata(&final_blob).unwrap().permissions().mode() & 0o777,
         0o444
+    );
+}
+
+#[test]
+fn promote_staged_erofs_layers_rejects_untrusted_and_unplanned_guest_blobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared_cache = dir.path().join("erofs-layer-cache");
+
+    // Case 1: DenyUntrusted refuses any staged blob from an untrusted tenant
+    // pull, removes the staging dir, and never touches the shared cache.
+    let untrusted_out = dir.path().join("untrusted-out");
+    let untrusted_layers = untrusted_out.join("erofs-layers");
+    fs::create_dir_all(&untrusted_layers).unwrap();
+    let forged_digest = "c".repeat(64);
+    fs::write(
+        untrusted_layers.join(format!("{forged_digest}.erofs")),
+        vec![0x77_u8; 4096],
+    )
+    .unwrap();
+
+    let err = promote_staged_erofs_layers(
+        &untrusted_out,
+        &shared_cache,
+        None,
+        &ErofsPromotionPolicy::DenyUntrusted,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("untrusted"));
+    assert!(!untrusted_layers.exists());
+    assert!(!shared_cache.join(format!("{forged_digest}.erofs")).exists());
+
+    // Case 2: AllowPlanned rejects the entire batch if any staged blob is
+    // outside the host-precomputed set, leaving zero blobs promoted.
+    let mixed_out = dir.path().join("mixed-out");
+    let mixed_layers = mixed_out.join("erofs-layers");
+    fs::create_dir_all(&mixed_layers).unwrap();
+    let planned_digest = "d".repeat(64);
+    let unplanned_digest = "e".repeat(64);
+    fs::write(
+        mixed_layers.join(format!("{planned_digest}.erofs")),
+        vec![0x11_u8; 4096],
+    )
+    .unwrap();
+    fs::write(
+        mixed_layers.join(format!("{unplanned_digest}.erofs")),
+        vec![0x22_u8; 4096],
+    )
+    .unwrap();
+
+    let policy = ErofsPromotionPolicy::AllowPlanned(BTreeSet::from([planned_digest.clone()]));
+    let err = promote_staged_erofs_layers(&mixed_out, &shared_cache, None, &policy).unwrap_err();
+    assert!(err.to_string().contains("unplanned"));
+    assert!(!mixed_layers.exists());
+    assert!(
+        !shared_cache
+            .join(format!("{planned_digest}.erofs"))
+            .exists()
+    );
+    assert!(
+        !shared_cache
+            .join(format!("{unplanned_digest}.erofs"))
+            .exists()
     );
 }
 
@@ -194,9 +257,10 @@ fn promote_staged_erofs_layers_concurrent_same_digest_promotes_once_without_corr
 
         let shared_cache = shared_cache.clone();
         let barrier = Arc::clone(&barrier);
+        let policy = ErofsPromotionPolicy::AllowPlanned(BTreeSet::from([digest.clone()]));
         handles.push(std::thread::spawn(move || {
             barrier.wait();
-            promote_staged_erofs_layers(&staged_out, &shared_cache, None).unwrap()
+            promote_staged_erofs_layers(&staged_out, &shared_cache, None, &policy).unwrap()
         }));
     }
 

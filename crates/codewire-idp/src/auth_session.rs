@@ -127,6 +127,8 @@ pub struct SessionAuthState {
     http: reqwest::Client,
     /// Where the operator's sign-up notice goes (#5358); `None` sends none.
     pub(crate) operator_email: Option<String>,
+    /// Per-IP and global sliding-window limiter for `POST /api/auth/sign-in`.
+    pub(crate) sign_in_rate_limiter: crate::oauth_rate_limit::SignInRateLimiter,
 }
 
 impl FromRef<SessionAuthState> for PgPool {
@@ -1021,6 +1023,23 @@ async fn sign_in_checked(
     headers: HeaderMap,
     ValidatedJson(req): ValidatedJson<SignInRequest>,
 ) -> Result<Response, AppError> {
+    let client_ip = codewire_server_core::client_address::forwarded_client_ip(&headers);
+    if let Err(retry_after_secs) = state
+        .sign_in_rate_limiter
+        .check(client_ip, std::time::Instant::now())
+    {
+        tracing::warn!(
+            retry_after_secs,
+            "sign-in request refused by per-IP/global rate limit"
+        );
+        let mut response =
+            too_many_requests("Too many sign-in attempts. Please try again later.").into_response();
+        if let Ok(value) = axum::http::HeaderValue::from_str(&retry_after_secs.to_string()) {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+        return Ok(response);
+    }
+
     // Lookup user by email; not found → 401 "Invalid email or password".
     let user: Option<UserAuthRow> = sqlx::query_as(
         r#"
@@ -1064,10 +1083,33 @@ async fn sign_in_checked(
 
     let (ip, ua) = request_info(&headers);
 
-    // Verify; on failure atomically bump attempts (lock at ≥5), audit
-    // (warn), 401. Password and second-factor failures share this counter,
-    // so a read-then-write update could otherwise lose a concurrent failure.
-    if !verify_password(&req.password, &hash) {
+    // Verify on the bounded blocking pool (with pre-semaphore password length
+    // cap); on failure atomically bump attempts (lock at ≥5), audit (warn),
+    // 401. Password and second-factor failures share this counter, so a
+    // read-then-write update could otherwise lose a concurrent failure.
+    let verified =
+        match crate::password_hasher::verify_password_async(req.password.clone(), hash.clone())
+            .await
+        {
+            Ok(matched) => matched,
+            Err(crate::password_hasher::PasswordHashError::Busy) => {
+                let mut response = AppError::ServiceUnavailable(
+                    "Authentication service is temporarily busy. Please try again shortly.".into(),
+                )
+                .into_response();
+                response.headers_mut().insert(
+                    header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static("1"),
+                );
+                return Ok(response);
+            }
+            Err(_) => {
+                return Err(AppError::ServiceUnavailable(
+                    "Authentication service is temporarily unavailable".into(),
+                ));
+            }
+        };
+    if !verified {
         let _ = sqlx::query_scalar::<_, i32>(
             r#"
             UPDATE users
@@ -1710,6 +1752,7 @@ impl SessionAuthState {
                 .build()
                 .expect("static signup HTTP client configuration"),
             operator_email: None,
+            sign_in_rate_limiter: crate::oauth_rate_limit::SignInRateLimiter::default(),
         }
     }
 
@@ -1871,6 +1914,7 @@ mod tests {
             client_address_key: "synthetic-client-address-key".into(),
             http: reqwest::Client::new(),
             operator_email: None,
+            sign_in_rate_limiter: crate::oauth_rate_limit::SignInRateLimiter::default(),
         };
 
         assert!(
@@ -1902,6 +1946,7 @@ mod tests {
             client_address_key: "synthetic-client-address-key".into(),
             http: reqwest::Client::new(),
             operator_email: None,
+            sign_in_rate_limiter: crate::oauth_rate_limit::SignInRateLimiter::default(),
         };
 
         let refused = validate_turnstile(&state, "other@example.test", "").await;
@@ -2147,6 +2192,7 @@ mod tests {
             client_address_key: "synthetic-client-address-key".into(),
             http: reqwest::Client::new(),
             operator_email: None,
+            sign_in_rate_limiter: crate::oauth_rate_limit::SignInRateLimiter::default(),
         };
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -2173,6 +2219,7 @@ mod tests {
             client_address_key: "synthetic-client-address-key".into(),
             http: reqwest::Client::new(),
             operator_email: None,
+            sign_in_rate_limiter: crate::oauth_rate_limit::SignInRateLimiter::default(),
         };
         let mut headers = HeaderMap::new();
         headers.insert(

@@ -136,6 +136,10 @@ pub struct OciPullRequest {
     /// 64-hex EROFS layer keys already sealed in the host layer cache; Phase-1
     /// skips downloading and converting these layers.
     pub erofs_cached_layers: Vec<String>,
+    /// Optional host-precomputed allowlist of 64-hex EROFS layer keys that
+    /// Phase-1 is permitted to upload. When `Some`, `ErofsUploadReceiver`
+    /// rejects any guest-declared digest outside this set.
+    pub erofs_allowed_upload_keys: Option<Vec<String>>,
 }
 
 /// RAII temporary workspace under `state_root/oci-pulls/<uuid>`, removed on drop.
@@ -331,11 +335,16 @@ impl CloudHypervisorRunner {
             ));
             let pre_cached: std::collections::BTreeSet<String> =
                 request.erofs_cached_layers.iter().cloned().collect();
+            let allowed_uploads = request
+                .erofs_allowed_upload_keys
+                .as_ref()
+                .map(|keys| keys.iter().cloned().collect());
             Some(crate::erofs_cache::ErofsUploadReceiver::bind(
                 PathBuf::from(upload_sock),
                 upload_key,
                 erofs_staging_dir.clone(),
                 pre_cached,
+                allowed_uploads,
                 CUSTOM_IMAGE_DISK_BYTES,
             )?)
         } else {

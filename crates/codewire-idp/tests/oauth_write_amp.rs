@@ -184,6 +184,7 @@ async fn http_oauth_initiation_endpoints_enforce_per_ip_and_global_limits() {
             per_ip_per_minute: 1,
             global_per_minute: 5,
         },
+        ..Default::default()
     };
     struct NoopSessions;
     #[async_trait::async_trait]

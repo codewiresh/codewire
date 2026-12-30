@@ -282,7 +282,19 @@ async fn create_account(
     req: &SignUpRequest,
     decided: Option<Admission>,
 ) -> Result<CreatedAccount, AppError> {
-    let hash = hash_password(&req.password)?;
+    let hash = crate::password_hasher::hash_password_async(req.password.clone())
+        .await
+        .map_err(|err| match err {
+            crate::password_hasher::PasswordHashError::Busy => {
+                AppError::ServiceUnavailable("Authentication service is temporarily busy".into())
+            }
+            crate::password_hasher::PasswordHashError::TooLong => {
+                AppError::BadRequest("password must contain at most 128 characters".into())
+            }
+            crate::password_hasher::PasswordHashError::Internal(_) => {
+                AppError::InternalMsg("Failed to create account".into())
+            }
+        })?;
     let user_id = hex_id();
     let account_id = hex_id();
     let name: Option<&str> = if req.name.is_empty() {
@@ -463,6 +475,7 @@ mod tests {
             client_address_key: "synthetic-client-address-key".into(),
             http: reqwest::Client::new(),
             operator_email: None,
+            sign_in_rate_limiter: crate::oauth_rate_limit::SignInRateLimiter::default(),
         };
         let user = UserResponse {
             id: "synthetic-user".into(),

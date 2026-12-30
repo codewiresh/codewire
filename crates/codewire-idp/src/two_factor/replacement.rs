@@ -51,7 +51,7 @@ use super::{
 use crate::auth_session::{
     STATEMENT_CEILING, bounded_transaction_within, cookie_digest, create_session_in, exact_origin,
     hex_id, lock_account_actor, log_audit_in, private, request_info, session_cookie_string,
-    unavailable, valid_id, verify_password,
+    unavailable, valid_id,
 };
 
 const REQUEST_BUDGET: Duration = Duration::from_secs(5);
@@ -338,9 +338,9 @@ pub(crate) async fn fresh_proof(
     let password_matches = match verified_hash.clone().filter(|_| !locked_before) {
         Some(hash) => {
             let password = request.password.clone();
-            tokio::task::spawn_blocking(move || verify_password(&password, &hash))
+            crate::password_hasher::verify_password_async(password, hash)
                 .await
-                .unwrap_or(false)
+                .map_err(|_| unavailable())?
         }
         None => false,
     };

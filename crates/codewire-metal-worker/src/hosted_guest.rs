@@ -68,9 +68,9 @@ use crate::hosted_guest_oci_preseed::{
     swap_oci_cache_dir,
 };
 use crate::hosted_guest_oci_pull::{
-    CW_METAL_EROFS_LAYERS_ENABLED_ENV, GoldenPullVmConfig, GoldenPullVmState, PullExchangeError,
-    WARM_PULL_VM_RETRY_BACKOFF, exchange_pull_supervisor_command, parse_erofs_layers_enabled,
-    promote_staged_erofs_layers, seal_golden_pull_bundle_for_publish,
+    CW_METAL_EROFS_LAYERS_ENABLED_ENV, ErofsPromotionPolicy, GoldenPullVmConfig, GoldenPullVmState,
+    PullExchangeError, WARM_PULL_VM_RETRY_BACKOFF, exchange_pull_supervisor_command,
+    parse_erofs_layers_enabled, promote_staged_erofs_layers, seal_golden_pull_bundle_for_publish,
     stage_golden_pull_bundle_for_vm,
 };
 use crate::hosted_guest_sleep::{
@@ -3147,6 +3147,7 @@ impl HostedGuestVmmBackend {
                     claim_uid,
                     egress_token,
                     false,
+                    false,
                 )
                 .await;
         }
@@ -3204,6 +3205,7 @@ impl HostedGuestVmmBackend {
                     &claim_uid,
                     egress_token,
                     replace_existing,
+                    true,
                 )
                 .await;
         }
@@ -3685,6 +3687,7 @@ impl HostedGuestVmmBackend {
         claim_uid: &str,
         egress_token: &str,
         replace_existing: bool,
+        allow_shared_erofs_promotion: bool,
     ) -> Result<CachedOciImage, WorkerError> {
         let pod_uid: uuid::Uuid = claim_uid.parse().map_err(|err| {
             WorkerError::InvalidRequest(format!(
@@ -3742,17 +3745,21 @@ impl HostedGuestVmmBackend {
             .as_deref()
             .and_then(|k| self.golden_pull_vm.get_verified(k));
 
-        let erofs_enabled = parse_erofs_layers_enabled(
-            std::env::var(CW_METAL_EROFS_LAYERS_ENABLED_ENV)
-                .ok()
-                .as_deref(),
-        );
+        let erofs_requested = allow_shared_erofs_promotion
+            && parse_erofs_layers_enabled(
+                std::env::var(CW_METAL_EROFS_LAYERS_ENABLED_ENV)
+                    .ok()
+                    .as_deref(),
+            );
         let erofs_cache_dir = self.oci_image_cache.erofs_layer_cache_dir();
         // Coordinate per-layer-digest singleflight across concurrent OCI pulls
         // BEFORE listing `erofs_cached_layers` so a sibling pull awaiting a
         // shared base layer observes the freshly promoted `.erofs` blob and
-        // skips downloading/converting it.
-        let _layer_singleflight_guard = if erofs_enabled {
+        // skips downloading/converting it. Only trusted preseed/allowlisted
+        // pulls with host-precomputed `planned_keys` may use or promote into
+        // the shared cross-tenant EROFS layer cache; untrusted tenant pulls
+        // fall back to isolated per-image `image.raw` ext4 disks.
+        let (planned_erofs_keys, _layer_singleflight_guard) = if erofs_requested {
             let mut planned_keys = match resolve_metal_oci_mirror_addr(&self.config).ok().flatten()
             {
                 Some(mirror_addr) => {
@@ -3779,36 +3786,47 @@ impl HostedGuestVmmBackend {
                 }
                 expected_layer_sha256s = peer_rec.layer_sha256s;
             }
-            let guard = self
-                .oci_image_cache
-                .erofs_singleflight
-                .acquire_or_wait(&planned_keys, |layer_key| {
-                    is_erofs_layer_cached(&erofs_cache_dir, layer_key)
-                })
-                .await;
-            if peer_fetcher.is_enabled() && !planned_keys.is_empty() {
-                let summary = peer_fetcher
-                    .prewarm_layers_from_peers(
-                        &planned_keys,
-                        &expected_layer_sha256s,
-                        &erofs_cache_dir,
-                        Some((0, 0)),
-                    )
+            let guard = if !planned_keys.is_empty() {
+                let guard = self
+                    .oci_image_cache
+                    .erofs_singleflight
+                    .acquire_or_wait(&planned_keys, |layer_key| {
+                        is_erofs_layer_cached(&erofs_cache_dir, layer_key)
+                    })
                     .await;
-                if summary.fetched > 0 {
-                    tracing::info!(
-                        image = %normalized_ref,
-                        fetched = summary.fetched,
-                        already_cached = summary.already_cached,
-                        missed = summary.missed,
-                        bytes_fetched = summary.bytes_fetched,
-                        "pre-warmed verified EROFS layers from peer workers"
-                    );
+                if peer_fetcher.is_enabled() {
+                    let summary = peer_fetcher
+                        .prewarm_layers_from_peers(
+                            &planned_keys,
+                            &expected_layer_sha256s,
+                            &erofs_cache_dir,
+                            Some((0, 0)),
+                        )
+                        .await;
+                    if summary.fetched > 0 {
+                        tracing::info!(
+                            image = %normalized_ref,
+                            fetched = summary.fetched,
+                            already_cached = summary.already_cached,
+                            missed = summary.missed,
+                            bytes_fetched = summary.bytes_fetched,
+                            "pre-warmed verified EROFS layers from peer workers"
+                        );
+                    }
                 }
-            }
-            Some(guard)
+                Some(guard)
+            } else {
+                None
+            };
+            (planned_keys, guard)
         } else {
-            None
+            (Vec::new(), None)
+        };
+        let erofs_enabled = erofs_requested && !planned_erofs_keys.is_empty();
+        let erofs_promotion_policy = if erofs_enabled {
+            ErofsPromotionPolicy::AllowPlanned(planned_erofs_keys.iter().cloned().collect())
+        } else {
+            ErofsPromotionPolicy::DenyUntrusted
         };
         let erofs_cached_layers = if erofs_enabled {
             codewire_local_vmm::erofs_cache::list_cached_erofs_layers(
@@ -3910,6 +3928,11 @@ impl HostedGuestVmmBackend {
                 target_directory: target_dir.clone(),
                 erofs_enabled,
                 erofs_cached_layers: erofs_cached_layers.clone(),
+                erofs_allowed_upload_keys: Some(if erofs_enabled {
+                    planned_erofs_keys.clone()
+                } else {
+                    Vec::new()
+                }),
             };
             let mut req_line = if let Some((staged_golden_dir, handle)) = staged_golden {
                 serde_json::to_string(&HostedSupervisorCommand::PullOciImageFromGolden {
@@ -3986,8 +4009,12 @@ impl HostedGuestVmmBackend {
                 // Promote any newly converted opaque `.erofs` layer blobs into
                 // the shared root-owned `0444` layer cache BEFORE sealing the
                 // image metadata directory (`image.raw` + `record.json`).
-                let promoted_erofs_layers =
-                    promote_staged_erofs_layers(&target_dir, &erofs_cache_dir, Some((0, 0)))?;
+                let promoted_erofs_layers = promote_staged_erofs_layers(
+                    &target_dir,
+                    &erofs_cache_dir,
+                    Some((0, 0)),
+                    &erofs_promotion_policy,
+                )?;
                 // Verify non-symlink regular files, chown target_dir + files back
                 // to root (0:0), chmod 0500/0400, and validate record.json
                 // strictly BEFORE publishing into the shared cache.

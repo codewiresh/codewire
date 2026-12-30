@@ -290,6 +290,10 @@ pub struct MetalOciPullSpec {
     /// 64-hex EROFS layer keys already sealed in the host layer cache.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub erofs_cached_layers: Vec<String>,
+    /// Optional host-precomputed allowlist of 64-hex EROFS layer keys that
+    /// Phase-1 is permitted to upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erofs_allowed_upload_keys: Option<Vec<String>>,
 }
 
 /// Inputs for pre-booting a zero-secret, single-use Phase 1 OCI pull VM parked
@@ -1299,6 +1303,7 @@ fn build_metal_oci_pull_request(
         network_worker_executable: Some(cfg.cw_binary.clone()),
         erofs_enabled: spec.erofs_enabled,
         erofs_cached_layers: spec.erofs_cached_layers.clone(),
+        erofs_allowed_upload_keys: spec.erofs_allowed_upload_keys.clone(),
     })
 }
 

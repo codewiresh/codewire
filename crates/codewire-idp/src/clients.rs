@@ -137,8 +137,11 @@ impl ClientStore for PgClientStore {
             // Unknown/disabled client, or a public client with no secret.
             return Ok(false);
         };
-        // bcrypt::verify is constant-time over the hash comparison.
-        Ok(bcrypt::verify(secret, &hash).unwrap_or(false))
+        // Verify bcrypt on the bounded blocking pool so unauthenticated floods
+        // cannot stall Tokio async workers.
+        crate::password_hasher::verify_bcrypt_secret_async(secret.to_owned(), hash)
+            .await
+            .map_err(StoreError::new)
     }
 }
 

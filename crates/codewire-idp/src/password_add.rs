@@ -28,8 +28,8 @@ use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
 
 use crate::auth_session::{
-    STATEMENT_CEILING, bounded_transaction_within, cookie_digest, exact_origin, hash_password,
-    hex_id, lock_account_actor, log_audit_in, private, request_info, unavailable, valid_id,
+    STATEMENT_CEILING, bounded_transaction_within, cookie_digest, exact_origin, hex_id,
+    lock_account_actor, log_audit_in, private, request_info, unavailable, valid_id,
     validate_password,
 };
 use crate::oauth::Provider;
@@ -298,9 +298,9 @@ async fn prepare(
         .map_err(|message| AppError::BadRequest(message.into()))?;
     // Hash before any lock, so the slow work never holds the account.
     let new_password = request.new_password.clone();
-    let hash = tokio::task::spawn_blocking(move || hash_password(&new_password))
+    let hash = crate::password_hasher::hash_password_async(new_password)
         .await
-        .map_err(|_| unavailable())??;
+        .map_err(|_| unavailable())?;
 
     let mut tx = state.pool.begin().await.map_err(|_| unavailable())?;
     bounded_transaction_within(&mut tx, statement).await?;
