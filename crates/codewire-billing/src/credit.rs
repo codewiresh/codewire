@@ -1536,18 +1536,19 @@ fn settlement_deferred(org: &OrganizationSettlementState, after_new_card: bool) 
     if org.cloud_activation_pending {
         return true;
     }
-    if org
-        .pending_plan
-        .as_deref()
-        .is_some_and(|plan| !plan.trim().is_empty())
-    {
-        return true;
-    }
     // Below zero is a real usage deficit and still settles once activated;
-    // at $0 with no active allowance, never auto-top-up an incomplete/inactive
-    // plan subscription, a Pro/Max/Ultra plan whose initial cycle allowance has not
-    // been granted yet, or an untouched org woken by a non-usage notification.
+    // at $0 with no active allowance, never auto-top-up a pending plan
+    // awaiting admin activation, an incomplete/inactive plan subscription, a
+    // Pro/Max/Ultra plan whose initial cycle allowance has not been granted
+    // yet, or an untouched org woken by a non-usage notification.
     if org.balance_nano_eur == 0 && org.allowance_remaining_nano_usd == 0 {
+        if org
+            .pending_plan
+            .as_deref()
+            .is_some_and(|plan| !plan.trim().is_empty())
+        {
+            return true;
+        }
         if matches!(
             org.subscription_status.as_deref(),
             Some("incomplete" | "incomplete_expired" | "canceled" | "unpaid" | "paused")
@@ -1829,7 +1830,7 @@ async fn organizations_due(pool: &PgPool) -> anyhow::Result<Vec<String>> {
            WHERE o.rate_card <> 'unlimited' AND b.balance_nano_eur <= 0
              AND o.credit_exhausted_at IS NULL
              AND o.cloud_activated_at IS NOT NULL
-             AND o.pending_plan IS NULL
+             AND (b.balance_nano_eur < 0 OR o.pending_plan IS NULL)
              AND (b.balance_nano_eur < 0
                   OR COALESCE(os.status, '') NOT IN ('incomplete', 'incomplete_expired', 'canceled', 'unpaid', 'paused'))
              AND (b.balance_nano_eur < 0
@@ -1853,7 +1854,7 @@ async fn organizations_due(pool: &PgPool) -> anyhow::Result<Vec<String>> {
            WHERE o.rate_card <> 'unlimited'
              AND o.credit_exhausted_at IS NULL
              AND o.cloud_activated_at IS NOT NULL
-             AND o.pending_plan IS NULL
+             AND (COALESCE(b.balance_nano_eur, 0) < 0 OR o.pending_plan IS NULL)
              AND COALESCE(os.status, '') NOT IN ('incomplete', 'incomplete_expired', 'canceled', 'unpaid', 'paused')
              AND a.period_start <= now()
              AND a.period_end > now()
@@ -1875,7 +1876,7 @@ async fn organizations_due(pool: &PgPool) -> anyhow::Result<Vec<String>> {
            LEFT JOIN billing_credit_balances b ON b.organization_id = o.id
            WHERE o.credit_exhausted_at IS NOT NULL
              AND o.cloud_activated_at IS NOT NULL
-             AND o.pending_plan IS NULL
+             AND (COALESCE(b.balance_nano_eur, 0) < 0 OR o.pending_plan IS NULL)
              AND (o.rate_card = 'unlimited' OR COALESCE(b.balance_nano_eur, 0) > 0
                   OR EXISTS (
                       SELECT 1 FROM billing_plan_allowances a
@@ -4845,5 +4846,99 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn settlement_deferred_never_defers_negative_balance_with_pending_plan() {
+        let base = OrganizationSettlementState {
+            rate_card: "regular".to_owned(),
+            balance_nano_eur: -1_000_000,
+            has_balance_row: true,
+            allowance_remaining_nano_usd: 0,
+            has_active_allowance_row: false,
+            auto_top_up_enabled: true,
+            auto_top_up_cents: 2_000,
+            stripe_customer_id: Some("cus_test".to_owned()),
+            credit_exhausted_at: None,
+            cloud_activation_pending: false,
+            pending_plan: Some("payg".to_owned()),
+            billing_plan: "payg".to_owned(),
+            billing_status: "active".to_owned(),
+            subscription_status: None,
+        };
+        assert!(
+            !settlement_deferred(&base, false),
+            "activated org with negative balance must not defer settlement when pending_plan is set"
+        );
+        assert!(
+            !settlement_deferred(&base, true),
+            "activated org with negative balance must not defer settlement after new card"
+        );
+
+        let zero_balance_during_activation = OrganizationSettlementState {
+            balance_nano_eur: 0,
+            pending_plan: Some("pro".to_owned()),
+            ..base
+        };
+        assert!(
+            settlement_deferred(&zero_balance_during_activation, false),
+            "activated org at $0 balance with pending_plan still defers during activation window"
+        );
+    }
+
+    #[tokio::test]
+    async fn db_settle_organization_marks_exhausted_for_activated_org_with_negative_balance_and_pending_plan()
+     {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let fixture = seed(&pool, "regular").await;
+        let org = fixture.organization_id.clone();
+
+        // Simulate an activated org with negative balance and a stale pending_plan.
+        sqlx::query(
+            "UPDATE organizations \
+                SET cloud_activated_at = now(), \
+                    pending_plan = 'payg', \
+                    billing_plan = 'payg', \
+                    billing_status = 'active', \
+                    credit_exhausted_at = NULL \
+              WHERE id = $1",
+        )
+        .bind(&org)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO billing_credit_ledger \
+             (organization_id, entry_kind, amount_nano_eur, idempotency_key, actor_user_id, reason) \
+             VALUES ($1, 'adjustment', $2, 'neg-pending-plan-test', 'test', 'seed')",
+        )
+        .bind(&org)
+        .bind(-5 * NANO_EUR_PER_EURO)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(
+            organizations_due(&pool).await.unwrap().contains(&org),
+            "activated org with negative balance must remain due even if pending_plan is set"
+        );
+
+        let stripe = crate::stripe_client::StripeHandle::from_env();
+        let outcome = settle_organization(&pool, &stripe, CreditEnforcement::On, &org, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            Settlement::Exhausted,
+            "activated org with negative balance and no auto-top-up card must be marked exhausted"
+        );
+        assert!(
+            exhausted(&pool, &fixture).await,
+            "credit_exhausted_at must be set so 24-hour exhaustion shutdown triggers"
+        );
+
+        cleanup(&pool, fixture).await;
     }
 }

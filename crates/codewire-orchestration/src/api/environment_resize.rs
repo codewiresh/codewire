@@ -15,8 +15,8 @@ use sqlx::{Row, Transaction};
 use super::ApiState;
 use super::environment_daemon::list_environment_daemon_sessions_core;
 use super::environments::{
-    Environment, admission_quota, fetch_env_summary, get_environment_core,
-    require_environment_access, require_org_member,
+    Environment, fetch_env_summary, get_environment_core, require_environment_access,
+    require_org_member,
 };
 use crate::confidential_storage::require_confidential_access;
 use crate::resize_metrics::{self, RequestOutcome};
@@ -639,7 +639,6 @@ async fn resize_environment_core_inner(
         ));
     }
 
-    let quota = admission_quota(&state.pool, &params.org_id).await?;
     let dispatch_ambiguous = AtomicBool::new(false);
     // The admitted operation outlives a dropped request, so it owns its inputs.
     let owned_state = state.clone();
@@ -657,8 +656,6 @@ async fn resize_environment_core_inner(
                     state.credit_enforcement,
                     &params,
                     &plan,
-                    quota.max_cpu_millicores,
-                    quota.max_memory_mb,
                 )
                 .await?;
                 let operation_id = if operation.is_active() {
@@ -751,13 +748,25 @@ async fn begin_resize_operation(
     max_cpu_millicores: i32,
     max_memory_mb: i32,
 ) -> AppResult<(EnvironmentResizeOperation, bool)> {
+    sqlx::query(
+        r#"INSERT INTO environment_quotas
+               (org_id, max_concurrent_environments, max_concurrent_sandbox,
+                max_cpu_millicores, max_memory_mb)
+           VALUES ($1, -1, -1, $2, $3)
+           ON CONFLICT (org_id) DO UPDATE SET
+               max_cpu_millicores = EXCLUDED.max_cpu_millicores,
+               max_memory_mb = EXCLUDED.max_memory_mb"#,
+    )
+    .bind(&params.org_id)
+    .bind(max_cpu_millicores)
+    .bind(max_memory_mb)
+    .execute(pool)
+    .await?;
     begin_resize_operation_with_enforcement(
         pool,
         codewire_server_core::credit_enforcement::CreditEnforcement::Off,
         params,
         plan,
-        max_cpu_millicores,
-        max_memory_mb,
     )
     .await
 }
@@ -767,8 +776,6 @@ async fn begin_resize_operation_with_enforcement(
     credit_enforcement: codewire_server_core::credit_enforcement::CreditEnforcement,
     params: &ResizeEnvironmentParams,
     plan: &EnvironmentResizePlan,
-    max_cpu_millicores: i32,
-    max_memory_mb: i32,
 ) -> AppResult<(EnvironmentResizeOperation, bool)> {
     let mut tx = pool.begin().await?;
     if !crate::quota::lock_org_quota_admission_in(&mut tx, &params.org_id).await? {
@@ -778,6 +785,7 @@ async fn begin_resize_operation_with_enforcement(
             "organization not found",
         ));
     }
+    super::environments::check_not_suspended_in(&mut tx, &params.org_id).await?;
 
     if let Some(existing) =
         find_operation_by_request(&mut tx, &params.environment_id, &params.request_id).await?
@@ -894,6 +902,15 @@ async fn begin_resize_operation_with_enforcement(
         desired.disk_gb,
     )
     .await?;
+    let increases_resources = desired.cpu_millicores > previous.cpu_millicores
+        || desired.memory_mb > previous.memory_mb
+        || desired.disk_gb > previous.disk_gb;
+    if credit_enforcement.is_on() && backend.platform_compute() && increases_resources {
+        super::environments::check_credit_in(&mut tx, &params.org_id).await?;
+    }
+    let quota = crate::quota::admission_quota_in(&mut tx, &params.org_id).await?;
+    let max_cpu_millicores = quota.max_cpu_millicores;
+    let max_memory_mb = quota.max_memory_mb;
     let reserved_cpu = (desired.cpu_millicores - previous.cpu_millicores).max(0);
     let reserved_memory = (desired.memory_mb - previous.memory_mb).max(0);
     let (used_cpu, used_memory): (i64, i64) = sqlx::query_as(
@@ -1628,6 +1645,11 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::query("DELETE FROM environment_quotas WHERE org_id = $1")
+            .bind(&org_id)
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM organizations WHERE id = $1")
             .bind(&org_id)
             .execute(&pool)
@@ -1804,6 +1826,11 @@ mod tests {
             .unwrap();
         sqlx::query("DELETE FROM environment_presets WHERE id = $1")
             .bind(&preset_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environment_quotas WHERE org_id = $1")
+            .bind(&org_id)
             .execute(&pool)
             .await
             .unwrap();
@@ -2137,6 +2164,479 @@ mod tests {
             .unwrap();
         sqlx::query("DELETE FROM environment_presets WHERE id = $1")
             .bind(&preset_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environment_quotas WHERE org_id = $1")
+            .bind(&org_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(&org_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(&user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL"]
+    async fn db_resize_rejects_suspended_organization() {
+        let database_url =
+            std::env::var("DATABASE_URL").expect("DATABASE_URL is required for resize DB flow");
+        let pool = PgPoolOptions::new()
+            .max_connections(5)
+            .connect(&database_url)
+            .await
+            .expect("connect environment resize test database");
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let user_id = format!("usr_resize_susp_{suffix}");
+        let org_id = format!("org_resize_susp_{suffix}");
+        let preset_id = format!("preset_resize_susp_{suffix}");
+        let env_id = format!("env_resize_susp_{suffix}");
+        sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
+            .bind(&user_id)
+            .bind(format!("resize-susp-{suffix}@example.test"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_by, suspended_at, \
+             billing_plan, billing_status, rate_card)
+             VALUES ($1, 'Suspended Resize Org', $2, $3, NOW(), 'payg', 'active', 'unlimited')",
+        )
+        .bind(&org_id)
+        .bind(format!("resize-susp-{suffix}"))
+        .bind(&user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO environment_presets (id, org_id, name, slug, project_spec)
+               VALUES ($1, $2, 'Suspended resize preset', $3,
+                       '{"schema_version":1,"working_directory":"/workspace"}'::jsonb)"#,
+        )
+        .bind(&preset_id)
+        .bind(&org_id)
+        .bind(format!("resize-susp-preset-{suffix}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO environments
+                (id, org_id, created_by, preset_id, type, state, desired_state,
+                 cpu_millicores, memory_mb, disk_gb, project_spec)
+             VALUES ($1, $2, $3, $4, 'sandbox', 'running', 'started', 1000, 1024, 10,
+                     '{"schema_version":1,"working_directory":"/workspace"}'::jsonb)"#,
+        )
+        .bind(&env_id)
+        .bind(&org_id)
+        .bind(&user_id)
+        .bind(&preset_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let params = ResizeEnvironmentParams {
+            org_id: org_id.clone(),
+            environment_id: env_id.clone(),
+            desired_resources: EnvironmentResources {
+                cpu_millicores: 2_000,
+                memory_mb: 2_048,
+                disk_gb: 20,
+            },
+            request_id: "suspended-scale-up".into(),
+            force: false,
+            disruption_policy: EnvironmentResizeDisruptionPolicy::LiveOnly,
+        };
+        let plan = EnvironmentResizePlan {
+            previous_resources: EnvironmentResources {
+                cpu_millicores: 1_000,
+                memory_mb: 1_024,
+                disk_gb: 10,
+            },
+            desired_resources: params.desired_resources,
+            execution_mode: EnvironmentResizeExecutionMode::InPlace,
+            active_session_count: 0,
+            active_sessions_will_be_terminated: false,
+            reason: "test".into(),
+            warnings: Vec::new(),
+        };
+
+        let err = begin_resize_operation_with_enforcement(
+            &pool,
+            codewire_server_core::credit_enforcement::CreditEnforcement::On,
+            &params,
+            &plan,
+        )
+        .await
+        .expect_err("suspended org must not be allowed to resize");
+        match err {
+            AppError::Coded { status, code, .. } => {
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                assert_eq!(code, "organization_suspended");
+            }
+            other => panic!("expected 403 organization_suspended, got {other:?}"),
+        }
+
+        let op_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM environment_resize_operations WHERE environment_id = $1",
+        )
+        .bind(&env_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(op_count, 0);
+
+        sqlx::query("DELETE FROM environments WHERE org_id = $1")
+            .bind(&org_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environment_presets WHERE id = $1")
+            .bind(&preset_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environment_quotas WHERE org_id = $1")
+            .bind(&org_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(&org_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(&user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL"]
+    async fn db_resize_rejects_zero_credit_organization_on_resource_increase() {
+        let database_url =
+            std::env::var("DATABASE_URL").expect("DATABASE_URL is required for resize DB flow");
+        let pool = PgPoolOptions::new()
+            .max_connections(5)
+            .connect(&database_url)
+            .await
+            .expect("connect environment resize test database");
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let user_id = format!("usr_resize_cred_{suffix}");
+        let org_id = format!("org_resize_cred_{suffix}");
+        let preset_id = format!("preset_resize_cred_{suffix}");
+        let env_id = format!("env_resize_cred_{suffix}");
+        sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
+            .bind(&user_id)
+            .bind(format!("resize-cred-{suffix}@example.test"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_by, billing_plan, \
+             billing_status, rate_card, billing_exempt)
+             VALUES ($1, 'Zero Credit Resize Org', $2, $3, 'payg', 'active', 'regular', false)",
+        )
+        .bind(&org_id)
+        .bind(format!("resize-cred-{suffix}"))
+        .bind(&user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO environment_presets (id, org_id, name, slug, project_spec)
+               VALUES ($1, $2, 'Zero credit resize preset', $3,
+                       '{"schema_version":1,"working_directory":"/workspace"}'::jsonb)"#,
+        )
+        .bind(&preset_id)
+        .bind(&org_id)
+        .bind(format!("resize-cred-preset-{suffix}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO environments
+                (id, org_id, created_by, preset_id, type, state, desired_state,
+                 cpu_millicores, memory_mb, disk_gb, project_spec)
+             VALUES ($1, $2, $3, $4, 'sandbox', 'running', 'started', 2000, 2048, 20,
+                     '{"schema_version":1,"working_directory":"/workspace"}'::jsonb)"#,
+        )
+        .bind(&env_id)
+        .bind(&org_id)
+        .bind(&user_id)
+        .bind(&preset_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let previous = EnvironmentResources {
+            cpu_millicores: 2_000,
+            memory_mb: 2_048,
+            disk_gb: 20,
+        };
+
+        for (label, desired) in [
+            (
+                "cpu-increase",
+                EnvironmentResources {
+                    cpu_millicores: 3_000,
+                    memory_mb: 2_048,
+                    disk_gb: 20,
+                },
+            ),
+            (
+                "memory-increase",
+                EnvironmentResources {
+                    cpu_millicores: 2_000,
+                    memory_mb: 4_096,
+                    disk_gb: 20,
+                },
+            ),
+            (
+                "disk-increase",
+                EnvironmentResources {
+                    cpu_millicores: 2_000,
+                    memory_mb: 2_048,
+                    disk_gb: 30,
+                },
+            ),
+        ] {
+            let params = ResizeEnvironmentParams {
+                org_id: org_id.clone(),
+                environment_id: env_id.clone(),
+                desired_resources: desired,
+                request_id: format!("zero-credit-{label}"),
+                force: false,
+                disruption_policy: EnvironmentResizeDisruptionPolicy::LiveOnly,
+            };
+            let plan = EnvironmentResizePlan {
+                previous_resources: previous,
+                desired_resources: desired,
+                execution_mode: EnvironmentResizeExecutionMode::InPlace,
+                active_session_count: 0,
+                active_sessions_will_be_terminated: false,
+                reason: "test".into(),
+                warnings: Vec::new(),
+            };
+            let err = begin_resize_operation_with_enforcement(
+                &pool,
+                codewire_server_core::credit_enforcement::CreditEnforcement::On,
+                &params,
+                &plan,
+            )
+            .await
+            .expect_err(&format!(
+                "zero-credit org must not be allowed to resize ({label})"
+            ));
+            match err {
+                AppError::Coded { status, code, .. } => {
+                    assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{label}");
+                    assert_eq!(code, "credit_exhausted", "{label}");
+                }
+                other => panic!("{label}: expected 402 credit_exhausted, got {other:?}"),
+            }
+        }
+
+        let op_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM environment_resize_operations WHERE environment_id = $1",
+        )
+        .bind(&env_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(op_count, 0);
+
+        // Scaling down resources with zero credit remains permitted.
+        let scale_down = EnvironmentResources {
+            cpu_millicores: 1_000,
+            memory_mb: 1_024,
+            disk_gb: 20,
+        };
+        let params = ResizeEnvironmentParams {
+            org_id: org_id.clone(),
+            environment_id: env_id.clone(),
+            desired_resources: scale_down,
+            request_id: "zero-credit-scale-down".into(),
+            force: false,
+            disruption_policy: EnvironmentResizeDisruptionPolicy::LiveOnly,
+        };
+        let plan = EnvironmentResizePlan {
+            previous_resources: previous,
+            desired_resources: scale_down,
+            execution_mode: EnvironmentResizeExecutionMode::InPlace,
+            active_session_count: 0,
+            active_sessions_will_be_terminated: false,
+            reason: "test".into(),
+            warnings: Vec::new(),
+        };
+        let (_, admitted) = begin_resize_operation_with_enforcement(
+            &pool,
+            codewire_server_core::credit_enforcement::CreditEnforcement::On,
+            &params,
+            &plan,
+        )
+        .await
+        .expect("scaling down with zero credit must still be allowed");
+        assert!(admitted);
+
+        sqlx::query("DELETE FROM environments WHERE org_id = $1")
+            .bind(&org_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environment_presets WHERE id = $1")
+            .bind(&preset_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environment_quotas WHERE org_id = $1")
+            .bind(&org_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(&org_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(&user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL"]
+    async fn db_resize_reads_effective_quota_inside_locked_transaction() {
+        let database_url =
+            std::env::var("DATABASE_URL").expect("DATABASE_URL is required for resize DB flow");
+        let pool = PgPoolOptions::new()
+            .max_connections(5)
+            .connect(&database_url)
+            .await
+            .expect("connect environment resize test database");
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let user_id = format!("usr_resize_q_{suffix}");
+        let org_id = format!("org_resize_q_{suffix}");
+        let preset_id = format!("preset_resize_q_{suffix}");
+        let env_id = format!("env_resize_q_{suffix}");
+        sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
+            .bind(&user_id)
+            .bind(format!("resize-q-{suffix}@example.test"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_by, billing_plan, \
+             billing_status, rate_card)
+             VALUES ($1, 'Tightened Quota Resize Org', $2, $3, 'payg', 'active', 'regular')",
+        )
+        .bind(&org_id)
+        .bind(format!("resize-q-{suffix}"))
+        .bind(&user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO environment_quotas
+                   (org_id, max_concurrent_environments, max_concurrent_sandbox,
+                    max_cpu_millicores, max_memory_mb)
+               VALUES ($1, 10, 10, 1500, 4096)"#,
+        )
+        .bind(&org_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO environment_presets (id, org_id, name, slug, project_spec)
+               VALUES ($1, $2, 'Tightened quota preset', $3,
+                       '{"schema_version":1,"working_directory":"/workspace"}'::jsonb)"#,
+        )
+        .bind(&preset_id)
+        .bind(&org_id)
+        .bind(format!("resize-q-preset-{suffix}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO environments
+                (id, org_id, created_by, preset_id, type, state, desired_state,
+                 cpu_millicores, memory_mb, disk_gb, project_spec)
+             VALUES ($1, $2, $3, $4, 'sandbox', 'running', 'started', 1000, 1024, 10,
+                     '{"schema_version":1,"working_directory":"/workspace"}'::jsonb)"#,
+        )
+        .bind(&env_id)
+        .bind(&org_id)
+        .bind(&user_id)
+        .bind(&preset_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let params = ResizeEnvironmentParams {
+            org_id: org_id.clone(),
+            environment_id: env_id.clone(),
+            desired_resources: EnvironmentResources {
+                cpu_millicores: 2_000,
+                memory_mb: 1_024,
+                disk_gb: 10,
+            },
+            request_id: "tightened-quota".into(),
+            force: false,
+            disruption_policy: EnvironmentResizeDisruptionPolicy::LiveOnly,
+        };
+        let plan = EnvironmentResizePlan {
+            previous_resources: EnvironmentResources {
+                cpu_millicores: 1_000,
+                memory_mb: 1_024,
+                disk_gb: 10,
+            },
+            desired_resources: params.desired_resources,
+            execution_mode: EnvironmentResizeExecutionMode::InPlace,
+            active_session_count: 0,
+            active_sessions_will_be_terminated: false,
+            reason: "test".into(),
+            warnings: Vec::new(),
+        };
+
+        let err = begin_resize_operation_with_enforcement(
+            &pool,
+            codewire_server_core::credit_enforcement::CreditEnforcement::Off,
+            &params,
+            &plan,
+        )
+        .await
+        .expect_err("resize exceeding locked in-tx quota must be rejected");
+        match err {
+            AppError::Coded { status, code, .. } => {
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                assert_eq!(code, "resource_limit_exceeded");
+            }
+            other => panic!("expected 403 resource_limit_exceeded, got {other:?}"),
+        }
+
+        sqlx::query("DELETE FROM environments WHERE org_id = $1")
+            .bind(&org_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environment_presets WHERE id = $1")
+            .bind(&preset_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environment_quotas WHERE org_id = $1")
+            .bind(&org_id)
             .execute(&pool)
             .await
             .unwrap();

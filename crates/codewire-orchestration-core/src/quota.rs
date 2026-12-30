@@ -94,12 +94,19 @@ pub const FALLBACK_QUOTA_DEFAULTS: OrgQuota = OrgQuota {
 /// quota (#3583), or [`FALLBACK_QUOTA_DEFAULTS`] when no row is stored. A
 /// failed read is an error: admission refuses rather than guess (#3256).
 pub async fn quota_defaults(pool: &PgPool) -> Result<OrgQuota, sqlx::Error> {
+    quota_defaults_in(pool).await
+}
+
+async fn quota_defaults_in<'e, E>(executor: E) -> Result<OrgQuota, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
     Ok(sqlx::query_as::<_, (i32, i32, i32, i32)>(
         r#"SELECT max_concurrent_environments, max_concurrent_sandbox,
                   max_cpu_millicores, max_memory_mb
            FROM environment_quota_defaults WHERE singleton"#,
     )
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?
     .map_or(FALLBACK_QUOTA_DEFAULTS, |(envs, sandbox, cpu, mem)| {
         OrgQuota {
@@ -177,6 +184,16 @@ pub async fn resolve_org_quota_row(
     pool: &PgPool,
     row: Option<OrgQuotaRow>,
 ) -> Result<OrgQuota, sqlx::Error> {
+    resolve_org_quota_row_in(pool, row).await
+}
+
+async fn resolve_org_quota_row_in<'e, E>(
+    executor: E,
+    row: Option<OrgQuotaRow>,
+) -> Result<OrgQuota, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
     match row {
         Some(row) if row.rate_card == UNLIMITED_RATE_CARD => Ok(NO_QUOTA),
         Some(OrgQuotaRow {
@@ -205,19 +222,11 @@ pub async fn resolve_org_quota_row(
                 plan_max_memory_gib,
             )),
         },
-        _ => quota_defaults(pool).await,
+        _ => quota_defaults_in(executor).await,
     }
 }
 
-/// An organization's limits (#3381): none on the Unlimited rate card;
-/// otherwise its own explicit override in `environment_quotas` (#3597), else
-/// caps derived from its effective billing plan (`billing_plan_definitions`),
-/// else the fallback administrator defaults (#3583). A failed read is an
-/// error, never looser limits: admission turns it into the retryable
-/// `quota_unavailable` refusal (#3256).
-pub async fn get_org_quota(pool: &PgPool, org_id: &str) -> Result<OrgQuota, sqlx::Error> {
-    let row = sqlx::query_as::<_, OrgQuotaRow>(
-        r#"SELECT o.rate_card,
+const ORG_QUOTA_ROW_SQL: &str = r#"SELECT o.rate_card,
                   q.max_concurrent_environments,
                   q.max_concurrent_sandbox,
                   q.max_cpu_millicores,
@@ -238,12 +247,50 @@ pub async fn get_org_quota(pool: &PgPool, org_id: &str) -> Result<OrgQuota, sqlx
                WHEN o.billing_status IN ('active', 'trialing', 'past_due') THEN o.billing_plan
                ELSE NULL
            END
-           WHERE o.id = $1"#,
-    )
-    .bind(org_id)
-    .fetch_optional(pool)
-    .await?;
-    resolve_org_quota_row(pool, row).await
+           WHERE o.id = $1"#;
+
+/// An organization's limits (#3381): none on the Unlimited rate card;
+/// otherwise its own explicit override in `environment_quotas` (#3597), else
+/// caps derived from its effective billing plan (`billing_plan_definitions`),
+/// else the fallback administrator defaults (#3583). A failed read is an
+/// error, never looser limits: admission turns it into the retryable
+/// `quota_unavailable` refusal (#3256).
+pub async fn get_org_quota(pool: &PgPool, org_id: &str) -> Result<OrgQuota, sqlx::Error> {
+    let row = sqlx::query_as::<_, OrgQuotaRow>(ORG_QUOTA_ROW_SQL)
+        .bind(org_id)
+        .fetch_optional(pool)
+        .await?;
+    resolve_org_quota_row_in(pool, row).await
+}
+
+/// Loads an organization's effective [`OrgQuota`] inside an open admission
+/// transaction so limits cannot drift from a concurrent quota tightening.
+pub async fn admission_quota_in(
+    transaction: &mut Transaction<'_, Postgres>,
+    org_id: &str,
+) -> Result<OrgQuota, AppError> {
+    let row = sqlx::query_as::<_, OrgQuotaRow>(ORG_QUOTA_ROW_SQL)
+        .bind(org_id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(|error| {
+            tracing::warn!(org_id, %error, "quota check: failed to read the organization's limits");
+            coded(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "quota_unavailable",
+                "the environment quota could not be checked; retry in a moment",
+            )
+        })?;
+    resolve_org_quota_row_in(&mut **transaction, row)
+        .await
+        .map_err(|error| {
+            tracing::warn!(org_id, %error, "quota check: failed to read the organization's limits");
+            coded(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "quota_unavailable",
+                "the environment quota could not be checked; retry in a moment",
+            )
+        })
 }
 
 /// Resolves an already-fetched [`OrgQuotaRow`] into admission limits, mapping

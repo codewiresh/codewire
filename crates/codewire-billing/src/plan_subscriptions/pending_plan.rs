@@ -67,16 +67,35 @@ pub async fn reserve_plan(
     .fetch_optional(&state.pool)
     .await?;
     let db_plan = (!plan.is_empty()).then_some(plan);
-    sqlx::query(
-        r#"UPDATE organizations
-              SET pending_plan = $2,
-                  updated_at = NOW()
-            WHERE id = $1"#,
-    )
-    .bind(org_id)
-    .bind(db_plan)
-    .execute(&state.pool)
-    .await?;
+    if let Some(plan_to_set) = db_plan {
+        let updated: Option<String> = sqlx::query_scalar(
+            r#"UPDATE organizations
+                  SET pending_plan = $2,
+                      updated_at = NOW()
+                WHERE id = $1
+                  AND cloud_activated_at IS NULL
+            RETURNING id"#,
+        )
+        .bind(org_id)
+        .bind(plan_to_set)
+        .fetch_optional(&state.pool)
+        .await?;
+        if updated.is_none() {
+            return Err(AppError::Precondition(
+                "organization is already activated".into(),
+            ));
+        }
+    } else {
+        sqlx::query(
+            r#"UPDATE organizations
+                  SET pending_plan = NULL,
+                      updated_at = NOW()
+                WHERE id = $1"#,
+        )
+        .bind(org_id)
+        .execute(&state.pool)
+        .await?;
+    }
     if matches!(plan, "pro" | "max" | "ultra")
         && let Some(prev) = previous
         && !prev.cloud_activated
@@ -467,6 +486,111 @@ mod tests {
         assert_eq!(payg.status, "active");
 
         // Clean up.
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(&org_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(&owner_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn db_reserve_plan_rejects_already_activated_organization() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let short = &nonce[..10];
+        let owner_id = format!("pp-act-owner-{short}");
+        let org_id = format!("pp-act-org-{short}");
+        let slug = format!("pp-act-org-{short}");
+
+        sqlx::query(
+            "INSERT INTO users (id, email, name, email_verified, enabled, cloud_activated_at) \
+             VALUES ($1, $2, 'Activated Owner', true, true, NOW())",
+        )
+        .bind(&owner_id)
+        .bind(format!("{owner_id}@example.test"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_by, cloud_activated_at, \
+             billing_plan, billing_status) \
+             VALUES ($1, 'Activated Org', $2, $3, NOW(), 'payg', 'active')",
+        )
+        .bind(&org_id)
+        .bind(&slug)
+        .bind(&owner_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO org_members (id, org_id, user_id, role) VALUES ($1, $2, $3, 'owner')",
+        )
+        .bind(format!("pp-act-mem-{short}"))
+        .bind(&org_id)
+        .bind(&owner_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let state = BillingState {
+            pool: pool.clone(),
+            stripe: StripeHandle::from_env(),
+            email: crate::email::EmailClient::disabled(),
+            credit_enforcement: CreditEnforcement::On,
+            receipts: Default::default(),
+            frontend_origin: crate::checkout_sessions::FrontendOrigin::parse(
+                "https://app.codewire.test",
+            )
+            .unwrap(),
+            operator_email: None,
+            card_setup_address_key: crate::cards::CardSetupAddressKey::for_test(
+                "pending-plan-activated",
+            ),
+            google_ads: None,
+            umami: None,
+        };
+        let owner = AuthUser {
+            user_id: owner_id.clone(),
+            org_id: None,
+            is_admin: false,
+            via_api_key: false,
+        };
+
+        for plan in ["payg", "pro", "max", "ultra"] {
+            let err = reserve_plan(&state, &owner, &org_id, plan)
+                .await
+                .expect_err(&format!(
+                    "already-activated org must not be allowed to reserve {plan}"
+                ));
+            assert!(
+                matches!(err, AppError::Precondition(_)),
+                "expected Precondition for {plan}, got {err:?}"
+            );
+            let stored: Option<String> =
+                sqlx::query_scalar("SELECT pending_plan FROM organizations WHERE id = $1")
+                    .bind(&org_id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                stored, None,
+                "pending_plan must remain NULL after rejected {plan} reservation"
+            );
+        }
+
+        // Clearing pending_plan on an activated org remains a safe no-op.
+        let cleared = reserve_plan(&state, &owner, &org_id, "")
+            .await
+            .expect("clearing pending_plan should succeed");
+        assert_eq!(cleared, "");
+
         sqlx::query("DELETE FROM organizations WHERE id = $1")
             .bind(&org_id)
             .execute(&pool)
