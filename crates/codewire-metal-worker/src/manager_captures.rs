@@ -604,6 +604,7 @@ impl MetalVmManager {
         };
 
         if vm_phase == VmPhase::Running
+            && req.volume_mode != CaptureVolumeMode::StandardVmLiveCheckpoint
             && let Err(err) = self
                 .vmm
                 .trim_guest_filesystems(

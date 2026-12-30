@@ -1657,6 +1657,16 @@ static TEMPLATE_FORMAT_LOCK: Mutex<()> = Mutex::new(());
 /// Skipping per-VM `mkfs.ext4` cuts `prepare_hosted` from ~350 ms to ~1–20 ms.
 /// If `<engine_root>` already contains `state.raw` (e.g. stop -> start resume),
 /// returns `Ok(None)` without touching the existing disk.
+/// Total byte length of a unified hosted `state.raw` disk for `disk_gib`
+/// (`max(disk_gib, 2) * 1 GiB + DEFAULT_DOCKER_DISK_BYTES + DEFAULT_ROOT_DISK_BYTES`),
+/// matching `PodSettings::unified_disk_bytes()` and `hibernate::admit_record_in`.
+pub const fn metal_unified_disk_bytes(disk_gib: u32) -> u64 {
+    let clamped_gib = if disk_gib < 2 { 2 } else { disk_gib };
+    (clamped_gib as u64) * 1024 * 1024 * 1024
+        + crate::state::DEFAULT_DOCKER_DISK_BYTES
+        + super::settings::DEFAULT_ROOT_DISK_BYTES
+}
+
 pub fn seed_empty_state_disk_from_template(
     template_root: &Path,
     engine_root: &Path,
@@ -1666,9 +1676,7 @@ pub fn seed_empty_state_disk_from_template(
     // Match `PodSettings::unified_disk_bytes()`
     // (`state_disk_bytes + DEFAULT_DOCKER_DISK_BYTES + DEFAULT_ROOT_DISK_BYTES`),
     // which `boot_request` expects for `HostedVolumeLayout::Unified` with Docker enabled.
-    let disk_bytes = u64::from(disk_gib) * 1024 * 1024 * 1024
-        + crate::state::DEFAULT_DOCKER_DISK_BYTES
-        + super::settings::DEFAULT_ROOT_DISK_BYTES;
+    let disk_bytes = metal_unified_disk_bytes(disk_gib);
     let vm_dir = engine_root.join("vms").join(POD_VM_ID.to_string());
     let disks_dir = vm_dir.join("disks");
     let dst = disks_dir.join("state.raw");
@@ -3544,5 +3552,38 @@ mod tests {
             golden_restore_settings.volume_mounts.is_empty(),
             "non-prebooted golden restore settings must defer volume mounts to post-restore vm.add-disk + AttachVolumes"
         );
+    }
+
+    #[test]
+    fn metal_unified_disk_bytes_matches_pod_settings_unified_disk_bytes() {
+        for disk_gib in [2_u32, 32, 120] {
+            let settings = PodSettings {
+                vcpus: 2,
+                memory_mib: 8_192,
+                state_disk_bytes: u64::from(disk_gib) * 1024 * 1024 * 1024,
+                root_disk_bytes: super::super::settings::DEFAULT_ROOT_DISK_BYTES,
+                docker_disk_bytes: Some(crate::state::DEFAULT_DOCKER_DISK_BYTES),
+                workspace_image: "example".into(),
+                image_source: PodImageSource::OciPull,
+                platform_peers: Vec::new(),
+                udp_peers: Vec::new(),
+                vm_state: VmState::Existing,
+                egress_mode: EgressMode::Broker,
+                workspace_init: HostedWorkspaceInit::Systemd,
+                restore_generation: None,
+                runtime_image_digest: None,
+                oci_pull_only: false,
+                workspace_block_device: None,
+                migration_generation: None,
+                migration_listen_port: codewire_daemon_proto::POD_RUNTIME_MIGRATION_PORT,
+                migration_peer_cert_sha256: None,
+            };
+            assert_eq!(
+                metal_unified_disk_bytes(disk_gib),
+                settings.unified_disk_bytes(),
+                "disk_gib={disk_gib}"
+            );
+        }
+        assert_eq!(metal_unified_disk_bytes(0), metal_unified_disk_bytes(2));
     }
 }

@@ -82,7 +82,8 @@ use crate::hosted_guest_warm_pool::{
     UNIVERSAL_WARM_POOL_MAX_DISK_GIB, UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB,
     UNIVERSAL_WARM_POOL_MAX_VCPUS, canonical_warm_pool_shape, collapse_universal_warm_pool_targets,
     is_universal_warm_pool_eligible, parse_warm_pool_refill_concurrency, resize_standby_for_claim,
-    standby_shape_satisfies_request, update_standby_cgroup_and_resize_for_claim,
+    standby_shape_satisfies_request, unified_state_disk_bytes,
+    update_standby_cgroup_and_resize_for_claim,
 };
 use crate::nvme_evictor::{
     NvmeCacheEvictionTier, NvmeEvictionTier, NvmePressureEvictor, TierEvictionOutcome,
@@ -4422,8 +4423,7 @@ impl HostedGuestVmmBackend {
             Arc::clone(&self.runtime_logs),
         );
         if grew_disk_after_golden {
-            let target_disk_bytes =
-                u64::from(spec.resources.disk_gib).saturating_mul(1024 * 1024 * 1024);
+            let target_disk_bytes = unified_state_disk_bytes(spec.resources.disk_gib);
             if let Err(err) = live.resize_state_filesystem(target_disk_bytes).await {
                 stop_supervisor_child(child).await;
                 cleanup_dm_thin_on_err(&self.dm_thin);
@@ -6308,8 +6308,8 @@ impl VmmBackend for HostedGuestVmmBackend {
                                         Arc::clone(&self.runtime_logs),
                                     );
                                     let disk_resize_res = if needs_disk_grow {
-                                        let target_disk_bytes = u64::from(spec.resources.disk_gib)
-                                            .saturating_mul(1024 * 1024 * 1024);
+                                        let target_disk_bytes =
+                                            unified_state_disk_bytes(spec.resources.disk_gib);
                                         live.resize_state_filesystem(target_disk_bytes).await
                                     } else {
                                         Ok(())
@@ -6694,6 +6694,7 @@ impl VmmBackend for HostedGuestVmmBackend {
         };
         if let Some(live) = live
             && !live.has_exited()
+            && !live.may_be_paused()
         {
             live.trim_filesystems(budget).await?;
         }
@@ -6753,7 +6754,7 @@ impl VmmBackend for HostedGuestVmmBackend {
         let Some(live) = live else {
             return Ok(crate::vmm::DiskResizeOutcome::RequiresRestart);
         };
-        let target_bytes = u64::from(disk_gib).saturating_mul(1024 * 1024 * 1024);
+        let target_bytes = unified_state_disk_bytes(disk_gib);
         if let Err(err) = ch_api::vm_resize_disk(
             &handle.api_socket,
             STATE_DISK_CH_ID,

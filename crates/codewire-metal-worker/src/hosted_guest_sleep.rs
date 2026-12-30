@@ -348,16 +348,40 @@ impl RuntimeLogStore {
 
 type WakeWaiter = oneshot::Sender<Result<(), String>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveReplyKind {
+    Wake,
+    DetachVolumes,
+    TrimFilesystems,
+    ResizeStateFilesystem,
+    UpdateResources,
+    StartDirectUdp,
+}
+
+struct PendingLiveReply {
+    kind: LiveReplyKind,
+    tx: WakeWaiter,
+}
+
+fn pop_pending_reply(
+    pending: &Mutex<VecDeque<PendingLiveReply>>,
+    expected: Option<LiveReplyKind>,
+) -> Option<WakeWaiter> {
+    let mut guard = pending.lock().unwrap_or_else(PoisonError::into_inner);
+    match expected {
+        None => guard.pop_front().map(|entry| entry.tx),
+        Some(kind) => {
+            let idx = guard.iter().position(|entry| entry.kind == kind)?;
+            guard.remove(idx).map(|entry| entry.tx)
+        }
+    }
+}
+
 /// Live stdin/stdout control bridge to an active per-VM hosted supervisor
 /// child, tracking pause and hibernate-armed state from host-emitted records.
 pub(crate) struct SupervisorLiveBridge {
     stdin: tokio::sync::Mutex<ChildStdin>,
-    wake_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
-    detach_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
-    trim_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
-    resize_fs_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
-    resources_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
-    direct_udp_waiters: Arc<Mutex<VecDeque<WakeWaiter>>>,
+    pending_replies: Arc<Mutex<VecDeque<PendingLiveReply>>>,
     may_be_paused: Arc<AtomicBool>,
     hibernate_armed: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
@@ -371,26 +395,13 @@ impl SupervisorLiveBridge {
         stdout_reader: BufReader<ChildStdout>,
         runtime_logs: Arc<RuntimeLogStore>,
     ) -> Arc<Self> {
-        let wake_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> = Arc::new(Mutex::new(VecDeque::new()));
-        let detach_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> =
-            Arc::new(Mutex::new(VecDeque::new()));
-        let trim_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> = Arc::new(Mutex::new(VecDeque::new()));
-        let resize_fs_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> =
-            Arc::new(Mutex::new(VecDeque::new()));
-        let resources_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> =
-            Arc::new(Mutex::new(VecDeque::new()));
-        let direct_udp_waiters: Arc<Mutex<VecDeque<WakeWaiter>>> =
+        let pending_replies: Arc<Mutex<VecDeque<PendingLiveReply>>> =
             Arc::new(Mutex::new(VecDeque::new()));
         let may_be_paused = Arc::new(AtomicBool::new(false));
         let hibernate_armed = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
 
-        let waiters_bg = Arc::clone(&wake_waiters);
-        let detach_bg = Arc::clone(&detach_waiters);
-        let trim_bg = Arc::clone(&trim_waiters);
-        let resize_fs_bg = Arc::clone(&resize_fs_waiters);
-        let resources_bg = Arc::clone(&resources_waiters);
-        let direct_udp_bg = Arc::clone(&direct_udp_waiters);
+        let pending_bg = Arc::clone(&pending_replies);
         let paused_bg = Arc::clone(&may_be_paused);
         let armed_bg = Arc::clone(&hibernate_armed);
         let exited_bg = Arc::clone(&exited);
@@ -424,99 +435,61 @@ impl SupervisorLiveBridge {
                             }
                             Ok(super::hosted_guest::HostedSupervisorReply::Woke) => {
                                 paused_bg.store(false, Ordering::Release);
-                                if let Some(tx) = waiters_bg
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .pop_front()
+                                if let Some(tx) =
+                                    pop_pending_reply(&pending_bg, Some(LiveReplyKind::Wake))
                                 {
                                     let _ = tx.send(Ok(()));
                                 }
                             }
                             Ok(super::hosted_guest::HostedSupervisorReply::VolumesDetached) => {
-                                if let Some(tx) = detach_bg
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .pop_front()
-                                {
+                                if let Some(tx) = pop_pending_reply(
+                                    &pending_bg,
+                                    Some(LiveReplyKind::DetachVolumes),
+                                ) {
                                     let _ = tx.send(Ok(()));
                                 }
                             }
                             Ok(super::hosted_guest::HostedSupervisorReply::FilesystemsTrimmed) => {
-                                if let Some(tx) = trim_bg
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .pop_front()
-                                {
+                                if let Some(tx) = pop_pending_reply(
+                                    &pending_bg,
+                                    Some(LiveReplyKind::TrimFilesystems),
+                                ) {
                                     let _ = tx.send(Ok(()));
                                 }
                             }
                             Ok(
                                 super::hosted_guest::HostedSupervisorReply::StateFilesystemResized,
                             ) => {
-                                if let Some(tx) = resize_fs_bg
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .pop_front()
-                                {
+                                if let Some(tx) = pop_pending_reply(
+                                    &pending_bg,
+                                    Some(LiveReplyKind::ResizeStateFilesystem),
+                                ) {
                                     let _ = tx.send(Ok(()));
                                 }
                             }
                             Ok(super::hosted_guest::HostedSupervisorReply::ResourcesUpdated) => {
-                                if let Some(tx) = resources_bg
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .pop_front()
-                                {
+                                if let Some(tx) = pop_pending_reply(
+                                    &pending_bg,
+                                    Some(LiveReplyKind::UpdateResources),
+                                ) {
                                     let _ = tx.send(Ok(()));
                                 }
                             }
                             Ok(super::hosted_guest::HostedSupervisorReply::DirectUdpStarted {
                                 ..
                             }) => {
-                                if let Some(tx) = direct_udp_bg
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .pop_front()
-                                {
+                                if let Some(tx) = pop_pending_reply(
+                                    &pending_bg,
+                                    Some(LiveReplyKind::StartDirectUdp),
+                                ) {
                                     let _ = tx.send(Ok(()));
                                 }
                             }
                             Ok(super::hosted_guest::HostedSupervisorReply::Error { message }) => {
-                                if let Some(tx) = waiters_bg
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .pop_front()
-                                {
-                                    let _ = tx.send(Err(message));
-                                } else if let Some(tx) = detach_bg
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .pop_front()
-                                {
-                                    let _ = tx.send(Err(message));
-                                } else if let Some(tx) = trim_bg
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .pop_front()
-                                {
-                                    let _ = tx.send(Err(message));
-                                } else if let Some(tx) = resize_fs_bg
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .pop_front()
-                                {
-                                    let _ = tx.send(Err(message));
-                                } else if let Some(tx) = resources_bg
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .pop_front()
-                                {
-                                    let _ = tx.send(Err(message));
-                                } else if let Some(tx) = direct_udp_bg
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner)
-                                    .pop_front()
-                                {
+                                // The supervisor executes live commands strictly sequentially
+                                // on one stdin/stdout pipe, so an `Error` reply always belongs
+                                // to the oldest in-flight command (even if its caller timed out).
+                                if let Some(tx) = pop_pending_reply(&pending_bg, None) {
                                     let _ = tx.send(Err(message));
                                 }
                             }
@@ -526,41 +499,17 @@ impl SupervisorLiveBridge {
                 }
             }
             exited_bg.store(true, Ordering::Release);
-            let mut pending = waiters_bg.lock().unwrap_or_else(PoisonError::into_inner);
-            while let Some(tx) = pending.pop_front() {
-                let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
-            }
-            let mut pending_detach = detach_bg.lock().unwrap_or_else(PoisonError::into_inner);
-            while let Some(tx) = pending_detach.pop_front() {
-                let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
-            }
-            let mut pending_trim = trim_bg.lock().unwrap_or_else(PoisonError::into_inner);
-            while let Some(tx) = pending_trim.pop_front() {
-                let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
-            }
-            let mut pending_resize_fs = resize_fs_bg.lock().unwrap_or_else(PoisonError::into_inner);
-            while let Some(tx) = pending_resize_fs.pop_front() {
-                let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
-            }
-            let mut pending_resources = resources_bg.lock().unwrap_or_else(PoisonError::into_inner);
-            while let Some(tx) = pending_resources.pop_front() {
-                let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
-            }
-            let mut pending_direct_udp =
-                direct_udp_bg.lock().unwrap_or_else(PoisonError::into_inner);
-            while let Some(tx) = pending_direct_udp.pop_front() {
-                let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
+            let mut pending = pending_bg.lock().unwrap_or_else(PoisonError::into_inner);
+            while let Some(entry) = pending.pop_front() {
+                let _ = entry
+                    .tx
+                    .send(Err("hosted supervisor exited before replying".to_owned()));
             }
         });
 
         Arc::new(Self {
             stdin: tokio::sync::Mutex::new(stdin),
-            wake_waiters,
-            detach_waiters,
-            trim_waiters,
-            resize_fs_waiters,
-            resources_waiters,
-            direct_udp_waiters,
+            pending_replies,
             may_be_paused,
             hibernate_armed,
             exited,
@@ -580,36 +529,50 @@ impl SupervisorLiveBridge {
         self.exited.load(Ordering::Acquire)
     }
 
+    async fn send_live_command(
+        &self,
+        kind: LiveReplyKind,
+        label: &str,
+        command: &HostedSupervisorLiveCommand,
+    ) -> Result<oneshot::Receiver<Result<(), String>>, WorkerError> {
+        let mut payload = serde_json::to_string(command)
+            .map_err(|err| WorkerError::Vmm(format!("encode supervisor {label}: {err}")))?;
+        payload.push('\n');
+        let (tx, rx) = oneshot::channel();
+        let mut stdin = self.stdin.lock().await;
+        self.pending_replies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(PendingLiveReply { kind, tx });
+        if let Err(err) = stdin.write_all(payload.as_bytes()).await {
+            let _ = self
+                .pending_replies
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_back();
+            return Err(WorkerError::Vmm(format!("write supervisor {label}: {err}")));
+        }
+        if let Err(err) = stdin.flush().await {
+            let _ = self
+                .pending_replies
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_back();
+            return Err(WorkerError::Vmm(format!("flush supervisor {label}: {err}")));
+        }
+        Ok(rx)
+    }
+
     /// Sends a live `Wake` command to the supervisor child and waits for it to
     /// resume Cloud Hypervisor and thaw guest `/workload`.
     pub(crate) async fn wake(&self) -> Result<(), WorkerError> {
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut stdin = self.stdin.lock().await;
-            self.wake_waiters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push_back(tx);
-            let mut payload = serde_json::to_string(&HostedSupervisorLiveCommand::Wake)
-                .map_err(|err| WorkerError::Vmm(format!("encode supervisor wake: {err}")))?;
-            payload.push('\n');
-            if let Err(err) = stdin.write_all(payload.as_bytes()).await {
-                let _ = self
-                    .wake_waiters
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pop_back();
-                return Err(WorkerError::Vmm(format!("write supervisor wake: {err}")));
-            }
-            if let Err(err) = stdin.flush().await {
-                let _ = self
-                    .wake_waiters
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pop_back();
-                return Err(WorkerError::Vmm(format!("flush supervisor wake: {err}")));
-            }
-        }
+        let rx = self
+            .send_live_command(
+                LiveReplyKind::Wake,
+                "wake",
+                &HostedSupervisorLiveCommand::Wake,
+            )
+            .await?;
         match tokio::time::timeout(WAKE_REPLY_TIMEOUT, rx).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(message))) => Err(WorkerError::Vmm(format!(
@@ -635,43 +598,13 @@ impl SupervisorLiveBridge {
         if vcpus.is_none() && memory_mib.is_none() {
             return Ok(());
         }
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut stdin = self.stdin.lock().await;
-            self.resources_waiters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push_back(tx);
-            let mut payload =
-                serde_json::to_string(&HostedSupervisorLiveCommand::UpdateResources {
-                    vcpus,
-                    memory_mib,
-                })
-                .map_err(|err| {
-                    WorkerError::Vmm(format!("encode supervisor update_resources: {err}"))
-                })?;
-            payload.push('\n');
-            if let Err(err) = stdin.write_all(payload.as_bytes()).await {
-                let _ = self
-                    .resources_waiters
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pop_back();
-                return Err(WorkerError::Vmm(format!(
-                    "write supervisor update_resources: {err}"
-                )));
-            }
-            if let Err(err) = stdin.flush().await {
-                let _ = self
-                    .resources_waiters
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pop_back();
-                return Err(WorkerError::Vmm(format!(
-                    "flush supervisor update_resources: {err}"
-                )));
-            }
-        }
+        let rx = self
+            .send_live_command(
+                LiveReplyKind::UpdateResources,
+                "update_resources",
+                &HostedSupervisorLiveCommand::UpdateResources { vcpus, memory_mib },
+            )
+            .await?;
         match tokio::time::timeout(UPDATE_RESOURCES_TIMEOUT, rx).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(message))) => Err(WorkerError::Vmm(format!(
@@ -689,27 +622,16 @@ impl SupervisorLiveBridge {
     /// Best-effort bounded request for the guest to sync and cleanly unmount
     /// persistent volumes before VMM teardown (#8109).
     pub(crate) async fn detach_volumes_best_effort(&self, timeout: Duration) {
-        let Ok(mut payload) = serde_json::to_string(&HostedSupervisorLiveCommand::DetachVolumes)
+        let Ok(rx) = self
+            .send_live_command(
+                LiveReplyKind::DetachVolumes,
+                "detach_volumes",
+                &HostedSupervisorLiveCommand::DetachVolumes,
+            )
+            .await
         else {
             return;
         };
-        payload.push('\n');
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut stdin = self.stdin.lock().await;
-            self.detach_waiters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push_back(tx);
-            if stdin.write_all(payload.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
-                let _ = self
-                    .detach_waiters
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pop_back();
-                return;
-            }
-        }
         // Best-effort bounded wait: if the guest already exited or predates
         // `DetachVolumes`, CH shutdown + host-side fsync/detach still run next.
         let _ = tokio::time::timeout(timeout, rx).await;
@@ -722,40 +644,13 @@ impl SupervisorLiveBridge {
         let budget_ms = u64::try_from(budget.as_millis())
             .unwrap_or(10_000)
             .clamp(1, 10_000);
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut stdin = self.stdin.lock().await;
-            self.trim_waiters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push_back(tx);
-            let mut payload =
-                serde_json::to_string(&HostedSupervisorLiveCommand::TrimFilesystems { budget_ms })
-                    .map_err(|err| {
-                        WorkerError::Vmm(format!("encode supervisor trim_filesystems: {err}"))
-                    })?;
-            payload.push('\n');
-            if let Err(err) = stdin.write_all(payload.as_bytes()).await {
-                let _ = self
-                    .trim_waiters
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pop_back();
-                return Err(WorkerError::Vmm(format!(
-                    "write supervisor trim_filesystems: {err}"
-                )));
-            }
-            if let Err(err) = stdin.flush().await {
-                let _ = self
-                    .trim_waiters
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pop_back();
-                return Err(WorkerError::Vmm(format!(
-                    "flush supervisor trim_filesystems: {err}"
-                )));
-            }
-        }
+        let rx = self
+            .send_live_command(
+                LiveReplyKind::TrimFilesystems,
+                "trim_filesystems",
+                &HostedSupervisorLiveCommand::TrimFilesystems { budget_ms },
+            )
+            .await?;
         let wait = Duration::from_millis(budget_ms).saturating_add(TRIM_FILESYSTEMS_REPLY_SLACK);
         match tokio::time::timeout(wait, rx).await {
             Ok(Ok(Ok(()))) => Ok(()),
@@ -778,42 +673,13 @@ impl SupervisorLiveBridge {
         &self,
         target_bytes: u64,
     ) -> Result<(), WorkerError> {
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut stdin = self.stdin.lock().await;
-            self.resize_fs_waiters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push_back(tx);
-            let mut payload =
-                serde_json::to_string(&HostedSupervisorLiveCommand::ResizeStateFilesystem {
-                    target_bytes,
-                })
-                .map_err(|err| {
-                    WorkerError::Vmm(format!("encode supervisor resize_state_filesystem: {err}"))
-                })?;
-            payload.push('\n');
-            if let Err(err) = stdin.write_all(payload.as_bytes()).await {
-                let _ = self
-                    .resize_fs_waiters
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pop_back();
-                return Err(WorkerError::Vmm(format!(
-                    "write supervisor resize_state_filesystem: {err}"
-                )));
-            }
-            if let Err(err) = stdin.flush().await {
-                let _ = self
-                    .resize_fs_waiters
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pop_back();
-                return Err(WorkerError::Vmm(format!(
-                    "flush supervisor resize_state_filesystem: {err}"
-                )));
-            }
-        }
+        let rx = self
+            .send_live_command(
+                LiveReplyKind::ResizeStateFilesystem,
+                "resize_state_filesystem",
+                &HostedSupervisorLiveCommand::ResizeStateFilesystem { target_bytes },
+            )
+            .await?;
         match tokio::time::timeout(RESIZE_STATE_FILESYSTEM_TIMEOUT, rx).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(message))) => Err(WorkerError::Vmm(format!(
@@ -840,39 +706,15 @@ impl SupervisorLiveBridge {
                 "hosted supervisor already exited before start_direct_udp".to_owned(),
             ));
         }
-        let mut payload = serde_json::to_string(&HostedSupervisorLiveCommand::StartDirectUdp {
-            spec: Box::new(spec),
-        })
-        .map_err(|err| WorkerError::Vmm(format!("serialize start_direct_udp: {err}")))?;
-        payload.push('\n');
-        let (tx, rx) = oneshot::channel();
-        self.direct_udp_waiters
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(tx);
-        {
-            let mut stdin = self.stdin.lock().await;
-            if let Err(err) = stdin.write_all(payload.as_bytes()).await {
-                let _ = self
-                    .direct_udp_waiters
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pop_back();
-                return Err(WorkerError::Vmm(format!(
-                    "write supervisor start_direct_udp: {err}"
-                )));
-            }
-            if let Err(err) = stdin.flush().await {
-                let _ = self
-                    .direct_udp_waiters
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pop_back();
-                return Err(WorkerError::Vmm(format!(
-                    "flush supervisor start_direct_udp: {err}"
-                )));
-            }
-        }
+        let rx = self
+            .send_live_command(
+                LiveReplyKind::StartDirectUdp,
+                "start_direct_udp",
+                &HostedSupervisorLiveCommand::StartDirectUdp {
+                    spec: Box::new(spec),
+                },
+            )
+            .await?;
         match tokio::time::timeout(UPDATE_RESOURCES_TIMEOUT, rx).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(message))) => Err(WorkerError::Vmm(format!(
@@ -1108,5 +950,54 @@ mod tests {
             decoded,
             HostedSupervisorLiveCommand::TrimFilesystems { budget_ms: 350 }
         );
+    }
+
+    #[tokio::test]
+    async fn live_bridge_timed_out_trim_error_does_not_steal_subsequent_wake_reply() {
+        // Simulate a paused supervisor whose `TrimFilesystems` hits a 2s vsock
+        // timeout after the worker's trim waiter already timed out, then handles
+        // the queued `Wake` command cleanly.
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(
+                "read trim_cmd; sleep 0.7; \
+                 printf '{\"status\":\"error\",\"message\":\"hybrid-vsock handshake timed out\"}\\n'; \
+                 read wake_cmd; \
+                 printf '{\"status\":\"woke\"}\\n'",
+            )
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let bridge = SupervisorLiveBridge::spawn(
+            "vm-fifo-test".to_owned(),
+            stdin,
+            stdout,
+            Arc::new(RuntimeLogStore::default()),
+        );
+
+        let trim_err = bridge
+            .trim_filesystems(Duration::from_millis(1))
+            .await
+            .expect_err("short trim budget should time out before delayed error reply");
+        assert!(
+            trim_err.to_string().contains("timed out"),
+            "unexpected trim error: {trim_err}"
+        );
+
+        bridge
+            .wake()
+            .await
+            .expect("subsequent wake must not receive the timed-out trim's late error");
+
+        let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .expect("child exits")
+            .expect("wait");
+        assert!(status.success());
+        bridge.finish_reader().await;
     }
 }

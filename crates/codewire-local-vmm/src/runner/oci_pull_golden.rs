@@ -415,6 +415,7 @@ impl CloudHypervisorRunner {
         }
 
         let snap_res: Result<(), OciPullError> = async {
+            set_socket_private(&work.api_socket)?;
             let api = ChApiClient::new(work.api_socket.clone()).map_err(RunnerError::from)?;
             api.pause().await.map_err(RunnerError::from)?;
             api.snapshot(&snapshot_dir, snapshot_timeout(memory_mib))
@@ -725,5 +726,31 @@ mod tests {
         fs::remove_file(bundle_sym.join("vmm/memory-ranges")).unwrap();
         symlink(&outside, bundle_sym.join("vmm/memory-ranges")).unwrap();
         assert!(verify_sealed_golden_pull_handle(&bundle_sym).is_err());
+    }
+
+    #[test]
+    fn golden_pull_api_socket_must_be_set_private_before_ch_api_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let api_dir = dir.path().join("api");
+        fs::create_dir(&api_dir).unwrap();
+        fs::set_permissions(&api_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let api_socket = api_dir.join("api.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&api_socket).unwrap();
+        // Simulate Cloud Hypervisor binding `api.sock` under a default 0022 umask.
+        fs::set_permissions(&api_socket, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = ChApiClient::new(api_socket.clone()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::ch_api::ChApiError::SocketIdentity(
+                    crate::host::path::PathError::UnsafeSocket(_)
+                )
+            ),
+            "expected UnsafeSocket before set_socket_private, got {err:?}"
+        );
+
+        set_socket_private(&api_socket).unwrap();
+        assert!(ChApiClient::new(api_socket).is_ok());
     }
 }

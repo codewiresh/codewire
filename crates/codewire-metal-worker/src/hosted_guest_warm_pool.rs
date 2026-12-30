@@ -29,6 +29,14 @@ pub const UNIVERSAL_WARM_POOL_MAX_DISK_GIB: u32 = 120;
 /// (`state.raw`, serial `CWSTATE1`).
 pub const STATE_DISK_CH_ID: &str = "cw-state";
 
+/// Compute the unified hosted `state.raw` byte size for `disk_gib`, including
+/// Docker and root headroom so Cloud Hypervisor `vm.resize-disk` and guest
+/// online `resize2fs` produce the exact length expected by
+/// `PodSettings::unified_disk_bytes()` and live checkpoint restore admission.
+pub(crate) const fn unified_state_disk_bytes(disk_gib: u32) -> u64 {
+    codewire_local_vmm::pod_runtime::metal_guest::metal_unified_disk_bytes(disk_gib)
+}
+
 /// Canonical base shape for the universal XFS warm pool and golden snapshots.
 /// Every standard Cloud Hypervisor VM boots with `max_vcpus = 32`,
 /// `hotplug_method=virtio-mem,hotplug_size=31744M`, and a 32 GiB sparse
@@ -182,7 +190,7 @@ pub(crate) async fn resize_standby_for_claim(
         None
     };
     let desired_disk_bytes = if target.disk_gib > base_shape.disk_gib {
-        Some(u64::from(target.disk_gib).saturating_mul(1024 * 1024 * 1024))
+        Some(unified_state_disk_bytes(target.disk_gib))
     } else {
         None
     };
@@ -949,7 +957,11 @@ mod tests {
         assert_eq!(disk_bodies.len(), 1);
         let disk_parsed: serde_json::Value = serde_json::from_str(&disk_bodies[0]).unwrap();
         assert_eq!(disk_parsed["id"], STATE_DISK_CH_ID);
-        assert_eq!(disk_parsed["desired_size"], 120_u64 * 1024 * 1024 * 1024);
+        assert_eq!(disk_parsed["desired_size"], unified_state_disk_bytes(120));
+        assert!(
+            unified_state_disk_bytes(120) > 120_u64 * 1024 * 1024 * 1024,
+            "unified state.raw size must include docker + root headroom for live checkpoint restore"
+        );
         assert!(info_calls.load(Ordering::SeqCst) >= 2);
 
         server.abort();
