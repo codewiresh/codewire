@@ -251,6 +251,17 @@ impl SnpAttestationReport {
             committed_tcb: self.committed_tcb,
         }
     }
+
+    /// Constant-time comparison of the AMD Secure Processor `HOST_DATA` field
+    /// against an expected 32-byte `SHA-256(init_data)` digest.
+    #[must_use]
+    pub fn matches_host_data(&self, expected: &[u8; 32]) -> bool {
+        let mut diff = 0u8;
+        for (lhs, rhs) in self.host_data.iter().zip(expected.iter()) {
+            diff |= lhs ^ rhs;
+        }
+        std::hint::black_box(diff) == 0
+    }
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {

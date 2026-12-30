@@ -53,6 +53,8 @@ pub enum KbsError {
     UnsupportedHashAlgorithm(String),
     #[error("failed to obtain SEV-SNP report: {0}")]
     Report(String),
+    #[error("SEV-SNP report HOST_DATA does not match measured init_data")]
+    HostDataMismatch,
     #[error("invalid JWE payload: {0}")]
     InvalidJwe(&'static str),
     #[error("AES-256 key unwrap integrity check failed")]
@@ -521,6 +523,9 @@ impl<T: KbsTransport> KbsSession<T> {
         let tee_pubkey = keypair.export_pubkey()?;
         let report_data = compute_rcar_report_data(&challenge.nonce, &tee_pubkey, algorithm)?;
         let report = fetch_report(report_data)?;
+        if !report.matches_host_data(&init_data.host_data_bytes()) {
+            return Err(KbsError::HostDataMismatch);
+        }
 
         let attest_url = format!("{base_url}/kbs/v0/attest");
         let attest_body = serde_json::to_vec(&AttestRequest {
@@ -872,5 +877,24 @@ mod tests {
                 status: 403
             })
         ));
+    }
+
+    #[test]
+    fn attest_snp_rejects_mismatched_hardware_host_data() {
+        let init_data = sample_init_data();
+        let transport = MockTrustee {
+            expected_host_data: init_data.host_data_bytes(),
+            client_pubkey: None,
+            secret_payload: Vec::new(),
+            deny_resource: false,
+        };
+        let mut forged_host_data = init_data.host_data_bytes();
+        forged_host_data[0] ^= 0x01;
+        let err = KbsSession::attest_snp(transport, &init_data, |report_data| {
+            Ok(synthetic_report(report_data, forged_host_data))
+        })
+        .err()
+        .expect("mismatched hardware HOST_DATA must fail closed");
+        assert!(matches!(err, KbsError::HostDataMismatch));
     }
 }

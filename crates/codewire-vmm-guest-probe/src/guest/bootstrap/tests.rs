@@ -8,7 +8,7 @@ fn deadline() -> Instant {
 fn explicit_bootstrap_prelude_required_disabled_and_malformed_are_closed() {
     for required in [false, true] {
         let (mut parent, child) = UnixStream::pair().unwrap();
-        BootstrapParent::new(required, std::process::id())
+        BootstrapParent::new(required, Some(std::process::id()))
             .prelude(&mut parent, deadline())
             .unwrap();
         let child = BootstrapChild::receive_from(child, deadline()).unwrap();
@@ -35,7 +35,7 @@ fn explicit_bootstrap_prelude_required_disabled_and_malformed_are_closed() {
 #[test]
 fn descriptor_transfer_is_exact_cloexec_and_uses_a_distinct_private_channel() {
     let (mut parent, child) = UnixStream::pair().unwrap();
-    BootstrapParent::new(true, std::process::id())
+    BootstrapParent::new(true, Some(std::process::id()))
         .prelude(&mut parent, deadline())
         .unwrap();
     let child = BootstrapChild::receive_from(child, deadline()).unwrap();
@@ -108,7 +108,7 @@ fn descriptor_transfer_rejects_missing_extra_wrong_phase_and_non_socket() {
 fn phase_parser_does_not_consume_install_ack_or_accept_disabled_duplicate_unknown() {
     let (mut parent, mut child) = UnixStream::pair().unwrap();
     parent.set_nonblocking(true).unwrap();
-    let mut bootstrap = BootstrapParent::new(false, std::process::id());
+    let mut bootstrap = BootstrapParent::new(false, Some(std::process::id()));
     child.write_all(b"CWINSTALLED").unwrap();
     assert!(!bootstrap.advance(&mut parent, deadline()).unwrap());
     let mut retained = [0; 11];
@@ -129,7 +129,7 @@ fn phase_parser_does_not_consume_install_ack_or_accept_disabled_duplicate_unknow
 #[test]
 fn required_descriptor_receive_is_bounded_and_does_not_disable_projection() {
     let (mut parent, child) = UnixStream::pair().unwrap();
-    BootstrapParent::new(true, std::process::id())
+    BootstrapParent::new(true, Some(std::process::id()))
         .prelude(&mut parent, deadline())
         .unwrap();
     let child = BootstrapChild::receive_from(child, deadline()).unwrap();

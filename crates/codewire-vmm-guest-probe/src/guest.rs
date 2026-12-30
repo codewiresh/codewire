@@ -631,7 +631,7 @@ pub fn run_init() -> Result<()> {
         &plan,
         seed.environment_projection_sha256().is_some(),
         allow_root,
-        daemon.0.as_mut().expect("daemon start child is present"),
+        Some(daemon.0.as_mut().expect("daemon start child is present")),
     )?;
     record_boot_stage("workspace-running")?;
     let network = network.into_child()?;
@@ -655,7 +655,7 @@ pub fn run_init() -> Result<()> {
     }
     record_boot_stage("daemon-started")?;
     let daemon = daemon.0.take().expect("daemon start child is present");
-    supervise_guest(daemon, workspace, network, docker, poweroff, vm_only)
+    supervise_guest(Some(daemon), workspace, network, docker, poweroff, vm_only)
 }
 
 fn require_persisted_workspace_plan(plan: Option<WorkspacePlan>) -> Result<WorkspacePlan> {
@@ -669,11 +669,21 @@ fn require_persisted_workspace_plan(plan: Option<WorkspacePlan>) -> Result<Works
     Ok(plan)
 }
 
+fn ensure_local_daemon_permitted(cmdline: &str) -> Result<()> {
+    ensure!(
+        !confidential::is_confidential_cmdline(cmdline),
+        "local vsock guest daemon is forbidden in confidential SEV-SNP boots"
+    );
+    Ok(())
+}
+
 pub async fn run_daemon() -> Result<()> {
     ensure!(
         std::env::vars_os().next().is_none(),
         "guest daemon refuses an ambient environment"
     );
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    ensure_local_daemon_permitted(&cmdline)?;
     let recent_log = daemon_log::install()?;
     let seed = read_seed_from_discovered_disk()?;
     let plan = load_active_workspace_plan()?;
@@ -992,8 +1002,10 @@ fn initialize_live_cw_runtime_measured(
 /// Finishes booting a confidential SEV-SNP hosted workspace after `CWCONFWS`
 /// is mounted at `/state`, `dm-verity` `CWIMAGE1` is mounted at `/image`,
 /// measured `CWRUNTM1` is published, and `hosted::start_confidential` is
-/// listening (`For #76`). Trim, checkpointing, direct shares, and host
-/// snapshot/restore hooks remain strictly disabled.
+/// listening (`For #76`). Trim, checkpointing, direct shares, local
+/// host-authenticated `AF_VSOCK` daemon, untrusted `CWSEED1` policy inputs
+/// (`docker_data_disk`, `allow_root`, managed credential clients, egress CA),
+/// and host snapshot/restore hooks remain strictly disabled.
 fn finish_confidential_hosted_boot(
     seed: &Seed,
     plan: WorkspacePlan,
@@ -1008,19 +1020,24 @@ fn finish_confidential_hosted_boot(
     persist_active_workspace_plan(&plan)?;
     record_boot_stage("workspace-plan-ready")?;
     normalize_initial_persistent_ownership(&plan)?;
+    prepare_codex_projection_at(
+        Path::new(PERSISTENT_CODEX_HOME_PATH),
+        &plan,
+        codewire_access::ManagedCredentialClients::default(),
+        None,
+    )?;
     record_boot_stage("ownership-ready")?;
     prepare_install_state()?;
     let poweroff = prepare_container_control(&framing_seed, &plan.identity)?;
-    prepare_docker_runtime(&framing_seed, &plan.identity)?;
+    gh_projection::prepare_gh_projection_at(
+        Path::new(CONTAINER_GH_CONFIG_PATH),
+        &plan.identity,
+        codewire_access::ManagedCredentialClients::default(),
+        None,
+    )?;
+    let docker_active = confidential_docker_activation(framing_seed.docker_data_disk());
+    prepare_docker_runtime_with_enabled(docker_active, &plan.identity)?;
     record_boot_stage("container-control-ready")?;
-    let docker_active = matches!(
-        decide_docker_activation(
-            framing_seed.docker_data_disk(),
-            true,
-            Path::new(root_lower_path())
-        ),
-        DockerActivation::Active
-    );
     let allow_root = allow_workspace_root(docker_active, systemd_init::active());
     prepare_workspace_generation(&plan, allow_root)?;
     hosted_oci::ensure_hosted_passwd_group(Path::new(ROOT_MERGED_PATH), &plan.identity)?;
@@ -1029,36 +1046,28 @@ fn finish_confidential_hosted_boot(
         record_boot_stage("workspace-layout-failed")?;
         return Err(error);
     }
-    if docker_active && let Err(error) = prepare_docker_root(&plan) {
-        record_boot_stage("workspace-docker-root-failed")?;
-        return Err(error);
-    }
+    ssh_known_hosts::seed_ssh_known_hosts(
+        &plan.identity,
+        codewire_access::ManagedCredentialClients::default(),
+        &plan.ssh_known_hosts,
+    );
     record_boot_stage("persistent-layout-ready")?;
-    let mut docker = if docker_active {
-        Some(start_docker_daemon(plan.identity.gid)?)
-    } else {
-        None
-    };
     hosted.prepare(&plan, allow_root)?;
     publish_workspace_oci_config(&plan, allow_root, true)?;
     systemd_init::prepare_for_boot(true, allow_root, true)?;
     zram::configure_default();
-    let mut daemon = DaemonStartGuard(Some(spawn_daemon()?));
-    let mut workspace = spawn_workspace_container(
-        &plan,
-        false,
-        allow_root,
-        daemon.0.as_mut().expect("daemon start child is present"),
-    )?;
+    let mut workspace = spawn_workspace_container(&plan, false, allow_root, None)?;
     record_boot_stage("workspace-running")?;
     let network = network.into_child()?;
     hosted::wait_until_ready(&plan.identity, &mut workspace)?;
-    if let Some(docker) = docker.as_mut() {
-        wait_for_docker_ready(docker, plan.identity.gid)?;
-    }
     record_boot_stage("daemon-started")?;
-    let daemon = daemon.0.take().expect("daemon start child is present");
-    supervise_guest(daemon, workspace, network, docker, poweroff, None)
+    supervise_guest(None, workspace, network, None, poweroff, None)
+}
+
+/// Confidential SEV-SNP boots ignore untrusted `CWSEED1` `docker_data_disk` so
+/// the host can never elevate `allow_root` or weaken seccomp/capabilities.
+fn confidential_docker_activation(_untrusted_seed_docker_data_disk: bool) -> bool {
+    false
 }
 
 fn initialize_live_cw_runtime(
@@ -4408,13 +4417,20 @@ fn publish_container_hosts(path: &Path) -> Result<()> {
 }
 
 fn prepare_docker_runtime(seed: &Seed, workspace_identity: &WorkspaceIdentity) -> Result<()> {
+    prepare_docker_runtime_with_enabled(seed.docker_data_disk(), workspace_identity)
+}
+
+fn prepare_docker_runtime_with_enabled(
+    docker_enabled: bool,
+    workspace_identity: &WorkspaceIdentity,
+) -> Result<()> {
     create_dir(Path::new(DOCKER_RUNTIME_PATH), 0o750)?;
     lchown(
         Path::new(DOCKER_RUNTIME_PATH),
         unsafe { libc::geteuid() },
         workspace_identity.gid,
     )?;
-    if !seed.docker_data_disk() {
+    if !docker_enabled {
         return Ok(());
     }
     create_dir(Path::new("/etc"), 0o755)?;
@@ -5134,8 +5150,12 @@ fn spawn_workspace_container(
     plan: &WorkspacePlan,
     projection_required: bool,
     allow_root: bool,
-    daemon: &mut std::process::Child,
+    mut daemon: Option<&mut std::process::Child>,
 ) -> Result<std::process::Child> {
+    ensure!(
+        !projection_required || daemon.is_some(),
+        "bootstrap projection requires a local guest daemon"
+    );
     prepare_runc_log()?;
     let runc_stderr = prepare_runc_stderr()?;
     setup_capture::prepare_guest_setup_log()?;
@@ -5210,17 +5230,22 @@ fn spawn_workspace_container(
         )?;
     }
     let mut protocol = WorkspaceStartupProtocol::new(plan, sync_install_filesystem)?;
-    let bootstrap = BootstrapParent::new(projection_required, daemon.id());
+    let bootstrap = BootstrapParent::new(
+        projection_required,
+        daemon.as_deref().map(std::process::Child::id),
+    );
     bootstrap.prelude(&mut readiness, deadline)?;
     protocol.bootstrap = Some(bootstrap);
     loop {
-        ensure!(
-            daemon
-                .try_wait()
-                .context("observe bootstrap daemon")?
-                .is_none(),
-            "daemon exited during workspace startup"
-        );
+        if let Some(daemon) = daemon.as_deref_mut() {
+            ensure!(
+                daemon
+                    .try_wait()
+                    .context("observe bootstrap daemon")?
+                    .is_none(),
+                "daemon exited during workspace startup"
+            );
+        }
         if let Err(error) = ensure_workspace_start_active(deadline, &POWEROFF_REQUESTED) {
             record_boot_stage("workspace-readiness-timeout")?;
             return Err(error);
@@ -5709,7 +5734,7 @@ fn wait_for_docker_ready(child: &mut std::process::Child, gid: u32) -> Result<()
 }
 
 fn supervise_guest(
-    mut daemon: std::process::Child,
+    mut daemon: Option<std::process::Child>,
     mut workspace: std::process::Child,
     mut network: std::process::Child,
     mut docker: Option<std::process::Child>,
@@ -5731,10 +5756,14 @@ fn supervise_guest(
                     .as_mut()
                     .map(|docker| scope.spawn(move || stop_docker_daemon(docker)));
                 terminate_workspace_workload(&mut workspace);
-                let daemon_stop = scope.spawn(|| stop_daemon(&mut daemon));
+                let daemon_stop = daemon
+                    .as_mut()
+                    .map(|daemon| scope.spawn(move || stop_daemon(daemon)));
                 let network_stop = scope.spawn(|| stop_network_agent(&mut network));
                 kill_workspace_container(&mut workspace);
-                let _ = daemon_stop.join();
+                if let Some(handle) = daemon_stop {
+                    let _ = handle.join();
+                }
                 let _ = network_stop.join();
                 if let Some(handle) = docker_stop {
                     let _ = handle.join();
@@ -5742,7 +5771,9 @@ fn supervise_guest(
             });
             return power_off();
         }
-        if daemon.try_wait().context("observe guest daemon")?.is_some() {
+        if let Some(daemon) = daemon.as_mut()
+            && daemon.try_wait().context("observe guest daemon")?.is_some()
+        {
             eprintln!("guest daemon exited; powering off generation");
             stop_workspace_container(&mut workspace);
             if let Some(docker) = docker.as_mut() {
@@ -5757,7 +5788,9 @@ fn supervise_guest(
             .is_some()
         {
             eprintln!("workspace container exited; powering off generation");
-            stop_daemon(&mut daemon);
+            if let Some(daemon) = daemon.as_mut() {
+                stop_daemon(daemon);
+            }
             if let Some(docker) = docker.as_mut() {
                 stop_docker_daemon(docker);
             }
@@ -5771,7 +5804,9 @@ fn supervise_guest(
             .is_some()
         {
             eprintln!("guest network agent exited; powering off generation");
-            stop_daemon(&mut daemon);
+            if let Some(daemon) = daemon.as_mut() {
+                stop_daemon(daemon);
+            }
             stop_workspace_container(&mut workspace);
             if let Some(docker) = docker.as_mut() {
                 stop_docker_daemon(docker);
@@ -5785,7 +5820,9 @@ fn supervise_guest(
                 .is_some()
         {
             eprintln!("guest-local Docker daemon exited; powering off generation");
-            stop_daemon(&mut daemon);
+            if let Some(daemon) = daemon.as_mut() {
+                stop_daemon(daemon);
+            }
             stop_workspace_container(&mut workspace);
             stop_network_agent(&mut network);
             return power_off();
@@ -8239,5 +8276,28 @@ mod tests {
             matches!(active, DockerActivation::Active),
             false
         ));
+    }
+
+    #[test]
+    fn confidential_boot_forbids_local_vsock_daemon_and_untrusted_seed_docker_or_root() {
+        assert!(
+            ensure_local_daemon_permitted(
+                "console=ttyS0 codewire.hosted=1 codewire.confidential=1"
+            )
+            .is_err(),
+            "local host-authenticated vsock daemon must fail closed on confidential cmdline"
+        );
+        ensure_local_daemon_permitted("console=ttyS0 codewire.hosted=1")
+            .expect("non-confidential hosted boot may run local vsock daemon");
+
+        assert!(
+            !confidential_docker_activation(true),
+            "untrusted CWSEED1 docker_data_disk=true must be ignored in confidential boots"
+        );
+        assert!(!confidential_docker_activation(false));
+        assert!(
+            !allow_workspace_root(confidential_docker_activation(true), false),
+            "untrusted CWSEED1 docker_data_disk=true must not elevate allow_root"
+        );
     }
 }

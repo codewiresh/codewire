@@ -1551,6 +1551,14 @@ pub(super) fn should_enable_root_exec_relay(allow_root: bool, is_confidential: b
     allow_root && !is_confidential
 }
 
+pub(super) fn should_enable_api_relay(is_confidential: bool) -> bool {
+    !is_confidential
+}
+
+pub(super) fn should_enable_sleep_relay(is_confidential: bool) -> bool {
+    !is_confidential
+}
+
 impl HostedState {
     /// Before the workspace container starts: the host's settings and first
     /// tokens, laid out for the workspace user.
@@ -1562,9 +1570,14 @@ impl HostedState {
             plan.identity.gid,
         )?;
         self.publish(plan.identity.uid, plan.identity.gid)?;
-        sleep_relay::start(plan.identity.uid, plan.identity.gid)?;
-        api_relay::start(plan.identity.uid, plan.identity.gid)?;
-        if should_enable_root_exec_relay(allow_root, confidential()) {
+        let is_confidential = confidential();
+        if should_enable_sleep_relay(is_confidential) {
+            sleep_relay::start(plan.identity.uid, plan.identity.gid)?;
+        }
+        if should_enable_api_relay(is_confidential) {
+            api_relay::start(plan.identity.uid, plan.identity.gid)?;
+        }
+        if should_enable_root_exec_relay(allow_root, is_confidential) {
             root_exec_relay::start(plan.identity.uid, plan.identity.gid)?;
         }
         // Broker mode's egress path exists before the workload's first packet,
@@ -1646,6 +1659,12 @@ pub(super) fn container_mounts_for(
     .into_iter()
     .filter(|(source, ..)| *source != HOSTED_EGRESS_TOKEN_PATH || broker())
     .filter(|(source, ..)| *source != HOSTED_ATTESTATION_DIR_PATH || is_confidential)
+    .filter(|(source, ..)| {
+        *source != api_relay::HOSTED_API_SOCKET_PATH || should_enable_api_relay(is_confidential)
+    })
+    .filter(|(source, ..)| {
+        *source != sleep_relay::HOSTED_SLEEP_DIR || should_enable_sleep_relay(is_confidential)
+    })
     .filter(|(source, ..)| {
         *source != root_exec_relay::HOSTED_ROOT_EXEC_DIR
             || should_enable_root_exec_relay(allow_root, is_confidential)
@@ -2340,6 +2359,39 @@ mod tests {
             api[0]["options"],
             serde_json::json!(["bind", "ro", "nosuid", "nodev", "noexec"])
         );
+    }
+
+    #[test]
+    fn confidential_boot_disables_and_omits_api_relay_and_sleep_relay() {
+        assert!(should_enable_api_relay(false));
+        assert!(!should_enable_api_relay(true));
+        assert!(should_enable_sleep_relay(false));
+        assert!(!should_enable_sleep_relay(true));
+
+        for allow_root in [false, true] {
+            let mounts = container_mounts_for(allow_root, true);
+            assert!(
+                mounts.iter().all(|mount| {
+                    mount["destination"] != codewire_daemon_proto::HOSTED_API_PROXY_SOCKET
+                        && mount["source"] != api_relay::HOSTED_API_SOCKET_PATH
+                }),
+                "confidential workspace must not mount host api_relay socket"
+            );
+            assert!(
+                mounts.iter().all(|mount| {
+                    mount["destination"] != sleep_relay::CONTAINER_SLEEP_DIR
+                        && mount["source"] != sleep_relay::HOSTED_SLEEP_DIR
+                }),
+                "confidential workspace must not mount host sleep_relay directory"
+            );
+            assert!(
+                mounts.iter().all(|mount| {
+                    mount["destination"] != codewire_daemon_proto::HOSTED_ROOT_EXEC_MOUNT_PATH
+                        && mount["source"] != root_exec_relay::HOSTED_ROOT_EXEC_DIR
+                }),
+                "confidential workspace must not mount host root_exec_relay directory"
+            );
+        }
     }
 
     fn test_layout(root: &Path) -> HostedLayout {

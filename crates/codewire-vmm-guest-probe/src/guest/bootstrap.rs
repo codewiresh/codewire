@@ -64,12 +64,12 @@ impl BootstrapChild {
 
 pub(super) struct BootstrapParent {
     required: bool,
-    daemon_pid: u32,
+    daemon_pid: Option<u32>,
     used: u8,
 }
 
 impl BootstrapParent {
-    pub(super) fn new(required: bool, daemon_pid: u32) -> Self {
+    pub(super) fn new(required: bool, daemon_pid: Option<u32>) -> Self {
         Self {
             required,
             daemon_pid,
@@ -133,6 +133,9 @@ impl BootstrapParent {
 
     fn connect(&self, phase: u8, deadline: Instant) -> Result<UnixStream> {
         use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+        let daemon_pid = self
+            .daemon_pid
+            .ok_or_else(|| anyhow::anyhow!("bootstrap projection requires a local guest daemon"))?;
         let deadline = bounded_deadline(deadline);
         let parent = Path::new(RUNC_PROCESS_PATH);
         let metadata = fs::symlink_metadata(parent)?;
@@ -163,7 +166,7 @@ impl BootstrapParent {
                     let peer = rustix::net::sockopt::socket_peercred(&stream)?;
                     ensure!(
                         peer.uid.as_raw() == 0
-                            && peer.pid.as_raw_nonzero().get() as u32 == self.daemon_pid,
+                            && peer.pid.as_raw_nonzero().get() as u32 == daemon_pid,
                         "bootstrap projection daemon identity mismatch"
                     );
                     write_bounded(&mut stream, &[phase], deadline)?;

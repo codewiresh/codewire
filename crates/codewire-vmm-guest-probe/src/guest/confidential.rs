@@ -38,9 +38,9 @@ use super::{
     SYS_BLOCK_PATH, WORKSPACE_PATH, create_dir, create_state_layout,
     finish_confidential_hosted_boot, hosted, hosted_oci, image_attach,
     initialize_live_cw_runtime_measured, mount_cw_runtime_catalog, mount_fs,
-    mount_unified_docker_data, mount_unified_root_generation, mount_workspace_cgroups,
-    read_seed_file, record_boot_stage, root_lower_path, spawn_boot_network, start_boot_progress,
-    systemd_init, validate_block_device, wait_for_disk_by_serial, write_durable,
+    mount_unified_root_generation, mount_workspace_cgroups, read_seed_file, record_boot_stage,
+    root_lower_path, spawn_boot_network, start_boot_progress, systemd_init, validate_block_device,
+    wait_for_disk_by_serial, write_durable,
 };
 use crate::confidential::dm_ioctl::DmControl;
 use crate::confidential::init_data::{
@@ -48,7 +48,7 @@ use crate::confidential::init_data::{
 };
 use crate::confidential::kbs::{KbsError, KbsHttpResponse, KbsSession, KbsTransport};
 use crate::confidential::mkfs_ext4::format_ext4;
-use crate::confidential::sev_guest::fetch_snp_report;
+use crate::confidential::sev_guest::{SnpAttestationReport, fetch_snp_report};
 use crate::confidential::storage::{
     DATA_OFFSET_BYTES, DM_SECTOR_BYTES, DerivedVolumeKeys, METADATA_OFFSET_BYTES,
     METADATA_SLOT_BYTES, METADATA_SLOT_COUNT, StorageManifest, VolumeMetadataRecord,
@@ -363,6 +363,11 @@ pub(super) fn run(cmdline: &str) -> Result<()> {
     validate_block_device(&workspace_device)?;
 
     let init_data = read_init_data_device(&init_data_device)?;
+    // Verify CWINITDT against the AMD Secure Processor's hardware-bound
+    // HOST_DATA before trusting any init_data field, mounting CWRUNTM1, or
+    // executing any binary from it.
+    verify_init_data_host_data(&init_data, || fetch_snp_report([0u8; 64]))
+        .context("verify CWINITDT against AMD SEV-SNP hardware HOST_DATA")?;
     let expected_catalog_hex = init_data
         .cw_runtime_catalog_sha256
         .as_deref()
@@ -575,12 +580,10 @@ pub(super) fn run(cmdline: &str) -> Result<()> {
     .context("activate dm-verity over confidential CWIMAGE1")?;
     image_attach::mount_verified_device(Path::new("/dev/mapper/cw-conf-image"), &verity.root_hash)?;
 
-    // 3. Mount unified root generation & Docker data on encrypted /state and
-    //    publish measured CWRUNTM1 (verified strictly against init_data).
+    // 3. Mount unified root generation on encrypted /state and publish
+    //    measured CWRUNTM1 (verified strictly against init_data). Untrusted
+    //    CWSEED1 must never enable Docker or alter root capabilities here.
     mount_unified_root_generation(&verity.root_hash)?;
-    if seed.docker_data_disk() {
-        mount_unified_docker_data()?;
-    }
     record_boot_stage("root-mounted")?;
     create_state_layout()?;
     if let Some(cache) =
@@ -978,6 +981,22 @@ fn select_kbs_netns(broker: bool) -> &'static str {
     }
 }
 
+/// Verifies that the untrusted host's `CWINITDT` payload hashes to the
+/// hardware-bound `HOST_DATA` reported by `/dev/sev-guest`.
+fn verify_init_data_host_data<F, E>(init_data: &ConfidentialInitData, fetch_report: F) -> Result<()>
+where
+    F: FnOnce() -> std::result::Result<SnpAttestationReport, E>,
+    E: std::fmt::Display,
+{
+    let report = fetch_report()
+        .map_err(|err| anyhow::anyhow!("fetch SEV-SNP report for HOST_DATA check: {err}"))?;
+    ensure!(
+        report.matches_host_data(&init_data.host_data_bytes()),
+        "CWINITDT SHA-256 does not match AMD SEV-SNP hardware HOST_DATA"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1298,5 +1317,42 @@ codewire_cw_runtime_catalog_sha256 = "abcdef0123456789abcdef0123456789abcdef0123
     fn select_kbs_netns_keeps_eth0_and_kbs_in_platform_netns_for_broker_mode() {
         assert_eq!(select_kbs_netns(true), PLATFORM_NETWORK_NAMESPACE_PATH);
         assert_eq!(select_kbs_netns(false), NETWORK_NAMESPACE_PATH);
+    }
+
+    fn synthetic_report_with_host_data(host_data: [u8; 32]) -> SnpAttestationReport {
+        let mut raw = [0u8; crate::confidential::sev_guest::SNP_REPORT_LEN];
+        raw[0..4].copy_from_slice(&5u32.to_le_bytes());
+        raw[0x0c0..0x0e0].copy_from_slice(&host_data);
+        SnpAttestationReport::from_raw_bytes(&raw).unwrap()
+    }
+
+    #[test]
+    fn verify_init_data_host_data_rejects_forged_cwinitdt_before_runtime_mount() {
+        let init_data = sample_init_data();
+        let expected = init_data.host_data_bytes();
+        verify_init_data_host_data(&init_data, || {
+            Ok::<_, &str>(synthetic_report_with_host_data(expected))
+        })
+        .expect("matching hardware HOST_DATA must succeed");
+
+        let mut forged = expected;
+        forged[31] ^= 0x80;
+        let err = verify_init_data_host_data(&init_data, || {
+            Ok::<_, &str>(synthetic_report_with_host_data(forged))
+        })
+        .expect_err("forged CWINITDT with mismatched HOST_DATA must fail closed");
+        assert!(
+            err.to_string().contains("HOST_DATA"),
+            "unexpected error: {err:#}"
+        );
+
+        let report_err = verify_init_data_host_data(&init_data, || {
+            Err::<SnpAttestationReport, _>("sev-guest unavailable")
+        })
+        .expect_err("missing hardware report must fail closed");
+        assert!(
+            report_err.to_string().contains("sev-guest unavailable"),
+            "unexpected error: {report_err:#}"
+        );
     }
 }
