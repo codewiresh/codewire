@@ -56,6 +56,7 @@ WORKFLOW_MUTATIONS below).
 
 import functools
 import concurrent.futures
+import json
 import os
 import re
 import subprocess
@@ -71,7 +72,37 @@ import ci_runner_fixtures as runners  # noqa: E402
 
 WORKFLOWS = ROOT / ".gitea/workflows"
 CI = WORKFLOWS / "ci.yaml"
+CI_JOB_BUDGETS = ROOT / "scripts/ci/ci-job-budgets.json"
 SELECTION = "verification-selection"
+
+# Jobs in ci.yaml explicitly permitted to use fetch-depth: 0. Rust compile jobs
+# (rust-compile, rust-checks, and rust-stack-frames once #9129 lands) must stay
+# shallow (fetch-depth: 1) to avoid multi-minute full-history fetches.
+FETCH_DEPTH_ZERO_ALLOWLIST = {
+    # Policy runs repo-wide git history and mirror-content checks.
+    "policy",
+    # Contracts runs proto breaking-change checks against the base commit.
+    "contracts",
+    # Standard runs docs/go/web checks that inspect git base history.
+    "standard",
+    # Tooling runs ShellCheck --changed-since and release/deploy script tests.
+    "tooling",
+    # Rust SDK package runs cargo package checks over tracked git state.
+    "rust-sdk-package",
+    # TODO(#9129): remove once #9129 switches rust-stack-frames to fetch-depth: 1.
+    "rust-stack-frames",
+}
+
+RUNNER_TO_BUDGET_POOL = {
+    runners.BUILD: "build",
+    runners.CHECKS: "checks",
+    runners.HEAVY: "heavy",
+    runners.MEDIUM_PARALLEL: "medium-parallel",
+    runners.MEDIUM_STANDARD: "medium-standard",
+    runners.MEDIUM_TOOLING: "medium-tooling",
+    runners.MEDIUM: "medium",
+    runners.KIND: "kind",
+}
 # At most six pull request runs at once (infra#2471): selection's first step,
 # before the code under test is checked out (codewire#5146), so a waiting run
 # holds no other job and an admitted one waits for no second slot.
@@ -348,11 +379,57 @@ def control_errors(text, jobs):
     return errors
 
 
+def fetch_depth_errors(jobs):
+    """Forbid fetch-depth: 0 on ci.yaml jobs outside the explicit allowlist."""
+    errors = []
+    for name, job in jobs.items():
+        for index, step in enumerate(job.get("steps") or []):
+            if "actions-checkout@" not in str(step.get("uses", "")):
+                continue
+            depth = (step.get("with") or {}).get("fetch-depth")
+            if depth == 0 and name not in FETCH_DEPTH_ZERO_ALLOWLIST:
+                errors.append(
+                    f"{name} step {index} uses fetch-depth: 0 without being in FETCH_DEPTH_ZERO_ALLOWLIST"
+                )
+    return errors
+
+
+def budget_errors(jobs, budgets=None):
+    """Every ci.yaml work job must be registered in scripts/ci/ci-job-budgets.json."""
+    errors = []
+    if budgets is None:
+        if not CI_JOB_BUDGETS.is_file():
+            return [f"{CI_JOB_BUDGETS.relative_to(ROOT)} is missing"]
+        budgets = json.loads(CI_JOB_BUDGETS.read_text())
+    control_jobs = set(budgets.get("control_jobs") or [])
+    budget_jobs = budgets.get("jobs") or {}
+    for name, job in jobs.items():
+        if name in control_jobs:
+            if job.get("runs-on") not in LIGHT:
+                errors.append(f"control job {name} in ci-job-budgets.json does not run on a light runner")
+            continue
+        entry = budget_jobs.get(name)
+        if not isinstance(entry, dict):
+            errors.append(f"{name} is not registered in scripts/ci/ci-job-budgets.json")
+            continue
+        expected_pool = RUNNER_TO_BUDGET_POOL.get(job.get("runs-on"))
+        if expected_pool and entry.get("runner_pool") != expected_pool:
+            errors.append(
+                f"{name} runs on pool {expected_pool!r} but ci-job-budgets.json declares {entry.get('runner_pool')!r}"
+            )
+    for name in sorted(set(budget_jobs) - set(jobs)):
+        errors.append(f"scripts/ci/ci-job-budgets.json has stale job {name!r} not in ci.yaml")
+    for name in sorted(control_jobs - set(jobs)):
+        errors.append(f"scripts/ci/ci-job-budgets.json has stale control_job {name!r} not in ci.yaml")
+    return errors
+
+
 def check(text):
     workflow = load(text)
     jobs = workflow["jobs"]
     return (graph_errors(jobs) + dispatch_errors(jobs) + receipt_errors(jobs) + superseded_errors(jobs)
-            + closed_errors(workflow) + runner_errors(jobs) + control_errors(text, jobs))
+            + closed_errors(workflow) + runner_errors(jobs) + control_errors(text, jobs)
+            + fetch_depth_errors(jobs) + budget_errors(jobs))
 
 
 RUNNER_EXPRESSION = re.compile(
@@ -769,6 +846,20 @@ MUTATIONS = {
         "        run: curl -X POST \"$GITHUB_API_URL/repos/x/actions/runs/1/cancel\"; scripts/ci/verify/run-product-verification.sh policy-core"),
     "the policy core loses its selection": lambda t: in_job(
         t, "policy", "          VERIFICATION_SELECTION: ${{ needs.verification-selection.outputs.selection }}\n", ""),
+    "rust-compile uses fetch-depth: 0": lambda t: in_job(
+        t, "rust-compile", "          fetch-depth: 1\n", "          fetch-depth: 0\n"),
+    "rust-checks uses fetch-depth: 0": lambda t: in_job(
+        t, "rust-checks", "          fetch-depth: 1\n", "          fetch-depth: 0\n"),
+    "an unregistered job is added to ci.yaml": lambda t: t + (
+        "\n  unbudgeted-job:\n"
+        f"    runs-on: {runners.MEDIUM_PARALLEL}\n"
+        "    timeout-minutes: 30\n"
+        "    needs: [verification-selection]\n"
+        "    if: ${{ needs.verification-selection.outputs.superseded != 'true' }}\n"
+        "    steps:\n"
+        "      - run: scripts/ci/setup/bound-cargo-jobs.sh\n"),
+    "a job changes runner pool without updating ci-job-budgets.json": lambda t: in_job(
+        t, "rust-stack-frames", f"runs-on: {runners.MEDIUM_PARALLEL}", f"runs-on: {runners.MEDIUM}"),
 }
 
 

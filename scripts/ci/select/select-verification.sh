@@ -1144,6 +1144,9 @@ if [ "$event_selected" = false ]; then
       scripts/ci/tests/test-standard-families.sh|\
       scripts/ci/tests/test-darwin-cross-check.sh|\
       scripts/ci/tests/test-ci-workflow-structure.py|\
+      scripts/ci/ci-job-budgets.json|\
+      scripts/ci/tests/test-ci-speed-guards.py|\
+      scripts/ci/tests/test-no-debug-timing-assertions.py|\
       scripts/ci/tests/test-merge-pr.sh|\
       scripts/ci/tests/test-ci-runner-image-contract.sh|\
       scripts/ci/tests/test-ci-tool-downloads.sh|\

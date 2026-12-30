@@ -893,6 +893,8 @@ run_repo_rules() {
   scripts/ci/verify/check-rust-toolchain.sh
   scripts/ci/tests/test-rust-owned-fixtures.sh
   python3 -B scripts/ci/tests/test-runtime-profile.py
+  python3 -I -B scripts/ci/tests/test-ci-speed-guards.py
+  python3 -I -B scripts/ci/tests/test-no-debug-timing-assertions.py
   scripts/ci/tests/test-admin-proto-boundary.sh
   python3 scripts/checks/repo_checks.py license-map
   python3 scripts/checks/repo_checks.py egress-manifests --self-test

@@ -1,0 +1,140 @@
+{
+  "schema_version": 1,
+  "max_pr_p50_budget_seconds": 210,
+  "control_jobs": [
+    "verification-selection",
+    "required-verification",
+    "fail-fast",
+    "fail-fast-2",
+    "fail-fast-3",
+    "fail-fast-4",
+    "deliver-to-dev"
+  ],
+  "jobs": {
+    "policy": {
+      "runner_pool": "medium-parallel",
+      "p50_budget_seconds": 180,
+      "sccache": "none",
+      "critical_path_stage": "pre-build"
+    },
+    "contracts": {
+      "runner_pool": "medium-parallel",
+      "p50_budget_seconds": 150,
+      "sccache": "local",
+      "critical_path_stage": "pre-build"
+    },
+    "rust-sdk-package": {
+      "runner_pool": "medium-parallel",
+      "p50_budget_seconds": 150,
+      "sccache": "none",
+      "critical_path_stage": "pre-build"
+    },
+    "standard": {
+      "runner_pool": "medium-standard",
+      "p50_budget_seconds": 180,
+      "sccache": "r2",
+      "critical_path_stage": "pre-build"
+    },
+    "design-fixtures": {
+      "runner_pool": "medium",
+      "p50_budget_seconds": 150,
+      "sccache": "none",
+      "critical_path_stage": "pre-build"
+    },
+    "tooling": {
+      "runner_pool": "medium-tooling",
+      "p50_budget_seconds": 180,
+      "sccache": "none",
+      "critical_path_stage": "pre-build"
+    },
+    "rust-compile": {
+      "runner_pool": "build",
+      "p50_budget_seconds": 180,
+      "sccache": "local",
+      "critical_path_stage": "build"
+    },
+    "rust-checks": {
+      "runner_pool": "checks",
+      "p50_budget_seconds": 180,
+      "sccache": "local",
+      "critical_path_stage": "pre-build"
+    },
+    "rust-stack-frames": {
+      "runner_pool": "medium-parallel",
+      "p50_budget_seconds": 180,
+      "sccache": "local",
+      "critical_path_stage": "pre-build"
+    },
+    "rust-packages": {
+      "runner_pool": "medium-parallel",
+      "p50_budget_seconds": 120,
+      "sccache": "r2",
+      "critical_path_stage": "post-build"
+    },
+    "rust-features": {
+      "runner_pool": "medium-parallel",
+      "p50_budget_seconds": 150,
+      "sccache": "r2",
+      "critical_path_stage": "post-build"
+    },
+    "rust-transport": {
+      "runner_pool": "medium-parallel",
+      "p50_budget_seconds": 180,
+      "sccache": "r2",
+      "critical_path_stage": "post-build"
+    },
+    "database": {
+      "runner_pool": "heavy",
+      "p50_budget_seconds": 150,
+      "sccache": "r2",
+      "critical_path_stage": "post-build"
+    },
+    "services-control": {
+      "runner_pool": "medium",
+      "p50_budget_seconds": 150,
+      "sccache": "r2",
+      "critical_path_stage": "post-build"
+    },
+    "services-runtime": {
+      "runner_pool": "medium",
+      "p50_budget_seconds": 150,
+      "sccache": "r2",
+      "critical_path_stage": "post-build"
+    },
+    "kind-workspace": {
+      "runner_pool": "kind",
+      "p50_budget_seconds": 300,
+      "exception_issue": "#3013",
+      "sccache": "r2",
+      "critical_path_stage": "build"
+    },
+    "kind-product": {
+      "runner_pool": "kind",
+      "p50_budget_seconds": 300,
+      "exception_issue": "#3013",
+      "sccache": "r2",
+      "critical_path_stage": "build"
+    },
+    "kind-daemon": {
+      "runner_pool": "kind",
+      "p50_budget_seconds": 300,
+      "exception_issue": "#3013",
+      "sccache": "r2",
+      "critical_path_stage": "build"
+    },
+    "kind-smokes": {
+      "runner_pool": "kind",
+      "p50_budget_seconds": 300,
+      "exception_issue": "#3013",
+      "sccache": "r2",
+      "critical_path_stage": "build"
+    },
+    "edge-kind": {
+      "runner_pool": "kind",
+      "p50_budget_seconds": 600,
+      "exception_issue": "#3013",
+      "sccache": "none",
+      "critical_path_stage": "post-build"
+    }
+  }
+}
