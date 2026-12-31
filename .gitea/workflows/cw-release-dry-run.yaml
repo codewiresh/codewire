@@ -661,7 +661,14 @@ jobs:
         if: steps.superseded.outputs.superseded == 'false'
         run: |
           set -euo pipefail
-          CW_RELEASE_TARGETS='aarch64-apple-darwin x86_64-apple-darwin' \
+          # Reuse a persistent Cargo target directory on the Mac runner across
+          # dry-run and release builds so 400+ crates.io dependencies are not
+          # recompiled from scratch on every run; cw_release.py admit still
+          # checks every dep-info input against this target dir and source root.
+          macos_target_dir="$HOME/.cache/codewire-cw-release-target"
+          mkdir -p "$macos_target_dir"
+          CARGO_TARGET_DIR="$macos_target_dir" \
+            CW_RELEASE_TARGETS='aarch64-apple-darwin x86_64-apple-darwin' \
             scripts/ci/release/package-cw-release.sh "$DRY_RUN_VERSION"
           (cd dist/cw-release && shasum -a 256 -c SHA256SUMS)
           printf 'darwin_sums_sha256=%s\n' \

@@ -742,7 +742,14 @@ jobs:
           CW_RELEASE_TAG_OBJECT_SHA: ${{ needs.release-selection.outputs.tag_object_sha }}
         run: |
           set -euo pipefail
-          CW_RELEASE_TARGETS='aarch64-apple-darwin x86_64-apple-darwin' \
+          # Share the Mac runner's persistent Cargo target directory with
+          # cw-release-dry-run.yaml so release builds reuse already-compiled
+          # crates.io dependencies; cw_release.py admit still verifies every
+          # dep-info input against this target dir and the exact tag checkout.
+          macos_target_dir="$HOME/.cache/codewire-cw-release-target"
+          mkdir -p "$macos_target_dir"
+          CARGO_TARGET_DIR="$macos_target_dir" \
+            CW_RELEASE_TARGETS='aarch64-apple-darwin x86_64-apple-darwin' \
             ../scripts/ci/release/package-cw-release.sh "$RELEASE_TAG"
           (cd dist/cw-release && shasum -a 256 -c SHA256SUMS)
           printf 'darwin_sums_sha256=%s\n' \
