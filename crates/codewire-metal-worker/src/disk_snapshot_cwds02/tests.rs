@@ -129,7 +129,8 @@ fn cwds02_parent_delta_via_digest_index_skips_unchanged_chunks_and_hydrates() {
         &mut parent_wire,
     )
     .expect("seal parent");
-    let digest_map: HashMap<u64, [u8; 32]> = parent_stats.chunk_digests.into_iter().collect();
+    let digest_map: HashMap<(u64, u32), [u8; 32]> =
+        parent_stats.chunk_digests.into_iter().collect();
 
     let mut delta_wire = Vec::new();
     let parent_input = Cwds02ParentInput {
@@ -526,4 +527,217 @@ fn cwds02_zero_records_coalesce_and_punch_holes_shrinking_st_blocks() {
         .expect("read punched");
     assert!(kept.iter().all(|&b| b == 0x77));
     assert!(punched.iter().all(|&b| b == 0x00));
+}
+
+#[test]
+fn cwds02_fiemap_parent_ref_length_mismatch_round_trip_verified_hydration() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let parent_path = dir.path().join("parent.raw");
+    let child_path = dir.path().join("child.raw");
+    let hydrated_path = dir.path().join("hydrated.raw");
+
+    let chunk_size = 1024 * 1024u32;
+    let logical_size = 2 * 1024 * 1024u64;
+    let mut parent_bytes = vec![0u8; usize::try_from(logical_size).unwrap()];
+    // Chunk 0 has only a 4 KiB non-zero prefix followed by zeros; parent seal
+    // records digest for (offset=0, len=4096), whereas FIEMAP may report an
+    // unchanged 1 MiB extent [0..1M).
+    parent_bytes[0..4096].fill(0xAA);
+    // Chunk 1 is completely non-zero; parent seal records (offset=1M, len=1M).
+    parent_bytes[1024 * 1024..2 * 1024 * 1024].fill(0xBB);
+    fs::write(&parent_path, &parent_bytes).expect("write parent");
+
+    // Child keeps [0..1M) unchanged and overwrites the second half of chunk 1
+    // ([1.5M..2M)), leaving [1M..1.5M) as a 512 KiB partial PARENT_REF.
+    let mut child_bytes = parent_bytes.clone();
+    child_bytes[1536 * 1024..2 * 1024 * 1024].fill(0xCC);
+    fs::write(&child_path, &child_bytes).expect("write child");
+
+    let dek = test_dek();
+    let org_id = "org-fiemap-verify";
+    let parent_cap = "cw-snap-parent-len";
+    let child_cap = "cw-snap-child-len";
+
+    let mut parent_wire = Vec::new();
+    let parent_stats = seal_cwds02_to_writer(
+        &parent_path,
+        org_id,
+        parent_cap,
+        &dek,
+        chunk_size,
+        None,
+        &mut parent_wire,
+    )
+    .expect("seal parent");
+    let digest_map: HashMap<(u64, u32), [u8; 32]> =
+        parent_stats.chunk_digests.into_iter().collect();
+    assert!(digest_map.contains_key(&(0, 4096)));
+    assert!(digest_map.contains_key(&(1024 * 1024, 1024 * 1024)));
+
+    // Simulate FIEMAP extents:
+    // - [0..1M): unchanged 1 MiB extent (parent digest is for 4 KiB -> must NOT stamp it)
+    // - [1M..1.5M): unchanged 512 KiB prefix (parent digest is for 1 MiB -> must NOT stamp it)
+    // - [1.5M..2M): dirty 512 KiB extent
+    let parent_extents = vec![
+        FileExtent {
+            logical: 0,
+            physical: 100 * 1024 * 1024,
+            length: 1024 * 1024,
+            flags: FIEMAP_EXTENT_SHARED,
+        },
+        FileExtent {
+            logical: 1024 * 1024,
+            physical: 200 * 1024 * 1024,
+            length: 1024 * 1024,
+            flags: FIEMAP_EXTENT_SHARED,
+        },
+    ];
+    let src_extents = vec![
+        FileExtent {
+            logical: 0,
+            physical: 100 * 1024 * 1024,
+            length: 1024 * 1024,
+            flags: FIEMAP_EXTENT_SHARED,
+        },
+        FileExtent {
+            logical: 1024 * 1024,
+            physical: 200 * 1024 * 1024,
+            length: 512 * 1024,
+            flags: FIEMAP_EXTENT_SHARED,
+        },
+        FileExtent {
+            logical: 1536 * 1024,
+            physical: 300 * 1024 * 1024,
+            length: 512 * 1024,
+            flags: 0,
+        },
+    ];
+    let plan = plan_chunks_from_fiemap(
+        &parent_extents,
+        &src_extents,
+        logical_size,
+        chunk_size,
+        Some(&digest_map),
+    );
+    assert_eq!(
+        plan,
+        vec![
+            PlannedChunk::ParentRef {
+                disk_offset: 0,
+                plaintext_len: 1024 * 1024,
+                content_digest: [0u8; 32],
+            },
+            PlannedChunk::ParentRef {
+                disk_offset: 1024 * 1024,
+                plaintext_len: 512 * 1024,
+                content_digest: [0u8; 32],
+            },
+            PlannedChunk::DataWindow {
+                disk_offset: 1536 * 1024,
+                len: 512 * 1024,
+            },
+        ]
+    );
+
+    // When an unchanged FIEMAP extent DOES match (offset, len), its verified
+    // parent digest is still stamped.
+    let exact_plan = plan_chunks_from_fiemap(
+        &parent_extents,
+        &parent_extents,
+        logical_size,
+        chunk_size,
+        Some(&digest_map),
+    );
+    assert_eq!(
+        exact_plan[1],
+        PlannedChunk::ParentRef {
+            disk_offset: 1024 * 1024,
+            plaintext_len: 1024 * 1024,
+            content_digest: digest_map[&(1024 * 1024, 1024 * 1024)],
+        }
+    );
+
+    // Seal a full CWDS02 wire stream from `plan` and hydrate it with
+    // `digest_verify_key: Some(&dek)` to prove verified hydration succeeds
+    // byte-for-byte without false parent content digest mismatches.
+    let child_file = open_regular_readonly(&child_path).expect("open child");
+    let base_nonce = [0x42u8; R2_BASE_NONCE_BYTES];
+    let batch_ctx = SealBatchContext {
+        src_file: &child_file,
+        organization_id: org_id,
+        capture_name: child_cap,
+        parent_capture_name: parent_cap,
+        logical_size_bytes: logical_size,
+        dek: &dek,
+        base_nonce,
+        parent_digests: Some(&digest_map),
+    };
+    let frames = parallel_seal_batch(&batch_ctx, &plan, 0, 2).expect("seal fiemap plan");
+
+    let mut wire = Vec::new();
+    let mut header = [0u8; CWDS02_HEADER_BYTES];
+    header[0..8].copy_from_slice(&DISK_SNAPSHOT_MAGIC_V2);
+    header[8..16].copy_from_slice(&logical_size.to_le_bytes());
+    header[16..20].copy_from_slice(&chunk_size.to_le_bytes());
+    header[20..28].copy_from_slice(&base_nonce);
+    header[28..32].copy_from_slice(&CWDS02_FLAG_HAS_PARENT.to_le_bytes());
+    header[32..36].copy_from_slice(&u32::try_from(parent_cap.len()).unwrap().to_le_bytes());
+    wire.extend_from_slice(&header);
+    wire.extend_from_slice(parent_cap.as_bytes());
+    let mut rec_idx = 0u32;
+    for frame in &frames {
+        wire.extend_from_slice(&frame.header);
+        wire.extend_from_slice(&frame.ciphertext);
+        rec_idx += 1;
+    }
+    let cipher = Aes256Gcm::new_from_slice(&*dek).unwrap();
+    let zero_digest = [0u8; 32];
+    let eof_aad = encode_cwds02_record_aad(
+        org_id,
+        child_cap,
+        parent_cap,
+        logical_size,
+        rec_idx,
+        logical_size,
+        0,
+        0,
+        CWDS02_RECORD_EOF,
+        &zero_digest,
+    )
+    .unwrap();
+    let eof_nonce = derive_record_nonce(base_nonce, rec_idx);
+    let eof_tag = cipher
+        .encrypt(
+            Nonce::from_slice(&eof_nonce),
+            Payload {
+                msg: b"",
+                aad: &eof_aad,
+            },
+        )
+        .unwrap();
+    let mut eof_hdr = [0u8; CWDS02_RECORD_HEADER_BYTES];
+    eof_hdr[0..8].copy_from_slice(&logical_size.to_le_bytes());
+    eof_hdr[16] = CWDS02_RECORD_EOF;
+    wire.extend_from_slice(&eof_hdr);
+    wire.extend_from_slice(&eof_tag);
+
+    let hydrate_parent = Cwds02ParentHydrateSource {
+        parent_disk_path: &parent_path,
+        digest_verify_key: Some(&dek),
+    };
+    let hydrated = hydrate_sparse_disk_from_reader_with_parent(
+        Cursor::new(&wire),
+        &hydrated_path,
+        org_id,
+        child_cap,
+        &dek,
+        Some(&hydrate_parent),
+        None,
+    )
+    .expect("verified hydration of length-mismatched FIEMAP PARENT_REF must succeed");
+    assert_eq!(hydrated.logical_size_bytes, logical_size);
+    assert_eq!(
+        fs::read(&hydrated_path).expect("read hydrated"),
+        child_bytes
+    );
 }

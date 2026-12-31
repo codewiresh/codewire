@@ -1417,9 +1417,10 @@ async fn run_environment_create(
                     authority.operation_generation(),
                 );
 
-                let backend = backend
+                let mut backend = backend
                     .as_ref()
-                    .expect("create_claim requires backend namespace");
+                    .expect("create_claim requires backend namespace")
+                    .clone();
                 let runtime = match ctx.require_runtime() {
                     Ok(runtime) => runtime,
                     Err(e) => {
@@ -1464,31 +1465,20 @@ async fn run_environment_create(
                     {
                         Ok(Some(handover)) => return Ok(Some(handover)),
                         Ok(None) if already_direct => {
-                            if direct_cold::has_resumable_direct_cold_slot(backend)
-                                && ctx.kube.is_some()
-                            {
-                                resume_direct_cold = true;
-                            } else {
-                                // `try_direct_warm_create` clears `sandbox_claim_name`
-                                // when it self-heals by retiring a poisoned warm-Pod
-                                // slot after a deterministic SSH host-key mismatch;
-                                // fall through to a fresh direct cold create instead
-                                // of failing the environment.
-                                let still_direct = sqlx::query_scalar::<_, Option<String>>(
-                                    "SELECT sandbox_claim_name \
-                                       FROM sandbox_environment_backend \
-                                      WHERE environment_id = $1",
-                                )
-                                .bind(env_id)
-                                .fetch_optional(&ctx.pool)
-                                .await?
-                                .flatten()
-                                .is_some_and(|name| {
-                                    crate::sandbox::direct_pool::is_direct_claim_name(&name)
-                                });
-                                if !still_direct {
-                                    direct_pool_missed = ctx.kube.is_some();
-                                } else {
+                            // Reload the backend row after `try_direct_warm_create`:
+                            // when it self-heals by retiring a poisoned warm-Pod slot,
+                            // the pre-call `backend` snapshot still holds the deleted
+                            // Pod/PVC anchors and would otherwise skip the `still_direct`
+                            // check and try to resume the deleted Pod.
+                            backend = load_backend_row(&ctx.pool, env_id).await?;
+                            match classify_direct_warm_miss(&backend, ctx.kube.is_some()) {
+                                DirectWarmMissAction::FallThroughFreshCold { pool_missed } => {
+                                    direct_pool_missed = pool_missed;
+                                }
+                                DirectWarmMissAction::ResumeDirectCold => {
+                                    resume_direct_cold = true;
+                                }
+                                DirectWarmMissAction::MissingLeasedSlot => {
                                     anyhow::bail!(
                                         "leased direct warm-Pod slot missing for environment {env_id}"
                                     );
@@ -1541,7 +1531,7 @@ async fn run_environment_create(
                         runtime,
                         authority,
                         &env,
-                        backend,
+                        &backend,
                         &intent,
                         cold_reason,
                         started,
@@ -3204,6 +3194,30 @@ async fn record_error(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DirectWarmMissAction {
+    FallThroughFreshCold { pool_missed: bool },
+    ResumeDirectCold,
+    MissingLeasedSlot,
+}
+
+fn classify_direct_warm_miss(
+    refreshed_backend: &BackendRow,
+    has_kube: bool,
+) -> DirectWarmMissAction {
+    let still_direct =
+        crate::sandbox::direct_pool::is_direct_claim_name(&refreshed_backend.claim_name);
+    if !still_direct {
+        DirectWarmMissAction::FallThroughFreshCold {
+            pool_missed: has_kube,
+        }
+    } else if direct_cold::has_resumable_direct_cold_slot(refreshed_backend) && has_kube {
+        DirectWarmMissAction::ResumeDirectCold
+    } else {
+        DirectWarmMissAction::MissingLeasedSlot
+    }
 }
 
 /// `claim_name` re-exported check (the create path never recomputes it
@@ -4946,6 +4960,65 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("external mutation exceeded 30s")
+        );
+    }
+
+    #[test]
+    fn direct_warm_miss_falls_through_to_fresh_cold_after_poisoned_slot_retirement() {
+        // Before `try_direct_warm_create`, a resumed direct warm slot looks
+        // identical to a resumable direct cold slot on `BackendRow`.
+        let pre_retire = BackendRow {
+            namespace: "sandboxes".into(),
+            claim_name: crate::sandbox::direct_pool::direct_claim_name("env-poisoned"),
+            claim_uid: "pod-uid-poisoned".into(),
+            pod_ip: "10.0.0.9".into(),
+            pod_name: "cw-dpool-std-abcde".into(),
+            setup_phase: 0,
+            setup_complete: false,
+            setup_error: String::new(),
+            pod_uid: Some("pod-uid-poisoned".into()),
+            workspace_pvc_name: Some("cw-dpool-std-abcde".into()),
+            workspace_pvc_uid: Some("pvc-uid-poisoned".into()),
+            node_name: Some("node-a".into()),
+        };
+        assert!(direct_cold::has_resumable_direct_cold_slot(&pre_retire));
+        assert_eq!(
+            classify_direct_warm_miss(&pre_retire, true),
+            DirectWarmMissAction::ResumeDirectCold
+        );
+
+        // Once `retire_poisoned_direct_warm_slot` clears the backend anchors,
+        // reloading the row must route to a fresh direct cold create rather
+        // than attempting to resume the deleted poisoned Pod.
+        let post_retire = BackendRow {
+            namespace: "sandboxes".into(),
+            claim_name: String::new(),
+            claim_uid: String::new(),
+            pod_ip: String::new(),
+            pod_name: String::new(),
+            setup_phase: 0,
+            setup_complete: false,
+            setup_error: String::new(),
+            pod_uid: None,
+            workspace_pvc_name: None,
+            workspace_pvc_uid: None,
+            node_name: None,
+        };
+        assert!(!direct_cold::has_resumable_direct_cold_slot(&post_retire));
+        assert_eq!(
+            classify_direct_warm_miss(&post_retire, true),
+            DirectWarmMissAction::FallThroughFreshCold { pool_missed: true }
+        );
+
+        // A direct claim still recorded in DB without a resumable Pod/PVC
+        // fails closed rather than silently falling through.
+        let missing_slot = BackendRow {
+            claim_name: crate::sandbox::direct_pool::direct_claim_name("env-missing"),
+            ..post_retire
+        };
+        assert_eq!(
+            classify_direct_warm_miss(&missing_slot, true),
+            DirectWarmMissAction::MissingLeasedSlot
         );
     }
 }

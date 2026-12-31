@@ -646,6 +646,17 @@ impl MetalVmManager {
         self.tap_ebpf.detach_vm(vm_id);
         self.net_egress.detach_vm(vm_id);
         self.remove_control_manifest(vm_id);
+        self.latest_telemetry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(vm_id);
+        self.periodic_r2_backup_tracker.remove_vm(vm_id);
+        self.periodic_r2_backup_hook.on_vm_destroyed(vm_id);
+        self.teardown_queue
+            .enqueue_dir_remove(crate::periodic_r2_backup::vm_backup_parent_dir(
+                &self.config.snapshot_root,
+                vm_id,
+            ));
         // Verify cgroup teardown before releasing the UID/GID slot; quarantine
         // on failure so no surviving process can collide with a future tenant.
         let cgroup_destroyed = match self.cgroups.destroy(&managed.cgroup) {

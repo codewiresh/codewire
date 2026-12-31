@@ -1353,3 +1353,100 @@ async fn destroy_during_in_flight_backup_prevents_stale_state_and_cleans_staging
 
     server.abort();
 }
+
+#[tokio::test]
+async fn quiesce_and_fence_source_cleans_up_periodic_r2_backup_state() {
+    let dir = tempdir().expect("tempdir");
+    let gw_state = Arc::new(MockR2GatewayState::default());
+    let app = Router::new()
+        .route("/{*path}", put(mock_r2_put))
+        .with_state(Arc::clone(&gw_state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let vm_id = "sandbox-fence-cleanup-1";
+    let dek_hex = "44556677889900aabbccddeeff11223344556677889900aabbccddeeff112233";
+    let vmm = Arc::new(DiskBackedMockVmm::new());
+    let disk_path = dir.path().join(format!("{vm_id}.raw"));
+    let disk_file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&disk_path)
+        .expect("create disk");
+    disk_file.set_len(2 * 1024 * 1024).expect("set_len");
+    disk_file
+        .write_all_at(&[0x5Au8; 64 * 1024], 0)
+        .expect("write data");
+    disk_file.sync_all().expect("sync");
+    vmm.register_disk(vm_id, disk_path);
+
+    let target = PeriodicR2BackupTargetConfig::new(
+        format!("http://{addr}"),
+        "periodic-r2-fence",
+        Zeroizing::new(dek_hex.to_owned()),
+        None,
+    )
+    .expect("target config");
+    let cfg = PeriodicR2BackupConfig {
+        enabled: true,
+        min_dirty_bytes: 0,
+        ..PeriodicR2BackupConfig::default()
+    };
+    let hook = Arc::new(
+        Cwds02R2BackupHook::new(
+            target,
+            Arc::clone(&vmm) as _,
+            dir.path().join("snapshots"),
+            "node-src".into(),
+            0,
+        )
+        .expect("build hook"),
+    );
+    let manager = test_manager_with_vmm(&dir, vmm, cfg, Arc::clone(&hook) as _);
+    manager
+        .create_vm(create_vm_request(vm_id, "env-fence-cleanup-1"))
+        .await
+        .expect("create VM");
+
+    let report = manager.run_periodic_r2_backup_once().await;
+    assert_eq!(report.completed_vms, 1);
+    assert!(hook.has_parent_digests(vm_id));
+    assert!(
+        manager
+            .periodic_r2_backup_tracker()
+            .last_backup_for_vm(vm_id)
+            .is_some()
+    );
+
+    manager
+        .quiesce_and_fence_source(
+            vm_id,
+            crate::migration::QuiesceAndFenceRequest {
+                migration_id: "mig-fence-cleanup-1".into(),
+                expected_epoch: 1,
+                target_node: "node-dst".into(),
+            },
+        )
+        .await
+        .expect("quiesce_and_fence_source");
+
+    assert!(
+        !hook.has_parent_digests(vm_id),
+        "quiesce_and_fence_source must clear parent_digests for fenced VM"
+    );
+    assert_eq!(hook.cached_parent_digest_vm_count(), 0);
+    assert!(
+        manager
+            .periodic_r2_backup_tracker()
+            .last_backup_for_vm(vm_id)
+            .is_none(),
+        "quiesce_and_fence_source must remove fenced VM from periodic_r2_backup_tracker"
+    );
+
+    server.abort();
+}

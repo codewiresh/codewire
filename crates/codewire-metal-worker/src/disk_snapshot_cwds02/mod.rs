@@ -87,10 +87,12 @@ pub struct Cwds02ParentInput<'a> {
     /// Local kept parent capture's `state.raw` on the same filesystem for O(1)
     /// XFS `FS_IOC_FIEMAP` physical extent comparison.
     pub parent_disk_path: Option<&'a Path>,
-    /// Optional content-addressed chunk digest index (`disk_offset -> keyed_digest`)
-    /// used to deduplicate unchanged chunks when FIEMAP is unavailable or extents
-    /// were rewritten with identical content.
-    pub parent_chunk_digests: Option<&'a HashMap<u64, [u8; 32]>>,
+    /// Optional content-addressed chunk digest index
+    /// (`(disk_offset, plaintext_len) -> keyed_digest`) used to deduplicate
+    /// unchanged chunks when FIEMAP is unavailable or extents were rewritten
+    /// with identical content, and to stamp verified digests only on matching
+    /// `(disk_offset, plaintext_len)` `PARENT_REF` records.
+    pub parent_chunk_digests: Option<&'a HashMap<(u64, u32), [u8; 32]>>,
 }
 
 /// Optional parent disk source supplied when hydrating a `CWDS02` parent-delta snapshot.
@@ -115,7 +117,7 @@ pub struct Cwds02SealedStats {
     pub parent_ref_chunk_count: u32,
     pub delta_bytes_skipped: u64,
     pub used_fiemap_delta: bool,
-    pub chunk_digests: Vec<(u64, [u8; 32])>,
+    pub chunk_digests: Vec<((u64, u32), [u8; 32])>,
 }
 
 /// Compute a tenant-isolated keyed content digest for one plaintext chunk.
@@ -250,7 +252,7 @@ fn push_chunked_range(
     end: u64,
     chunk_size_bytes: u32,
     is_parent_ref: bool,
-    parent_digests: Option<&HashMap<u64, [u8; 32]>>,
+    parent_digests: Option<&HashMap<(u64, u32), [u8; 32]>>,
 ) {
     let step = u64::from(chunk_size_bytes);
     let mut pos = start;
@@ -259,7 +261,7 @@ fn push_chunked_range(
         let len = u32::try_from(len_u64).unwrap_or(chunk_size_bytes);
         if is_parent_ref {
             let content_digest = parent_digests
-                .and_then(|map| map.get(&pos).copied())
+                .and_then(|map| map.get(&(pos, len)).copied())
                 .unwrap_or([0u8; 32]);
             out.push(PlannedChunk::ParentRef {
                 disk_offset: pos,
@@ -286,7 +288,7 @@ pub(crate) fn plan_chunks_from_fiemap(
     src_extents: &[FileExtent],
     logical_size_bytes: u64,
     chunk_size_bytes: u32,
-    parent_digests: Option<&HashMap<u64, [u8; 32]>>,
+    parent_digests: Option<&HashMap<(u64, u32), [u8; 32]>>,
 ) -> Vec<PlannedChunk> {
     if logical_size_bytes == 0 {
         return Vec::new();
@@ -434,7 +436,7 @@ fn prepare_planned_chunk(
     src_file: &File,
     organization_id: &str,
     dek: &[u8; R2_AES_256_KEY_BYTES],
-    parent_digests: Option<&HashMap<u64, [u8; 32]>>,
+    parent_digests: Option<&HashMap<(u64, u32), [u8; 32]>>,
     chunk: &PlannedChunk,
 ) -> Result<Vec<PreparedRecord>, WorkerError> {
     match chunk {
@@ -485,7 +487,9 @@ fn prepare_planned_chunk(
                 let plaintext_len = u32::try_from(run_bytes.len())
                     .map_err(|_| WorkerError::Vmm("disk chunk plaintext length overflow".into()))?;
                 let digest = compute_keyed_chunk_digest(organization_id, dek, run_bytes);
-                if parent_digests.is_some_and(|map| map.get(&run_pos) == Some(&digest)) {
+                if parent_digests
+                    .is_some_and(|map| map.get(&(run_pos, plaintext_len)) == Some(&digest))
+                {
                     out.push(PreparedRecord::ParentRef {
                         disk_offset: run_pos,
                         plaintext_len,
@@ -598,7 +602,7 @@ struct SealBatchContext<'a> {
     logical_size_bytes: u64,
     dek: &'a [u8; R2_AES_256_KEY_BYTES],
     base_nonce: [u8; R2_BASE_NONCE_BYTES],
-    parent_digests: Option<&'a HashMap<u64, [u8; 32]>>,
+    parent_digests: Option<&'a HashMap<(u64, u32), [u8; 32]>>,
 }
 
 fn parallel_seal_batch(
@@ -833,7 +837,10 @@ pub fn seal_cwds02_to_writer<W: Write>(
                     data_bytes_written.saturating_add(u64::from(frame.plaintext_len));
             }
             if frame.content_digest != [0u8; 32] {
-                chunk_digests.push((frame.disk_offset, frame.content_digest));
+                chunk_digests.push((
+                    (frame.disk_offset, frame.plaintext_len),
+                    frame.content_digest,
+                ));
             }
             record_index = record_index
                 .checked_add(1)

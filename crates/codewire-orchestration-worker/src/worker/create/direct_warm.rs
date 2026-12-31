@@ -525,14 +525,15 @@ async fn execute_leased_direct_warm_create(
         )
         .await
     };
-    let (proven_pod_uid, gateway_elapsed, daemon_read, post_bind_access) = match prove_result {
-        Ok(proven) => proven,
-        Err(error) if env.never_ran && crate::sandbox::sidecar::is_host_key_mismatch(&error) => {
-            retire_poisoned_direct_warm_slot(ctx, kube, authority, env_id, &leased.slot, &error)
-                .await?;
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
+    let leased_slot = &leased.slot;
+    let Some((proven_pod_uid, gateway_elapsed, daemon_read, post_bind_access)) =
+        handle_direct_warm_prove_result(prove_result, env.never_ran, |error| async move {
+            retire_poisoned_direct_warm_slot(ctx, kube, authority, env_id, leased_slot, &error)
+                .await
+        })
+        .await?
+    else {
+        return Ok(None);
     };
 
     let handover = finalize_direct_create(
@@ -564,6 +565,29 @@ async fn execute_leased_direct_warm_create(
     }
 
     Ok(handover)
+}
+
+fn should_retire_poisoned_direct_warm_slot(never_ran: bool, error: &anyhow::Error) -> bool {
+    never_ran && super::readiness::is_host_key_mismatch(error)
+}
+
+async fn handle_direct_warm_prove_result<T, F, Fut>(
+    prove_result: anyhow::Result<T>,
+    never_ran: bool,
+    retire: F,
+) -> anyhow::Result<Option<T>>
+where
+    F: FnOnce(anyhow::Error) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    match prove_result {
+        Ok(proven) => Ok(Some(proven)),
+        Err(error) if should_retire_poisoned_direct_warm_slot(never_ran, &error) => {
+            retire(error).await?;
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Retires a freshly leased direct warm-Pod slot that hit a deterministic SSH
@@ -2234,5 +2258,99 @@ mod tests {
             &plain_env,
             &captured_with_client,
         ));
+    }
+
+    #[tokio::test]
+    async fn host_key_mismatch_wrapped_in_readiness_wait_triggers_slot_retirement() {
+        let mismatch = crate::sandbox::sidecar::HostKeyMismatchError {
+            pod_uid: Some("pod-uid-poisoned".into()),
+            detail: "Unknown server key".into(),
+        };
+        let wrapped_err: anyhow::Result<()> = super::super::readiness::readiness_wait(async move {
+            Err::<(), anyhow::Error>(mismatch.into())
+        })
+        .await;
+        let wrapped = wrapped_err.expect_err("readiness_wait must propagate error");
+        assert!(
+            wrapped
+                .downcast_ref::<super::super::readiness::ReadinessWaitFailed>()
+                .is_some(),
+            "error must be wrapped in ReadinessWaitFailed as in production"
+        );
+        assert!(
+            super::super::readiness::is_host_key_mismatch(&wrapped),
+            "readiness::is_host_key_mismatch must unwrap ReadinessWaitFailed"
+        );
+
+        let mut retired_error = None;
+        let outcome = handle_direct_warm_prove_result::<(), _, _>(Err(wrapped), true, |err| {
+            retired_error = Some(format!("{err:#}"));
+            async { Ok(()) }
+        })
+        .await
+        .expect("poisoned slot retirement must return Ok(None) to fall through");
+        assert!(outcome.is_none());
+        let retired_msg = retired_error.expect("retire callback must be invoked");
+        assert!(retired_msg.contains("Unknown server key"));
+
+        // Context-wrapped ReadinessWaitFailed also triggers retirement on never_ran creates.
+        let nested_mismatch = crate::sandbox::sidecar::HostKeyMismatchError {
+            pod_uid: Some("pod-uid-poisoned-2".into()),
+            detail: "Unknown server key".into(),
+        };
+        let nested = super::super::readiness::readiness_wait(async move {
+            Err::<(), anyhow::Error>(anyhow::Error::from(nested_mismatch).context("access probe"))
+        })
+        .await
+        .expect_err("nested readiness_wait error")
+        .context("direct warm prove");
+        let mut nested_retired = false;
+        let nested_outcome = handle_direct_warm_prove_result::<(), _, _>(Err(nested), true, |_| {
+            nested_retired = true;
+            async { Ok(()) }
+        })
+        .await
+        .expect("nested mismatch must trigger retirement");
+        assert!(nested_retired);
+        assert!(nested_outcome.is_none());
+
+        // Environments that already ran or non-mismatch readiness failures must not retire.
+        let already_ran_err = super::super::readiness::readiness_wait(async {
+            Err::<(), anyhow::Error>(
+                crate::sandbox::sidecar::HostKeyMismatchError {
+                    pod_uid: Some("pod-uid-ran".into()),
+                    detail: "Unknown server key".into(),
+                }
+                .into(),
+            )
+        })
+        .await
+        .expect_err("already-ran mismatch error");
+        let mut already_ran_retired = false;
+        assert!(
+            handle_direct_warm_prove_result::<(), _, _>(Err(already_ran_err), false, |_| {
+                already_ran_retired = true;
+                async { Ok(()) }
+            })
+            .await
+            .is_err()
+        );
+        assert!(!already_ran_retired);
+
+        let timeout_err = super::super::readiness::readiness_wait(async {
+            Err::<(), anyhow::Error>(anyhow::anyhow!("readiness timed out"))
+        })
+        .await
+        .expect_err("timeout error");
+        let mut timeout_retired = false;
+        assert!(
+            handle_direct_warm_prove_result::<(), _, _>(Err(timeout_err), true, |_| {
+                timeout_retired = true;
+                async { Ok(()) }
+            })
+            .await
+            .is_err()
+        );
+        assert!(!timeout_retired);
     }
 }

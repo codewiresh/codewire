@@ -44,6 +44,20 @@ pub(in crate::worker) fn container_start_failure(
     })
 }
 
+/// Returns `true` when `error` (directly, via `.context(...)`, or wrapped in
+/// [`ReadinessWaitFailed`]) carries a confirmed
+/// [`crate::sandbox::sidecar::HostKeyMismatchError`].
+pub(in crate::worker) fn is_host_key_mismatch(error: &anyhow::Error) -> bool {
+    if crate::sandbox::sidecar::is_host_key_mismatch(error) {
+        return true;
+    }
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<ReadinessWaitFailed>()
+            .is_some_and(|failed| is_host_key_mismatch(&failed.0))
+    })
+}
+
 /// End a create whose workspace container cannot start, in place of an error
 /// that would retry into the same failed Pod: this activity finishes, and the
 /// reconcile it queues does the normal destroy, which releases the claim and

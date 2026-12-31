@@ -529,13 +529,13 @@ struct SealedCwds02Backup {
     ciphertext_bytes: u64,
     delta_bytes_skipped: u64,
     sha256_hex: String,
-    chunk_digests: HashMap<u64, [u8; 32]>,
+    chunk_digests: HashMap<(u64, u32), [u8; 32]>,
     skipped_below_threshold: bool,
 }
 
 #[derive(Default)]
 struct ParentDigestState {
-    digests: HashMap<String, HashMap<u64, [u8; 32]>>,
+    digests: HashMap<String, HashMap<(u64, u32), [u8; 32]>>,
     /// Cancellation flags for currently executing backups per `vm_id`.
     /// Entries exist only while a backup is in flight, so destroyed VMs never
     /// leave stale keys behind.
@@ -935,7 +935,7 @@ fn stage_and_seal_cwds02_streaming_blocking(
     organization_id: &str,
     capture_name: &str,
     parent_capture_name: Option<&str>,
-    parent_chunk_digests: Option<&HashMap<u64, [u8; 32]>>,
+    parent_chunk_digests: Option<&HashMap<(u64, u32), [u8; 32]>>,
     dek: &[u8; R2_AES_256_KEY_BYTES],
     trigger: BackupTrigger,
     min_dirty_bytes: u64,
