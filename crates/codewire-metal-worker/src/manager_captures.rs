@@ -1545,8 +1545,16 @@ impl MetalVmManager {
             (cgroup, false)
         };
 
+        // Holder-backed VMs run in `cw-metal-holder`'s PID and cgroup
+        // namespaces, where the holder already enforced UID/GID privilege drop
+        // and bounded per-VM cgroup v2 attachment in `pre_exec`.
+        let is_holder_backed = self.vmm.holder_vm_metadata(&vm_id).is_some();
+
         #[cfg(target_os = "linux")]
-        if crate::fs_guard::is_effective_root() && self.vmm.requires_existing_artifact_paths() {
+        if !is_holder_backed
+            && crate::fs_guard::is_effective_root()
+            && self.vmm.requires_existing_artifact_paths()
+        {
             let expected_uid = self
                 .vmm
                 .vsock_socket(&vm_id)
@@ -1558,7 +1566,7 @@ impl MetalVmManager {
         }
 
         let t_cgroup = std::time::Instant::now();
-        if !adopted_standby_cgroup {
+        if !adopted_standby_cgroup && !is_holder_backed {
             if let Some(supervisor_pid) = self.vmm.supervisor_pid(&vm_id)
                 && let Err(err) = self.cgroups.attach_process_tree(&cgroup, supervisor_pid)
             {

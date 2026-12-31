@@ -115,6 +115,7 @@ pub mod linux {
     /// across `cw-metal-worker` restarts.
     pub struct HolderServer {
         config: HolderConfig,
+        effective_cgroup_root: Option<PathBuf>,
         listener: UnixListener,
         epoll_fd: OwnedFd,
         shutdown_fd: OwnedFd,
@@ -134,6 +135,13 @@ pub mod linux {
             if let Some(parent) = config.socket_path.parent() {
                 fs::create_dir_all(parent)?;
             }
+            let effective_cgroup_root = match config.cgroup_root.as_deref() {
+                Some(root) => Some(cgroup::resolve_and_prepare_cgroup_root(
+                    root,
+                    config.socket_path.parent(),
+                )?),
+                None => None,
+            };
             if config.socket_path.exists() {
                 fs::remove_file(&config.socket_path)?;
             }
@@ -164,6 +172,7 @@ pub mod linux {
 
             Ok(Self {
                 config,
+                effective_cgroup_root,
                 listener,
                 epoll_fd,
                 shutdown_fd,
@@ -404,7 +413,7 @@ pub mod linux {
                 return Err(HolderError::VmAlreadyExists(req.vm_id));
             }
 
-            let cgroup_path = match (&self.config.cgroup_root, &req.cgroup_limits) {
+            let cgroup_path = match (&self.effective_cgroup_root, &req.cgroup_limits) {
                 (Some(root), Some(limits)) => {
                     Some(cgroup::create_vm_cgroup(root, &req.vm_id, limits)?)
                 }

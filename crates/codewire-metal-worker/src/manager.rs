@@ -2886,8 +2886,10 @@ impl MetalVmManager {
                 .unwrap_or_else(PoisonError::into_inner);
             match shard.get_mut(vm_id) {
                 Some(ShardSlot::Ready(vm)) => {
+                    let is_holder_backed = self.vmm.holder_vm_metadata(vm_id).is_some();
                     #[cfg(target_os = "linux")]
-                    let uid_check = if crate::fs_guard::is_effective_root()
+                    let uid_check = if !is_holder_backed
+                        && crate::fs_guard::is_effective_root()
                         && self.vmm.requires_existing_artifact_paths()
                     {
                         let expected_uid = self
@@ -2903,21 +2905,25 @@ impl MetalVmManager {
 
                     if let Err(err) = uid_check {
                         Err((err, true))
-                    } else if let Some(supervisor_pid) = self.vmm.supervisor_pid(vm_id)
+                    } else if !is_holder_backed
+                        && let Some(supervisor_pid) = self.vmm.supervisor_pid(vm_id)
                         && let Err(err) =
                             self.cgroups.attach_process_tree(&vm.cgroup, supervisor_pid)
                     {
                         Err((err, true))
-                    } else if let Some(err) = self
-                        .vmm
-                        .auxiliary_supervisor_pids(vm_id)
-                        .into_iter()
-                        .find_map(|aux_pid| {
-                            self.cgroups.attach_process_tree(&vm.cgroup, aux_pid).err()
-                        })
+                    } else if !is_holder_backed
+                        && let Some(err) = self
+                            .vmm
+                            .auxiliary_supervisor_pids(vm_id)
+                            .into_iter()
+                            .find_map(|aux_pid| {
+                                self.cgroups.attach_process_tree(&vm.cgroup, aux_pid).err()
+                            })
                     {
                         Err((err, true))
-                    } else if let Err(err) = self.cgroups.attach_pid(&vm.cgroup, handle.pid) {
+                    } else if !is_holder_backed
+                        && let Err(err) = self.cgroups.attach_pid(&vm.cgroup, handle.pid)
+                    {
                         Err((err, true))
                     } else {
                         vm.uffd_session = uffd_session.take();

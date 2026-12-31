@@ -1938,6 +1938,7 @@ fn validate_supervisor_ready(
     pid: u32,
     api_socket: &Path,
     vsock_socket: &Path,
+    verify_local_pid: bool,
 ) -> Result<(PathBuf, PathBuf, PathBuf), WorkerError> {
     let expected_uid = if crate::fs_guard::is_effective_root() {
         owner_uid
@@ -1949,7 +1950,9 @@ fn validate_supervisor_ready(
         verify_supervisor_socket_path(engine_root, &uid_socket_root, expected_uid, api_socket)?;
     let (vsock_root, checked_vsock) =
         verify_supervisor_socket_path(engine_root, &uid_socket_root, expected_uid, vsock_socket)?;
-    crate::fs_guard::verify_pid_uid(pid, expected_uid)?;
+    if verify_local_pid {
+        crate::fs_guard::verify_pid_uid(pid, expected_uid)?;
+    }
     Ok((checked_api, checked_vsock, vsock_root))
 }
 
@@ -4449,6 +4452,7 @@ impl HostedGuestVmmBackend {
             pid,
             &api_socket,
             &vsock_socket,
+            child.holder_metadata().is_none(),
         ) {
             Ok(paths) => paths,
             Err(err) => {
@@ -5967,6 +5971,7 @@ impl HostedGuestVmmBackend {
             pid,
             &api_socket,
             &vsock_socket,
+            child.holder_metadata().is_none(),
         ) {
             Ok(paths) => paths,
             Err(err) => {
@@ -6335,6 +6340,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                                             pid,
                                             &api_socket,
                                             &vsock_socket,
+                                            true,
                                         ) {
                                             Ok(paths) => paths,
                                             Err(err) => {
@@ -6743,6 +6749,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             pid,
             &api_socket,
             &vsock_socket,
+            child.holder_metadata().is_none(),
         ) {
             Ok(paths) => paths,
             Err(err) => {
@@ -7144,6 +7151,12 @@ impl VmmBackend for HostedGuestVmmBackend {
             if let Some(active) = vms.get_mut(vm_id) {
                 if active.vmm_pid != handle.pid {
                     return false;
+                }
+                if active.child.holder_metadata().is_some() {
+                    // Holder-backed VMs run in `cw-metal-holder`'s PID namespace;
+                    // rely on the reattached supervisor stdout event bridge
+                    // rather than probing `/proc/<pid>` in worker's namespace.
+                    return active.live.has_exited();
                 }
                 return active.live.has_exited()
                     || matches!(active.child.try_wait(), Ok(Some(_)))
@@ -8769,6 +8782,43 @@ mod tests {
         assert!(
             verify_supervisor_socket_path(&engine_root, &uid_socket_root, uid, &outside).is_err()
         );
+    }
+
+    #[test]
+    fn validate_supervisor_ready_skips_local_pid_check_for_holder_backed_vms() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_root = dir.path().join("r/14");
+        fs::create_dir_all(&engine_root).unwrap();
+        let api_sock = engine_root.join("ch.sock");
+        let vsock_sock = engine_root.join("vsock.sock");
+        fs::write(&api_sock, b"").unwrap();
+        fs::write(&vsock_sock, b"").unwrap();
+
+        let uid = crate::fs_guard::current_euid();
+        // A PID from a separate holder PID namespace does not exist in local /proc.
+        let nonexistent_pid = u32::MAX;
+        assert!(
+            validate_supervisor_ready(
+                &engine_root,
+                uid,
+                nonexistent_pid,
+                &api_sock,
+                &vsock_sock,
+                true,
+            )
+            .is_err()
+        );
+        let (checked_api, checked_vsock, _) = validate_supervisor_ready(
+            &engine_root,
+            uid,
+            nonexistent_pid,
+            &api_sock,
+            &vsock_sock,
+            false,
+        )
+        .expect("holder-backed supervisor skips local /proc PID check while validating sockets");
+        assert_eq!(checked_api, api_sock);
+        assert_eq!(checked_vsock, vsock_sock);
     }
 
     #[test]
