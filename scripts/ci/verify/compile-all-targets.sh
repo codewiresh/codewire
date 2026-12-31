@@ -94,19 +94,22 @@ curated() {
 # workstation, where preflight runs this script as one job) they run one after
 # another, so they never take every core three times over. Each build's output
 # is printed whole when it ends, and the first failure is the exit status.
-# On pull requests whose selection narrows Rust verification to specific crates
-# (no |rust_workspace|), lint every selected crate and its transitive reverse
-# dependents (the closure select-verification.sh computes from Cargo metadata)
-# with both default features and --all-features across --all-targets. Push
-# runs (main and merge queue), dispatches, local runs, rust_workspace PRs, and
-# selections without matched root-workspace crates fail closed to --workspace
-# (infra#1534).
+# On pull requests and merge-queue batch runs (refs/heads/mq/*) whose selection
+# narrows Rust verification to specific crates (no |rust_workspace|), lint every
+# selected crate and its transitive reverse dependents (the closure
+# select-verification.sh computes from Cargo metadata) with both default
+# features and --all-features across --all-targets. Main pushes, other push
+# refs, dispatches, local runs, rust_workspace runs, and selections without
+# matched root-workspace crates fail closed to --workspace (infra#1534).
 CLIPPY_PACKAGE_ARGS=(--workspace)
 CLIPPY_SCOPE_LABEL='workspace'
 resolve_clippy_scope() {
   local selection="${VERIFICATION_SELECTION:-}" manifest dir token package
   local -a selected_packages=() names=()
-  [ "${GITHUB_EVENT_NAME:-}" = pull_request ] || return 0
+  case "${GITHUB_EVENT_NAME:-}|${GITHUB_REF:-}" in
+    pull_request\|*|push\|refs/heads/mq/*) ;;
+    *) return 0 ;;
+  esac
   [[ "$selection" == '|valid:v3|'*'|complete|' ]] || return 0
   [[ "$selection" != *'|rust_workspace|'* ]] || return 0
   # Protobuf contract edits emit handwritten subsets without expanding every

@@ -339,11 +339,12 @@ if grep -qF 'start curated' "$TMP/compile.calls"; then
   compile_fail 'a serial run went on after a failing build'
 fi
 
-# Pull-request crate scoping: narrow pull-request selections lint every
-# selected root-workspace package (both rust_pkg_* and transport_pkg_*, never
-# the detached codewire-desktop) with default and --all-features; push runs,
-# rust_workspace selections, incomplete selections and desktop-only selections
-# fail closed to --workspace (infra#1534).
+# Pull-request and merge-queue crate scoping: narrow PR and refs/heads/mq/*
+# selections lint every selected root-workspace package (both rust_pkg_* and
+# transport_pkg_*, never the detached codewire-desktop) with default and
+# --all-features; main pushes, other non-mq push refs, rust_workspace
+# selections, incomplete selections and desktop-only selections fail closed to
+# --workspace (infra#1534).
 for crate in codewire-alpha codewire-beta codewire-desktop codewire-ui; do
   mkdir -p "$compile_root/crates/$crate"
   printf '[package]\nname = "%s"\nversion = "0.1.0"\n' "$crate" >"$compile_root/crates/$crate/Cargo.toml"
@@ -357,9 +358,9 @@ printf '%s\n' "$*" >>"$COMPILE_CALLS"
 EOF
 chmod +x "$scope_cargo"
 scope_case() {
-  local name="$1" event="$2" selection="$3" expected="$4"
+  local name="$1" event="$2" ref="$3" selection="$4" expected="$5"
   : >"$TMP/compile.calls"
-  GITHUB_EVENT_NAME="$event" VERIFICATION_SELECTION="$selection" \
+  GITHUB_EVENT_NAME="$event" GITHUB_REF="$ref" VERIFICATION_SELECTION="$selection" \
     CARGO_TARGET_DIR="$targets" COMPILE_CALLS="$TMP/compile.calls" CARGO_BIN="$scope_cargo" \
     CURATED_RUST_MANIFEST_DIR="$compile_root/manifests" CARGO_MAKEFLAGS='' \
     "$compile_root/scripts/ci/verify/compile-all-targets.sh" >"$TMP/scope-$name.log" 2>&1 ||
@@ -369,22 +370,37 @@ scope_case() {
   grep -qxF "clippy --locked $expected --all-targets --all-features -- -D warnings" "$TMP/compile.calls" ||
     compile_fail "scope case $name all-features clippy args wrong: $(cat "$TMP/compile.calls")"
 }
-scope_case pr-narrow pull_request \
+scope_case pr-narrow pull_request refs/pull/1/head \
   '|valid:v3|rust|rust_pkg_codewire_alpha|transport|transport_pkg_codewire_beta|rust_pkg_codewire_desktop|rust_pkg_codewire_ui|complete|' \
   '-p codewire-alpha -p codewire-beta'
-scope_case pr-workspace pull_request \
+scope_case pr-workspace pull_request refs/pull/1/head \
   '|valid:v3|rust|rust_workspace|rust_pkg_codewire_alpha|complete|' \
   '--workspace'
-scope_case pr-contracts-proto pull_request \
+scope_case pr-contracts-proto pull_request refs/pull/1/head \
   '|valid:v3|contracts|contracts_proto|rust|rust_pkg_codewire_alpha|complete|' \
   '--workspace'
-scope_case push-narrow push \
+scope_case mq-narrow push refs/heads/mq/batch-1 \
+  '|valid:v3|rust|rust_pkg_codewire_alpha|transport|transport_pkg_codewire_beta|rust_pkg_codewire_desktop|rust_pkg_codewire_ui|complete|' \
+  '-p codewire-alpha -p codewire-beta'
+scope_case mq-workspace push refs/heads/mq/batch-1 \
+  '|valid:v3|rust|rust_workspace|rust_pkg_codewire_alpha|complete|' \
+  '--workspace'
+scope_case mq-contracts-proto push refs/heads/mq/batch-1 \
+  '|valid:v3|contracts|contracts_proto|rust|rust_pkg_codewire_alpha|complete|' \
+  '--workspace'
+scope_case push-main-narrow push refs/heads/main \
   '|valid:v3|rust|rust_pkg_codewire_alpha|complete|' \
   '--workspace'
-scope_case pr-desktop-only pull_request \
+scope_case push-other-ref-narrow push refs/heads/feature \
+  '|valid:v3|rust|rust_pkg_codewire_alpha|complete|' \
+  '--workspace'
+scope_case push-empty-ref-narrow push '' \
+  '|valid:v3|rust|rust_pkg_codewire_alpha|complete|' \
+  '--workspace'
+scope_case pr-desktop-only pull_request refs/pull/1/head \
   '|valid:v3|rust|rust_pkg_codewire_desktop|complete|' \
   '--workspace'
-scope_case pr-incomplete pull_request \
+scope_case pr-incomplete pull_request refs/pull/1/head \
   '|rust|rust_pkg_codewire_alpha|' \
   '--workspace'
 

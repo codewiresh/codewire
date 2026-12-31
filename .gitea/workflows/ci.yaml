@@ -432,13 +432,18 @@ jobs:
           # The artifact facts go to their own file first; see the end.
           export GITHUB_OUTPUT="$facts_output"
 
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] \
+              || { [ "$GITHUB_EVENT_NAME" = push ] && [[ "${GITHUB_REF:-}" == refs/heads/mq/* ]]; }; then
+            plan_base="$PR_BASE_SHA"
+            if [ "$GITHUB_EVENT_NAME" = push ]; then
+              plan_base="$PUSH_BEFORE_SHA"
+            fi
             trusted_planner='.trusted-ci-policy/scripts/ci/plan/planner.py'
             python3 "$trusted_planner" \
               --repository . \
-              --target-base "$PR_BASE_SHA" \
+              --target-base "$plan_base" \
               --head "$GITHUB_SHA" \
-              --trusted-policy "$PR_BASE_SHA" \
+              --trusted-policy "$plan_base" \
               --output "$plan_output"
             if jq -e '.degraded_reasons | length > 0' "$plan_output" >/dev/null; then
               echo 'Trusted artifact planner degraded; affected artifacts remain selected:'

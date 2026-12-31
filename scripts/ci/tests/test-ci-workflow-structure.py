@@ -76,8 +76,8 @@ CI_JOB_BUDGETS = ROOT / "scripts/ci/ci-job-budgets.json"
 SELECTION = "verification-selection"
 
 # Jobs in ci.yaml explicitly permitted to use fetch-depth: 0. Rust compile jobs
-# (rust-compile, rust-checks, and rust-stack-frames once #9129 lands) must stay
-# shallow (fetch-depth: 1) to avoid multi-minute full-history fetches.
+# (rust-compile, rust-checks, and rust-stack-frames) must stay shallow
+# (fetch-depth: 1) to avoid multi-minute full-history fetches.
 FETCH_DEPTH_ZERO_ALLOWLIST = {
     # Policy runs repo-wide git history and mirror-content checks.
     "policy",
@@ -89,8 +89,6 @@ FETCH_DEPTH_ZERO_ALLOWLIST = {
     "tooling",
     # Rust SDK package runs cargo package checks over tracked git state.
     "rust-sdk-package",
-    # TODO(#9129): remove once #9129 switches rust-stack-frames to fetch-depth: 1.
-    "rust-stack-frames",
 }
 
 RUNNER_TO_BUDGET_POOL = {
@@ -850,6 +848,8 @@ MUTATIONS = {
         t, "rust-compile", "          fetch-depth: 1\n", "          fetch-depth: 0\n"),
     "rust-checks uses fetch-depth: 0": lambda t: in_job(
         t, "rust-checks", "          fetch-depth: 1\n", "          fetch-depth: 0\n"),
+    "rust-stack-frames uses fetch-depth: 0": lambda t: in_job(
+        t, "rust-stack-frames", "          fetch-depth: 1\n", "          fetch-depth: 0\n"),
     "an unregistered job is added to ci.yaml": lambda t: t + (
         "\n  unbudgeted-job:\n"
         f"    runs-on: {runners.MEDIUM_PARALLEL}\n"
