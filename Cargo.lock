@@ -2412,6 +2412,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "codewire-metal-types"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "codewire-vmm-guest-probe",
+ "codewire-workspace-hack",
+ "ed25519-dalek 2.2.0",
+ "rand 0.8.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "codewire-metal-vmm-shim"
 version = "0.1.0"
 dependencies = [
@@ -2438,6 +2462,7 @@ dependencies = [
  "codewire-daemon-proto",
  "codewire-local-vmm",
  "codewire-metal-holder",
+ "codewire-metal-types",
  "codewire-proto",
  "codewire-server-core",
  "codewire-tailnet",
@@ -2628,6 +2653,7 @@ dependencies = [
  "codewire-egress-front-door-bridge",
  "codewire-egress-node",
  "codewire-egress-policy",
+ "codewire-metal-types",
  "codewire-metal-worker",
  "codewire-platform-credentials",
  "codewire-project",

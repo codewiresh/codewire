@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 
 use crate::error::WorkerError;
 use crate::types::validate_vm_id;
@@ -52,51 +51,9 @@ const MAX_MANIFEST_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum raw chunk response size accepted from a peer worker (`MAX_CHUNK_BYTES` + 16 KiB headers).
 const MAX_CHUNK_RESPONSE_BYTES: usize = (MAX_CHUNK_BYTES as usize) + 16 * 1024;
 
-/// Request body for `POST /v1/vms/{vm_id}/uffd/fault`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DemandFaultRequest {
-    pub guest_offset: u64,
-}
-
-/// Serializable summary of a [`FaultResolution`] returned by `POST /v1/vms/{vm_id}/uffd/fault`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum FaultResolutionKind {
-    CopiedChunk { chunk_index: u32, byte_len: usize },
-    ZeroPage { chunk_index: u32, byte_len: usize },
-    AlreadyResolved { chunk_index: u32 },
-}
-
-impl From<FaultResolution> for FaultResolutionKind {
-    fn from(value: FaultResolution) -> Self {
-        match value {
-            FaultResolution::CopiedChunk {
-                chunk_index,
-                byte_len,
-            } => Self::CopiedChunk {
-                chunk_index,
-                byte_len,
-            },
-            FaultResolution::ZeroPage {
-                chunk_index,
-                byte_len,
-            } => Self::ZeroPage {
-                chunk_index,
-                byte_len,
-            },
-            FaultResolution::AlreadyResolved { chunk_index } => {
-                Self::AlreadyResolved { chunk_index }
-            }
-        }
-    }
-}
-
-/// Response body for `POST /v1/vms/{vm_id}/uffd/fault`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DemandFaultResponse {
-    pub resolution: FaultResolutionKind,
-    pub stats: UffdPagerStats,
-}
+pub use codewire_metal_types::uffd_peer::{
+    DemandFaultRequest, DemandFaultResponse, FaultResolutionKind,
+};
 
 /// Optional mTLS client configuration for worker-to-worker snapshot manifest
 /// and chunk fetches over `https://`.

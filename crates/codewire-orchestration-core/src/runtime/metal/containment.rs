@@ -2,7 +2,7 @@
 //! `quarantine` / `unquarantine`) client methods on [`MetalDriver`] (#8552).
 
 use anyhow::{Context as _, bail};
-use codewire_metal_worker::telemetry::{
+use codewire_metal_types::telemetry::{
     QuarantineVmRequest, QuarantineVmResponse, ThrottleVmRequest, ThrottleVmResponse,
     UnquarantineVmRequest, VmTelemetrySnapshot,
 };

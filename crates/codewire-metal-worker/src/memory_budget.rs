@@ -8,7 +8,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::cgroup::VMM_MEMORY_OVERHEAD_MIB;
 use crate::types::WarmPoolSlotHint;
 
 /// Default worker-level memory headroom (MiB) reserved for the `cw-metal-worker`
@@ -16,19 +15,10 @@ use crate::types::WarmPoolSlotHint;
 /// the worker's cgroup ceiling.
 pub const DEFAULT_WORKER_MEMORY_HEADROOM_MIB: u32 = 512;
 
-/// Base per-VM VMM and supervisor memory overhead (MiB) for proportional
-/// scaling (`32 MiB + guest_memory_mib / 128`).
-pub const VMM_OVERHEAD_BASE_MIB: u32 = 32;
-
-/// Divisor applied to `guest_memory_mib` when scaling per-VM VMM overhead
-/// proportionally (`32 MiB + guest_memory_mib / 128`).
-pub const VMM_OVERHEAD_GUEST_DIVISOR: u32 = 128;
-
-/// Legacy fixed per-VM VMM memory overhead (MiB) matching
-/// `cgroup::VMM_MEMORY_OVERHEAD_MIB`.
-pub const PER_VM_MEMORY_OVERHEAD_MIB: u32 = 128;
-
-const _: () = assert!(VMM_MEMORY_OVERHEAD_MIB == 128);
+pub use codewire_metal_types::memory_budget::{
+    PER_VM_MEMORY_OVERHEAD_MIB, VMM_OVERHEAD_BASE_MIB, VMM_OVERHEAD_GUEST_DIVISOR,
+    proportional_vmm_overhead_mib, vm_memory_footprint_mib, vm_proportional_memory_footprint_mib,
+};
 
 /// Optional environment variable configuring fail-closed standard-VM memory
 /// overcommit ratio (default `1.0`, valid range `1.0..=5.0`; strictly clamped
@@ -190,22 +180,6 @@ impl OvercommitGateReason {
     }
 }
 
-/// Proportional per-VM VMM/supervisor memory overhead (MiB) for a guest of
-/// `guest_memory_mib`: `32 MiB + guest_memory_mib / 128`.
-pub const fn proportional_vmm_overhead_mib(guest_memory_mib: u32) -> u32 {
-    VMM_OVERHEAD_BASE_MIB.saturating_add(guest_memory_mib / VMM_OVERHEAD_GUEST_DIVISOR)
-}
-
-/// Total memory footprint (MiB) reserved for a single active VM of
-/// `guest_memory_mib` using proportional VMM overhead
-/// (`guest_memory_mib + proportional_vmm_overhead_mib(guest_memory_mib)`).
-pub const fn vm_proportional_memory_footprint_mib(guest_memory_mib: u32) -> u32 {
-    vm_memory_footprint_mib(
-        guest_memory_mib,
-        proportional_vmm_overhead_mib(guest_memory_mib),
-    )
-}
-
 /// Optional environment variable tuning the assumed per-slot CoW guest working
 /// set (MiB) for idle warm-pool standbys (default `96`, valid range `64..=2048`).
 pub const CW_METAL_WARM_POOL_IDLE_COW_MIB_ENV: &str = "CW_METAL_WARM_POOL_IDLE_COW_MIB";
@@ -237,12 +211,6 @@ pub const WARM_POOL_REFILL_MAX_PSI_SOME_AVG10_BPS: u32 = 1_000;
 /// Enclosing worker cgroup memory PSI `some avg10` threshold in basis points
 /// (`25.00% = 2500 bps`) at or above which idle warm-pool standbys are evicted.
 pub const WARM_POOL_EVICT_PSI_SOME_AVG10_BPS: u32 = 2_500;
-
-/// Total memory footprint (MiB) reserved for a single active VM of
-/// `guest_memory_mib`, including its VMM/supervisor overhead (100% nominal).
-pub const fn vm_memory_footprint_mib(guest_memory_mib: u32, per_vm_overhead_mib: u32) -> u32 {
-    guest_memory_mib.saturating_add(per_vm_overhead_mib)
-}
 
 /// CoW-aware idle memory footprint (MiB) accounted for a single unclaimed
 /// warm-pool standby VM: `min(guest_memory_mib, cow_working_set_mib) + per_vm_overhead_mib`.

@@ -1,0 +1,37 @@
+[package]
+name = "codewire-metal-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license = "AGPL-3.0-only"
+description = "Shared wire, protocol, and config types between cw-metal-worker and orchestration"
+
+[features]
+default = []
+axum = ["dep:axum"]
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true, optional = true }
+bytes = { workspace = true }
+codewire-vmm-guest-probe = { workspace = true }
+ed25519-dalek = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true, features = ["formatting", "parsing", "serde-well-known"] }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+codewire-workspace-hack.workspace = true
+
+[lints]
+workspace = true

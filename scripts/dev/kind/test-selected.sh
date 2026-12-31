@@ -145,6 +145,8 @@ map_token() {
     # #8841); never co-scheduled in Kind.
     rust_pkg_codewire_metal_holder)
       unobserved "$token" 'dedicated bare-metal Talos metal-v2 nodes only; not deployed in Kind' ;;
+    rust_pkg_codewire_metal_types)
+      unobserved "$token" 'dedicated bare-metal Talos metal-v2 nodes only; not deployed in Kind' ;;
     rust_pkg_codewire_metal_vmm_shim)
       unobserved "$token" 'dedicated bare-metal Talos metal-v2 nodes only; not deployed in Kind' ;;
     rust_pkg_codewire_metal_worker)

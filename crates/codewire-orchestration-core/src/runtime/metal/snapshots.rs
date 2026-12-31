@@ -5,7 +5,7 @@ use std::sync::PoisonError;
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
-use codewire_metal_worker::types::{
+use codewire_metal_types::types::{
     CaptureClearingState, CaptureRecord, CaptureStageKind, CaptureVolumeMode, ClearCaptureRequest,
     CreateCaptureRequest, CreateVmRequest, HydrateCaptureDiskR2Request, LaunchMode,
     UploadCaptureDiskR2Request, UploadCaptureDiskR2Response, VmPhase, VmRecord, VmResources,

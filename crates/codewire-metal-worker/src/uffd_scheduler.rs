@@ -667,29 +667,7 @@ impl ReapAccessRecorder {
 /// Compute the background prefetch chunk order for a [`crate::uffd::ChunkManifest`]:
 /// front-load valid, present `hot_chunks` in their exact recorded REAP access
 /// order, followed by all remaining present chunks in ascending index order.
-pub fn compute_reap_prefetch_order(
-    present_chunks: &[ChunkDescriptor],
-    hot_chunks: &[u32],
-) -> Vec<u32> {
-    let present_set: HashSet<u32> = present_chunks.iter().map(|d| d.chunk_index).collect();
-    let mut seen = HashSet::with_capacity(present_chunks.len());
-    let mut order = Vec::with_capacity(present_chunks.len());
-
-    for &idx in hot_chunks {
-        if present_set.contains(&idx) && seen.insert(idx) {
-            order.push(idx);
-        }
-    }
-
-    let mut remaining: Vec<u32> = present_chunks
-        .iter()
-        .map(|d| d.chunk_index)
-        .filter(|idx| seen.insert(*idx))
-        .collect();
-    remaining.sort_unstable();
-    order.extend(remaining);
-    order
-}
+pub use codewire_metal_types::uffd::compute_reap_prefetch_order;
 
 /// Merge recorded demand-faulted chunk IDs from a wake with dirty chunks from
 /// the last run, filtered to chunks present in `present_chunks`, deduplicated,

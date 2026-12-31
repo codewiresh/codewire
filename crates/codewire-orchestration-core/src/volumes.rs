@@ -1,8 +1,8 @@
 //! Shared persistent volume domain model, validation, plan quotas, and
 //! environment attachment lifecycle helpers.
 
-pub use codewire_metal_worker::types::VmVolumeAttachment;
-pub use codewire_metal_worker::volumes::{EnsureVolumeRequest, WorkerVolumeInfo};
+pub use codewire_metal_types::types::VmVolumeAttachment;
+pub use codewire_metal_types::volumes::{EnsureVolumeRequest, WorkerVolumeInfo};
 pub use codewire_vmm_guest_probe::volumes::{
     HostedVolumeMount, MAX_VOLUME_MOUNT_PATH_BYTES, MAX_VOLUME_MOUNTS, VOLUME_DISK_SERIALS,
     VolumeMountError, is_valid_volume_serial, validate_volume_mount_path, validate_volume_mounts,

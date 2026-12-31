@@ -392,8 +392,8 @@ pub trait RuntimeLifecycle: Send + Sync {
     async fn ensure_metal_volume(
         &self,
         node_name: Option<&str>,
-        req: codewire_metal_worker::volumes::EnsureVolumeRequest,
-    ) -> anyhow::Result<(String, codewire_metal_worker::volumes::WorkerVolumeInfo)> {
+        req: codewire_metal_types::volumes::EnsureVolumeRequest,
+    ) -> anyhow::Result<(String, codewire_metal_types::volumes::WorkerVolumeInfo)> {
         let _ = (node_name, req);
         anyhow::bail!(
             "persistent volumes require MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
@@ -467,7 +467,7 @@ pub trait RuntimeLifecycle: Send + Sync {
     async fn list_metal_node_vms(
         &self,
         _node_name: &str,
-    ) -> anyhow::Result<Vec<codewire_metal_worker::types::VmRecord>> {
+    ) -> anyhow::Result<Vec<codewire_metal_types::types::VmRecord>> {
         Ok(Vec::new())
     }
 
@@ -475,7 +475,7 @@ pub trait RuntimeLifecycle: Send + Sync {
     /// (#8109 M2).
     async fn list_metal_capacities(
         &self,
-    ) -> anyhow::Result<Vec<codewire_metal_worker::types::NodeCapacity>> {
+    ) -> anyhow::Result<Vec<codewire_metal_types::types::NodeCapacity>> {
         Ok(Vec::new())
     }
 
@@ -483,7 +483,7 @@ pub trait RuntimeLifecycle: Send + Sync {
     async fn cordon_metal_node(
         &self,
         node_name: &str,
-    ) -> anyhow::Result<codewire_metal_worker::types::NodeCordonResponse> {
+    ) -> anyhow::Result<codewire_metal_types::types::NodeCordonResponse> {
         let _ = node_name;
         anyhow::bail!(
             "metal-v2 node cordon requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
@@ -494,7 +494,7 @@ pub trait RuntimeLifecycle: Send + Sync {
     async fn uncordon_metal_node(
         &self,
         node_name: &str,
-    ) -> anyhow::Result<codewire_metal_worker::types::NodeCordonResponse> {
+    ) -> anyhow::Result<codewire_metal_types::types::NodeCordonResponse> {
         let _ = node_name;
         anyhow::bail!(
             "metal-v2 node uncordon requires MetalDriver (CW_METAL_WORKER_ENDPOINTS is not configured)"
@@ -1593,8 +1593,8 @@ pub trait RuntimeSnapshots: Send + Sync {
         _placement: &Placement,
         _kind: CaptureKind,
         _capture_id: &str,
-        _req: &codewire_metal_worker::types::UploadCaptureDiskR2Request,
-    ) -> anyhow::Result<Option<codewire_metal_worker::types::UploadCaptureDiskR2Response>> {
+        _req: &codewire_metal_types::types::UploadCaptureDiskR2Request,
+    ) -> anyhow::Result<Option<codewire_metal_types::types::UploadCaptureDiskR2Response>> {
         Ok(None)
     }
 

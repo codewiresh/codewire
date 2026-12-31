@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow};
-use codewire_metal_worker::memory_budget::vm_proportional_memory_footprint_mib;
-use codewire_metal_worker::types::{CreateVmRequest, NodeCapacity, VmRecord, VmResources};
+use codewire_metal_types::memory_budget::vm_proportional_memory_footprint_mib;
+use codewire_metal_types::types::{CreateVmRequest, NodeCapacity, VmRecord, VmResources};
 use codewire_server_core::hot_cache::{
     METAL_CAPACITY_TTL_SECS, NS_METAL_CAPACITY, ValkeyHotCache, global_hot_cache,
     metal_capacity_key,
@@ -813,7 +813,7 @@ fn warm_affinity_tier(
 }
 
 pub(super) fn warm_slot_matches(
-    slot: &codewire_metal_worker::types::WarmPoolSlotHint,
+    slot: &codewire_metal_types::types::WarmPoolSlotHint,
     resources: VmResources,
     image_ref: Option<&str>,
     nested_kvm: bool,

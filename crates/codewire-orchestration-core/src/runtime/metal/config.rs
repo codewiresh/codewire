@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
-use codewire_metal_worker::migration::EpochAuthority;
+use codewire_metal_types::migration::EpochAuthority;
 use zeroize::Zeroize as _;
 
 use crate::sandbox::template::{METAL_V2_ALLOWED_ORG_IDS_ENV, MetalV2OrgGate};

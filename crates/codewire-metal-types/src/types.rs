@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 /// UTC-normalized RFC 3339 serde and formatting helpers for worker timestamps.
-pub(crate) mod utc_rfc3339 {
+pub mod utc_rfc3339 {
     use serde::{Deserializer, Serializer};
     use time::format_description::well_known::Rfc3339;
     use time::{OffsetDateTime, UtcOffset};

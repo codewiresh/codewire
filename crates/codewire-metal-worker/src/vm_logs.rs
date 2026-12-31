@@ -20,7 +20,7 @@ use tokio::process::ChildStderr;
 /// Default number of trailing lines returned by `GET /v1/vms/{vm_id}/logs`.
 pub const DEFAULT_VM_LOG_TAIL_LINES: usize = 500;
 /// Hard upper bound on `tail` lines accepted by `GET /v1/vms/{vm_id}/logs`.
-pub const MAX_VM_LOG_TAIL_LINES: usize = 2_000;
+pub use codewire_metal_types::vm_logs::MAX_VM_LOG_TAIL_LINES;
 /// Hard upper bound on response bytes (and per-VM in-memory log retention).
 pub const MAX_VM_LOG_BYTES: usize = 512 * 1024;
 /// Maximum retained byte length of a single sanitized log line.

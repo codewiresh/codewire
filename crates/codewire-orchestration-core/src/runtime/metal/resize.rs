@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
-use codewire_metal_worker::types::{
+use codewire_metal_types::types::{
     GrowDiskRequest, GrowDiskResponse, ReplaceVmRequest, ReplaceVmResponse, ReplaceVmStatus,
     ResizeVmRequest, SetDesiredSizeRequest, VmPhase, VmRecord,
 };

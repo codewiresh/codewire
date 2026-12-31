@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context as _, anyhow, bail};
-use codewire_metal_worker::migration::{
+use codewire_metal_types::migration::{
     AbortMigrationRequest, CommitMigrationRequest, CommitMigrationResponse,
     DEFAULT_EPOCH_CERT_TTL_SECS, EpochCertificate, EpochIssueParams, EpochVerifier,
     GcFencedSourceRequest, INITIAL_MIGRATION_EPOCH, MigrationStartParams, MigrationStateMachine,
@@ -26,12 +26,12 @@ use codewire_metal_worker::migration::{
     RemoveOverlayRouteRequest, SourceFenceReceipt, SyncOverlayRouteRequest,
     TransferMigrationRequest, TransferMigrationResponse,
 };
-use codewire_metal_worker::migration_tunnel::MigrationStreamKey;
-use codewire_metal_worker::overlay::{
+use codewire_metal_types::migration_tunnel::MigrationStreamKey;
+use codewire_metal_types::overlay::{
     DEFAULT_GENEVE_PORT, OverlayDataplane, OverlayRouteEntry, OverlayRouteUpdate, SessionIdentity,
 };
-use codewire_metal_worker::session::SessionRegistry;
-use codewire_metal_worker::types::{LaunchMode, VmRecord};
+use codewire_metal_types::session::SessionRegistry;
+use codewire_metal_types::types::{LaunchMode, VmRecord};
 use time::OffsetDateTime;
 use uuid::Uuid;
 

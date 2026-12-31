@@ -22,7 +22,7 @@ use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail};
-use codewire_metal_worker::types::{
+use codewire_metal_types::types::{
     AttestRequest, AttestResponse, AttestTokenKind, VmPhase, VmRecord,
 };
 use codewire_server_core::pod_identity::VerifiedPodIdentity;

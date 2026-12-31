@@ -22,7 +22,7 @@ codewire-daemon-bridge = { workspace = true }
 codewire-daemon-proto = { workspace = true }
 codewire-egress-node = { workspace = true }
 codewire-egress-policy = { workspace = true }
-codewire-metal-worker = { workspace = true }
+codewire-metal-types = { workspace = true }
 codewire-vmm-guest-probe = { workspace = true }
 codewire-platform-credentials = { workspace = true }
 codewire-project = { workspace = true }
@@ -82,6 +82,7 @@ ring = { workspace = true }
 x509-parser = { workspace = true, features = ["verify"] }
 
 [dev-dependencies]
+codewire-metal-worker = { workspace = true }
 codewire-egress-front-door-bridge = { workspace = true }
 serde-saphyr = { workspace = true }
 codewire-tls = { workspace = true, features = ["test-support"] }

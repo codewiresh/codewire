@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, anyhow, bail};
+use anyhow::{Context as _, bail};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -464,24 +464,7 @@ fn ensure_socket_option_zero(
     Ok(())
 }
 
-/// Validates a worker-reported `direct_udp_endpoint` string (`ip:port` with a
-/// non-zero port and non-unspecified unicast IP).
-pub fn parse_direct_udp_endpoint(raw: &str) -> anyhow::Result<SocketAddr> {
-    let addr: SocketAddr = raw
-        .trim()
-        .parse()
-        .with_context(|| format!("invalid direct_udp_endpoint {raw:?}"))?;
-    if addr.port() == 0 {
-        return Err(anyhow!("direct_udp_endpoint port must be non-zero"));
-    }
-    if addr.ip().is_unspecified() || addr.ip().is_multicast() {
-        return Err(anyhow!(
-            "direct_udp_endpoint IP must be a routable unicast address, got {}",
-            addr.ip()
-        ));
-    }
-    Ok(addr)
-}
+pub use codewire_metal_types::direct_udp::parse_direct_udp_endpoint;
 
 #[cfg(feature = "hosted-guest")]
 mod host_tailnet {

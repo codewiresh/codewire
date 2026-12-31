@@ -20,10 +20,10 @@ use std::sync::PoisonError;
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow};
-use codewire_metal_worker::types::{
+use codewire_metal_types::types::{
     SnapshotVmRequest, SnapshotVmResponse, VmPhase, VmResources, validate_vm_id,
 };
-use codewire_metal_worker::uffd::ChunkManifest;
+use codewire_metal_types::uffd::ChunkManifest;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 

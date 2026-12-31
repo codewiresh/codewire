@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow};
-use codewire_metal_worker::types::{SetRestoreGenerationRequest, VmRecord};
+use codewire_metal_types::types::{SetRestoreGenerationRequest, VmRecord};
 
 use super::MetalDriver;
 use super::MetalTraceExt as _;
@@ -138,7 +138,7 @@ impl MetalDriver {
                         "confidential metal-v2 restart for {vm_id} requires fresh RVPS-authorized init_data via refresh_bootstrap"
                     )
                 })?;
-            req = req.json(&codewire_metal_worker::types::StartVmRequest {
+            req = req.json(&codewire_metal_types::types::StartVmRequest {
                 confidential: Some(fresh_spec),
             });
         }
@@ -253,11 +253,11 @@ impl MetalDriver {
         vm_id: &str,
         tail_lines: i64,
     ) -> anyhow::Result<Vec<u8>> {
-        codewire_metal_worker::types::validate_vm_id(vm_id)
+        codewire_metal_types::types::validate_vm_id(vm_id)
             .map_err(|err| anyhow!("invalid metal VM id: {err}"))?;
         let tail = usize::try_from(tail_lines.max(0))
-            .unwrap_or(codewire_metal_worker::vm_logs::MAX_VM_LOG_TAIL_LINES)
-            .min(codewire_metal_worker::vm_logs::MAX_VM_LOG_TAIL_LINES);
+            .unwrap_or(codewire_metal_types::vm_logs::MAX_VM_LOG_TAIL_LINES)
+            .min(codewire_metal_types::vm_logs::MAX_VM_LOG_TAIL_LINES);
 
         let cached_idx = match self.endpoint_for_vm(vm_id) {
             Some(idx) => Some(idx),

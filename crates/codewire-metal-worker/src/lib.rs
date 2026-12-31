@@ -15,9 +15,10 @@ pub mod disk_snapshot_cwds02;
 pub mod disk_snapshot_r2;
 pub mod disk_snapshot_r2_stream;
 pub mod dm_thin;
-pub mod epoch_watermark;
+pub use codewire_metal_types::{
+    epoch_watermark, error, migration, overlay, session, tunnel_slab, types,
+};
 pub mod erofs_peer;
-pub mod error;
 #[cfg(target_os = "linux")]
 pub(crate) mod fs_guard;
 pub mod holder_client;
@@ -53,7 +54,6 @@ mod manager_sleep;
 mod manager_uffd;
 pub mod memory_budget;
 pub mod memory_budget_metrics;
-pub mod migration;
 pub mod migration_disk;
 pub mod migration_disk_diff;
 pub mod migration_disk_manifest;
@@ -63,19 +63,15 @@ pub mod net_egress;
 pub mod netns;
 pub mod nvme_cache;
 pub mod nvme_evictor;
-pub mod overlay;
 pub mod overlay_pubsub;
 pub mod periodic_fstrim;
 pub mod periodic_r2_backup;
 pub mod runtime_cache;
 pub mod server;
-pub mod session;
 #[cfg(all(test, target_os = "linux", feature = "hosted-guest"))]
 mod split_pod_holder_contract_tests;
 pub mod tap_ebpf;
 pub mod telemetry;
-pub mod tunnel_slab;
-pub mod types;
 pub mod uffd;
 pub mod uffd_bridge;
 pub mod uffd_packed;

@@ -318,8 +318,8 @@ impl RuntimeLifecycle for RoutingRuntimeDriver {
     async fn ensure_metal_volume(
         &self,
         node_name: Option<&str>,
-        req: codewire_metal_worker::volumes::EnsureVolumeRequest,
-    ) -> anyhow::Result<(String, codewire_metal_worker::volumes::WorkerVolumeInfo)> {
+        req: codewire_metal_types::volumes::EnsureVolumeRequest,
+    ) -> anyhow::Result<(String, codewire_metal_types::volumes::WorkerVolumeInfo)> {
         self.metal.ensure_metal_volume(node_name, req).await
     }
 
@@ -363,27 +363,27 @@ impl RuntimeLifecycle for RoutingRuntimeDriver {
     async fn list_metal_node_vms(
         &self,
         node_name: &str,
-    ) -> anyhow::Result<Vec<codewire_metal_worker::types::VmRecord>> {
+    ) -> anyhow::Result<Vec<codewire_metal_types::types::VmRecord>> {
         self.metal.list_metal_node_vms(node_name).await
     }
 
     async fn list_metal_capacities(
         &self,
-    ) -> anyhow::Result<Vec<codewire_metal_worker::types::NodeCapacity>> {
+    ) -> anyhow::Result<Vec<codewire_metal_types::types::NodeCapacity>> {
         self.metal.list_metal_capacities().await
     }
 
     async fn cordon_metal_node(
         &self,
         node_name: &str,
-    ) -> anyhow::Result<codewire_metal_worker::types::NodeCordonResponse> {
+    ) -> anyhow::Result<codewire_metal_types::types::NodeCordonResponse> {
         self.metal.cordon_metal_node(node_name).await
     }
 
     async fn uncordon_metal_node(
         &self,
         node_name: &str,
-    ) -> anyhow::Result<codewire_metal_worker::types::NodeCordonResponse> {
+    ) -> anyhow::Result<codewire_metal_types::types::NodeCordonResponse> {
         self.metal.uncordon_metal_node(node_name).await
     }
 
@@ -1564,8 +1564,8 @@ impl RuntimeSnapshots for RoutingRuntimeDriver {
         placement: &Placement,
         kind: CaptureKind,
         capture_id: &str,
-        req: &codewire_metal_worker::types::UploadCaptureDiskR2Request,
-    ) -> anyhow::Result<Option<codewire_metal_worker::types::UploadCaptureDiskR2Response>> {
+        req: &codewire_metal_types::types::UploadCaptureDiskR2Request,
+    ) -> anyhow::Result<Option<codewire_metal_types::types::UploadCaptureDiskR2Response>> {
         self.driver_for_placement(placement)
             .upload_capture_disk_to_r2(placement, kind, capture_id, req)
             .await

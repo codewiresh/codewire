@@ -896,7 +896,7 @@ fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(bytes);
 }
 
-pub(crate) fn encode_hex(bytes: &[u8]) -> String {
+pub fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -906,7 +906,7 @@ pub(crate) fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-pub(crate) fn decode_hex(input: &str) -> Result<Vec<u8>, String> {
+pub fn decode_hex(input: &str) -> Result<Vec<u8>, String> {
     if !input.len().is_multiple_of(2) {
         return Err("hex string must have even length".into());
     }

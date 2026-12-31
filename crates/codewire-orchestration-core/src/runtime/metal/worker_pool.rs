@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
-use codewire_metal_worker::types::NodeCapacity;
+use codewire_metal_types::types::NodeCapacity;
 use futures_util::StreamExt as _;
 use reqwest::StatusCode;
 use tokio::task::JoinHandle;

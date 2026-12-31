@@ -11,8 +11,6 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-
 use crate::error::WorkerError;
 use crate::types::VmResources;
 
@@ -22,7 +20,9 @@ pub const DEFAULT_CPU_PERIOD_US: u64 = 100_000;
 pub const DEFAULT_VMM_PIDS_MAX: u32 = 256;
 /// Legacy fixed per-VM overhead constant (MiB); actual cgroup `memory.max`
 /// caps use proportional overhead via [`cgroup_memory_max_bytes`].
-pub const VMM_MEMORY_OVERHEAD_MIB: u64 = 128;
+pub use codewire_metal_types::cgroup::{
+    CgroupCpuStat, CgroupIoStat, CgroupVmStats, PsiPressure, PsiWindow, VMM_MEMORY_OVERHEAD_MIB,
+};
 
 /// Compute the exact per-VM cgroup v2 `memory.max` limit (bytes) aligned with
 /// [`crate::memory_budget::vm_proportional_memory_footprint_mib`]
@@ -147,55 +147,6 @@ pub fn validate_cgroup_v2_limits(dir: &Path, resources: VmResources) -> Result<(
 
 /// Minimum CPU quota allowed when live-throttling a VM cgroup (1 ms per 100 ms period = 1%).
 pub const MIN_CPU_QUOTA_US: u64 = 1_000;
-
-/// Parsed `cpu.stat` counters from a per-VM cgroup v2 leaf slice.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CgroupCpuStat {
-    pub usage_usec: u64,
-    pub user_usec: u64,
-    pub system_usec: u64,
-    pub nr_periods: u64,
-    pub nr_throttled: u64,
-    pub throttled_usec: u64,
-}
-
-/// Aggregated `io.stat` counters summed across all block devices in a cgroup v2 slice.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CgroupIoStat {
-    pub rbytes: u64,
-    pub wbytes: u64,
-    pub rios: u64,
-    pub wios: u64,
-}
-
-/// One PSI pressure line (`some` or `full`) from `cpu.pressure`, `memory.pressure`,
-/// or `io.pressure`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct PsiWindow {
-    pub avg10: f64,
-    pub avg60: f64,
-    pub avg300: f64,
-    pub total_usec: u64,
-}
-
-/// Parsed Linux Pressure Stall Information (PSI) for a resource.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct PsiPressure {
-    pub some: PsiWindow,
-    pub full: PsiWindow,
-}
-
-/// Point-in-time cgroup v2 resource and PSI counters read from a VM's leaf slice.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct CgroupVmStats {
-    pub cpu: CgroupCpuStat,
-    pub memory_current_bytes: u64,
-    pub pids_current: u32,
-    pub io: CgroupIoStat,
-    pub cpu_pressure: PsiPressure,
-    pub memory_pressure: PsiPressure,
-    pub io_pressure: PsiPressure,
-}
 
 /// Parse cgroup v2 `cpu.stat` text (`key value` per line).
 pub fn parse_cpu_stat(raw: &str) -> CgroupCpuStat {

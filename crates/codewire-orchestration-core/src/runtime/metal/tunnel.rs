@@ -15,8 +15,8 @@ use std::task::{Context, Poll};
 
 use anyhow::{Context as _, bail};
 use bytes::{Buf as _, Bytes};
-use codewire_metal_worker::tunnel_slab::AdaptiveBytesSlab;
-use codewire_metal_worker::types::{METAL_TUNNEL_PROTOCOL, VmPhase};
+use codewire_metal_types::tunnel_slab::AdaptiveBytesSlab;
+use codewire_metal_types::types::{METAL_TUNNEL_PROTOCOL, VmPhase};
 use futures::SinkExt as _;
 use futures::channel::mpsc;
 use futures_util::Stream;

@@ -6,7 +6,7 @@
 //! and organization trust tier. Works identically for standard and AMD SEV-SNP
 //! confidential VMs with zero guest-agent participation.
 
-use codewire_metal_worker::telemetry::VmTelemetrySnapshot;
+use codewire_metal_types::telemetry::VmTelemetrySnapshot;
 use serde::{Deserialize, Serialize};
 
 /// Organization trust tier modulating anti-abuse containment thresholds.

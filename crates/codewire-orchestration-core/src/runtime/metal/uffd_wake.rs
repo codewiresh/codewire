@@ -15,13 +15,13 @@
 use std::net::Ipv4Addr;
 
 use anyhow::{Context as _, anyhow, bail};
-use codewire_metal_worker::migration::INITIAL_MIGRATION_EPOCH;
-use codewire_metal_worker::overlay::derive_tenant_vni;
-use codewire_metal_worker::types::{CreateVmRequest, LaunchMode, VmRecord, VmResources};
-use codewire_metal_worker::uffd::{SNAPSHOT_ORG_HEADER, UffdPagerStats};
-use codewire_metal_worker::uffd_peer::{DemandFaultRequest, DemandFaultResponse};
-use codewire_metal_worker::uffd_r2::UploadSnapshotR2Request;
-pub use codewire_metal_worker::uffd_r2::{R2WakeSource, UploadSnapshotR2Response};
+use codewire_metal_types::migration::INITIAL_MIGRATION_EPOCH;
+use codewire_metal_types::overlay::derive_tenant_vni;
+use codewire_metal_types::types::{CreateVmRequest, LaunchMode, VmRecord, VmResources};
+use codewire_metal_types::uffd::{SNAPSHOT_ORG_HEADER, UffdPagerStats};
+use codewire_metal_types::uffd_peer::{DemandFaultRequest, DemandFaultResponse};
+use codewire_metal_types::uffd_r2::UploadSnapshotR2Request;
+pub use codewire_metal_types::uffd_r2::{R2WakeSource, UploadSnapshotR2Response};
 use uuid::Uuid;
 
 use super::MetalDriver;

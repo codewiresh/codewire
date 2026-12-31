@@ -2,8 +2,11 @@
 
 use std::io;
 
+#[cfg(feature = "axum")]
 use axum::http::StatusCode;
+#[cfg(feature = "axum")]
 use axum::response::{IntoResponse, Response};
+#[cfg(feature = "axum")]
 use serde::Serialize;
 
 #[derive(Debug, thiserror::Error)]
@@ -81,6 +84,7 @@ pub enum WorkerError {
     Io(#[from] io::Error),
 }
 
+#[cfg(feature = "axum")]
 impl WorkerError {
     pub fn status_code(&self) -> StatusCode {
         match self {
@@ -107,11 +111,13 @@ impl WorkerError {
     }
 }
 
+#[cfg(feature = "axum")]
 #[derive(Serialize)]
 struct ErrorBody {
     error: String,
 }
 
+#[cfg(feature = "axum")]
 impl IntoResponse for WorkerError {
     fn into_response(self) -> Response {
         let status = self.status_code();

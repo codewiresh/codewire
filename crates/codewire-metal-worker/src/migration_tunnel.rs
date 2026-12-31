@@ -34,12 +34,11 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::task::JoinHandle;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::Zeroize;
 
 use crate::ch_api::{DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
 use crate::credentials::chown_if_root;
 use crate::error::WorkerError;
-use crate::migration::{decode_hex, encode_hex};
 use crate::vmm::{MigrationTransferStats, VmmBackend, VmmHandle};
 
 const PROTOCOL_MAGIC: &[u8; 8] = b"CWMIG01\0";
@@ -69,53 +68,7 @@ const RX_SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Handshake deadline on the encrypted peer TCP stream.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Per-migration 256-bit pre-shared stream key, zeroized on drop.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub struct MigrationStreamKey {
-    bytes: [u8; 32],
-}
-
-impl std::fmt::Debug for MigrationStreamKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("MigrationStreamKey([REDACTED])")
-    }
-}
-
-impl MigrationStreamKey {
-    /// Generate a fresh random 256-bit migration stream key from the OS CSPRNG.
-    pub fn generate() -> Self {
-        let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
-        Self { bytes }
-    }
-
-    /// Construct a key from raw 32-byte material.
-    pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self { bytes }
-    }
-
-    /// Decode a 64-character hex string into a [`MigrationStreamKey`].
-    pub fn from_hex(hex_str: &str) -> Result<Self, WorkerError> {
-        let mut decoded = decode_hex(hex_str.trim()).map_err(|err| {
-            WorkerError::InvalidRequest(format!("invalid migration stream_key_hex: {err}"))
-        })?;
-        if decoded.len() != 32 {
-            decoded.zeroize();
-            return Err(WorkerError::InvalidRequest(
-                "migration stream_key_hex must be exactly 32 bytes (64 hex chars)".into(),
-            ));
-        }
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(&decoded);
-        decoded.zeroize();
-        Ok(Self { bytes })
-    }
-
-    /// Encode this key as lowercase hex for authenticated control-plane RPCs.
-    pub fn to_hex(&self) -> String {
-        encode_hex(&self.bytes)
-    }
-}
+pub use codewire_metal_types::migration_tunnel::MigrationStreamKey;
 
 /// Cryptographic binding context authenticated in both key derivation and every
 /// AES-256-GCM frame's AAD.
@@ -176,7 +129,7 @@ fn derive_direction_key(
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(label);
-    hasher.update(key.bytes);
+    hasher.update(key.as_bytes());
     hasher.update(client_nonce);
     hasher.update(server_nonce);
     push_len_prefixed(&mut hasher, ctx.migration_id.as_bytes());

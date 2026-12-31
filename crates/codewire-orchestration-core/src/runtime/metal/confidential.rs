@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
-use codewire_metal_worker::confidential::ConfidentialLaunchSpec;
+use codewire_metal_types::confidential::ConfidentialLaunchSpec;
 use sha2::{Digest as _, Sha256};
 
 use super::config::MetalDriverConfig;
@@ -103,8 +103,8 @@ pub(super) fn check_confidential_rendering(
     let vcpus = u32::try_from((intent.shape.cpu_millicores.max(1_000) + 999) / 1_000).unwrap_or(1);
     let memory_mib = u32::try_from(intent.shape.memory_mib.max(256)).unwrap_or(256);
     let disk_gib = u32::try_from(intent.shape.disk_gib).unwrap_or(0);
-    codewire_metal_worker::confidential::validate_sev_snp_resources(
-        codewire_metal_worker::types::VmResources {
+    codewire_metal_types::confidential::validate_sev_snp_resources(
+        codewire_metal_types::types::VmResources {
             vcpus,
             memory_mib,
             disk_gib,

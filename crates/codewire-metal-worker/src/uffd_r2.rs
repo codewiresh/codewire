@@ -25,7 +25,6 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use async_trait::async_trait;
 use rand::RngCore as _;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RANGE};
-use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::error::WorkerError;
@@ -214,59 +213,9 @@ fn decode_hex_nibble(byte: u8) -> Result<u8, WorkerError> {
     }
 }
 
-/// Cold R2 AEAD chunk wake configuration embedded in `LaunchMode::UffdLazyWake`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct R2WakeSource {
-    /// Internal R2/S3 HTTP gateway URL (`http://<host>[:<port>][/<prefix>]`).
-    pub r2_gateway_url: String,
-    /// Bucket/key prefix under which tenant chunks are stored.
-    pub key_prefix: String,
-    /// Pinned sparse [`ChunkManifest`] describing every non-zero chunk.
-    pub manifest: ChunkManifest,
-    /// 64-character hex-encoded AES-256-GCM DEK (redacted in `Debug`).
-    pub dek_hex: String,
-}
-
-impl std::fmt::Debug for R2WakeSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("R2WakeSource")
-            .field("r2_gateway_url", &self.r2_gateway_url)
-            .field("key_prefix", &self.key_prefix)
-            .field("manifest_snapshot_id", &self.manifest.snapshot_id)
-            .field("dek_hex", &"[REDACTED]")
-            .finish()
-    }
-}
-
-/// Request body for `POST /v1/snapshots/{snapshot_id}/upload-r2`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UploadSnapshotR2Request {
-    pub r2_gateway_url: String,
-    pub key_prefix: String,
-    /// 64-character hex-encoded AES-256-GCM DEK (redacted in `Debug`).
-    pub dek_hex: String,
-}
-
-impl std::fmt::Debug for UploadSnapshotR2Request {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UploadSnapshotR2Request")
-            .field("r2_gateway_url", &self.r2_gateway_url)
-            .field("key_prefix", &self.key_prefix)
-            .field("dek_hex", &"[REDACTED]")
-            .finish()
-    }
-}
-
-/// Receipt returned by `POST /v1/snapshots/{snapshot_id}/upload-r2`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UploadSnapshotR2Response {
-    pub snapshot_id: String,
-    pub organization_id: String,
-    pub key_prefix: String,
-    pub uploaded_chunks: usize,
-    pub total_ciphertext_bytes: u64,
-    pub manifest: ChunkManifest,
-}
+pub use codewire_metal_types::uffd_r2::{
+    R2WakeSource, UploadSnapshotR2Request, UploadSnapshotR2Response,
+};
 
 /// Generate a fresh random 64-bit per-snapshot base nonce.
 pub fn generate_r2_base_nonce() -> [u8; R2_BASE_NONCE_BYTES] {

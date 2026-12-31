@@ -13,8 +13,8 @@
 //!    remain before reporting `ready_for_reboot = true`.
 
 use anyhow::{Context as _, anyhow};
-use codewire_metal_worker::memory_budget::{PER_VM_MEMORY_OVERHEAD_MIB, vm_memory_footprint_mib};
-use codewire_metal_worker::types::{NodeCapacity, NodeCordonResponse, VmPhase, VmRecord};
+use codewire_metal_types::memory_budget::{PER_VM_MEMORY_OVERHEAD_MIB, vm_memory_footprint_mib};
+use codewire_metal_types::types::{NodeCapacity, NodeCordonResponse, VmPhase, VmRecord};
 use futures_util::stream::{self, StreamExt as _};
 
 use super::MetalDriver;

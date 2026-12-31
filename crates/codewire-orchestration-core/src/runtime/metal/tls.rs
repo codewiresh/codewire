@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail};
-use codewire_metal_worker::types::{VmPhase, VmRecord};
+use codewire_metal_types::types::{VmPhase, VmRecord};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 

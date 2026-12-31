@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
 use async_trait::async_trait;
-use codewire_metal_worker::migration::{EpochAuthority, INITIAL_MIGRATION_EPOCH};
-use codewire_metal_worker::overlay::{
+use codewire_metal_types::migration::{EpochAuthority, INITIAL_MIGRATION_EPOCH};
+use codewire_metal_types::overlay::{
     InMemoryOverlayDataplane, OverlayDataplane, VirtualIpAllocator, derive_tenant_vni,
 };
-use codewire_metal_worker::session::SessionRegistry;
-use codewire_metal_worker::types::{
+use codewire_metal_types::session::SessionRegistry;
+use codewire_metal_types::types::{
     AttestResponse, AttestTokenKind, CreateVmRequest, LaunchMode, NodeCapacity, VmPhase, VmRecord,
     VmResources,
 };
@@ -47,16 +47,16 @@ use crate::sandbox::template::{
 };
 use crate::sandbox::{ClaimOpts, claim_name};
 
-pub use codewire_metal_worker::cgroup::{
+pub use codewire_metal_types::cgroup::{
     CgroupCpuStat, CgroupIoStat, CgroupVmStats, PsiPressure, PsiWindow,
 };
-pub use codewire_metal_worker::ch_api::VmCounters;
-pub use codewire_metal_worker::memory_budget::PER_VM_MEMORY_OVERHEAD_MIB;
-pub use codewire_metal_worker::telemetry::{
+pub use codewire_metal_types::ch_api::VmCounters;
+pub use codewire_metal_types::memory_budget::PER_VM_MEMORY_OVERHEAD_MIB;
+pub use codewire_metal_types::telemetry::{
     DEFAULT_TELEMETRY_POLL_INTERVAL, QuarantineVmRequest, QuarantineVmResponse, ThrottleVmRequest,
     ThrottleVmResponse, UnquarantineVmRequest, VmTelemetrySnapshot,
 };
-pub use codewire_metal_worker::types::{
+pub use codewire_metal_types::types::{
     CaptureDiskR2MultipartGrant, NodeCapacity as MetalNodeCapacity, UploadCaptureDiskR2Request,
     UploadCaptureDiskR2Response, VmPhase as MetalVmPhase, VmRecord as MetalVmRecord,
 };
@@ -237,7 +237,7 @@ pub struct MetalDriver {
     /// Bounded concurrency semaphore for async initial overlay route broadcasts.
     overlay_sync_semaphore: Arc<tokio::sync::Semaphore>,
     /// Optional Valkey pub/sub publisher for O(1) fleet overlay route sync (#9048).
-    overlay_publisher: Option<Arc<codewire_metal_worker::overlay_pubsub::OverlayPubSubPublisher>>,
+    overlay_publisher: Option<Arc<codewire_metal_types::overlay_pubsub::OverlayPubSubPublisher>>,
     /// Maps `vm_id` -> endpoint index so observe/stop/destroy hit the owning
     /// node in one round trip.
     placement_index: Mutex<HashMap<String, usize>>,
@@ -251,7 +251,7 @@ pub struct MetalDriver {
     /// `POST /v1/captures` and `POST /v1/captures/{name}/hydrate-r2` so
     /// immediate `wait_snapshot` and `capture_storage_node` calls avoid
     /// redundant HTTP round-trips while the source VM is frozen.
-    capture_record_cache: Mutex<HashMap<String, codewire_metal_worker::types::CaptureRecord>>,
+    capture_record_cache: Mutex<HashMap<String, codewire_metal_types::types::CaptureRecord>>,
     /// Control-plane Ed25519 epoch authority for Guardrail #4 migration fencing.
     epoch_authority: EpochAuthority,
     /// Stable tenant-scoped virtual IP allocator (`100.96.0.0/12`).
@@ -264,11 +264,11 @@ pub struct MetalDriver {
     /// Bounded monotonic high-water mark of committed `migration_epoch` per
     /// `vm_id` so stale/fenced source workers or stale epoch-tagged tokens can
     /// never attest egress or workspace credentials after a migration cutover.
-    pub(super) committed_epochs: Mutex<codewire_metal_worker::epoch_watermark::EpochWatermarkMap>,
+    pub(super) committed_epochs: Mutex<codewire_metal_types::epoch_watermark::EpochWatermarkMap>,
     /// B2c-authorized confidential launch specs staged by `prepare_cold_claim`,
     /// `publish_measured_runtime`, or `refresh_bootstrap` keyed by `vm_id`.
     prepared_confidential:
-        Mutex<HashMap<String, codewire_metal_worker::confidential::ConfidentialLaunchSpec>>,
+        Mutex<HashMap<String, codewire_metal_types::confidential::ConfidentialLaunchSpec>>,
     /// Staged capture restore specs recorded by `prepare_cold_claim` keyed by `vm_id`.
     prepared_restores: Mutex<HashMap<String, snapshots::PreparedMetalRestore>>,
     /// Staged R2 UFFD hibernate metadata recorded by `hibernate_vm_to_r2` and
@@ -355,7 +355,7 @@ impl MetalDriver {
         let worker_pool = worker_pool::MetalWorkerPool::new(&config, Arc::clone(&scheduler))?;
         let route_cache = route_cache::MetalRouteCache::from_env();
         let overlay_publisher =
-            codewire_metal_worker::overlay_pubsub::OverlayPubSubPublisher::from_env().map(Arc::new);
+            codewire_metal_types::overlay_pubsub::OverlayPubSubPublisher::from_env().map(Arc::new);
         Ok(Self {
             worker_pool,
             config,
@@ -373,7 +373,7 @@ impl MetalDriver {
             overlay,
             sessions: Arc::new(SessionRegistry::new()),
             committed_epochs: Mutex::new(
-                codewire_metal_worker::epoch_watermark::EpochWatermarkMap::default(),
+                codewire_metal_types::epoch_watermark::EpochWatermarkMap::default(),
             ),
             prepared_confidential: Mutex::new(HashMap::new()),
             prepared_restores: Mutex::new(HashMap::new()),
@@ -392,7 +392,7 @@ impl MetalDriver {
     /// overlay route distribution.
     pub fn with_overlay_publisher(
         mut self,
-        publisher: Option<Arc<codewire_metal_worker::overlay_pubsub::OverlayPubSubPublisher>>,
+        publisher: Option<Arc<codewire_metal_types::overlay_pubsub::OverlayPubSubPublisher>>,
     ) -> Self {
         self.overlay_publisher = publisher;
         self
@@ -1243,8 +1243,8 @@ impl RuntimeLifecycle for MetalDriver {
     async fn ensure_metal_volume(
         &self,
         node_name: Option<&str>,
-        req: codewire_metal_worker::volumes::EnsureVolumeRequest,
-    ) -> anyhow::Result<(String, codewire_metal_worker::volumes::WorkerVolumeInfo)> {
+        req: codewire_metal_types::volumes::EnsureVolumeRequest,
+    ) -> anyhow::Result<(String, codewire_metal_types::volumes::WorkerVolumeInfo)> {
         let ep = match node_name {
             Some(target) => self
                 .config
@@ -1273,7 +1273,7 @@ impl RuntimeLifecycle for MetalDriver {
             let body = response.text().await.unwrap_or_default();
             bail!("POST {url} returned {status}: {body}");
         }
-        let info: codewire_metal_worker::volumes::WorkerVolumeInfo = response
+        let info: codewire_metal_types::volumes::WorkerVolumeInfo = response
             .json()
             .await
             .with_context(|| format!("decode WorkerVolumeInfo from {url}"))?;
@@ -1343,27 +1343,27 @@ impl RuntimeLifecycle for MetalDriver {
     async fn list_metal_node_vms(
         &self,
         node_name: &str,
-    ) -> anyhow::Result<Vec<codewire_metal_worker::types::VmRecord>> {
+    ) -> anyhow::Result<Vec<codewire_metal_types::types::VmRecord>> {
         self.list_vms_on_node(node_name).await
     }
 
     async fn list_metal_capacities(
         &self,
-    ) -> anyhow::Result<Vec<codewire_metal_worker::types::NodeCapacity>> {
+    ) -> anyhow::Result<Vec<codewire_metal_types::types::NodeCapacity>> {
         Ok(self.list_capacities().await)
     }
 
     async fn cordon_metal_node(
         &self,
         node_name: &str,
-    ) -> anyhow::Result<codewire_metal_worker::types::NodeCordonResponse> {
+    ) -> anyhow::Result<codewire_metal_types::types::NodeCordonResponse> {
         self.cordon_node(node_name).await
     }
 
     async fn uncordon_metal_node(
         &self,
         node_name: &str,
-    ) -> anyhow::Result<codewire_metal_worker::types::NodeCordonResponse> {
+    ) -> anyhow::Result<codewire_metal_types::types::NodeCordonResponse> {
         self.uncordon_node(node_name).await
     }
 
@@ -2346,7 +2346,7 @@ impl RuntimeAttestation for MetalDriver {
         let Some(raw) = rec.direct_udp_endpoint.as_deref() else {
             return Vec::new();
         };
-        match codewire_metal_worker::direct_udp::parse_direct_udp_endpoint(raw) {
+        match codewire_metal_types::direct_udp::parse_direct_udp_endpoint(raw) {
             Ok(addr) => vec![addr.to_string()],
             Err(err) => {
                 tracing::warn!(
@@ -2482,7 +2482,7 @@ impl RuntimeSnapshots for MetalDriver {
             kind,
             capture_id,
             source,
-            codewire_metal_worker::types::CaptureStageKind::Raw,
+            codewire_metal_types::types::CaptureStageKind::Raw,
             source_mode,
         )
         .await
@@ -2510,7 +2510,7 @@ impl RuntimeSnapshots for MetalDriver {
             kind,
             capture_id,
             source,
-            codewire_metal_worker::types::CaptureStageKind::Kept,
+            codewire_metal_types::types::CaptureStageKind::Kept,
             VolumeMode::StandardVmLiveCheckpoint,
         )
         .await
@@ -2589,8 +2589,8 @@ impl RuntimeSnapshots for MetalDriver {
         _placement: &Placement,
         kind: CaptureKind,
         capture_id: &str,
-        req: &codewire_metal_worker::types::UploadCaptureDiskR2Request,
-    ) -> anyhow::Result<Option<codewire_metal_worker::types::UploadCaptureDiskR2Response>> {
+        req: &codewire_metal_types::types::UploadCaptureDiskR2Request,
+    ) -> anyhow::Result<Option<codewire_metal_types::types::UploadCaptureDiskR2Response>> {
         self.metal_upload_capture_disk_to_r2(kind, capture_id, req)
             .await
     }
