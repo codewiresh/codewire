@@ -107,6 +107,8 @@ NON_CLI_EXCLUDED_CRATES = (
     "crates/codewire-idp",
     "crates/codewire-kvm-device-plugin",
     "crates/codewire-mcp",
+    "crates/codewire-metal-holder",
+    "crates/codewire-metal-vmm-shim",
     "crates/codewire-metal-worker",
     "crates/codewire-oidc",
     "crates/codewire-orchestration",

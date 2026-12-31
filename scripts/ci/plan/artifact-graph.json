@@ -149,6 +149,8 @@
         "crates/codewire-idp",
         "crates/codewire-kvm-device-plugin",
         "crates/codewire-mcp",
+        "crates/codewire-metal-holder",
+        "crates/codewire-metal-vmm-shim",
         "crates/codewire-metal-worker",
         "crates/codewire-oidc",
         "crates/codewire-orchestration",
@@ -250,6 +252,8 @@
         "crates/codewire-idp",
         "crates/codewire-kvm-device-plugin",
         "crates/codewire-mcp",
+        "crates/codewire-metal-holder",
+        "crates/codewire-metal-vmm-shim",
         "crates/codewire-metal-worker",
         "crates/codewire-oidc",
         "crates/codewire-orchestration",
@@ -262,12 +266,53 @@
       ],
       "exclude_files": ["crates/codewire-workspace-image/src/pin.rs"]
     },
+    "dashboard_binary": {
+      "kind": "rust-package",
+      "manifest": "Cargo.toml",
+      "package": "codewire-dashboard-web",
+      "lockfile": "Cargo.lock",
+      "profiles": [
+        "release",
+        "runtime"
+      ],
+      "release_targets": [
+        "host"
+      ],
+      "package_inputs": {
+        "codewire-dashboard-web": [
+          "crates/codewire-dashboard-web/assets/**",
+          "crates/codewire-dashboard-web/templates/**",
+          "crates/codewire-dashboard-web/vendor/**",
+          "crates/codewire-dashboard-web/src/speculation.json"
+        ],
+        "codewire-dashboard-core": [
+          "crates/codewire-dashboard-core/locales/**"
+        ],
+        "codewire-proto": [
+          "proto/**"
+        ],
+        "codewire-admin-proto": [
+          "proto/**"
+        ],
+        "codewire-daemon-proto": [
+          "libs/daemon-proto/proto/**"
+        ],
+        "codewire-server-core": [
+          "crates/codewire-server-core/migrations/**"
+        ]
+      },
+      "explicit_inputs": [
+        "rust-toolchain.toml",
+        "third_party/sqlx-sqlite-unused/**"
+      ]
+    },
     "dashboard_image": {
-      "kind": "file-set",
+      "kind": "composite",
+      "dependencies": [
+        "dashboard_binary"
+      ],
       "inputs": [
         ".dockerignore",
-        "Cargo.toml",
-        "Cargo.lock",
         "LICENSE",
         "apps/cli/install.sh",
         "apps/cli/install.ps1",
@@ -275,14 +320,12 @@
         "apps/dashboard/Dockerfile.dockerignore",
         "apps/dashboard/runtime-inventory.json",
         "apps/docs/zola/**",
-        "crates/**",
+        "crates/codewire/examples/**",
         "deployments/docker/rust-base.Dockerfile",
         "docker-bake.hcl",
-        "libs/daemon-proto/**",
+        "integrations/langchain-codewire/examples/**",
         "libs/sdk-examples/**",
-        "packages/codewire-design/**",
-        "proto/**",
-        "third_party/sqlx-sqlite-unused/**"
+        "packages/codewire-design/**"
       ]
     },
     "daemon_image": {
@@ -332,6 +375,8 @@
         "crates/codewire-idp",
         "crates/codewire-kvm-device-plugin",
         "crates/codewire-mcp",
+        "crates/codewire-metal-holder",
+        "crates/codewire-metal-vmm-shim",
         "crates/codewire-metal-worker",
         "crates/codewire-oidc",
         "crates/codewire-orchestration",
@@ -363,37 +408,299 @@
         "proto/**"
       ]
     },
+    "idp_binary": {
+      "kind": "rust-package",
+      "manifest": "Cargo.toml",
+      "package": "codewire-idp",
+      "lockfile": "Cargo.lock",
+      "profiles": [
+        "release",
+        "runtime"
+      ],
+      "release_targets": [
+        "host"
+      ],
+      "package_inputs": {
+        "codewire-idp": [
+          "crates/codewire-idp/src/auth_session/disposable_email_domains.txt"
+        ],
+        "codewire-proto": [
+          "proto/**"
+        ],
+        "codewire-admin-proto": [
+          "proto/**"
+        ],
+        "codewire-server-core": [
+          "crates/codewire-server-core/migrations/**"
+        ]
+      },
+      "explicit_inputs": [
+        "rust-toolchain.toml",
+        "third_party/sqlx-sqlite-unused/**"
+      ]
+    },
+    "orchestration_binary": {
+      "kind": "rust-package",
+      "manifest": "Cargo.toml",
+      "package": "codewire-orchestration",
+      "lockfile": "Cargo.lock",
+      "profiles": [
+        "release",
+        "runtime"
+      ],
+      "release_targets": [
+        "host"
+      ],
+      "package_inputs": {
+        "codewire-orchestration": [
+          "crates/codewire-orchestration/src/api/preview/**",
+          "crates/codewire-orchestration/src/api/rex_gateway/empty_80x24.ghostsnp"
+        ],
+        "codewire-orchestration-worker": [
+          "crates/codewire-orchestration-worker/src/worker/setup/ssh_checkout.sh"
+        ],
+        "codewire-egress-policy": [
+          "crates/codewire-egress-policy/policies/**"
+        ],
+        "codewire-proto": [
+          "proto/**"
+        ],
+        "codewire-admin-proto": [
+          "proto/**"
+        ],
+        "codewire-daemon-proto": [
+          "libs/daemon-proto/proto/**"
+        ],
+        "codewire-server-core": [
+          "crates/codewire-server-core/migrations/**"
+        ]
+      },
+      "explicit_inputs": [
+        "rust-toolchain.toml",
+        "third_party/sqlx-sqlite-unused/**"
+      ]
+    },
+    "billing_binary": {
+      "kind": "rust-package",
+      "manifest": "Cargo.toml",
+      "package": "codewire-billing",
+      "lockfile": "Cargo.lock",
+      "profiles": [
+        "release",
+        "runtime"
+      ],
+      "release_targets": [
+        "host"
+      ],
+      "package_inputs": {
+        "codewire-proto": [
+          "proto/**"
+        ],
+        "codewire-admin-proto": [
+          "proto/**"
+        ],
+        "codewire-server-core": [
+          "crates/codewire-server-core/migrations/**"
+        ]
+      },
+      "explicit_inputs": [
+        "rust-toolchain.toml",
+        "third_party/sqlx-sqlite-unused/**"
+      ]
+    },
+    "cache_binary": {
+      "kind": "rust-package",
+      "manifest": "Cargo.toml",
+      "package": "codewire-cache",
+      "lockfile": "Cargo.lock",
+      "profiles": [
+        "release",
+        "runtime"
+      ],
+      "release_targets": [
+        "host"
+      ],
+      "package_inputs": {
+        "codewire-cache": [
+          "crates/codewire-cache/migrations/**"
+        ],
+        "codewire-proto": [
+          "proto/**"
+        ],
+        "codewire-server-core": [
+          "crates/codewire-server-core/migrations/**"
+        ]
+      },
+      "explicit_inputs": [
+        "rust-toolchain.toml",
+        "third_party/sqlx-sqlite-unused/**"
+      ]
+    },
+    "coordinator_binary": {
+      "kind": "rust-package",
+      "manifest": "Cargo.toml",
+      "package": "codewire-coordinator",
+      "lockfile": "Cargo.lock",
+      "profiles": [
+        "release",
+        "runtime"
+      ],
+      "release_targets": [
+        "host"
+      ],
+      "package_inputs": {
+        "codewire-proto": [
+          "proto/**"
+        ],
+        "codewire-admin-proto": [
+          "proto/**"
+        ],
+        "codewire-server-core": [
+          "crates/codewire-server-core/migrations/**"
+        ]
+      },
+      "explicit_inputs": [
+        "rust-toolchain.toml",
+        "third_party/sqlx-sqlite-unused/**"
+      ]
+    },
+    "server_core_binary": {
+      "kind": "rust-package",
+      "manifest": "Cargo.toml",
+      "package": "codewire-server-core",
+      "lockfile": "Cargo.lock",
+      "profiles": [
+        "release",
+        "runtime"
+      ],
+      "release_targets": [
+        "host"
+      ],
+      "package_inputs": {
+        "codewire-proto": [
+          "proto/**"
+        ],
+        "codewire-server-core": [
+          "crates/codewire-server-core/migrations/**"
+        ]
+      },
+      "explicit_inputs": [
+        "rust-toolchain.toml",
+        "third_party/sqlx-sqlite-unused/**"
+      ]
+    },
+    "udp_relay_binary": {
+      "kind": "rust-package",
+      "manifest": "Cargo.toml",
+      "package": "codewire-udp-relay",
+      "lockfile": "Cargo.lock",
+      "profiles": [
+        "release",
+        "runtime"
+      ],
+      "release_targets": [
+        "host"
+      ],
+      "package_inputs": {
+        "codewire-proto": [
+          "proto/**"
+        ],
+        "codewire-server-core": [
+          "crates/codewire-server-core/migrations/**"
+        ]
+      },
+      "explicit_inputs": [
+        "rust-toolchain.toml",
+        "third_party/sqlx-sqlite-unused/**"
+      ]
+    },
+    "credential_service_binary": {
+      "kind": "rust-package",
+      "manifest": "Cargo.toml",
+      "package": "codewire-credential-service",
+      "lockfile": "Cargo.lock",
+      "profiles": [
+        "release",
+        "runtime"
+      ],
+      "release_targets": [
+        "host"
+      ],
+      "package_inputs": {
+        "codewire-proto": [
+          "proto/**"
+        ],
+        "codewire-admin-proto": [
+          "proto/**"
+        ],
+        "codewire-server-core": [
+          "crates/codewire-server-core/migrations/**"
+        ]
+      },
+      "explicit_inputs": [
+        "rust-toolchain.toml",
+        "third_party/sqlx-sqlite-unused/**"
+      ]
+    },
     "services_image": {
-      "kind": "file-set",
+      "kind": "composite",
+      "dependencies": [
+        "idp_binary",
+        "orchestration_binary",
+        "billing_binary",
+        "cache_binary",
+        "coordinator_binary",
+        "server_core_binary",
+        "udp_relay_binary",
+        "credential_service_binary",
+        "kvm_device_plugin_binary"
+      ],
       "inputs": [
-        "Cargo.toml",
-        "Cargo.lock",
-        "crates/**",
+        "crates/codewire-credential-service/src/**",
         "deployments/docker/services.Dockerfile",
         "deployments/docker/services.Dockerfile.dockerignore",
         "deployments/docker/rust-base.Dockerfile",
-        "docker-bake.hcl",
-        "libs/daemon-proto/**",
-        "proto/**",
+        "docker-bake.hcl"
+      ]
+    },
+    "mesh_binary": {
+      "kind": "rust-package",
+      "manifest": "Cargo.toml",
+      "package": "codewire-mesh",
+      "lockfile": "Cargo.lock",
+      "profiles": [
+        "release",
+        "runtime"
+      ],
+      "release_targets": [
+        "host"
+      ],
+      "package_inputs": {
+        "codewire-mesh": [
+          "crates/codewire-mesh/migrations/**"
+        ],
+        "codewire-proto": [
+          "proto/**"
+        ],
+        "codewire-server-core": [
+          "crates/codewire-server-core/migrations/**"
+        ]
+      },
+      "explicit_inputs": [
+        "rust-toolchain.toml",
         "third_party/sqlx-sqlite-unused/**"
       ]
     },
     "mesh_image": {
-      "kind": "file-set",
+      "kind": "composite",
+      "dependencies": [
+        "mesh_binary"
+      ],
       "inputs": [
-        "Cargo.toml",
-        "Cargo.lock",
-        "crates/**",
         "deployments/docker/mesh.Dockerfile",
         "deployments/docker/mesh.Dockerfile.dockerignore",
         "deployments/docker/rust-base.Dockerfile",
-        "docker-bake.hcl",
-        "proto/**",
-        "third_party/sqlx-sqlite-unused/**"
-      ],
-      "exclude_files": [
-        "crates/codewire-workspace-image/src/pin.rs",
-        "crates/codewire-workspace-image/pin.sigstore.json"
+        "docker-bake.hcl"
       ]
     },
     "egress_node_binary": {
