@@ -1022,6 +1022,7 @@ impl CloudHypervisorConfig {
             expected_nested_kvm: self.nested_kvm,
             landlock_rules,
             confidential_sev_snp: false,
+            restore_mode: false,
         };
         command.validate_allowlist()?;
         Ok(command)
@@ -1117,6 +1118,7 @@ pub struct CommandSpec {
     expected_nested_kvm: bool,
     landlock_rules: Vec<String>,
     confidential_sev_snp: bool,
+    restore_mode: bool,
 }
 
 impl fmt::Debug for CommandSpec {
@@ -1150,6 +1152,7 @@ impl CommandSpec {
             expected_nested_kvm: false,
             landlock_rules: Vec::new(),
             confidential_sev_snp: false,
+            restore_mode: true,
         }
     }
 
@@ -1187,6 +1190,7 @@ impl CommandSpec {
             expected_nested_kvm: false,
             landlock_rules: Vec::new(),
             confidential_sev_snp: false,
+            restore_mode: false,
         })
     }
 
@@ -1201,6 +1205,7 @@ impl CommandSpec {
             expected_nested_kvm: false,
             landlock_rules: Vec::new(),
             confidential_sev_snp: false,
+            restore_mode: false,
         }
     }
 
@@ -1215,12 +1220,18 @@ impl CommandSpec {
             expected_nested_kvm: false,
             landlock_rules: Vec::new(),
             confidential_sev_snp: false,
+            restore_mode: false,
         }
     }
 
     pub fn validate_allowlist(&self) -> Result<(), CloudHypervisorConfigError> {
         if self.confidential_sev_snp {
             sev_snp::validate_allowlist(self)?;
+            cli_contract::validate_os_args(&self.arguments)?;
+            return Ok(());
+        }
+        if self.restore_mode {
+            self.validate_restore_allowlist()?;
             cli_contract::validate_os_args(&self.arguments)?;
             return Ok(());
         }
@@ -1315,6 +1326,58 @@ impl CommandSpec {
             }
         }
         cli_contract::validate_os_args(&self.arguments)?;
+        Ok(())
+    }
+
+    fn validate_restore_allowlist(&self) -> Result<(), CloudHypervisorConfigError> {
+        const ALLOWED_RESTORE_FLAGS: &[&str] = &["--api-socket", "--restore", "--seccomp"];
+        let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+        let mut index = 0;
+        while index < self.arguments.len() {
+            let flag = self.arguments[index]
+                .to_str()
+                .ok_or(CloudHypervisorConfigError::InvalidArgumentStructure)?;
+            let Some(allowed) = ALLOWED_RESTORE_FLAGS
+                .iter()
+                .copied()
+                .find(|allowed| *allowed == flag)
+            else {
+                if FORBIDDEN_FLAGS.contains(&flag) {
+                    return Err(CloudHypervisorConfigError::ForbiddenDevice(flag.to_owned()));
+                }
+                return Err(CloudHypervisorConfigError::UnexpectedFlag(flag.to_owned()));
+            };
+            *counts.entry(allowed).or_default() += 1;
+            index += 1;
+            let value = self
+                .arguments
+                .get(index)
+                .and_then(|argument| argument.to_str())
+                .filter(|value| !value.starts_with("--"))
+                .ok_or(CloudHypervisorConfigError::InvalidArgumentStructure)?;
+            if value.is_empty() {
+                return Err(CloudHypervisorConfigError::InvalidArgumentStructure);
+            }
+            if flag == "--seccomp" && value != "true" {
+                return Err(CloudHypervisorConfigError::InvalidSeccompValue);
+            }
+            if flag == "--restore"
+                && (!value.contains("source_url=file://") || !value.contains("prefault=off"))
+            {
+                return Err(CloudHypervisorConfigError::InvalidFlagValue { flag: "--restore" });
+            }
+            index += 1;
+        }
+        for required in ALLOWED_RESTORE_FLAGS {
+            let actual_count = counts.get(required).copied().unwrap_or_default();
+            if actual_count != 1 {
+                return Err(CloudHypervisorConfigError::FlagCount {
+                    flag: required,
+                    expected: 1,
+                    actual: actual_count,
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -2641,5 +2704,90 @@ mod tests {
                 .with_hotplug_volumes_dir(Some(PathBuf::from("/state/checkpoints")))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn restore_command_spec_validates_restore_allowlist_and_rejects_tampering() {
+        use crate::cloud_hypervisor_restore::{RestoreMemoryMode, restore_arguments};
+
+        for mode in [RestoreMemoryMode::CopyOnWrite, RestoreMemoryMode::Copy] {
+            let args = restore_arguments(
+                Path::new("/run/codewire/api/api.sock"),
+                Path::new("/state/runtime/restore-in"),
+                mode,
+            )
+            .expect("build restore arguments");
+            let spec = CommandSpec::restore(PathBuf::from("/opt/codewire/cloud-hypervisor"), args);
+            spec.validate_allowlist()
+                .expect("valid restore CommandSpec must pass allowlist");
+        }
+
+        // Cold-boot CommandSpec must still reject --restore as a forbidden device flag.
+        let cold_with_restore = CommandSpec::for_test_with_arguments(
+            PathBuf::from("/opt/codewire/cloud-hypervisor"),
+            vec![
+                OsString::from("--restore"),
+                OsString::from(
+                    "source_url=file:///state/restore-in,prefault=off,memory_restore_mode=copyonwrite,resume=true",
+                ),
+            ],
+        );
+        assert!(matches!(
+            cold_with_restore.validate_allowlist(),
+            Err(CloudHypervisorConfigError::ForbiddenDevice(ref flag)) if flag == "--restore"
+        ));
+
+        // Restore CommandSpec must reject forbidden device flags like --net.
+        let mut with_net = restore_arguments(
+            Path::new("/run/codewire/api/api.sock"),
+            Path::new("/state/runtime/restore-in"),
+            RestoreMemoryMode::CopyOnWrite,
+        )
+        .unwrap();
+        with_net.push(OsString::from("--net"));
+        with_net.push(OsString::from("tap=tap0"));
+        let net_spec =
+            CommandSpec::restore(PathBuf::from("/opt/codewire/cloud-hypervisor"), with_net);
+        assert!(matches!(
+            net_spec.validate_allowlist(),
+            Err(CloudHypervisorConfigError::ForbiddenDevice(ref flag)) if flag == "--net"
+        ));
+
+        // Restore CommandSpec must reject --seccomp false and prefault=on.
+        let bad_seccomp = CommandSpec::restore(
+            PathBuf::from("/opt/codewire/cloud-hypervisor"),
+            vec![
+                OsString::from("--api-socket"),
+                OsString::from("path=/run/codewire/api/api.sock"),
+                OsString::from("--restore"),
+                OsString::from(
+                    "source_url=file:///state/restore-in,prefault=off,memory_restore_mode=copyonwrite,resume=true",
+                ),
+                OsString::from("--seccomp"),
+                OsString::from("false"),
+            ],
+        );
+        assert!(matches!(
+            bad_seccomp.validate_allowlist(),
+            Err(CloudHypervisorConfigError::InvalidSeccompValue)
+        ));
+
+        let eager_prefault = CommandSpec::restore(
+            PathBuf::from("/opt/codewire/cloud-hypervisor"),
+            vec![
+                OsString::from("--api-socket"),
+                OsString::from("path=/run/codewire/api/api.sock"),
+                OsString::from("--restore"),
+                OsString::from(
+                    "source_url=file:///state/restore-in,prefault=on,memory_restore_mode=copyonwrite,resume=true",
+                ),
+                OsString::from("--seccomp"),
+                OsString::from("true"),
+            ],
+        );
+        assert!(matches!(
+            eager_prefault.validate_allowlist(),
+            Err(CloudHypervisorConfigError::InvalidFlagValue { flag: "--restore" })
+        ));
     }
 }

@@ -667,3 +667,76 @@ async fn warm_pool_refill_pauses_under_nvme_admission_pressure_and_resumes_when_
         "80% NVMe usage must allow warm-pool refills again"
     );
 }
+
+#[test]
+fn holder_mode_disables_local_warm_pool_readiness_gate_while_preserving_direct_mode() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+    use std::time::Duration;
+
+    use crate::warm_pool_metrics::{WarmPoolMetrics, WarmPoolReadinessReason};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let make_pool = || {
+        Arc::new(super::WarmPoolState {
+            targets: vec![super::WarmPoolTarget {
+                shape: WarmPoolShape {
+                    vcpus: 2,
+                    memory_mib: 1024,
+                    disk_gib: 10,
+                },
+                count: 4,
+            }],
+            universal_enabled: true,
+            memory_cap: crate::memory_budget::WarmPoolMemoryCap {
+                max_memory_mib: None,
+                max_memory_percent: Some(100),
+            },
+            cow_working_set_mib: 128,
+            ready: Mutex::new(HashMap::new()),
+            in_flight_memory_mib: AtomicU32::new(0),
+            in_flight_standbys: Mutex::new(HashMap::new()),
+            refill_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            in_flight_done: tokio::sync::Notify::new(),
+            oci_lru_max: 0,
+            oci_lru_ttl: Duration::from_secs(600),
+            oci_targets: Mutex::new(VecDeque::new()),
+            paused: AtomicBool::new(false),
+            refill_notify: tokio::sync::Notify::new(),
+            uid_pool: Arc::new(crate::uid_pool::UidPool::new(210_000, 4).unwrap()),
+            next_seq: AtomicU64::new(1),
+        })
+    };
+
+    // Direct mode (holder: None): warm-pool target_total is advertised and
+    // /v1/readyz fails closed until the first standby boots.
+    let mut direct_backend = test_hosted_backend(tmp.path());
+    direct_backend.warm_pool = Some(make_pool());
+    let direct_metrics = Arc::new(WarmPoolMetrics::new().expect("direct metrics"));
+    direct_backend.set_warm_pool_metrics(Arc::clone(&direct_metrics));
+    let direct_readiness = direct_metrics.readiness();
+    assert_eq!(direct_readiness.target_total, 4);
+    assert!(!direct_readiness.ready);
+    assert_eq!(
+        direct_readiness.reason,
+        WarmPoolReadinessReason::WarmPoolAwaitingFirstBoot
+    );
+
+    // Holder mode (holder: Some): local non-holder warm-pool standbys are
+    // disabled so set_warm_pool_metrics must advertise target_total = 0 and
+    // keep /v1/readyz ready (200 OK) instead of deadlocking at 503 forever.
+    let holder = Arc::new(crate::holder_client::HolderBridge::for_test(
+        tmp.path().join("holder.sock"),
+    ));
+    let mut holder_backend = test_hosted_backend(tmp.path()).with_holder(holder);
+    holder_backend.warm_pool = Some(make_pool());
+    let holder_metrics = Arc::new(WarmPoolMetrics::new().expect("holder metrics"));
+    holder_backend.set_warm_pool_metrics(Arc::clone(&holder_metrics));
+    let holder_readiness = holder_metrics.readiness();
+    assert_eq!(holder_readiness.target_total, 0);
+    assert!(holder_readiness.ready);
+    assert_eq!(
+        holder_readiness.reason,
+        WarmPoolReadinessReason::WarmPoolDisabled
+    );
+}

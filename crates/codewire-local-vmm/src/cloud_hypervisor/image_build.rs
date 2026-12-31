@@ -166,6 +166,7 @@ impl ImageBuildVmConfig {
             expected_nested_kvm: false,
             landlock_rules: Vec::new(),
             confidential_sev_snp: false,
+            restore_mode: false,
         };
         command.validate_allowlist()?;
         Ok(command)

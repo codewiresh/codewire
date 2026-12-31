@@ -81,6 +81,17 @@ impl std::fmt::Debug for HolderBridge {
 }
 
 impl HolderBridge {
+    /// Construct an unconnected bridge stub for unit tests that only inspect
+    /// holder-mode configuration without issuing RPCs over `holder.sock`.
+    #[cfg(all(test, feature = "hosted-guest"))]
+    pub(crate) fn for_test(socket_path: PathBuf) -> Self {
+        Self {
+            socket_path,
+            #[cfg(target_os = "linux")]
+            client: Mutex::new(None),
+        }
+    }
+
     /// Connect to `holder.sock` and verify readiness via `Ping`.
     pub fn connect(socket_path: PathBuf) -> Result<Self, WorkerError> {
         #[cfg(target_os = "linux")]

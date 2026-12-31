@@ -2513,17 +2513,34 @@ impl HostedGuestVmmBackend {
         }
     }
 
+    /// Whether the local in-process warm-pool standby loop is active.
+    ///
+    /// When `cw-metal-holder` is wired (`self.holder.is_some()`), workload VMs
+    /// must spawn inside `cw-metal-holder` so they survive `cw-metal-worker`
+    /// restarts (#8109), so local direct-child warm standbys are disabled while
+    /// automatic golden snapshots remain active for fast holder-supervised
+    /// warm forks.
+    fn local_warm_pool_enabled(&self) -> bool {
+        self.warm_pool.is_some() && self.holder.is_none()
+    }
+
     /// Attach the worker's warm-pool Prometheus/readiness metrics so `:9461`
     /// and `/v1/readyz` reflect live standby boot outcomes (#8109).
     pub fn set_warm_pool_metrics(&self, metrics: Arc<crate::warm_pool_metrics::WarmPoolMetrics>) {
-        let target_total = self.warm_pool.as_ref().map_or(0_u64, |pool| {
-            pool.targets
-                .iter()
-                .map(|t| u64::try_from(t.count).unwrap_or(u64::MAX))
-                .fold(0_u64, u64::saturating_add)
-        });
+        let target_total = if self.local_warm_pool_enabled() {
+            self.warm_pool.as_ref().map_or(0_u64, |pool| {
+                pool.targets
+                    .iter()
+                    .map(|t| u64::try_from(t.count).unwrap_or(u64::MAX))
+                    .fold(0_u64, u64::saturating_add)
+            })
+        } else {
+            0
+        };
         metrics.set_target_total(target_total);
-        if let Some(pool) = &self.warm_pool {
+        if self.local_warm_pool_enabled()
+            && let Some(pool) = &self.warm_pool
+        {
             let ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
             let total_ready = ready
                 .values()
@@ -2638,17 +2655,22 @@ impl HostedGuestVmmBackend {
     /// is configured) and automatic golden snapshot capture (when
     /// `CW_METAL_AUTO_GOLDEN_SNAPSHOT=true`).
     pub fn start_warm_pool(self: &Arc<Self>) {
-        if let Some(pool) = &self.warm_pool
-            && self.holder.is_none()
-        {
-            tracing::info!(
-                shapes = ?pool.targets,
-                "cw-metal-worker local systemd warm pool enabled"
-            );
-            let backend = Arc::clone(self);
-            tokio::spawn(async move {
-                backend.warm_pool_refill_loop().await;
-            });
+        if let Some(pool) = &self.warm_pool {
+            if self.holder.is_none() {
+                tracing::info!(
+                    shapes = ?pool.targets,
+                    "cw-metal-worker local systemd warm pool enabled"
+                );
+                let backend = Arc::clone(self);
+                tokio::spawn(async move {
+                    backend.warm_pool_refill_loop().await;
+                });
+            } else {
+                tracing::info!(
+                    configured_shapes = ?pool.targets,
+                    "cw-metal-worker local systemd warm pool disabled while cw-metal-holder is active; using golden snapshot forks for holder-supervised warm boots"
+                );
+            }
         }
         if let Some(golden) = &self.golden_snapshots {
             tracing::info!(
