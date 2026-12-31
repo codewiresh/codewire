@@ -7,5 +7,6 @@ pub mod error;
 pub mod peer_auth;
 pub mod procfs;
 pub mod protocol;
+pub mod rlimit;
 pub mod server;
 pub mod wire;

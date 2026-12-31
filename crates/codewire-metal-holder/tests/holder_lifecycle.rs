@@ -998,3 +998,107 @@ fn holder_memory_telemetry_rpc_and_vm_oom_isolation() {
     shutdown.trigger().expect("shutdown");
     server_thread.join().expect("join").expect("clean exit");
 }
+
+#[test]
+fn teardown_storm_with_slow_cgroup_drain_does_not_stall_concurrent_rpcs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("holder.sock");
+    let cg_root = dir.path().join("cgroup");
+    let workdir = dir.path().join("work");
+    fs::create_dir_all(&cg_root).expect("mkdir cg_root");
+    fs::create_dir_all(&workdir).expect("mkdir workdir");
+
+    let (sock_path, shutdown, server_thread) = spawn_test_server(HolderConfig {
+        socket_path: sock_path,
+        cgroup_root: Some(cg_root.clone()),
+        peer_auth: PeerAuthPolicy::for_uid(current_euid()),
+    });
+
+    let mut spawner = HolderClient::connect(&sock_path).expect("spawner connect");
+    let limits = CgroupLimits {
+        cpu_quota_us: 100_000,
+        cpu_period_us: DEFAULT_CPU_PERIOD_US,
+        memory_max_bytes: 256 * 1024 * 1024,
+        memory_high_bytes: None,
+        pids_max: 128,
+        io_weight: None,
+    };
+
+    // Spawn 12 VMs with synthetic cgroup.procs populated so each
+    // kill_and_remove_cgroup exercises the full 500ms drain poll.
+    // On a blocking single-threaded epoll loop, 12 * 500ms = 6.0s stall.
+    let vm_count = 12_usize;
+    let mut vm_ids = Vec::with_capacity(vm_count);
+    for idx in 0..vm_count {
+        let vm_id = format!("vm-storm-{idx:02}");
+        let spawned = spawner
+            .spawn_vm(SpawnVmRequest {
+                vm_id: vm_id.clone(),
+                role: VmRole::Workload,
+                supervisor: ProcessSpec {
+                    program: PathBuf::from("/bin/sleep"),
+                    args: vec!["60".to_owned()],
+                    env: vec![],
+                    working_dir: workdir.clone(),
+                    uid: None,
+                    gid: None,
+                },
+                launcher: None,
+                cgroup_limits: Some(limits),
+                direct_udp_port: None,
+                vsock_api_socket_path: None,
+                capture_stdio: false,
+                pipe_stdin: false,
+                launcher_fd_env_var: None,
+                launcher_isolate_netns: false,
+                runtime_artifact_sha256: None,
+                image_disk_build_id: None,
+            })
+            .expect("spawn storm vm");
+        let cg_dir = spawned.cgroup_path.expect("cgroup path");
+        fs::write(cg_dir.join("cgroup.procs"), "99999\n").expect("seed cgroup.procs");
+        vm_ids.push(vm_id);
+    }
+    drop(spawner);
+
+    // Fire all 12 teardowns concurrently with 0ms grace so every VM enters
+    // cgroup drain immediately.
+    let storm_started = Instant::now();
+    let teardown_handles: Vec<_> = vm_ids
+        .into_iter()
+        .map(|vm_id| {
+            let sock = sock_path.clone();
+            thread::spawn(move || {
+                let mut c = HolderClient::connect(&sock).expect("teardown client connect");
+                c.teardown_vm(&vm_id, Some(0)).expect("teardown_vm")
+            })
+        })
+        .collect();
+
+    // Give teardown RPCs a moment to reach the holder, then verify Ping is
+    // served promptly by the epoll loop while cgroup drains run off-thread.
+    thread::sleep(Duration::from_millis(40));
+    let mut ping_client = HolderClient::connect(&sock_path).expect("ping client connect");
+    let ping_started = Instant::now();
+    let health = ping_client.ping().expect("ping during teardown storm");
+    let ping_elapsed = ping_started.elapsed();
+    assert!(health.ready);
+    assert!(
+        ping_elapsed < Duration::from_millis(300),
+        "epoll loop stalled during cgroup drain teardown storm: ping took {ping_elapsed:?}"
+    );
+
+    for handle in teardown_handles {
+        let resp = handle.join().expect("join teardown thread");
+        assert!(resp.vm_id.starts_with("vm-storm-"));
+    }
+    let storm_elapsed = storm_started.elapsed();
+    assert!(
+        storm_elapsed < Duration::from_millis(3_000),
+        "12-VM cgroup drain storm should parallelize off-thread (<3s vs 6s serial), took {storm_elapsed:?}"
+    );
+
+    drop(ping_client);
+    shutdown.trigger().expect("shutdown");
+    server_thread.join().expect("join").expect("clean exit");
+}

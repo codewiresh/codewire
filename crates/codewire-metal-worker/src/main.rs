@@ -345,6 +345,21 @@ async fn async_main() -> anyhow::Result<()> {
 async fn run_worker() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     spawn_pid1_orphan_zombie_reaper();
+    #[cfg(target_os = "linux")]
+    match codewire_metal_holder::rlimit::raise_nofile_rlimit(
+        codewire_metal_holder::rlimit::MIN_NOFILE_SOFT_LIMIT,
+    ) {
+        Ok((soft, hard)) => {
+            tracing::info!(
+                nofile_soft = soft,
+                nofile_hard = hard,
+                "configured cw-metal-worker RLIMIT_NOFILE"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "failed raising cw-metal-worker RLIMIT_NOFILE");
+        }
+    }
 
     let cli = Cli::parse();
     let node_name = env_or(

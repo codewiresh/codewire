@@ -2,7 +2,7 @@
 
 #[cfg(target_os = "linux")]
 pub mod linux {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::fs;
     use std::io;
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
@@ -11,6 +11,8 @@ pub mod linux {
     use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use rustix::event::epoll::{self, CreateFlags, Event, EventData, EventFlags};
@@ -31,9 +33,11 @@ pub mod linux {
 
     const TOKEN_LISTENER: u64 = 1;
     const TOKEN_SHUTDOWN: u64 = 2;
+    const TOKEN_TEARDOWN_DONE: u64 = 3;
     const TOKEN_PIDFD_BASE: u64 = 1 << 20;
     const TOKEN_CLIENT_BASE: u64 = 1 << 40;
     const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+    const TEARDOWN_WORKER_THREADS: usize = 8;
 
     /// Runtime configuration for [`HolderServer`].
     #[derive(Clone, Debug)]
@@ -111,6 +115,186 @@ pub mod linux {
         Launcher,
     }
 
+    struct TeardownFinalizeJob {
+        vm_id: String,
+        client: Option<(u64, UnixStream)>,
+        exited_cleanly: bool,
+        supervisor_to_reap: Option<Child>,
+        launcher_to_reap: Option<Child>,
+        cgroup_path: Option<PathBuf>,
+        vsock_api_socket_path: Option<PathBuf>,
+    }
+
+    struct TeardownCompleted {
+        vm_id: String,
+        client: (u64, UnixStream),
+        exited_cleanly: bool,
+        cgroup_killed: bool,
+    }
+
+    struct TeardownQueueState {
+        jobs: VecDeque<TeardownFinalizeJob>,
+        shutdown: bool,
+    }
+
+    /// Bounded background worker pool that executes blocking child `wait()`
+    /// reaps and cgroup drain/removal off the single-threaded `epoll` loop,
+    /// waking `epoll` via an `eventfd` when client replies are ready.
+    struct TeardownPool {
+        queue: Arc<(Mutex<TeardownQueueState>, Condvar)>,
+        completed: Arc<Mutex<VecDeque<TeardownCompleted>>>,
+        workers: Vec<thread::JoinHandle<()>>,
+    }
+
+    impl TeardownPool {
+        fn new(done_eventfd: OwnedFd) -> Result<Self, HolderError> {
+            let queue = Arc::new((
+                Mutex::new(TeardownQueueState {
+                    jobs: VecDeque::new(),
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            ));
+            let completed = Arc::new(Mutex::new(VecDeque::new()));
+            let notify_fd = Arc::new(done_eventfd);
+            let mut workers = Vec::with_capacity(TEARDOWN_WORKER_THREADS);
+
+            for idx in 0..TEARDOWN_WORKER_THREADS {
+                let queue_ref = Arc::clone(&queue);
+                let completed_ref = Arc::clone(&completed);
+                let notify_ref = Arc::clone(&notify_fd);
+                let handle = thread::Builder::new()
+                    .name(format!("holder-teardown-{idx}"))
+                    .spawn(move || {
+                        loop {
+                            let job = {
+                                let (lock, cvar) = &*queue_ref;
+                                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                                loop {
+                                    if let Some(job) = state.jobs.pop_front() {
+                                        break Some(job);
+                                    }
+                                    if state.shutdown {
+                                        break None;
+                                    }
+                                    state =
+                                        cvar.wait(state).unwrap_or_else(PoisonError::into_inner);
+                                }
+                            };
+                            let Some(job) = job else {
+                                break;
+                            };
+                            run_teardown_finalize_job(job, &completed_ref, notify_ref.as_fd());
+                        }
+                    })
+                    .map_err(HolderError::Io)?;
+                workers.push(handle);
+            }
+
+            Ok(Self {
+                queue,
+                completed,
+                workers,
+            })
+        }
+
+        fn submit(&self, job: TeardownFinalizeJob) {
+            let (lock, cvar) = &*self.queue;
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.jobs.push_back(job);
+            cvar.notify_one();
+        }
+
+        fn drain_completed(&self) -> Vec<TeardownCompleted> {
+            let mut guard = self
+                .completed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.drain(..).collect()
+        }
+    }
+
+    impl Drop for TeardownPool {
+        fn drop(&mut self) {
+            {
+                let (lock, cvar) = &*self.queue;
+                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                state.shutdown = true;
+                cvar.notify_all();
+            }
+            for worker in self.workers.drain(..) {
+                // Best-effort join on server shutdown.
+                let _ = worker.join();
+            }
+        }
+    }
+
+    fn run_teardown_finalize_job(
+        mut job: TeardownFinalizeJob,
+        completed: &Mutex<VecDeque<TeardownCompleted>>,
+        notify_fd: BorrowedFd<'_>,
+    ) {
+        if let Some(mut sup) = job.supervisor_to_reap.take() {
+            // Reap SIGKILLed direct child off the epoll thread.
+            let _ = sup.wait();
+        }
+        if let Some(mut launcher) = job.launcher_to_reap.take() {
+            // Reap SIGKILLed direct child off the epoll thread.
+            let _ = launcher.wait();
+        }
+        let cgroup_killed = match &job.cgroup_path {
+            Some(cg_dir) => cgroup::kill_and_remove_cgroup(cg_dir).unwrap_or(false),
+            None => false,
+        };
+        if let Some(sock_path) = &job.vsock_api_socket_path {
+            // Best-effort removal of holder-owned vsock_api socket on teardown.
+            let _ = fs::remove_file(sock_path);
+        }
+        if let Some(client) = job.client.take() {
+            completed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_back(TeardownCompleted {
+                    vm_id: job.vm_id,
+                    client,
+                    exited_cleanly: job.exited_cleanly,
+                    cgroup_killed,
+                });
+            // Best-effort eventfd wakeup; non-blocking eventfd only fails if
+            // saturated, in which case epoll is already readable.
+            let _ = write_eventfd_one(notify_fd);
+        }
+    }
+
+    fn write_eventfd_one(fd: BorrowedFd<'_>) -> io::Result<()> {
+        let val: u64 = 1;
+        let bytes = val.to_ne_bytes();
+        // SAFETY: `bytes` is a valid 8-byte buffer for writing to an `eventfd`.
+        let rc = unsafe {
+            libc::write(
+                fd.as_raw_fd(),
+                bytes.as_ptr().cast::<libc::c_void>(),
+                bytes.len(),
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn drain_eventfd(fd: BorrowedFd<'_>) {
+        let mut buf = [0_u8; 8];
+        // SAFETY: `buf` is a valid 8-byte buffer for reading from a non-blocking `eventfd`.
+        let _ = unsafe {
+            libc::read(
+                fd.as_raw_fd(),
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+            )
+        };
+    }
+
     /// Synchronous single-threaded `epoll` server that owns VM process groups
     /// across `cw-metal-worker` restarts.
     pub struct HolderServer {
@@ -119,6 +303,8 @@ pub mod linux {
         listener: UnixListener,
         epoll_fd: OwnedFd,
         shutdown_fd: OwnedFd,
+        teardown_done_fd: OwnedFd,
+        teardown_pool: TeardownPool,
         started_at: Instant,
         next_client_token: u64,
         next_pidfd_token: u64,
@@ -161,6 +347,10 @@ pub mod linux {
             let epoll_fd = epoll::create(CreateFlags::CLOEXEC).map_err(io::Error::from)?;
             let shutdown_fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
                 .map_err(io::Error::from)?;
+            let teardown_done_fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
+                .map_err(io::Error::from)?;
+            let teardown_notify_fd = dup_fd_cloexec(teardown_done_fd.as_fd())?;
+            let teardown_pool = TeardownPool::new(teardown_notify_fd)?;
 
             epoll::add(
                 epoll_fd.as_fd(),
@@ -178,12 +368,22 @@ pub mod linux {
             )
             .map_err(io::Error::from)?;
 
+            epoll::add(
+                epoll_fd.as_fd(),
+                teardown_done_fd.as_fd(),
+                EventData::new_u64(TOKEN_TEARDOWN_DONE),
+                EventFlags::IN,
+            )
+            .map_err(io::Error::from)?;
+
             Ok(Self {
                 config,
                 effective_cgroup_root,
                 listener,
                 epoll_fd,
                 shutdown_fd,
+                teardown_done_fd,
+                teardown_pool,
                 started_at: Instant::now(),
                 next_client_token: TOKEN_CLIENT_BASE,
                 next_pidfd_token: TOKEN_PIDFD_BASE,
@@ -233,6 +433,8 @@ pub mod linux {
                         should_exit = true;
                     } else if token == TOKEN_LISTENER {
                         self.accept_pending_clients();
+                    } else if token == TOKEN_TEARDOWN_DONE {
+                        self.handle_teardown_completions();
                     } else if token >= TOKEN_CLIENT_BASE {
                         self.handle_client_event(token);
                     } else if token >= TOKEN_PIDFD_BASE {
@@ -339,20 +541,38 @@ pub mod linux {
             match role {
                 PidfdRole::Supervisor => {
                     if let Some(mut vm) = self.vms.remove(&vm_id) {
-                        // Best-effort epoll delete and child reap.
+                        // Best-effort epoll delete and non-blocking child reap.
                         let _ = epoll::delete(self.epoll_fd.as_fd(), vm.supervisor.pidfd.as_fd());
-                        let _ = vm.supervisor.child.try_wait();
-                        if let Some(mut launcher) = vm.launcher.take() {
+                        let supervisor_to_reap = match vm.supervisor.child.try_wait() {
+                            Ok(Some(_)) => None,
+                            _ => Some(vm.supervisor.child),
+                        };
+                        let launcher_to_reap = if let Some(mut launcher) = vm.launcher.take() {
                             self.pidfd_index.remove(&launcher.epoll_token);
                             let _ = epoll::delete(self.epoll_fd.as_fd(), launcher.pidfd.as_fd());
                             send_pidfd_signal(&launcher.pidfd, launcher.pid, libc::SIGKILL);
-                            let _ = launcher.child.wait();
-                        }
-                        if let Some(sock_path) = &vm.vsock_api_socket_path {
+                            match launcher.child.try_wait() {
+                                Ok(Some(_)) => None,
+                                _ => Some(launcher.child),
+                            }
+                        } else {
+                            None
+                        };
+                        if supervisor_to_reap.is_some()
+                            || launcher_to_reap.is_some()
+                            || vm.cgroup_path.is_some()
+                        {
+                            self.teardown_pool.submit(TeardownFinalizeJob {
+                                vm_id: vm.vm_id,
+                                client: None,
+                                exited_cleanly: true,
+                                supervisor_to_reap,
+                                launcher_to_reap,
+                                cgroup_path: vm.cgroup_path,
+                                vsock_api_socket_path: vm.vsock_api_socket_path,
+                            });
+                        } else if let Some(sock_path) = &vm.vsock_api_socket_path {
                             let _ = fs::remove_file(sock_path);
-                        }
-                        if let Some(cg_path) = &vm.cgroup_path {
-                            let _ = cgroup::kill_and_remove_cgroup(cg_path);
                         }
                     }
                 }
@@ -513,7 +733,7 @@ pub mod linux {
                     {
                         Ok(tracked) => Some(tracked),
                         Err(err) => {
-                            cleanup_spawn_artifacts(&cgroup_path, &req.vsock_api_socket_path);
+                            self.cleanup_spawn_artifacts(cgroup_path, req.vsock_api_socket_path);
                             return Err(err);
                         }
                     }
@@ -537,7 +757,7 @@ pub mod linux {
                     if let Some(tracked) = launcher {
                         self.abort_tracked_process(tracked);
                     }
-                    cleanup_spawn_artifacts(&cgroup_path, &req.vsock_api_socket_path);
+                    self.cleanup_spawn_artifacts(cgroup_path, req.vsock_api_socket_path);
                     return Err(err);
                 }
             };
@@ -550,7 +770,7 @@ pub mod linux {
                         if let Some(tracked) = launcher {
                             self.abort_tracked_process(tracked);
                         }
-                        cleanup_spawn_artifacts(&cgroup_path, &req.vsock_api_socket_path);
+                        self.cleanup_spawn_artifacts(cgroup_path, req.vsock_api_socket_path);
                         return Err(err);
                     }
                 };
@@ -632,11 +852,41 @@ pub mod linux {
             })
         }
 
+        fn cleanup_spawn_artifacts(
+            &self,
+            cgroup_path: Option<PathBuf>,
+            vsock_path: Option<PathBuf>,
+        ) {
+            if cgroup_path.is_some() {
+                self.teardown_pool.submit(TeardownFinalizeJob {
+                    vm_id: String::new(),
+                    client: None,
+                    exited_cleanly: false,
+                    supervisor_to_reap: None,
+                    launcher_to_reap: None,
+                    cgroup_path,
+                    vsock_api_socket_path: vsock_path,
+                });
+            } else if let Some(path) = vsock_path {
+                let _ = fs::remove_file(path);
+            }
+        }
+
         fn abort_tracked_process(&mut self, mut proc: TrackedProcess) {
             self.pidfd_index.remove(&proc.epoll_token);
             let _ = epoll::delete(self.epoll_fd.as_fd(), proc.pidfd.as_fd());
             send_pidfd_signal(&proc.pidfd, proc.pid, libc::SIGKILL);
-            let _ = proc.child.wait();
+            if !matches!(proc.child.try_wait(), Ok(Some(_))) {
+                self.teardown_pool.submit(TeardownFinalizeJob {
+                    vm_id: String::new(),
+                    client: None,
+                    exited_cleanly: false,
+                    supervisor_to_reap: Some(proc.child),
+                    launcher_to_reap: None,
+                    cgroup_path: None,
+                    vsock_api_socket_path: None,
+                });
+            }
         }
 
         fn handle_get_memory_telemetry(&self) -> MemoryTelemetryResponse {
@@ -863,6 +1113,19 @@ pub mod linux {
             }
         }
 
+        fn handle_teardown_completions(&mut self) {
+            drain_eventfd(self.teardown_done_fd.as_fd());
+            for done in self.teardown_pool.drain_completed() {
+                let (token, stream) = done.client;
+                let response = HolderResponse::TeardownVm(TeardownVmResponse {
+                    vm_id: done.vm_id,
+                    exited_cleanly: done.exited_cleanly,
+                    cgroup_killed: done.cgroup_killed,
+                });
+                self.send_client_reply(token, stream, &response, Vec::new());
+            }
+        }
+
         fn finalize_pending_teardown(&mut self, mut pending: PendingTeardown) {
             if !pending.sup_exited && matches!(pending.supervisor.child.try_wait(), Ok(Some(_))) {
                 pending.sup_exited = true;
@@ -879,45 +1142,61 @@ pub mod linux {
             self.pidfd_index.remove(&pending.supervisor.epoll_token);
             // Best-effort epoll delete before escalating or dropping pidfd.
             let _ = epoll::delete(self.epoll_fd.as_fd(), pending.supervisor.pidfd.as_fd());
-            if !pending.sup_exited {
+            let supervisor_to_reap = if !pending.sup_exited {
                 send_pidfd_signal(
                     &pending.supervisor.pidfd,
                     pending.supervisor.pid,
                     libc::SIGKILL,
                 );
-                // Reap SIGKILLed direct child; returns promptly once kernel terminates it.
-                let _ = pending.supervisor.child.wait();
-            }
+                Some(pending.supervisor.child)
+            } else {
+                None
+            };
 
-            if let Some(mut launcher) = pending.launcher.take() {
+            let launcher_to_reap = if let Some(launcher) = pending.launcher.take() {
                 self.pidfd_index.remove(&launcher.epoll_token);
                 // Best-effort epoll delete before escalating or dropping pidfd.
                 let _ = epoll::delete(self.epoll_fd.as_fd(), launcher.pidfd.as_fd());
                 if !pending.launch_exited {
                     send_pidfd_signal(&launcher.pidfd, launcher.pid, libc::SIGKILL);
-                    // Reap SIGKILLed direct child.
-                    let _ = launcher.child.wait();
+                    Some(launcher.child)
+                } else {
+                    None
                 }
-            }
-
-            let cgroup_killed = match &pending.cgroup_path {
-                Some(cg_dir) => cgroup::kill_and_remove_cgroup(cg_dir).unwrap_or(false),
-                None => false,
+            } else {
+                None
             };
 
-            if let Some(sock_path) = &pending.vsock_api_socket_path {
-                // Best-effort removal of holder-owned vsock_api socket on teardown.
-                let _ = fs::remove_file(sock_path);
+            if supervisor_to_reap.is_none()
+                && launcher_to_reap.is_none()
+                && pending.cgroup_path.is_none()
+            {
+                if let Some(sock_path) = &pending.vsock_api_socket_path {
+                    // Best-effort removal of holder-owned vsock_api socket on teardown.
+                    let _ = fs::remove_file(sock_path);
+                }
+                if let Some((token, stream)) = pending.client {
+                    let response = HolderResponse::TeardownVm(TeardownVmResponse {
+                        vm_id: pending.vm_id,
+                        exited_cleanly,
+                        cgroup_killed: false,
+                    });
+                    self.send_client_reply(token, stream, &response, Vec::new());
+                }
+                return;
             }
 
-            if let Some((token, stream)) = pending.client {
-                let response = HolderResponse::TeardownVm(TeardownVmResponse {
-                    vm_id: pending.vm_id,
-                    exited_cleanly,
-                    cgroup_killed,
-                });
-                self.send_client_reply(token, stream, &response, Vec::new());
-            }
+            // Offload blocking child.wait() and cgroup drain/removal to the
+            // background teardown pool so a teardown storm never stalls epoll.
+            self.teardown_pool.submit(TeardownFinalizeJob {
+                vm_id: pending.vm_id,
+                client: pending.client,
+                exited_cleanly,
+                supervisor_to_reap,
+                launcher_to_reap,
+                cgroup_path: pending.cgroup_path,
+                vsock_api_socket_path: pending.vsock_api_socket_path,
+            });
         }
     }
 
@@ -1184,15 +1463,6 @@ pub mod linux {
             .map_err(|err| HolderError::Io(io::Error::from(err)))?;
         }
         Ok(OwnedFd::from(listener))
-    }
-
-    fn cleanup_spawn_artifacts(cgroup_path: &Option<PathBuf>, vsock_path: &Option<PathBuf>) {
-        if let Some(path) = vsock_path {
-            let _ = fs::remove_file(path);
-        }
-        if let Some(cg) = cgroup_path {
-            let _ = cgroup::kill_and_remove_cgroup(cg);
-        }
     }
 
     fn os_pipe_cloexec() -> Result<(OwnedFd, OwnedFd), HolderError> {

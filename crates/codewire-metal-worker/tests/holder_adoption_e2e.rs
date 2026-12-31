@@ -1330,3 +1330,353 @@ async fn hosted_guest_vmm_backend_wires_holder_bridge_for_adopt_and_teardown() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn create_vm_degrades_to_relay_when_direct_udp_pool_exhausted() {
+    use codewire_metal_worker::direct_udp::DIRECT_UDP_RELAY_FALLBACK_METRIC;
+    use codewire_metal_worker::types::CreateVmRequest;
+    use codewire_metal_worker::vmm::InProcessVmmBackend;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let state_root = tmp.path().join("state");
+    let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe free port");
+    let single_port = probe
+        .local_addr()
+        .expect("local addr")
+        .port()
+        .clamp(1024, u16::MAX - 1);
+    drop(probe);
+
+    let pool = DirectUdpPortPool::new(DirectUdpConfig {
+        advertise_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)),
+        bind_ip: Ipv4Addr::LOCALHOST,
+        port_start: single_port,
+        port_end: single_port,
+    })
+    .expect("single-port direct-UDP pool");
+
+    let config = WorkerConfig {
+        node_name: "metal-udp-fallback-test".to_owned(),
+        state_root: state_root.clone(),
+        kernel_path: state_root.join("vmlinux"),
+        snapshot_root: state_root.join("snapshots"),
+        total_vcpus: 16,
+        total_memory_mib: 16_384,
+        max_vms: 16,
+        uid_base: 200_000,
+    };
+    let manager = MetalVmManager::new(
+        config,
+        Arc::new(InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        Arc::new(InProcessVmmBackend::default()),
+    )
+    .expect("init manager")
+    .with_direct_udp_pool(Arc::clone(&pool));
+
+    let make_req = |idx: u8| CreateVmRequest {
+        vm_id: format!("vm-udp-{idx}"),
+        environment_id: format!("env-udp-{idx}"),
+        organization_id: "org-1".to_owned(),
+        claim_uid: format!("claim-udp-{idx}"),
+        operation_generation: 1,
+        resources: VmResources {
+            vcpus: 2,
+            memory_mib: 512,
+            disk_gib: 10,
+        },
+        launch_mode: LaunchMode::ColdBoot,
+        image_digest: None,
+        image_ref: None,
+        daemon_token: format!("daemon-token-{idx}"),
+        egress_token: format!("egress-token-{idx}"),
+        sandbox_api_token: None,
+        tenant_vni: Some(2000 + u32::from(idx)),
+        virtual_ip: Some(Ipv4Addr::new(10, 240, 1, idx)),
+        migration_epoch: None,
+        dedicated_cpu: false,
+        confidential: None,
+        nested_kvm: false,
+        volumes: Vec::new(),
+        inline_binding: None,
+    };
+
+    // VM #1 takes the only direct-UDP port in the pool.
+    let vm1 = manager.create_vm(make_req(1)).await.expect("create vm1");
+    assert_eq!(
+        vm1.direct_udp_endpoint.as_deref(),
+        Some(format!("198.51.100.42:{single_port}")).as_deref()
+    );
+    assert_eq!(pool.active_leases(), 1);
+    assert_eq!(pool.relay_fallback_total(), 0);
+
+    // VM #2 must NOT fail with CapacityExhausted; it degrades gracefully to
+    // DERP/UDP-relay (direct_udp_endpoint = None) and increments the metric.
+    let vm2 = manager
+        .create_vm(make_req(2))
+        .await
+        .expect("create vm2 must degrade gracefully to relay");
+    assert!(
+        vm2.direct_udp_endpoint.is_none(),
+        "degraded VM must have no direct_udp_endpoint"
+    );
+    assert_eq!(pool.active_leases(), 1);
+    assert_eq!(pool.relay_fallback_total(), 1);
+
+    let metrics = manager.render_metrics().expect("render metrics");
+    assert!(
+        metrics.contains(&format!("{DIRECT_UDP_RELAY_FALLBACK_METRIC} 1")),
+        "expected relay fallback metric in Prometheus output, got:\n{metrics}"
+    );
+}
+
+#[tokio::test]
+async fn parallel_adoption_completes_healthy_vms_quickly_despite_wedged_vm() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_root = tmp.path().join("state");
+    std::fs::create_dir_all(state_root.join("vms")).expect("create vms dir");
+
+    let running_holder = RunningHolder::start(tmp.path());
+    let holder = Arc::new(
+        HolderBridge::connect(running_holder.socket_path.clone()).expect("connect holder"),
+    );
+    let store = ControlManifestStore::new(&state_root).expect("manifest store");
+
+    let mut mock_servers = Vec::new();
+    let healthy_count: u32 = 6;
+    let mut expected_adopted = Vec::new();
+
+    // Spawn 6 healthy VMs whose mock ch.sock takes 80ms each to reply, plus 1
+    // wedged VM whose mock ch.sock accepts connections and never replies.
+    for idx in 0..healthy_count {
+        let vm_id = format!("vm-par-{idx:02}");
+        expected_adopted.push(vm_id.clone());
+        let vm_dir = state_root.join("vms").join(&vm_id);
+        std::fs::create_dir_all(&vm_dir).expect("mkdir vm_dir");
+        let ch_sock = vm_dir.join("ch.sock");
+        let _ = std::fs::remove_file(&ch_sock);
+        let listener = UnixListener::bind(&ch_sock).expect("bind healthy ch.sock");
+        mock_servers.push(tokio::spawn(async move {
+            let body = r#"{"state":"Running","memory_actual_size":268435456}"#;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        }));
+
+        let spawned = holder
+            .spawn_vm(SpawnVmRequest {
+                vm_id: vm_id.clone(),
+                role: VmRole::Workload,
+                supervisor: ProcessSpec {
+                    program: PathBuf::from("/bin/sleep"),
+                    args: vec!["60".to_owned()],
+                    env: Vec::new(),
+                    working_dir: vm_dir.clone(),
+                    uid: None,
+                    gid: None,
+                },
+                launcher: None,
+                cgroup_limits: None,
+                direct_udp_port: None,
+                vsock_api_socket_path: None,
+                capture_stdio: false,
+                pipe_stdin: false,
+                launcher_fd_env_var: None,
+                launcher_isolate_netns: false,
+                runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+                image_disk_build_id: None,
+            })
+            .expect("spawn healthy vm");
+
+        let uid = 200_000 + idx;
+        let creds = ScopedVmCredentials::materialize(&vm_dir, "d", "e", uid, uid)
+            .expect("materialize creds");
+        store
+            .write_atomic(&VmControlManifest {
+                schema_version: CONTROL_MANIFEST_SCHEMA_VERSION,
+                vm_id,
+                environment_id: format!("env-par-{idx}"),
+                organization_id: "org-1".to_owned(),
+                claim_uid: format!("claim-par-{idx}"),
+                pod_uid: format!("claim-par-{idx}"),
+                incarnation_uid: None,
+                phase: VmPhase::Running,
+                launch_mode: LaunchMode::ColdBoot,
+                confidential: false,
+                nested_kvm: false,
+                migration_epoch: 1,
+                created_at: OffsetDateTime::now_utc(),
+                holder_vm_token: Some(spawned.holder_vm_token),
+                supervisor_pid: Some(spawned.supervisor_pid),
+                launcher_pid: None,
+                ch_pid: Some(spawned.supervisor_pid),
+                ch_start_ticks: Some(spawned.supervisor_start_ticks),
+                uid_slot: idx,
+                uid,
+                gid: uid,
+                cgroup_path: state_root.join(format!("cg/vm-par-{idx:02}")),
+                netns_path: None,
+                ch_api_socket: Some(ch_sock),
+                vsock_socket: Some(vm_dir.join("vsock.sock")),
+                disk_path: None,
+                dm_thin_lv: None,
+                attached_volumes: Vec::new(),
+                runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+                runtime_dir_name: None,
+                resources: VmResources {
+                    vcpus: 1,
+                    memory_mib: 256,
+                    disk_gib: 10,
+                },
+                baseline_cpu_quota_us: 100_000,
+                throttled_cpu_percent: None,
+                quarantined: false,
+                balloon_target_mib: 0,
+                direct_udp_port: None,
+                tenant_vni: 1100 + idx,
+                virtual_ip: Ipv4Addr::new(10, 240, 2, u8::try_from(idx + 1).unwrap()),
+                credentials: creds.persisted_hashes(),
+            })
+            .expect("write healthy manifest");
+    }
+
+    // Spawn 1 wedged VM whose ch.sock accepts and stalls indefinitely.
+    let wedged_id = "vm-par-wedged".to_owned();
+    let wedged_dir = state_root.join("vms").join(&wedged_id);
+    std::fs::create_dir_all(&wedged_dir).expect("mkdir wedged_dir");
+    let wedged_sock = wedged_dir.join("ch.sock");
+    let wedged_listener = UnixListener::bind(&wedged_sock).expect("bind wedged ch.sock");
+    mock_servers.push(tokio::spawn(async move {
+        let mut held_streams = Vec::new();
+        while let Ok((stream, _)) = wedged_listener.accept().await {
+            held_streams.push(stream);
+        }
+    }));
+    let wedged_spawn = holder
+        .spawn_vm(SpawnVmRequest {
+            vm_id: wedged_id.clone(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["60".to_owned()],
+                env: Vec::new(),
+                working_dir: wedged_dir.clone(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+            image_disk_build_id: None,
+        })
+        .expect("spawn wedged vm");
+    let wedged_creds = ScopedVmCredentials::materialize(&wedged_dir, "d", "e", 200_020, 200_020)
+        .expect("materialize wedged creds");
+    store
+        .write_atomic(&VmControlManifest {
+            schema_version: CONTROL_MANIFEST_SCHEMA_VERSION,
+            vm_id: wedged_id.clone(),
+            environment_id: "env-wedged".to_owned(),
+            organization_id: "org-1".to_owned(),
+            claim_uid: "claim-wedged".to_owned(),
+            pod_uid: "claim-wedged".to_owned(),
+            incarnation_uid: None,
+            phase: VmPhase::Running,
+            launch_mode: LaunchMode::ColdBoot,
+            confidential: false,
+            nested_kvm: false,
+            migration_epoch: 1,
+            created_at: OffsetDateTime::now_utc(),
+            holder_vm_token: Some(wedged_spawn.holder_vm_token),
+            supervisor_pid: Some(wedged_spawn.supervisor_pid),
+            launcher_pid: None,
+            ch_pid: Some(wedged_spawn.supervisor_pid),
+            ch_start_ticks: Some(wedged_spawn.supervisor_start_ticks),
+            uid_slot: 20,
+            uid: 200_020,
+            gid: 200_020,
+            cgroup_path: state_root.join("cg/vm-par-wedged"),
+            netns_path: None,
+            ch_api_socket: Some(wedged_sock),
+            vsock_socket: Some(wedged_dir.join("vsock.sock")),
+            disk_path: None,
+            dm_thin_lv: None,
+            attached_volumes: Vec::new(),
+            runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+            runtime_dir_name: None,
+            resources: VmResources {
+                vcpus: 1,
+                memory_mib: 256,
+                disk_gib: 10,
+            },
+            baseline_cpu_quota_us: 100_000,
+            throttled_cpu_percent: None,
+            quarantined: false,
+            balloon_target_mib: 0,
+            direct_udp_port: None,
+            tenant_vni: 1120,
+            virtual_ip: Ipv4Addr::new(10, 240, 2, 20),
+            credentials: wedged_creds.persisted_hashes(),
+        })
+        .expect("write wedged manifest");
+
+    let udp_cfg = DirectUdpConfig {
+        advertise_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 12)),
+        bind_ip: Ipv4Addr::LOCALHOST,
+        port_start: 45_300,
+        port_end: 45_399,
+    };
+    let proxy_cfg = Arc::new(MetalApiProxyConfig::with_source_factory(
+        None,
+        None,
+        Arc::new(|vm_id, _tok| {
+            Ok(Arc::new(MockTokenSource {
+                env_id: format!("env-{vm_id}"),
+                org_id: "org-1".to_owned(),
+            }))
+        }),
+    ));
+    let pool = DirectUdpPortPool::new(udp_cfg).expect("udp pool");
+    let worker = build_manager(&state_root, Arc::clone(&holder), pool, proxy_cfg);
+
+    let started = std::time::Instant::now();
+    let report = worker
+        .adopt_from_holder_with_timeout(Duration::from_millis(300))
+        .await
+        .expect("parallel adopt_from_holder_with_timeout");
+    let elapsed = started.elapsed();
+
+    assert_eq!(report.adopted_vms, expected_adopted);
+    assert_eq!(report.skipped_manifests.len(), 1);
+    assert_eq!(report.skipped_manifests[0].0, wedged_id);
+    assert!(
+        elapsed < Duration::from_millis(1_500),
+        "parallel adoption with 300ms per-VM timeout should complete quickly, took {elapsed:?}"
+    );
+
+    for vm_id in &expected_adopted {
+        worker.destroy_vm(vm_id).await.expect("destroy adopted vm");
+    }
+    for handle in mock_servers {
+        handle.abort();
+    }
+}

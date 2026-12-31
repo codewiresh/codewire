@@ -15,10 +15,12 @@
 //!   host-terminated tailnet; their WireGuard peer stays strictly inside
 //!   encrypted guest RAM.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail};
 use tokio::sync::watch;
@@ -42,6 +44,13 @@ pub const CW_METAL_TRANSPORT_ZONE_ENV: &str = "CW_METAL_TRANSPORT_ZONE";
 
 pub const DEFAULT_DIRECT_UDP_PORT_START: u16 = 32_000;
 pub const DEFAULT_DIRECT_UDP_PORT_END: u16 = 60_999;
+/// Short reuse cooldown applied when a direct-UDP port is released so a newly
+/// spawned VM cannot race into `EADDRINUSE` while the prior supervisor socket
+/// finishes closing.
+pub const DEFAULT_DIRECT_UDP_REUSE_COOLDOWN: Duration = Duration::from_secs(5);
+/// Prometheus counter incremented when direct-UDP port exhaustion degrades a
+/// VM to DERP/UDP-relay instead of failing VM creation.
+pub const DIRECT_UDP_RELAY_FALLBACK_METRIC: &str = "metal_worker_direct_udp_relay_fallback_total";
 
 /// Validated direct-UDP listener configuration for one `cw-metal-worker` node.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +141,7 @@ impl DirectUdpConfig {
 #[derive(Debug)]
 struct PoolState {
     in_use: HashSet<u16>,
+    cooling: HashMap<u16, Instant>,
     cursor: u16,
 }
 
@@ -139,17 +149,29 @@ struct PoolState {
 #[derive(Debug)]
 pub struct DirectUdpPortPool {
     config: DirectUdpConfig,
+    reuse_cooldown: Duration,
+    relay_fallback_total: AtomicU64,
     state: Mutex<PoolState>,
 }
 
 impl DirectUdpPortPool {
     pub fn new(config: DirectUdpConfig) -> anyhow::Result<Arc<Self>> {
+        Self::new_with_cooldown(config, DEFAULT_DIRECT_UDP_REUSE_COOLDOWN)
+    }
+
+    pub fn new_with_cooldown(
+        config: DirectUdpConfig,
+        reuse_cooldown: Duration,
+    ) -> anyhow::Result<Arc<Self>> {
         config.validate()?;
         let cursor = config.port_start;
         Ok(Arc::new(Self {
             config,
+            reuse_cooldown,
+            relay_fallback_total: AtomicU64::new(0),
             state: Mutex::new(PoolState {
                 in_use: HashSet::new(),
+                cooling: HashMap::new(),
                 cursor,
             }),
         }))
@@ -167,29 +189,53 @@ impl DirectUdpPortPool {
             .len()
     }
 
+    /// Record that a VM degraded to DERP/UDP-relay because the direct-UDP port
+    /// pool had no available port, returning the updated counter value.
+    pub fn record_relay_fallback(&self) -> u64 {
+        self.relay_fallback_total.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Total number of VMs degraded to DERP/UDP-relay due to direct-UDP pool
+    /// exhaustion on this worker.
+    pub fn relay_fallback_total(&self) -> u64 {
+        self.relay_fallback_total.load(Ordering::Acquire)
+    }
+
+    /// Render direct-UDP pool metrics in Prometheus text exposition format.
+    pub fn render_metrics(&self) -> String {
+        let fallbacks = self.relay_fallback_total();
+        format!(
+            "# HELP {DIRECT_UDP_RELAY_FALLBACK_METRIC} Total VMs degraded to DERP/UDP-relay due to direct-UDP port pool exhaustion.\n\
+             # TYPE {DIRECT_UDP_RELAY_FALLBACK_METRIC} counter\n\
+             {DIRECT_UDP_RELAY_FALLBACK_METRIC} {fallbacks}\n"
+        )
+    }
+
+    fn claim_next_port(&self) -> Option<u16> {
+        let span = usize::from(self.config.port_end - self.config.port_start) + 1;
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cooling.retain(|_, ready_at| *ready_at > now);
+        for _ in 0..span {
+            let port = state.cursor;
+            state.cursor = if port == self.config.port_end {
+                self.config.port_start
+            } else {
+                port + 1
+            };
+            if !state.cooling.contains_key(&port) && state.in_use.insert(port) {
+                return Some(port);
+            }
+        }
+        None
+    }
+
     /// Reserves an unused port from `[port_start..=port_end]` and binds an
     /// exclusive non-blocking UDP socket without `SO_REUSEADDR`/`SO_REUSEPORT`.
     pub fn allocate(self: &Arc<Self>) -> Result<DirectUdpLease, WorkerError> {
         let span = usize::from(self.config.port_end - self.config.port_start) + 1;
         for _ in 0..span {
-            let candidate = {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                let mut chosen = None;
-                for _ in 0..span {
-                    let port = state.cursor;
-                    state.cursor = if port == self.config.port_end {
-                        self.config.port_start
-                    } else {
-                        port + 1
-                    };
-                    if state.in_use.insert(port) {
-                        chosen = Some(port);
-                        break;
-                    }
-                }
-                chosen
-            };
-            let Some(port) = candidate else {
+            let Some(port) = self.claim_next_port() else {
                 return Err(WorkerError::CapacityExhausted(format!(
                     "direct-UDP port pool exhausted ({}..={})",
                     self.config.port_start, self.config.port_end
@@ -233,25 +279,7 @@ impl DirectUdpPortPool {
     /// `cw-metal-holder` can bind the exclusive UDP socket in its own process
     /// and survive worker restarts with zero dropped packets (#8109).
     pub fn allocate_port_only(self: &Arc<Self>) -> Result<DirectUdpLease, WorkerError> {
-        let span = usize::from(self.config.port_end - self.config.port_start) + 1;
-        let candidate = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut chosen = None;
-            for _ in 0..span {
-                let port = state.cursor;
-                state.cursor = if port == self.config.port_end {
-                    self.config.port_start
-                } else {
-                    port + 1
-                };
-                if state.in_use.insert(port) {
-                    chosen = Some(port);
-                    break;
-                }
-            }
-            chosen
-        };
-        let Some(port) = candidate else {
+        let Some(port) = self.claim_next_port() else {
             return Err(WorkerError::CapacityExhausted(format!(
                 "direct-UDP port pool exhausted ({}..={})",
                 self.config.port_start, self.config.port_end
@@ -284,6 +312,7 @@ impl DirectUdpPortPool {
                     "adopted direct-UDP port {port} is already reserved"
                 )));
             }
+            state.cooling.remove(&port);
         }
         let bind_addr = SocketAddrV4::new(self.config.bind_ip, port);
         let advertise_endpoint = SocketAddr::new(self.config.advertise_ip, port).to_string();
@@ -297,11 +326,13 @@ impl DirectUdpPortPool {
     }
 
     fn release(&self, port: u16) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .in_use
-            .remove(&port);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.in_use.remove(&port)
+            && !self.reuse_cooldown.is_zero()
+            && let Some(ready_at) = Instant::now().checked_add(self.reuse_cooldown)
+        {
+            state.cooling.insert(port, ready_at);
+        }
     }
 }
 
@@ -1231,12 +1262,15 @@ mod tests {
         let start = base_port.clamp(1024, u16::MAX - 2);
         let end = start + 1;
 
-        let pool = DirectUdpPortPool::new(DirectUdpConfig {
-            advertise_ip: "203.0.113.39".parse().unwrap(),
-            bind_ip: Ipv4Addr::LOCALHOST,
-            port_start: start,
-            port_end: end,
-        })
+        let pool = DirectUdpPortPool::new_with_cooldown(
+            DirectUdpConfig {
+                advertise_ip: "203.0.113.39".parse().unwrap(),
+                bind_ip: Ipv4Addr::LOCALHOST,
+                port_start: start,
+                port_end: end,
+            },
+            Duration::ZERO,
+        )
         .unwrap();
 
         let lease1 = pool.allocate().expect("first lease");
@@ -1271,6 +1305,40 @@ mod tests {
         drop(lease2);
         drop(lease3);
         assert_eq!(pool.active_leases(), 0);
+    }
+
+    #[test]
+    fn port_pool_enforces_reuse_cooldown_before_reallocating_port() {
+        let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = probe.local_addr().unwrap().port().clamp(1024, u16::MAX - 1);
+        drop(probe);
+
+        let pool = DirectUdpPortPool::new_with_cooldown(
+            DirectUdpConfig {
+                advertise_ip: "203.0.113.39".parse().unwrap(),
+                bind_ip: Ipv4Addr::LOCALHOST,
+                port_start: port,
+                port_end: port,
+            },
+            Duration::from_millis(80),
+        )
+        .unwrap();
+
+        let lease1 = pool.allocate().expect("initial lease");
+        assert_eq!(lease1.port(), port);
+        drop(lease1);
+        assert_eq!(pool.active_leases(), 0);
+
+        // Immediately after release, the port is held in cooldown to prevent
+        // EADDRINUSE races while the previous supervisor closes its socket.
+        assert!(
+            matches!(pool.allocate(), Err(WorkerError::CapacityExhausted(_))),
+            "released port must not be reallocated before cooldown expires"
+        );
+
+        std::thread::sleep(Duration::from_millis(100));
+        let lease2 = pool.allocate().expect("re-allocated after cooldown");
+        assert_eq!(lease2.port(), port);
     }
 
     #[test]

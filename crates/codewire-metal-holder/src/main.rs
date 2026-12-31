@@ -6,6 +6,7 @@ mod linux_main {
 
     use codewire_metal_holder::peer_auth::PeerAuthPolicy;
     use codewire_metal_holder::protocol::{DEFAULT_REQUIRED_SELINUX_CONTEXT, DEFAULT_REQUIRED_UID};
+    use codewire_metal_holder::rlimit::{MIN_NOFILE_SOFT_LIMIT, raise_nofile_rlimit};
     use codewire_metal_holder::server::linux::{HolderConfig, HolderServer};
 
     const DEFAULT_SOCKET_PATH: &str = "/var/lib/cw-metal-worker/holder.sock";
@@ -13,6 +14,9 @@ mod linux_main {
     pub(crate) fn run() -> Result<(), String> {
         let config = parse_args(std::env::args().skip(1))?;
         ignore_sigpipe();
+        if let Err(err) = raise_nofile_rlimit(MIN_NOFILE_SOFT_LIMIT) {
+            eprintln!("cw-metal-holder: failed raising RLIMIT_NOFILE: {err}");
+        }
         let mut server = HolderServer::bind(config).map_err(|err| format!("bind failed: {err}"))?;
         server
             .run()

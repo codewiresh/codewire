@@ -930,10 +930,24 @@ impl MetalVmManager {
         let Some(pool) = self.direct_udp_pool.as_ref() else {
             return Ok(None);
         };
-        if self.holder.is_some() {
-            pool.allocate_port_only().map(Some)
+        let alloc = if self.holder.is_some() {
+            pool.allocate_port_only()
         } else {
-            pool.allocate().map(Some)
+            pool.allocate()
+        };
+        match alloc {
+            Ok(lease) => Ok(Some(lease)),
+            Err(WorkerError::CapacityExhausted(reason)) => {
+                let fallbacks = pool.record_relay_fallback();
+                tracing::warn!(
+                    reason = %reason,
+                    active_leases = pool.active_leases(),
+                    relay_fallbacks_total = fallbacks,
+                    "direct-UDP port pool exhausted; degrading VM to DERP/UDP-relay"
+                );
+                Ok(None)
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -1515,6 +1529,9 @@ impl MetalVmManager {
         out.push_str(&periodic_fstrim_metrics);
         let periodic_r2_backup_metrics = self.periodic_r2_backup_metrics.render_prometheus()?;
         out.push_str(&periodic_r2_backup_metrics);
+        if let Some(pool) = self.direct_udp_pool.as_ref() {
+            out.push_str(&pool.render_metrics());
+        }
         Ok(out)
     }
 

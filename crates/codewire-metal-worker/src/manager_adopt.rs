@@ -5,15 +5,17 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
 use codewire_metal_holder::protocol::{AdoptedVmEntry, VmRole};
+use futures::stream::{self, StreamExt as _};
 
 use crate::api_proxy::host_api_proxy_socket_path;
 use crate::cgroup::{
     CgroupHandle, DEFAULT_CPU_PERIOD_US, DEFAULT_VMM_PIDS_MAX, cgroup_memory_max_bytes,
     validate_cgroup_v2_limits,
 };
-use crate::ch_api::{self, DEFAULT_CH_API_TIMEOUT};
+use crate::ch_api;
 use crate::control_manifest::{VmControlManifest, read_proc_start_ticks};
 use crate::credentials::ScopedVmCredentials;
 use crate::direct_udp::MetalDirectUdpHandle;
@@ -24,6 +26,13 @@ use crate::netns::{GUEST_DAEMON_PORT, GUEST_SSH_PORT, NetnsHandle, guest_ip_for_
 use crate::types::{VmPhase, VmRecord};
 use crate::uid_pool::UidSlot;
 use crate::vmm::VmmHandle;
+
+/// Maximum number of live VMs re-adopted concurrently during worker startup.
+pub const ADOPT_MAX_CONCURRENCY: usize = 16;
+
+/// Bounded per-VM Cloud Hypervisor `vm.info` timeout during startup adoption so
+/// a single wedged VM never stalls startup past kubelet's liveness probe.
+pub const DEFAULT_ADOPT_VM_INFO_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Digest-matching warm standby VM adopted from `cw-metal-holder` on worker
 /// startup so restarts avoid a cold-boot storm.
@@ -66,6 +75,16 @@ impl MetalVmManager {
         fields(node = %self.config.node_name)
     )]
     pub async fn adopt_from_holder(&self) -> Result<AdoptionReport, WorkerError> {
+        self.adopt_from_holder_with_timeout(DEFAULT_ADOPT_VM_INFO_TIMEOUT)
+            .await
+    }
+
+    /// Re-adopt live holder-owned VMs and digest-matching warm standbys with an
+    /// explicit per-VM `vm.info` probe timeout.
+    pub async fn adopt_from_holder_with_timeout(
+        &self,
+        vm_info_timeout: Duration,
+    ) -> Result<AdoptionReport, WorkerError> {
         let Some(holder) = self.holder.as_ref().map(Arc::clone) else {
             return Ok(AdoptionReport::default());
         };
@@ -86,6 +105,7 @@ impl MetalVmManager {
 
         let manifests = self.control_manifests.list_all()?;
         let mut report = AdoptionReport::default();
+        let mut adopt_candidates: Vec<(VmControlManifest, AdoptedVmEntry)> = Vec::new();
 
         for manifest in manifests {
             if !manifest.is_live() {
@@ -116,7 +136,28 @@ impl MetalVmManager {
                 ));
                 continue;
             };
-            match self.adopt_single_workload(&holder, &manifest, &entry).await {
+            adopt_candidates.push((manifest, entry));
+        }
+
+        // Adopt candidate workloads concurrently with bounded parallelism so
+        // 200-500 VMs adopt well within kubelet's liveness window even when a
+        // subset of VMs have wedged Cloud Hypervisor sockets.
+        let outcomes: Vec<_> = stream::iter(adopt_candidates)
+            .map(|(manifest, entry)| {
+                let holder = Arc::clone(&holder);
+                async move {
+                    let result = self
+                        .adopt_single_workload(&holder, &manifest, &entry, vm_info_timeout)
+                        .await;
+                    (manifest, result)
+                }
+            })
+            .buffer_unordered(ADOPT_MAX_CONCURRENCY)
+            .collect()
+            .await;
+
+        for (manifest, result) in outcomes {
+            match result {
                 Ok(()) => {
                     report.adopted_vms.push(manifest.vm_id);
                 }
@@ -167,6 +208,8 @@ impl MetalVmManager {
                 }
             }
         }
+        report.adopted_vms.sort();
+        report.skipped_manifests.sort_by(|a, b| a.0.cmp(&b.0));
 
         // Adopt digest-matching warm standbys immediately and asynchronously
         // drain digest-mismatched standbys so the warm-pool refiller replaces
@@ -272,6 +315,7 @@ impl MetalVmManager {
         holder: &Arc<crate::holder_client::HolderBridge>,
         manifest: &VmControlManifest,
         entry: &AdoptedVmEntry,
+        vm_info_timeout: Duration,
     ) -> Result<(), String> {
         if let Some(expected_token) = manifest.holder_vm_token.as_deref()
             && expected_token != entry.holder_vm_token
@@ -318,7 +362,7 @@ impl MetalVmManager {
             .clone()
             .unwrap_or_else(|| vm_state_dir.join("ch.sock"));
 
-        let vm_info = ch_api::vm_info(&ch_api_socket, DEFAULT_CH_API_TIMEOUT)
+        let vm_info = ch_api::vm_info(&ch_api_socket, vm_info_timeout)
             .await
             .map_err(|err| {
                 format!(
