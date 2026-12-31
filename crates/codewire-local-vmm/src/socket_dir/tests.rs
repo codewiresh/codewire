@@ -244,3 +244,57 @@ fn the_script_helper_predicts_the_same_directory() {
     let printed = String::from_utf8(output.stdout).unwrap();
     assert_eq!(printed.trim_end(), predicted(&state_root).to_str().unwrap());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn socket_base_dir_override_and_holder_sun_path_fit_under_108_bytes() {
+    assert_eq!(resolve_temporary_dir_from(None), PathBuf::from("/tmp"));
+    assert_eq!(
+        resolve_temporary_dir_from(Some("  ")),
+        PathBuf::from("/tmp")
+    );
+    assert_eq!(
+        resolve_temporary_dir_from(Some("relative/path")),
+        PathBuf::from("/tmp")
+    );
+    assert_eq!(
+        resolve_temporary_dir_from(Some("/var/lib/cw-metal-holder/s")),
+        PathBuf::from("/var/lib/cw-metal-holder/s")
+    );
+
+    // Verify the exact Dev/Prod shared holder socket base keeps every VM
+    // socket path well under Linux's 107-byte sun_path limit (108 with NUL).
+    let holder_base = Path::new("/var/lib/cw-metal-holder/s");
+    let state_root = Path::new("/var/lib/cw-metal-worker/r/0");
+    let sockets = predicted_in(holder_base, state_root, 200_000);
+    assert!(sockets.starts_with("/var/lib/cw-metal-holder/s/cw-200000/"));
+
+    let vm_id = uuid::Uuid::parse_str("5ead0001-0000-4000-8000-000000000001").unwrap();
+    let (group, short_name) = crate::state::vm_socket_subdir(&sockets, vm_id);
+    assert_eq!(group, "v");
+    assert_eq!(short_name, "5ead00010000");
+
+    let vm_sockets = sockets.join(group).join(&short_name);
+    for candidate in [
+        vm_sockets.join("api/api.sock"),
+        vm_sockets.join("vsock/vsock.sock"),
+        vm_sockets.join("vsock/vsock.sock_7785"),
+        vm_sockets.join("front-door.sock"),
+        vm_sockets.join("fs/share-07.sock.pid"),
+    ] {
+        check_length(&candidate)
+            .unwrap_or_else(|err| panic!("unexpected path length error: {err}"));
+        assert!(
+            candidate.as_os_str().len() <= 95,
+            "expected comfortable headroom under 107-byte sun_path for {} (len={})",
+            candidate.display(),
+            candidate.as_os_str().len()
+        );
+    }
+
+    // Direct mode (/tmp) preserves the standard vms/<uuid> layout.
+    let direct_sockets = predicted_in(Path::new("/tmp"), state_root, 200_000);
+    let (direct_group, direct_name) = crate::state::vm_socket_subdir(&direct_sockets, vm_id);
+    assert_eq!(direct_group, "vms");
+    assert_eq!(direct_name, vm_id.to_string());
+}

@@ -214,6 +214,84 @@ pub(crate) struct HolderSupervisorSpawnSpec<'a> {
     pub(crate) image_disk_build_id: Option<String>,
 }
 
+/// Build the environment variables passed to a holder-spawned
+/// `__metal-hosted-supervisor` process.
+#[cfg(target_os = "linux")]
+pub(crate) fn build_holder_supervisor_env(holder_socket_path: &Path) -> Vec<(String, String)> {
+    let mut env = vec![(
+        "CW_METAL_SUPERVISOR_SURVIVE_STDIN_EOF".to_owned(),
+        "1".to_owned(),
+    )];
+    if let Some(socket_base) = crate::holder_client::holder_uid_socket_base_dir(holder_socket_path)
+    {
+        env.push((
+            codewire_local_vmm::socket_dir::SOCKET_BASE_DIR_ENV.to_owned(),
+            socket_base.to_string_lossy().into_owned(),
+        ));
+    }
+    env
+}
+
+/// Ensure `<holder_socket_dir>/s` exists as a non-symlink directory with
+/// `0o1777` (root sticky) or `0o700` (non-root private) before spawning a
+/// holder-backed supervisor, and ensure `<holder_socket_dir>` is traversable
+/// (`o+x`) by unprivileged per-VM UIDs when running as root.
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_shared_uid_socket_base_dir(base_dir: &Path) -> Result<(), WorkerError> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    let open_dir_nofollow = |path: &Path, label: &str| -> Result<std::fs::File, WorkerError> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|err| WorkerError::Vmm(format!("open {label} {}: {err}", path.display())))
+    };
+
+    let is_root = crate::fs_guard::is_effective_root();
+    if is_root && let Some(parent) = base_dir.parent() {
+        let parent_file = open_dir_nofollow(parent, "holder socket parent")?;
+        let parent_meta = parent_file.metadata().map_err(|err| {
+            WorkerError::Vmm(format!(
+                "stat holder socket parent {}: {err}",
+                parent.display()
+            ))
+        })?;
+        let current_mode = parent_meta.mode() & 0o7777;
+        if current_mode & 0o001 == 0 {
+            parent_file
+                .set_permissions(std::fs::Permissions::from_mode(current_mode | 0o011))
+                .map_err(|err| {
+                    WorkerError::Vmm(format!(
+                        "chmod holder socket parent {}: {err}",
+                        parent.display()
+                    ))
+                })?;
+        }
+    }
+    match std::fs::create_dir(base_dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => {
+            return Err(WorkerError::Vmm(format!(
+                "create shared holder socket base {}: {err}",
+                base_dir.display()
+            )));
+        }
+    }
+    let base_file = open_dir_nofollow(base_dir, "shared holder socket base")?;
+    let target_mode = if is_root { 0o1777 } else { 0o700 };
+    base_file
+        .set_permissions(std::fs::Permissions::from_mode(target_mode))
+        .map_err(|err| {
+            WorkerError::Vmm(format!(
+                "chmod shared holder socket base {}: {err}",
+                base_dir.display()
+            ))
+        })?;
+    Ok(())
+}
+
 /// Spawn a paired `__metal-hosted-supervisor` + `__metal-vmm-launcher` inside
 /// `cw-metal-holder` and immediately re-attach its stdio pipes via `SCM_RIGHTS`.
 #[cfg(target_os = "linux")]
@@ -236,6 +314,9 @@ pub(crate) fn spawn_holder_supervisor(
     } else {
         (None, None)
     };
+    if let Some(socket_base) = spec.holder.shared_uid_socket_base_dir() {
+        ensure_shared_uid_socket_base_dir(&socket_base)?;
+    }
 
     let req = SpawnVmRequest {
         vm_id: spec.holder_vm_id.to_owned(),
@@ -243,10 +324,7 @@ pub(crate) fn spawn_holder_supervisor(
         supervisor: ProcessSpec {
             program: exe,
             args: vec![crate::hosted_guest::HOSTED_SUPERVISOR_ARG.to_owned()],
-            env: vec![(
-                "CW_METAL_SUPERVISOR_SURVIVE_STDIN_EOF".to_owned(),
-                "1".to_owned(),
-            )],
+            env: build_holder_supervisor_env(spec.holder.socket_path()),
             working_dir: spec.working_dir.to_path_buf(),
             uid: target_uid,
             gid: target_gid,

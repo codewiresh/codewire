@@ -46,6 +46,41 @@ const TEMPORARY: &str = "/tmp";
 #[cfg(target_os = "macos")]
 const TEMPORARY: &str = "/private/tmp";
 
+/// Optional override for the shared parent directory that holds per-user
+/// `cw-<uid>` socket roots.
+///
+/// Used by `cw-metal-worker` in holder mode so the holder-spawned supervisor
+/// and Cloud Hypervisor place Unix sockets on the shared `hostPath` volume
+/// instead of a pod-private `/tmp` `emptyDir`. The directory must be an
+/// absolute path satisfying [`open_temporary`]'s sticky-root or private-owner
+/// invariant.
+pub const SOCKET_BASE_DIR_ENV: &str = "CW_METAL_SOCKET_BASE_DIR";
+
+/// Resolves the parent directory that holds `cw-<uid>` socket roots:
+/// [`SOCKET_BASE_DIR_ENV`] when set to a non-empty absolute path on Linux,
+/// otherwise `/tmp` (`/private/tmp` on macOS).
+pub fn temporary_dir() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        resolve_temporary_dir_from(std::env::var(SOCKET_BASE_DIR_ENV).ok().as_deref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        PathBuf::from(TEMPORARY)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_temporary_dir_from(raw: Option<&str>) -> PathBuf {
+    if let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = PathBuf::from(trimmed);
+        if path.is_absolute() {
+            return path;
+        }
+    }
+    PathBuf::from(TEMPORARY)
+}
+
 /// The fallback directory's name, recorded in the state root.
 pub const RECORD: &str = "socket-dir";
 /// The marker naming the state root a per-root directory serves.
@@ -154,7 +189,7 @@ fn read_record(
 /// Where the sockets of `state_root` live, without creating anything: what a
 /// client connects to. [`prepare`] creates and checks it.
 pub fn predicted(state_root: &Path) -> PathBuf {
-    predicted_in(Path::new(TEMPORARY), state_root, current_uid())
+    predicted_in(&temporary_dir(), state_root, current_uid())
 }
 
 fn predicted_in(temporary: &Path, state_root: &Path, uid: u32) -> PathBuf {
@@ -314,7 +349,7 @@ fn prepare_base(
 /// Creates and checks the socket directory of `state_root`, which must be
 /// the canonical absolute path every process uses, and returns it.
 pub fn prepare(state_root: &Path) -> Result<PathBuf, SocketDirError> {
-    let directory = prepare_in(Path::new(TEMPORARY), state_root, current_uid())?;
+    let directory = prepare_in(&temporary_dir(), state_root, current_uid())?;
     #[cfg(test)]
     test_cleanup::remove_at_exit(&directory, state_root);
     Ok(directory)

@@ -86,6 +86,25 @@ pub(crate) fn state_disk_path(state_root: &Path, vm_id: Uuid) -> PathBuf {
         .join(STATE_DISK_FILE)
 }
 
+/// Chooses the VM socket subdirectory under `sockets`: `vms/<uuid>` when the
+/// longest socket path (`vsock/<vsock>_7785`) fits `sun_path`, or compact
+/// `v/<12-hex>` when a longer shared base directory (such as a cross-pod
+/// `hostPath` mount) would otherwise push `vms/<uuid>` over the kernel limit.
+pub(crate) fn vm_socket_subdir(sockets: &Path, vm_id: Uuid) -> (&'static str, String) {
+    let full = vm_id.to_string();
+    let candidate = sockets
+        .join("vms")
+        .join(&full)
+        .join("vsock")
+        .join(VSOCK_API_PROXY_SOCKET_NAME);
+    if crate::socket_dir::check_length(&candidate).is_ok() {
+        ("vms", full)
+    } else {
+        let simple = vm_id.simple().to_string();
+        ("v", simple[..12].to_owned())
+    }
+}
+
 impl VmPaths {
     pub fn create(state_root: &PrivateRoot, vm_id: Uuid) -> Result<Self, StateError> {
         let vms_path = state_root.ensure_dir(Path::new("vms"), 0o700)?;
@@ -94,7 +113,9 @@ impl VmPaths {
         let vm_dir = vms_root.ensure_dir(Path::new(&vm_name), 0o700)?;
         let vm_root = PrivateRoot::open(&vm_dir)?;
         let sockets = crate::socket_dir::prepare(state_root.path())?;
-        let sockets_dir = crate::socket_dir::ensure_subdirectory(&sockets, &["vms", &vm_name])?;
+        let (vm_group, vm_socket_name) = vm_socket_subdir(&sockets, vm_id);
+        let sockets_dir =
+            crate::socket_dir::ensure_subdirectory(&sockets, &[vm_group, &vm_socket_name])?;
         let sockets_root = PrivateRoot::open(&sockets_dir)?;
         let api_dir = sockets_root.ensure_dir(Path::new("api"), 0o700)?;
         let vsock_dir = sockets_root.ensure_dir(Path::new("vsock"), 0o700)?;
@@ -771,13 +792,14 @@ pub fn cleanup_trashed_vm(
 
 /// Removes a deleted VM's socket directory (#2735), if it is still there.
 fn remove_vm_sockets(state_root: &Path, vm_id: Uuid) -> Result<(), StateError> {
-    let vms_path = crate::socket_dir::predicted(state_root).join("vms");
+    let sockets_root = crate::socket_dir::predicted(state_root);
+    let (vm_group, name) = vm_socket_subdir(&sockets_root, vm_id);
+    let vms_path = sockets_root.join(vm_group);
     let vms = match PrivateRoot::open(&vms_path) {
         Ok(vms) => vms,
         Err(error) if path_error_is_not_found(&error) => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    let name = vm_id.to_string();
     let Some(sockets) = optional_private_directory(&vms, Path::new(&name))? else {
         return Ok(());
     };

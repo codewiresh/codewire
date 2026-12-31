@@ -1934,6 +1934,7 @@ fn verify_supervisor_socket_path(
 
 fn validate_supervisor_ready(
     engine_root: &Path,
+    uid_socket_base: &Path,
     owner_uid: u32,
     pid: u32,
     api_socket: &Path,
@@ -1945,7 +1946,7 @@ fn validate_supervisor_ready(
     } else {
         crate::fs_guard::current_euid()
     };
-    let uid_socket_root = std::env::temp_dir().join(format!("cw-{expected_uid}"));
+    let uid_socket_root = uid_socket_base.join(format!("cw-{expected_uid}"));
     let (_api_root, checked_api) =
         verify_supervisor_socket_path(engine_root, &uid_socket_root, expected_uid, api_socket)?;
     let (vsock_root, checked_vsock) =
@@ -1956,16 +1957,17 @@ fn validate_supervisor_ready(
     Ok((checked_api, checked_vsock, vsock_root))
 }
 
-/// Removes the per-VM `/tmp/cw-<uid>` socket root directory synchronously
-/// after the supervisor has exited and before its UID slot is released.
+/// Removes the per-VM `<uid_socket_base>/cw-<uid>` socket root directory
+/// synchronously after the supervisor has exited and before its UID slot is
+/// released.
 ///
 /// Only runs when effective root (where each VM owns an exclusive UID slot);
 /// non-root runs share the caller's UID across tests and processes.
-fn cleanup_uid_socket_root(owner_uid: u32) {
+fn cleanup_uid_socket_root(uid_socket_base: &Path, owner_uid: u32) {
     if !crate::fs_guard::is_effective_root() {
         return;
     }
-    cleanup_uid_socket_root_in(&std::env::temp_dir(), owner_uid);
+    cleanup_uid_socket_root_in(uid_socket_base, owner_uid);
 }
 
 fn cleanup_uid_socket_root_in(temp_dir: &Path, owner_uid: u32) {
@@ -2363,6 +2365,47 @@ impl HostedGuestVmmBackend {
     /// Return the configured `cw-metal-holder` bridge, if enabled.
     pub fn holder(&self) -> Option<&Arc<crate::holder_client::HolderBridge>> {
         self.holder.as_ref()
+    }
+
+    /// Return the shared per-UID socket base directory (`<holder_socket_dir>/s`)
+    /// when `cw-metal-holder` is configured.
+    fn holder_uid_socket_base(&self) -> Option<PathBuf> {
+        self.holder
+            .as_ref()
+            .and_then(|holder| holder.shared_uid_socket_base_dir())
+    }
+
+    /// Resolve the per-UID socket base directory for a supervisor child:
+    /// `<holder_socket_dir>/s` when spawned through `cw-metal-holder`, or
+    /// `/tmp` (`std::env::temp_dir()`) when spawned directly inside
+    /// `cw-metal-worker`.
+    fn uid_socket_base_for_child(&self, child: &SupervisorChild) -> PathBuf {
+        if child.holder_metadata().is_some()
+            && let Some(base) = self.holder_uid_socket_base()
+        {
+            return base;
+        }
+        std::env::temp_dir()
+    }
+
+    fn cleanup_uid_socket_root_for_vm(&self, owner_uid: u32, holder_backed: Option<bool>) {
+        match holder_backed {
+            Some(true) => {
+                let base = self
+                    .holder_uid_socket_base()
+                    .unwrap_or_else(std::env::temp_dir);
+                cleanup_uid_socket_root(&base, owner_uid);
+            }
+            Some(false) => {
+                cleanup_uid_socket_root(&std::env::temp_dir(), owner_uid);
+            }
+            None => {
+                cleanup_uid_socket_root(&std::env::temp_dir(), owner_uid);
+                if let Some(base) = self.holder_uid_socket_base() {
+                    cleanup_uid_socket_root(&base, owner_uid);
+                }
+            }
+        }
     }
 
     /// Attach the worker's cgroup v2 manager so warm-pool standbys boot inside
@@ -4470,8 +4513,10 @@ impl HostedGuestVmmBackend {
             }
         };
 
+        let uid_socket_base = self.uid_socket_base_for_child(&child);
         let (api_socket, vsock_socket, vsock_root) = match validate_supervisor_ready(
             &engine_root,
+            &uid_socket_base,
             spec.uid_slot.uid,
             pid,
             &api_socket,
@@ -5804,7 +5849,7 @@ async fn teardown_standby_resources(
     let owner_uid = uid_slot.uid;
     let _ = tokio::task::spawn_blocking(move || {
         let _ = fs::remove_dir_all(&engine_root);
-        cleanup_uid_socket_root(owner_uid);
+        cleanup_uid_socket_root(&std::env::temp_dir(), owner_uid);
     })
     .await;
     if cgroup_destroyed {
@@ -5989,8 +6034,10 @@ impl HostedGuestVmmBackend {
             }
         };
 
+        let uid_socket_base = self.uid_socket_base_for_child(&child);
         let (api_socket, vsock_socket, vsock_root) = match validate_supervisor_ready(
             &engine_root,
+            &uid_socket_base,
             cold_boot_uid,
             pid,
             &api_socket,
@@ -6357,14 +6404,16 @@ impl VmmBackend for HostedGuestVmmBackend {
                                     );
                                 }
                                 Ok(effective_standby_cgroup) => {
+                                    let uid_socket_base = self.uid_socket_base_for_child(&child);
                                     let (api_socket, vsock_socket, vsock_root) =
                                         match validate_supervisor_ready(
                                             &engine_root,
+                                            &uid_socket_base,
                                             owner_uid,
                                             pid,
                                             &api_socket,
                                             &vsock_socket,
-                                            true,
+                                            child.holder_metadata().is_none(),
                                         ) {
                                             Ok(paths) => paths,
                                             Err(err) => {
@@ -6767,8 +6816,10 @@ impl VmmBackend for HostedGuestVmmBackend {
             }
         };
 
+        let uid_socket_base = self.uid_socket_base_for_child(&child);
         let (api_socket, vsock_socket, vsock_root) = match validate_supervisor_ready(
             &engine_root,
+            &uid_socket_base,
             cold_boot_uid,
             pid,
             &api_socket,
@@ -7012,11 +7063,12 @@ impl VmmBackend for HostedGuestVmmBackend {
                 SUPERVISOR_STOP_TIMEOUT
             };
             let started = std::time::Instant::now();
+            let holder_backed = active.child.holder_metadata().is_some();
             // Preserve `<state_root>/r/<slot>` so a subsequent `start_vm`
             // resumes with the VM's persisted workspace state disk intact.
             stop_supervisor_child_with_timeout(active.child, timeout).await;
             active.live.finish_reader().await;
-            cleanup_uid_socket_root(active.owner_uid);
+            self.cleanup_uid_socket_root_for_vm(active.owner_uid, Some(holder_backed));
             tracing::info!(
                 vm_id = %vm_id,
                 hibernate_armed,
@@ -7037,7 +7089,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                     .teardown_vm_async(vm_id.to_owned(), Some(timeout_ms))
                     .await?;
             }
-            cleanup_uid_socket_root(adopted.owner_uid);
+            self.cleanup_uid_socket_root_for_vm(adopted.owner_uid, Some(true));
         }
         Ok(())
     }
@@ -7064,6 +7116,10 @@ impl VmmBackend for HostedGuestVmmBackend {
             .map(|a| a.owner_uid)
             .or_else(|| adopted.as_ref().map(|a| a.owner_uid))
             .or_else(|| tracked_root.as_ref().map(|(_, uid)| *uid));
+        let holder_backed = active
+            .as_ref()
+            .map(|a| a.child.holder_metadata().is_some())
+            .or_else(|| adopted.as_ref().map(|_| true));
         if let Some(active) = active {
             // If persistent volumes are attached, cleanly sync and unmount them
             // inside the guest before issuing `vm.shutdown` so immediate
@@ -7101,11 +7157,11 @@ impl VmmBackend for HostedGuestVmmBackend {
                 .teardown_vm_async(vm_id.to_owned(), Some(timeout_ms))
                 .await?;
         }
-        // Remove `/tmp/cw-<uid>` synchronously after the supervisor exits and
-        // before `destroy` returns so the UID slot is never recycled with a
-        // residual socket directory.
+        // Remove the per-UID socket root synchronously after the supervisor
+        // exits and before `destroy` returns so the UID slot is never recycled
+        // with a residual socket directory.
         if let Some(owner_uid) = owner_uid {
-            cleanup_uid_socket_root(owner_uid);
+            self.cleanup_uid_socket_root_for_vm(owner_uid, holder_backed);
         }
         self.runtime_logs.remove(vm_id);
         self.vm_logs.remove(vm_id);
@@ -7422,7 +7478,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             .remove(vm_id)
         {
             let _ = fs::remove_dir_all(&root);
-            cleanup_uid_socket_root(owner_uid);
+            self.cleanup_uid_socket_root_for_vm(owner_uid, None);
         }
     }
 
@@ -8819,11 +8875,13 @@ mod tests {
         fs::write(&vsock_sock, b"").unwrap();
 
         let uid = crate::fs_guard::current_euid();
+        let uid_socket_base = dir.path();
         // A PID from a separate holder PID namespace does not exist in local /proc.
         let nonexistent_pid = u32::MAX;
         assert!(
             validate_supervisor_ready(
                 &engine_root,
+                uid_socket_base,
                 uid,
                 nonexistent_pid,
                 &api_sock,
@@ -8834,6 +8892,7 @@ mod tests {
         );
         let (checked_api, checked_vsock, _) = validate_supervisor_ready(
             &engine_root,
+            uid_socket_base,
             uid,
             nonexistent_pid,
             &api_sock,
@@ -8843,6 +8902,97 @@ mod tests {
         .expect("holder-backed supervisor skips local /proc PID check while validating sockets");
         assert_eq!(checked_api, api_sock);
         assert_eq!(checked_vsock, vsock_sock);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn holder_shared_uid_socket_root_agrees_with_pod_runtime_and_rejects_tmp() {
+        // 1. Holder bridge and launcher env resolve the exact shared base
+        //    `<holder_socket_dir>/s` (identical on Dev, fra-12, fra-34).
+        let prod_holder_sock = Path::new("/var/lib/cw-metal-holder/holder.sock");
+        let prod_base = crate::holder_client::holder_uid_socket_base_dir(prod_holder_sock)
+            .expect("holder socket parent");
+        assert_eq!(prod_base, PathBuf::from("/var/lib/cw-metal-holder/s"));
+
+        let env = crate::hosted_guest_launcher::build_holder_supervisor_env(prod_holder_sock);
+        assert!(env.iter().any(|(k, v)| {
+            k == codewire_local_vmm::socket_dir::SOCKET_BASE_DIR_ENV
+                && v == "/var/lib/cw-metal-holder/s"
+        }));
+        assert!(
+            env.iter()
+                .all(|(_, v)| !v.starts_with("/tmp/") && v != "/tmp"),
+            "holder supervisor env must not reference pod-private /tmp: {env:?}"
+        );
+
+        // 2. Real directory agreement: create `<holder_dir>/s`, prepare a
+        //    per-UID socket root inside it just like `codewire-pod-runtime`,
+        //    and verify `validate_supervisor_ready` accepts it and rejects `/tmp`.
+        let dir = tempfile::tempdir().unwrap();
+        let holder_sock = dir.path().join("holder.sock");
+        let shared_base = crate::holder_client::holder_uid_socket_base_dir(&holder_sock).unwrap();
+        crate::hosted_guest_launcher::ensure_shared_uid_socket_base_dir(&shared_base).unwrap();
+
+        let engine_root = dir.path().join("r/0");
+        fs::create_dir_all(&engine_root).unwrap();
+        let uid = crate::fs_guard::current_euid();
+        let uid_root = shared_base.join(format!("cw-{uid}"));
+        let vm_sock_dir = uid_root.join("0123456789abcdef/v/5ead00010000");
+        fs::create_dir_all(vm_sock_dir.join("api")).unwrap();
+        fs::create_dir_all(vm_sock_dir.join("vsock")).unwrap();
+        fs::set_permissions(&uid_root, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let api_sock = vm_sock_dir.join("api/api.sock");
+        let vsock_sock = vm_sock_dir.join("vsock/vsock.sock");
+        fs::write(&api_sock, b"").unwrap();
+        fs::write(&vsock_sock, b"").unwrap();
+
+        let (checked_api, checked_vsock, vsock_root) = validate_supervisor_ready(
+            &engine_root,
+            &shared_base,
+            uid,
+            u32::MAX,
+            &api_sock,
+            &vsock_sock,
+            false,
+        )
+        .expect("holder shared uid_socket_root must validate cleanly");
+        assert_eq!(checked_api, api_sock);
+        assert_eq!(checked_vsock, vsock_sock);
+        assert_eq!(vsock_root, uid_root);
+
+        // A socket path under `/tmp/cw-<uid>` must be rejected when validating
+        // against the holder shared socket base.
+        let tmp_api = PathBuf::from(format!(
+            "/tmp/cw-{uid}/0123456789abcdef/vms/5ead0001-0000-4000-8000-000000000001/api/api.sock"
+        ));
+        let tmp_vsock = PathBuf::from(format!(
+            "/tmp/cw-{uid}/0123456789abcdef/vms/5ead0001-0000-4000-8000-000000000001/vsock/vsock.sock"
+        ));
+        assert!(
+            validate_supervisor_ready(
+                &engine_root,
+                &shared_base,
+                uid,
+                u32::MAX,
+                &tmp_api,
+                &tmp_vsock,
+                false,
+            )
+            .is_err(),
+            "holder-mode validation must reject pod-private /tmp sockets"
+        );
+
+        // Symlink at `<holder_dir>/s` fails closed.
+        let sym_dir = tempfile::tempdir().unwrap();
+        let target = sym_dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let sym_base = sym_dir.path().join("s");
+        std::os::unix::fs::symlink(&target, &sym_base).unwrap();
+        assert!(
+            crate::hosted_guest_launcher::ensure_shared_uid_socket_base_dir(&sym_base).is_err(),
+            "symlink at shared holder socket base must fail closed"
+        );
     }
 
     #[test]

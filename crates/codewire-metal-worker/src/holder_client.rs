@@ -35,6 +35,14 @@ use crate::vmm::{
 /// `holder.sock` Unix domain socket. Unset keeps direct-spawn mode active.
 pub const CW_METAL_HOLDER_SOCKET_ENV: &str = "CW_METAL_HOLDER_SOCKET";
 
+/// Shared per-UID socket base directory (`<holder_socket_dir>/s`) derived from
+/// a `holder.sock` path so `cw-metal-worker` and `cw-metal-vmm-holder` place
+/// and validate `cw-<uid>` socket roots on their shared `hostPath` volume
+/// instead of pod-private `/tmp` `emptyDir`s.
+pub fn holder_uid_socket_base_dir(holder_socket_path: &Path) -> Option<PathBuf> {
+    holder_socket_path.parent().map(|dir| dir.join("s"))
+}
+
 /// Default graceful teardown timeout (ms) passed to `TeardownVm`.
 const DEFAULT_HOLDER_TEARDOWN_GRACE_MS: u64 = 2_000;
 
@@ -146,6 +154,13 @@ impl HolderBridge {
     /// Path of the connected `holder.sock`.
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// Shared per-UID socket base directory (`<holder_socket_dir>/s`) on the
+    /// `hostPath` volume mounted by both `cw-metal-worker` and
+    /// `cw-metal-vmm-holder`.
+    pub fn shared_uid_socket_base_dir(&self) -> Option<PathBuf> {
+        holder_uid_socket_base_dir(&self.socket_path)
     }
 
     /// Close the client connection to `holder.sock` cleanly WITHOUT signaling

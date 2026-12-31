@@ -134,6 +134,7 @@ pub mod linux {
         pub fn bind(config: HolderConfig) -> Result<Self, HolderError> {
             if let Some(parent) = config.socket_path.parent() {
                 fs::create_dir_all(parent)?;
+                ensure_shared_socket_base_dir(parent)?;
             }
             let effective_cgroup_root = match config.cgroup_root.as_deref() {
                 Some(root) => Some(cgroup::resolve_and_prepare_cgroup_root(
@@ -1026,6 +1027,50 @@ pub mod linux {
             .map_err(|err| HolderError::Spawn(format!("spawn {}: {err}", spec.program.display())))
     }
 
+    /// Ensures `<holder_socket_dir>/s` exists as a non-symlink directory that
+    /// satisfies `codewire_local_vmm::socket_dir`'s temporary-directory check:
+    /// root-owned sticky (`0o1777`) when running as root (with parent traversal
+    /// `o+x` so unprivileged per-VM UIDs can reach their `cw-<uid>` root while
+    /// `holder.sock` remains `0600`), or `0o700` in non-root test environments.
+    fn ensure_shared_socket_base_dir(holder_dir: &Path) -> Result<(), HolderError> {
+        use rustix::fs::{Mode, OFlags, fchmod, fstat, open};
+
+        // SAFETY: `geteuid` has no preconditions and cannot fail on Linux.
+        let is_root = unsafe { libc::geteuid() == 0 };
+        if is_root {
+            let parent_fd = open(
+                holder_dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| HolderError::Io(io::Error::from(err)))?;
+            let parent_stat =
+                fstat(&parent_fd).map_err(|err| HolderError::Io(io::Error::from(err)))?;
+            let current_mode = parent_stat.st_mode & 0o7777;
+            if current_mode & 0o001 == 0 {
+                fchmod(&parent_fd, Mode::from_raw_mode(current_mode | 0o011))
+                    .map_err(|err| HolderError::Io(io::Error::from(err)))?;
+            }
+        }
+
+        let base_dir = holder_dir.join("s");
+        match fs::create_dir(&base_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(HolderError::Io(err)),
+        }
+        let base_fd = open(
+            &base_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| HolderError::Io(io::Error::from(err)))?;
+        let target_mode = if is_root { 0o1777 } else { 0o700 };
+        fchmod(&base_fd, Mode::from_raw_mode(target_mode))
+            .map_err(|err| HolderError::Io(io::Error::from(err)))?;
+        Ok(())
+    }
+
     fn bind_vsock_api_listener(
         path: &Path,
         uid: Option<u32>,
@@ -1203,6 +1248,51 @@ pub mod linux {
             assert!(
                 !delivered,
                 "exited pidfd must return false without falling back to libc::kill"
+            );
+        }
+
+        #[test]
+        fn bind_prepares_shared_socket_base_dir_and_rejects_symlink() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sock_path = dir.path().join("holder.sock");
+            let server = HolderServer::bind(HolderConfig {
+                socket_path: sock_path.clone(),
+                cgroup_root: None,
+                peer_auth: PeerAuthPolicy {
+                    required_uid: None,
+                    required_selinux_context: None,
+                },
+            })
+            .expect("bind holder server");
+
+            let shared_base = dir.path().join("s");
+            let meta = fs::symlink_metadata(&shared_base).expect("stat shared socket base");
+            assert!(meta.file_type().is_dir());
+            assert!(!meta.file_type().is_symlink());
+            let expected_mode = if rustix::process::geteuid().is_root() {
+                0o1777
+            } else {
+                0o700
+            };
+            assert_eq!(meta.permissions().mode() & 0o7777, expected_mode);
+            drop(server);
+
+            // Replace `s` with a symlink: bind must fail closed.
+            fs::remove_dir(&shared_base).expect("remove s");
+            let outside = dir.path().join("outside");
+            fs::create_dir(&outside).expect("create outside");
+            std::os::unix::fs::symlink(&outside, &shared_base).expect("symlink s");
+            assert!(
+                HolderServer::bind(HolderConfig {
+                    socket_path: sock_path,
+                    cgroup_root: None,
+                    peer_auth: PeerAuthPolicy {
+                        required_uid: None,
+                        required_selinux_context: None,
+                    },
+                })
+                .is_err(),
+                "symlink at shared socket base dir must fail closed"
             );
         }
     }
