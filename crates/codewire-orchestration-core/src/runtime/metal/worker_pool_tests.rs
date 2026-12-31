@@ -155,9 +155,11 @@ async fn spawn_h2c_router(app: Router) -> String {
 async fn create_claim_does_not_block_on_slow_initial_overlay_route_sync() {
     let overlay_hits = Arc::new(AtomicUsize::new(0));
     let overlay_hits_srv = Arc::clone(&overlay_hits);
+    let (overlay_release_tx, overlay_release_rx) = tokio::sync::watch::channel(false);
 
     let app = Router::new().fallback(any(move |method: Method, uri: axum::http::Uri| {
         let overlay_hits = Arc::clone(&overlay_hits_srv);
+        let mut overlay_release = overlay_release_rx.clone();
         async move {
             match (method, uri.path()) {
                 (Method::GET, "/v1/healthz") => (StatusCode::OK, "ok").into_response(),
@@ -185,9 +187,9 @@ async fn create_claim_does_not_block_on_slow_initial_overlay_route_sync() {
                 )
                     .into_response(),
                 (Method::POST, "/v1/overlay/routes") => {
-                    // Simulate a slow cross-WAN peer broadcast; claim_with_details
-                    // must NOT block on this call.
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    // Hold the peer broadcast open until the test releases it;
+                    // claim_with_details must return before this handler completes.
+                    let _ = overlay_release.wait_for(|&released| released).await;
                     overlay_hits.fetch_add(1, Ordering::SeqCst);
                     (StatusCode::OK, "{}").into_response()
                 }
@@ -217,35 +219,36 @@ async fn create_claim_does_not_block_on_slow_initial_overlay_route_sync() {
     // Allow the initial /v1/capacity/watch frame to warm the scheduler.
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let started = Instant::now();
-    let created = driver
-        .claim_with_details(
+    let created = tokio::time::timeout(
+        Duration::from_secs(5),
+        driver.claim_with_details(
             &Placement::new(RUNTIME_PROFILE_METAL_V2),
             &sample_claim("org-metal", "env-async-overlay"),
-        )
-        .await
-        .expect("claim_with_details succeeds");
-    let elapsed = started.elapsed();
+        ),
+    )
+    .await
+    .expect("claim_with_details must not block on held /v1/overlay/routes")
+    .expect("claim_with_details succeeds");
 
     assert_eq!(created.node_name.as_deref(), Some("metal-a"));
-    // Local overlay state is installed synchronously (<1ms), while the 250ms
-    // worker broadcast runs asynchronously in the background.
+    // Local overlay state is installed synchronously while the worker broadcast
+    // is still blocked on `overlay_release_tx`.
     assert!(
         driver
             .session_identity_for_vm("sandbox-env-async-overlay")
             .is_some()
     );
-    assert!(
-        elapsed < Duration::from_millis(200),
-        "claim_with_details blocked for {elapsed:?} on slow /v1/overlay/routes"
+    assert_eq!(
+        overlay_hits.load(Ordering::SeqCst),
+        0,
+        "claim_with_details must return before /v1/overlay/routes completes"
     );
 
-    // Background task still completes the epoch-1 route sync to the worker.
-    for _ in 0..40 {
-        if overlay_hits.load(Ordering::SeqCst) == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    // Release the background broadcast and verify it still completes epoch-1 sync.
+    let _ = overlay_release_tx.send(true);
+    let wait_start = Instant::now();
+    while overlay_hits.load(Ordering::SeqCst) < 1 && wait_start.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(overlay_hits.load(Ordering::SeqCst), 1);
 }
@@ -338,9 +341,12 @@ async fn hint_environment_node_eliminates_on_scans_across_three_nodes() {
 async fn capacity_watch_push_keeps_scheduler_fresh_with_zero_sync_capacity_polls() {
     let sync_capacity_gets = Arc::new(AtomicUsize::new(0));
     let sync_gets_srv = Arc::clone(&sync_capacity_gets);
+    let watch_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watch_sent_srv = Arc::clone(&watch_sent);
 
     let app = Router::new().fallback(any(move |method: Method, uri: axum::http::Uri| {
         let sync_gets = Arc::clone(&sync_gets_srv);
+        let watch_sent = Arc::clone(&watch_sent_srv);
         async move {
             match (method, uri.path()) {
                 (Method::GET, "/v1/healthz") => (StatusCode::OK, "ok").into_response(),
@@ -354,6 +360,7 @@ async fn capacity_watch_push_keeps_scheduler_fresh_with_zero_sync_capacity_polls
                     line.push(b'\n');
                     // Hold stream open after emitting the initial snapshot.
                     let stream = futures_util::stream::once(async move {
+                        watch_sent.store(true, Ordering::SeqCst);
                         Ok::<_, std::io::Error>(axum::body::Bytes::from(line))
                     })
                     .chain(futures_util::stream::pending());
@@ -393,8 +400,17 @@ async fn capacity_watch_push_keeps_scheduler_fresh_with_zero_sync_capacity_polls
     })
     .expect("construct MetalDriver");
 
-    // Wait briefly for the pushed `/v1/capacity/watch` frame to land.
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    // Wait until the server has pushed the initial `/v1/capacity/watch` frame,
+    // then allow the client watch task to ingest it into the scheduler.
+    let wait_start = Instant::now();
+    while !watch_sent.load(Ordering::SeqCst) && wait_start.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        watch_sent.load(Ordering::SeqCst),
+        "capacity watch stream did not emit initial frame within 5s"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
     let created = driver
         .claim_with_details(

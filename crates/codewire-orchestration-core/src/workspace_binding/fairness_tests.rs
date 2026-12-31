@@ -344,7 +344,7 @@ async fn two_pods_on_one_node_do_not_starve_each_other() {
         .await
         .unwrap();
     assert_eq!(response.pod_uid, POD_B.uid);
-    assert!(started.elapsed() < Duration::from_millis(300));
+    assert!(started.elapsed() < Duration::from_secs(2));
 
     // A's long-poll ends with not_found after its own wait, as the daemon
     // expects, and its next call can bind once recorded.

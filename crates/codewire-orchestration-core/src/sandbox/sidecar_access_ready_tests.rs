@@ -156,11 +156,11 @@ async fn proxy_eof_before_guest_ssh_bind_retries_fast_instead_of_polling() {
         0,
         "create's access probe must complete on key exchange without extra login/SFTP RTTs"
     );
-    // Under the old `ProbeFailure::Key` classification, 3 early EOFs slept
-    // 3 * ACCESS_READY_POLL (300 ms). Adaptive fast retries finish in ~10 ms.
+    // Exact adaptive retry intervals are proven deterministically under paused
+    // time below; bound the real TCP+SSH round-trip generously for debug CI load.
     assert!(
-        elapsed < Duration::from_millis(200),
-        "3 early proxy EOFs took {elapsed:?}; expected fast adaptive retry well under 200 ms"
+        elapsed < Duration::from_secs(2),
+        "3 early proxy EOFs took {elapsed:?}; expected fast adaptive retry without stalling"
     );
 }
 

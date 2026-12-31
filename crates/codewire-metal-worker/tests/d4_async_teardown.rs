@@ -219,28 +219,34 @@ async fn destroy_vm_async_does_not_stall_concurrent_create_and_reclaims_all_reso
     let vm1_dir = cfg.state_root.join("vms").join("vm-async-1");
     assert!(vm1_dir.exists());
 
-    // Async destroy returns immediately even while VmmBackend::destroy is blocked.
-    let t0 = Instant::now();
-    let queued = manager.destroy_vm_async("vm-async-1").await.unwrap();
+    // Async destroy returns without waiting for VmmBackend::destroy, which is
+    // still blocked on `gate` until we explicitly release it below.
+    let queued = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.destroy_vm_async("vm-async-1"),
+    )
+    .await
+    .expect("destroy_vm_async must not block on slow VMM close(vm_fd)")
+    .unwrap();
     assert!(queued);
-    assert!(
-        t0.elapsed() < Duration::from_millis(200),
-        "destroy_vm_async must not block on slow VMM close(vm_fd)"
-    );
     // VM is immediately removed from shard inventory.
     assert!(manager.get_vm("vm-async-1").is_err());
 
-    // Concurrent create proceeds immediately without stalling on vm-async-1 teardown
-    // and gets a distinct UID because vm-async-1's UID is still held until cgroup teardown.
-    let vm2 = manager
-        .create_vm(sample_req("vm-async-2", 11))
-        .await
-        .unwrap();
+    // Concurrent create proceeds without stalling on vm-async-1 teardown
+    // (whose VMM destroy is still blocked on `gate`) and gets a distinct UID
+    // because vm-async-1's UID is still held until cgroup teardown.
+    let vm2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.create_vm(sample_req("vm-async-2", 11)),
+    )
+    .await
+    .expect("concurrent create_vm must not stall on slow VMM teardown")
+    .unwrap();
     assert_ne!(vm2.uid, vm1.uid);
 
     // Unblock slow VMM destroy and drain the async teardown queue.
     let wait_start = Instant::now();
-    while !started.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(2) {
+    while !started.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(10) {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     assert!(started.load(Ordering::Acquire));
@@ -258,11 +264,17 @@ async fn destroy_vm_async_does_not_stall_concurrent_create_and_reclaims_all_reso
     assert!(cap.used_memory_mib > baseline_cap.used_memory_mib);
 
     // Destroy vm2 and verify exact zero-leak accounting.
-    let queued2 = manager.destroy_vm_async("vm-async-2").await.unwrap();
+    let queued2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.destroy_vm_async("vm-async-2"),
+    )
+    .await
+    .expect("second destroy_vm_async must not block on slow VMM close(vm_fd)")
+    .unwrap();
     assert!(queued2);
     let wait_second = Instant::now();
     while destroy_calls.load(Ordering::Acquire) < 2
-        && wait_second.elapsed() < Duration::from_secs(2)
+        && wait_second.elapsed() < Duration::from_secs(10)
     {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }

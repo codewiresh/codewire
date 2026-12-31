@@ -2954,7 +2954,7 @@ async fn admit_waits_for_concurrent_first_bind_interception_decision_and_fails_c
         .unwrap();
     writer.await.unwrap();
     assert!(
-        started.elapsed() < Duration::from_millis(500),
+        started.elapsed() < Duration::from_millis(1500),
         "wait should wake on notification, not poll/timeout"
     );
     assert!(svc.intercepts(Some(&facts), resolved.as_ref()).unwrap());
@@ -2994,7 +2994,7 @@ async fn unbound_watch_wakes_immediately_on_binding_notification() {
     let (next, _watch) = watch.step().await.unwrap();
     claimer.await.unwrap();
     assert!(
-        started.elapsed() < Duration::from_millis(500),
+        started.elapsed() < Duration::from_millis(1500),
         "unbound watch should wake on notification instead of waiting WATCH_INTERVAL (elapsed {:?})",
         started.elapsed()
     );

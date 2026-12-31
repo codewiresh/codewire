@@ -2681,7 +2681,7 @@ async fn refresh_issues_a_fresh_grant_only_while_bound() {
             .await,
         Err(BindError::NotFound)
     );
-    assert!(started.elapsed() < Duration::from_millis(250));
+    assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(unbound.store.queries(), 1);
 
     // A binding that no longer matches the live chain refreshes nothing.

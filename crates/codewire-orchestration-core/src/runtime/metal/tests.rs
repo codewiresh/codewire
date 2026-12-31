@@ -2205,16 +2205,25 @@ async fn sync_overlay_route_to_workers_fans_out_concurrently() {
     use codewire_metal_worker::overlay::OverlayRouteEntry;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let delay = Duration::from_millis(90);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let peer_barrier = Arc::new(tokio::sync::Barrier::new(3));
     let hits = Arc::new(AtomicUsize::new(0));
     let mut endpoints = Vec::new();
     for i in 0..3 {
         let hits = Arc::clone(&hits);
+        let release_rx = release_rx.clone();
+        let peer_barrier = Arc::clone(&peer_barrier);
         let app = Router::new().fallback(move |Json(req): Json<SyncOverlayRouteRequest>| {
             let hits = Arc::clone(&hits);
+            let mut release_rx = release_rx.clone();
+            let peer_barrier = Arc::clone(&peer_barrier);
             async move {
-                tokio::time::sleep(delay).await;
-                hits.fetch_add(1, Ordering::Relaxed);
+                // Stay blocked until `register_initial_overlay_route` has returned,
+                // then require all 3 peers to rendezvous simultaneously to prove
+                // concurrent fan-out without wall-clock races.
+                let _ = release_rx.wait_for(|&released| released).await;
+                peer_barrier.wait().await;
+                hits.fetch_add(1, Ordering::SeqCst);
                 Json(OverlayRouteEntry {
                     vm_id: req.certificate.vm_id,
                     organization_id: req.certificate.organization_id,
@@ -2301,29 +2310,34 @@ async fn sync_overlay_route_to_workers_fans_out_concurrently() {
         direct_udp_endpoint: None,
     };
 
-    let started = std::time::Instant::now();
-    driver
-        .register_initial_overlay_route(&record, 0)
-        .await
-        .expect("register initial overlay route");
-    let register_elapsed = started.elapsed();
     // Initial overlay route sync is 100% async on the create hot path (#8837):
-    // local overlay registration returns immediately without waiting for the
-    // 90ms worker broadcasts.
-    assert!(
-        register_elapsed < Duration::from_millis(80),
-        "expected non-blocking local overlay registration (<80ms), got {register_elapsed:?}"
+    // local overlay registration returns while all 3 peer handlers are still
+    // blocked on `release_tx`.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        driver.register_initial_overlay_route(&record, 0),
+    )
+    .await
+    .expect("register_initial_overlay_route must not block on worker broadcasts")
+    .expect("register initial overlay route");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "local overlay registration must return before worker broadcasts complete"
     );
-    while hits.load(Ordering::Relaxed) < 3 && started.elapsed() < Duration::from_secs(2) {
+
+    // Release the gate; all 3 peers must reach `peer_barrier` concurrently for
+    // any of them to finish.
+    let _ = release_tx.send(true);
+    let wait_start = std::time::Instant::now();
+    while hits.load(Ordering::SeqCst) < 3 && wait_start.elapsed() < Duration::from_secs(5) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let fanout_elapsed = started.elapsed();
 
-    assert_eq!(hits.load(Ordering::Relaxed), 3);
-    // 3 peers x 90ms serial would be >=270ms; concurrent background fan-out completes near 90ms.
-    assert!(
-        fanout_elapsed < Duration::from_millis(220),
-        "expected concurrent overlay route fan-out (<220ms), got {fanout_elapsed:?}"
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        3,
+        "all 3 peers must rendezvous concurrently at peer_barrier"
     );
 }
 
@@ -2340,15 +2354,17 @@ async fn live_migration_overlay_fencing_is_o1_and_does_not_block_on_slow_third_p
     let (_dir0, url0) = spawn_named_test_worker("mig-o1-0", token, Some(verifier.clone())).await;
     let (_dir1, url1) = spawn_named_test_worker("mig-o1-1", token, Some(verifier)).await;
 
-    // Third peer stalls POST /v1/overlay/routes for 1.5s. O(1) live-migration
+    // Third peer holds POST /v1/overlay/routes until released. O(1) live-migration
     // cutover must fence ONLY source + target synchronously and never block on
     // this unrelated 3rd peer.
+    let (slow_release_tx, slow_release_rx) = tokio::sync::watch::channel(false);
     let slow_peer_hits = Arc::new(AtomicUsize::new(0));
     let slow_peer_hits_clone = Arc::clone(&slow_peer_hits);
     let slow_app = Router::new().fallback(move |Json(req): Json<SyncOverlayRouteRequest>| {
         let hits = Arc::clone(&slow_peer_hits_clone);
+        let mut release_rx = slow_release_rx.clone();
         async move {
-            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            let _ = release_rx.wait_for(|&released| released).await;
             hits.fetch_add(1, Ordering::SeqCst);
             Json(OverlayRouteEntry {
                 vm_id: req.certificate.vm_id,
@@ -2422,18 +2438,21 @@ async fn live_migration_overlay_fencing_is_o1_and_does_not_block_on_slow_third_p
         .await
         .expect("create VM on mig-o1-0");
 
-    let started = std::time::Instant::now();
-    let receipt = driver
-        .live_migrate_vm(&created.claim.name, "mig-o1-1")
-        .await
-        .expect("live migrate to mig-o1-1");
-    let elapsed = started.elapsed();
+    let receipt = tokio::time::timeout(
+        Duration::from_secs(5),
+        driver.live_migrate_vm(&created.claim.name, "mig-o1-1"),
+    )
+    .await
+    .expect("live migration cutover must not block on held 3rd peer")
+    .expect("live migrate to mig-o1-1");
 
     assert_eq!(receipt.synced_worker_nodes, 2);
-    assert!(
-        elapsed < Duration::from_millis(800),
-        "live migration cutover must not block on slow 3rd peer (1500ms); took {elapsed:?}"
+    assert_eq!(
+        slow_peer_hits.load(Ordering::SeqCst),
+        0,
+        "live migration cutover must complete while unrelated 3rd peer is still blocked"
     );
+    let _ = slow_release_tx.send(true);
 }
 
 #[tokio::test]

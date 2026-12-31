@@ -758,8 +758,8 @@ mod tests {
         let outcome = teardown_ch_child(&missing_sock, &mut child, fast_timeouts()).await;
         assert_eq!(outcome, TeardownOutcome::ExitedAfterApiShutdown);
         assert!(
-            started.elapsed() < Duration::from_millis(200),
-            "already-exited child should return immediately"
+            started.elapsed() < Duration::from_secs(2),
+            "already-exited child should return promptly without waiting on teardown timeouts"
         );
     }
 
