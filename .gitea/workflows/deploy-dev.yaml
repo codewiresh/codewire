@@ -505,19 +505,20 @@ jobs:
             "${RUNNER_TEMP:?}/codewire-dev-image-bundle.json" \
             scripts/ci/trust/codewire-runtime-signing.pub
 
-  # The OS-package scan of each published runtime digest (codewire#5402, #8904)
-  # runs in parallel right after publish-runtime-images. Each clean pass receives
-  # a dev.codewire.os-scan=pass Cosign signature; findings JSON and SPDX SBOMs
-  # are uploaded after the pull-only login is shredded, and the final blocking
-  # gate fails fast if any family failed scanning or attestation signing.
+  # The OS-package scan of each built runtime digest (codewire#5402, #8904)
+  # runs in parallel with publish-runtime-images right after build-service-images
+  # and build-daemon-image push their immutable @sha256 digests. Each clean pass
+  # receives a dev.codewire.os-scan=pass Cosign signature on its immutable digest;
+  # publish-release-manifest publishes the :fp-* tags only after both
+  # publish-runtime-images and scan-runtime-images-os succeed.
   scan-runtime-images-os:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this protected job receives only its job-scoped OIDC and allowlisted server-side capabilities.
     name: Scan the published runtime images' OS packages
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     enable-openid-connect: true
     timeout-minutes: 25
-    needs: [deploy-selection, publish-runtime-images]
-    if: ${{ needs.publish-runtime-images.outputs.signed == 'true' }}
+    needs: [deploy-selection, dev-delivery-turn, build-service-images, build-daemon-image]
+    if: ${{ needs.deploy-selection.outputs.deploy_dev == 'true' && needs.dev-delivery-turn.outputs.turn == 'go' }}
     env:
       OPENBAO_ROLE: codewire-source-dev-publisher
       CODEWIRE_OPENBAO_ADDR: ${{ vars.CODEWIRE_OPENBAO_ADDR }}
@@ -529,7 +530,7 @@ jobs:
         id: scan-auth
         continue-on-error: true
         env:
-          SERVICES_REF: ${{ needs.publish-runtime-images.outputs.services_harbor_ref }}
+          SERVICES_REF: ${{ needs.build-service-images.outputs.services_candidate_ref }}
         run: scripts/ci/images/image-scan-login.sh prepare "$SERVICES_REF"
 
       - name: Scan the runtime images in parallel for OS packages
@@ -538,11 +539,11 @@ jobs:
         continue-on-error: true
         env:
           DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
-          DASHBOARD_REF: ${{ needs.publish-runtime-images.outputs.dashboard_harbor_ref }}
-          DERP_REF: ${{ needs.publish-runtime-images.outputs.derp_harbor_ref }}
-          DAEMON_REF: ${{ needs.publish-runtime-images.outputs.daemon_harbor_ref }}
-          SERVICES_REF: ${{ needs.publish-runtime-images.outputs.services_harbor_ref }}
-          MESH_REF: ${{ needs.publish-runtime-images.outputs.mesh_harbor_ref }}
+          DASHBOARD_REF: ${{ needs.build-service-images.outputs.dashboard_candidate_ref }}
+          DERP_REF: ${{ needs.build-service-images.outputs.derp_candidate_ref }}
+          DAEMON_REF: ${{ needs.build-daemon-image.outputs.daemon_candidate_ref }}
+          SERVICES_REF: ${{ needs.build-service-images.outputs.services_candidate_ref }}
+          MESH_REF: ${{ needs.build-service-images.outputs.mesh_candidate_ref }}
         run: |
           set -euo pipefail
           scratch_root="${GITHUB_WORKSPACE:?}/.tmp"
@@ -745,19 +746,19 @@ jobs:
         env:
           SCAN_DASHBOARD_OUTCOME: ${{ steps.scan-images.outputs.dashboard_outcome }}
           SCAN_DASHBOARD_REUSED: ${{ steps.scan-images.outputs.dashboard_reused }}
-          DASHBOARD_REF: ${{ needs.publish-runtime-images.outputs.dashboard_harbor_ref }}
+          DASHBOARD_REF: ${{ needs.build-service-images.outputs.dashboard_candidate_ref }}
           SCAN_DERP_OUTCOME: ${{ steps.scan-images.outputs.derp_outcome }}
           SCAN_DERP_REUSED: ${{ steps.scan-images.outputs.derp_reused }}
-          DERP_REF: ${{ needs.publish-runtime-images.outputs.derp_harbor_ref }}
+          DERP_REF: ${{ needs.build-service-images.outputs.derp_candidate_ref }}
           SCAN_DAEMON_OUTCOME: ${{ steps.scan-images.outputs.daemon_outcome }}
           SCAN_DAEMON_REUSED: ${{ steps.scan-images.outputs.daemon_reused }}
-          DAEMON_REF: ${{ needs.publish-runtime-images.outputs.daemon_harbor_ref }}
+          DAEMON_REF: ${{ needs.build-daemon-image.outputs.daemon_candidate_ref }}
           SCAN_SERVICES_OUTCOME: ${{ steps.scan-images.outputs.services_outcome }}
           SCAN_SERVICES_REUSED: ${{ steps.scan-images.outputs.services_reused }}
-          SERVICES_REF: ${{ needs.publish-runtime-images.outputs.services_harbor_ref }}
+          SERVICES_REF: ${{ needs.build-service-images.outputs.services_candidate_ref }}
           SCAN_MESH_OUTCOME: ${{ steps.scan-images.outputs.mesh_outcome }}
           SCAN_MESH_REUSED: ${{ steps.scan-images.outputs.mesh_reused }}
-          MESH_REF: ${{ needs.publish-runtime-images.outputs.mesh_harbor_ref }}
+          MESH_REF: ${{ needs.build-service-images.outputs.mesh_candidate_ref }}
         run: |
           set -euo pipefail
           sign_work="$(mktemp -d "${RUNNER_TEMP:?}/os-scan-sign.XXXXXX")"
@@ -856,59 +857,6 @@ jobs:
               "${SCAN_AUTH_OUTCOME:-unset}" "${SCAN_IMAGES_OUTCOME:-unset}" "${SIGN_SCANS_OUTCOME:-unset}" "${failed[*]:-none}" >&2
             exit 1
           fi
-
-      - name: Publish the runtime image fingerprint tags
-        if: ${{ steps.os-scan-gate.outcome == 'success' }}
-        env:
-          DASHBOARD_REF: ${{ needs.publish-runtime-images.outputs.dashboard_harbor_ref }}
-          DERP_REF: ${{ needs.publish-runtime-images.outputs.derp_harbor_ref }}
-          DAEMON_REF: ${{ needs.publish-runtime-images.outputs.daemon_harbor_ref }}
-          SERVICES_REF: ${{ needs.publish-runtime-images.outputs.services_harbor_ref }}
-          MESH_REF: ${{ needs.publish-runtime-images.outputs.mesh_harbor_ref }}
-          DASHBOARD_FP: ${{ needs.deploy-selection.outputs.dashboard_image_fingerprint }}
-          DERP_FP: ${{ needs.deploy-selection.outputs.derp_image_fingerprint }}
-          DAEMON_FP: ${{ needs.deploy-selection.outputs.daemon_image_fingerprint }}
-          SERVICES_FP: ${{ needs.deploy-selection.outputs.services_image_fingerprint }}
-          MESH_FP: ${{ needs.deploy-selection.outputs.mesh_image_fingerprint }}
-        run: |
-          set -euo pipefail
-          tag_work="$(mktemp -d "${RUNNER_TEMP:?}/os-scan-fp-tag.XXXXXX")"
-          trap 'rm -rf -- "$tag_work"' EXIT
-          tag_families=()
-          tag_pids=()
-          for entry in \
-            "dashboard:${DASHBOARD_FP}:${DASHBOARD_REF}" \
-            "derp:${DERP_FP}:${DERP_REF}" \
-            "daemon:${DAEMON_FP}:${DAEMON_REF}" \
-            "services:${SERVICES_FP}:${SERVICES_REF}" \
-            "mesh:${MESH_FP}:${MESH_REF}"; do
-            family="${entry%%:*}"
-            rest="${entry#*:}"
-            fp="${rest%%:*}"
-            ref="${rest#*:}"
-            if [[ "$fp" =~ ^[0-9a-f]{64}$ ]]; then
-              tag_families+=("$family")
-              (
-                rc=0
-                CODEWIRE_SIGNED_IMAGE_REPOSITORY="codewire/$family" \
-                  scripts/ci/images/egress-image-tag.sh tag "$ref" "$fp" \
-                  >"$tag_work/$family.log" 2>&1 || rc=$?
-                printf '%s\n' "$rc" >"$tag_work/$family.rc"
-              ) &
-              tag_pids+=("$!")
-            fi
-          done
-          for pid in "${tag_pids[@]}"; do
-            wait "$pid" || true
-          done
-          tag_rc=0
-          for family in "${tag_families[@]}"; do
-            cat "$tag_work/$family.log" || true
-            if [[ "$(cat "$tag_work/$family.rc" 2>/dev/null || echo 1)" != 0 ]]; then
-              tag_rc=1
-            fi
-          done
-          exit "$tag_rc"
 
   # cw-egress is built and signed here but never delivered: only a merged pin
   # in deployments/k8s/egress decides what runs (private-docs
@@ -2243,6 +2191,62 @@ jobs:
         id: descent-before-signing
         if: ${{ steps.verdict.outputs.verified == 'true' }}
         run: scripts/ci/deploy/require-dev-descent.sh --allow-current signing
+
+      # Publish :fp-* tags only after BOTH publish-runtime-images (main-CI
+      # runtime signatures) and scan-runtime-images-os (os-scan=pass
+      # signatures) succeeded on the exact immutable Harbor digests.
+      - name: Publish the runtime image fingerprint tags
+        if: ${{ steps.descent-before-signing.outputs.deliver == 'true' }}
+        env:
+          DASHBOARD_REF: ${{ needs.publish-runtime-images.outputs.dashboard_harbor_ref }}
+          DERP_REF: ${{ needs.publish-runtime-images.outputs.derp_harbor_ref }}
+          DAEMON_REF: ${{ needs.publish-runtime-images.outputs.daemon_harbor_ref }}
+          SERVICES_REF: ${{ needs.publish-runtime-images.outputs.services_harbor_ref }}
+          MESH_REF: ${{ needs.publish-runtime-images.outputs.mesh_harbor_ref }}
+          DASHBOARD_FP: ${{ needs.deploy-selection.outputs.dashboard_image_fingerprint }}
+          DERP_FP: ${{ needs.deploy-selection.outputs.derp_image_fingerprint }}
+          DAEMON_FP: ${{ needs.deploy-selection.outputs.daemon_image_fingerprint }}
+          SERVICES_FP: ${{ needs.deploy-selection.outputs.services_image_fingerprint }}
+          MESH_FP: ${{ needs.deploy-selection.outputs.mesh_image_fingerprint }}
+        run: |
+          set -euo pipefail
+          tag_work="$(mktemp -d "${RUNNER_TEMP:?}/os-scan-fp-tag.XXXXXX")"
+          trap 'rm -rf -- "$tag_work"' EXIT
+          tag_families=()
+          tag_pids=()
+          for entry in \
+            "dashboard:${DASHBOARD_FP}:${DASHBOARD_REF}" \
+            "derp:${DERP_FP}:${DERP_REF}" \
+            "daemon:${DAEMON_FP}:${DAEMON_REF}" \
+            "services:${SERVICES_FP}:${SERVICES_REF}" \
+            "mesh:${MESH_FP}:${MESH_REF}"; do
+            family="${entry%%:*}"
+            rest="${entry#*:}"
+            fp="${rest%%:*}"
+            ref="${rest#*:}"
+            if [[ "$fp" =~ ^[0-9a-f]{64}$ ]]; then
+              tag_families+=("$family")
+              (
+                rc=0
+                CODEWIRE_SIGNED_IMAGE_REPOSITORY="codewire/$family" \
+                  scripts/ci/images/egress-image-tag.sh tag "$ref" "$fp" \
+                  >"$tag_work/$family.log" 2>&1 || rc=$?
+                printf '%s\n' "$rc" >"$tag_work/$family.rc"
+              ) &
+              tag_pids+=("$!")
+            fi
+          done
+          for pid in "${tag_pids[@]}"; do
+            wait "$pid" || true
+          done
+          tag_rc=0
+          for family in "${tag_families[@]}"; do
+            cat "$tag_work/$family.log" || true
+            if [[ "$(cat "$tag_work/$family.rc" 2>/dev/null || echo 1)" != 0 ]]; then
+              tag_rc=1
+            fi
+          done
+          exit "$tag_rc"
 
       - name: Assemble, push, and Cosign-sign release-manifest:<source_sha>
         id: publish-manifest

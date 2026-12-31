@@ -197,10 +197,20 @@ turn = jobs["dev-delivery-turn"]
 assert turn["needs"] == ["deploy-selection"], turn["needs"]
 assert "deploy_dev == 'true'" in turn["if"], turn["if"]
 assert any("scripts/ci/deploy/wait-for-dev-delivery-turn.py" in str(step.get("run", "")) for step in turn["steps"])
-for name in ("build-service-images", "build-daemon-image", "publish-runtime-images"):
+for name in ("build-service-images", "build-daemon-image", "publish-runtime-images", "scan-runtime-images-os"):
     job = jobs[name]
     assert "dev-delivery-turn" in job["needs"], (name, job["needs"])
     assert "needs.dev-delivery-turn.outputs.turn == 'go'" in job["if"], (name, job["if"])
+# Regression guard: scan-runtime-images-os overlaps publish-runtime-images right
+# after build-service-images and build-daemon-image finish, while
+# publish-release-manifest waits on both before publishing :fp-* tags.
+os_scan = jobs["scan-runtime-images-os"]
+assert "build-service-images" in os_scan["needs"] and "build-daemon-image" in os_scan["needs"], os_scan["needs"]
+assert "publish-runtime-images" not in os_scan["needs"], "scan-runtime-images-os must not serialize behind publish-runtime-images"
+assert not any("Publish the runtime image fingerprint tags" == step.get("name") for step in os_scan["steps"])
+manifest_job = jobs["publish-release-manifest"]
+assert "publish-runtime-images" in manifest_job["needs"] and "scan-runtime-images-os" in manifest_job["needs"], manifest_job["needs"]
+assert any("Publish the runtime image fingerprint tags" == step.get("name") for step in manifest_job["steps"])
 steps = jobs["deploy-selection"]["steps"]
 assert not any("cancel" in str(step.get("run", "")) for step in steps), "selection still cancels runs"
 # A run that waited too long defers (#4476): its marker job runs only then, and
@@ -257,7 +267,7 @@ grep -Fxq "          CODEWIRE_RUNTIME_PROTO_PRIMER: \${{ needs.deploy-selection.
 grep -Fq '      proto_primer_needed: ${{ steps.select.outputs.proto_primer_needed }}' "$WORKFLOW" ||
   fail 'deploy-selection does not export proto_primer_needed'
 publish_job="$(sed -n '/^  publish-runtime-images:/,/^  # The public GHCR mirror is best effort/p' "$WORKFLOW")"
-mirror_job="$(sed -n '/^  mirror-runtime-images-ghcr:/,/^  # The OS-package scan of each published runtime digest/p' "$WORKFLOW")"
+mirror_job="$(sed -n '/^  mirror-runtime-images-ghcr:/,/^  # The OS-package scan of each built runtime digest/p' "$WORKFLOW")"
 scan_job="$(sed -n '/^  scan-runtime-images-os:/,/^  # cw-egress is built and signed here/p' "$WORKFLOW")"
 egress_build_job="$(sed -n '/^  build-egress-image:/,/^  sign-egress-image:/p' "$WORKFLOW")"
 egress_sign_job="$(sed -n '/^  sign-egress-image:/,/^  build-kvm-device-plugin-image:/p' "$WORKFLOW")"
@@ -382,8 +392,8 @@ assert_step_if 'Require this commit to move Dev forward before signing' "steps.v
 assert_step_if 'Sign the exact runtime set' "steps.descent-before-signing.outputs.deliver == 'true'"
 grep -Fxq "    if: \${{ needs.publish-runtime-images.outputs.signed == 'true' }}" <<<"$mirror_job" ||
   fail "mirror-runtime-images-ghcr does not gate on publish-runtime-images.outputs.signed == 'true'"
-grep -Fxq "    if: \${{ needs.publish-runtime-images.outputs.signed == 'true' }}" <<<"$scan_job" ||
-  fail "scan-runtime-images-os does not gate on publish-runtime-images.outputs.signed == 'true'"
+grep -Fxq "    if: \${{ needs.deploy-selection.outputs.deploy_dev == 'true' && needs.dev-delivery-turn.outputs.turn == 'go' }}" <<<"$scan_job" ||
+  fail "scan-runtime-images-os does not gate on deploy_dev and dev-delivery-turn"
 grep -Fxq "        if: \${{ steps.ghcr-mirror.outcome == 'success' }}" \
   <<<"$(step_of_job "$mirror_job" 'Sign the GHCR mirror without gating delivery')" ||
   fail "the step 'Sign the GHCR mirror without gating delivery' does not run only when steps.ghcr-mirror.outcome == 'success'"
@@ -660,8 +670,8 @@ scan_steps="$(awk '
 scan_best_effort="$(grep -cE '^      - name: (Prepare the image scan|Scan the |Sign passing runtime image scan|Upload the runtime image scan)' <<<"$scan_steps")"
 [[ "$scan_best_effort" -eq 4 && "$scan_best_effort" -eq "$(grep -c '^        continue-on-error: true$' <<<"$scan_steps")" ]] ||
   fail "an image scan, pass-signing, or upload step does not continue so cleanup and artifact upload still run"
-grep -Fxq '    needs: [deploy-selection, publish-runtime-images]' <<<"$scan_job" ||
-  fail "scan-runtime-images-os does not run strictly after deploy-selection and publish-runtime-images"
+grep -Fxq '    needs: [deploy-selection, dev-delivery-turn, build-service-images, build-daemon-image]' <<<"$scan_job" ||
+  fail "scan-runtime-images-os does not run in parallel with publish-runtime-images right after build-service-images and build-daemon-image"
 grep -Fq 'verify-fp-reuse.py check-os-scan' <<<"$scan_job" ||
   fail "scan-runtime-images-os does not check for existing verified os-scan=pass signatures"
 grep -Fq 'verify-fp-reuse.py check-ghcr-mirror' <<<"$mirror_job" ||
@@ -695,9 +705,9 @@ grep -Fq 'SIGN_SCANS_OUTCOME: ${{ steps.sign-scans.outcome }}' <<<"$runtime_gate
 [[ "$(grep -n '^      - name: Upload the runtime image scan findings$' <<<"$scan_job" | cut -d: -f1)" -lt \
    "$(grep -n '^      - name: Enforce the runtime images OS-package vulnerability gate$' <<<"$scan_job" | cut -d: -f1)" ]] ||
   fail "scan-runtime-images-os blocking gate runs before uploading scan findings"
-[[ "$(grep -n '^      - name: Enforce the runtime images OS-package vulnerability gate$' <<<"$scan_job" | cut -d: -f1)" -lt \
-   "$(grep -n '^      - name: Publish the runtime image fingerprint tags$' <<<"$scan_job" | cut -d: -f1)" ]] ||
-  fail "scan-runtime-images-os publishes runtime fp- tags before the blocking OS-package vulnerability gate"
+[[ "$(grep -n '^      - name: Require this commit to move Dev forward before signing$' <<<"$manifest_publish_job" | cut -d: -f1)" -lt \
+   "$(grep -n '^      - name: Publish the runtime image fingerprint tags$' <<<"$manifest_publish_job" | cut -d: -f1)" ]] ||
+  fail "publish-release-manifest publishes runtime fp- tags before verifying Dev descent"
 if grep -q 'continue-on-error' <<<"$publish_job"; then
   fail "a delivery step in publish-runtime-images continues on error"
 fi
