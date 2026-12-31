@@ -83,7 +83,7 @@ use crate::hosted_guest_warm_pool::{
     UNIVERSAL_WARM_POOL_MAX_DISK_GIB, UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB,
     UNIVERSAL_WARM_POOL_MAX_VCPUS, canonical_warm_pool_shape, collapse_universal_warm_pool_targets,
     is_universal_warm_pool_eligible, parse_warm_pool_refill_concurrency, resize_standby_for_claim,
-    standby_shape_satisfies_request, unified_state_disk_bytes,
+    standby_holder_cgroup_handle, standby_shape_satisfies_request, unified_state_disk_bytes,
     update_standby_cgroup_and_resize_for_claim,
 };
 use crate::nvme_evictor::{
@@ -6416,7 +6416,12 @@ impl VmmBackend for HostedGuestVmmBackend {
                     };
                     let pre_resize_socket =
                         needs_resize.then(|| standby.api_socket.clone()).flatten();
-                    let pre_standby_cgroup = standby.standby_cgroup.clone();
+                    let pre_standby_cgroup = standby.standby_cgroup.clone().or_else(|| {
+                        standby_holder_cgroup_handle(
+                            standby.child.holder_metadata().as_ref(),
+                            base_shape,
+                        )
+                    });
                     let cgroups_for_resize = self.cgroup_manager();
                     let warm_uid_pool = self
                         .warm_pool
@@ -6563,10 +6568,16 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                     cb(&claim_uid);
                                                 }
                                                 if let Some(pool) = warm_uid_pool {
+                                                    let teardown_cgroup =
+                                                        if child.holder_metadata().is_some() {
+                                                            standby_cgroup
+                                                        } else {
+                                                            effective_standby_cgroup
+                                                        };
                                                     teardown_standby_resources(
                                                         Some(child),
                                                         engine_root,
-                                                        effective_standby_cgroup,
+                                                        teardown_cgroup,
                                                         uid_slot,
                                                         pool,
                                                         self.cgroup_manager(),

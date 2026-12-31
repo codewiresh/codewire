@@ -381,6 +381,8 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
 impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
     fn drop(&mut self) {
         let manager = self.manager.borrow();
+        let mut deferred_teardown = false;
+        let mut sync_holder_teardown_ok = true;
         if let Some(vmm_handle) = self.launched_vmm.take() {
             let holder_teardown_id = self
                 .holder_vm_id
@@ -393,32 +395,74 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                 })
                 .unwrap_or_else(|| self.vm_id.clone());
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                deferred_teardown = true;
                 let holder = manager.holder.as_ref().map(Arc::clone);
                 let vmm = Arc::clone(&manager.vmm);
+                let cgroups = Arc::clone(&manager.cgroups);
+                let uid_pool = Arc::clone(&manager.uid_pool);
+                let cgroup = self.cgroup.take();
+                let uid_slot = self.uid_slot.take();
                 let vm_id = self.vm_id.clone();
                 rt.spawn(async move {
-                    if let Some(holder) = holder
-                        && let Err(err) = holder
+                    let holder_teardown_ok = if let Some(holder) = holder {
+                        match holder
                             .teardown_vm_async(holder_teardown_id.clone(), Some(0))
                             .await
-                    {
-                        tracing::warn!(
-                            vm_id = %vm_id,
-                            holder_vm_id = %holder_teardown_id,
-                            error = %err,
-                            "holder TeardownVm failed during provisioning rollback"
-                        );
-                    }
+                        {
+                            Ok(_) => true,
+                            Err(err) => {
+                                tracing::warn!(
+                                    vm_id = %vm_id,
+                                    holder_vm_id = %holder_teardown_id,
+                                    error = %err,
+                                    "holder TeardownVm failed during provisioning rollback; quarantining UID slot"
+                                );
+                                false
+                            }
+                        }
+                    } else {
+                        true
+                    };
                     let _ = vmm.destroy(&vm_id, &vmm_handle).await;
+                    let cgroup_destroyed = if let Some(cgroup) = cgroup {
+                        let cgroups_bg = Arc::clone(&cgroups);
+                        let cg_path = cgroup.path.clone();
+                        let vm_id_bg = vm_id.clone();
+                        tokio::task::spawn_blocking(move || match cgroups_bg.destroy(&cgroup) {
+                            Ok(()) => true,
+                            Err(err) => {
+                                tracing::error!(
+                                    vm_id = %vm_id_bg,
+                                    cgroup = %cg_path.display(),
+                                    error = %err,
+                                    "cgroup teardown failed during provisioning rollback; quarantining UID slot"
+                                );
+                                false
+                            }
+                        })
+                        .await
+                        .unwrap_or(false)
+                    } else {
+                        true
+                    };
+                    vmm.on_vm_cgroup_destroyed(&vm_id, cgroup_destroyed);
+                    if let Some(uid_slot) = uid_slot {
+                        if holder_teardown_ok && cgroup_destroyed {
+                            uid_pool.release(uid_slot);
+                        } else {
+                            uid_pool.quarantine(uid_slot);
+                        }
+                    }
                 });
             } else if let Some(holder) = manager.holder.as_ref()
                 && let Err(err) = holder.teardown_vm(&holder_teardown_id, Some(0))
             {
+                sync_holder_teardown_ok = false;
                 tracing::warn!(
                     vm_id = %self.vm_id,
                     holder_vm_id = %holder_teardown_id,
                     error = %err,
-                    "holder TeardownVm failed during provisioning rollback"
+                    "holder TeardownVm failed during provisioning rollback; quarantining UID slot"
                 );
             }
         }
@@ -446,25 +490,6 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
         if let Some(netns) = self.netns.take() {
             let _ = manager.netns.destroy(&netns);
         }
-        let cgroup_destroyed = if let Some(cgroup) = self.cgroup.take() {
-            match manager.cgroups.destroy(&cgroup) {
-                Ok(()) => true,
-                Err(err) => {
-                    tracing::error!(
-                        vm_id = %self.vm_id,
-                        cgroup = %cgroup.path.display(),
-                        error = %err,
-                        "cgroup teardown failed during provisioning rollback; quarantining UID slot"
-                    );
-                    false
-                }
-            }
-        } else {
-            true
-        };
-        manager
-            .vmm
-            .on_vm_cgroup_destroyed(&self.vm_id, cgroup_destroyed);
         if let Some(credentials) = self.credentials.take() {
             credentials.wipe();
         }
@@ -475,11 +500,32 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
             manager.remove_control_manifest(&self.vm_id);
             manager.release_provisioning_slot(&self.vm_id);
         }
-        if let Some(uid_slot) = self.uid_slot.take() {
-            if cgroup_destroyed {
-                manager.uid_pool.release(uid_slot);
+        if !deferred_teardown {
+            let cgroup_destroyed = if let Some(cgroup) = self.cgroup.take() {
+                match manager.cgroups.destroy(&cgroup) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::error!(
+                            vm_id = %self.vm_id,
+                            cgroup = %cgroup.path.display(),
+                            error = %err,
+                            "cgroup teardown failed during provisioning rollback; quarantining UID slot"
+                        );
+                        false
+                    }
+                }
             } else {
-                manager.uid_pool.quarantine(uid_slot);
+                true
+            };
+            manager
+                .vmm
+                .on_vm_cgroup_destroyed(&self.vm_id, cgroup_destroyed);
+            if let Some(uid_slot) = self.uid_slot.take() {
+                if sync_holder_teardown_ok && cgroup_destroyed {
+                    manager.uid_pool.release(uid_slot);
+                } else {
+                    manager.uid_pool.quarantine(uid_slot);
+                }
             }
         }
         if let Some(resources) = self.capacity_reserved.take() {
@@ -3252,14 +3298,14 @@ impl MetalVmManager {
             crate::control_manifest::read_proc_start_ticks(handle.pid)
         };
 
-        let commit_result: Result<
-            (
-                VmRecord,
-                crate::control_manifest::VmControlManifest,
-                Option<PendingRestartDirectUdp>,
-            ),
-            (WorkerError, bool),
-        > = {
+        struct StartVmCommit {
+            record: VmRecord,
+            manifest: crate::control_manifest::VmControlManifest,
+            pending_direct_udp: Option<PendingRestartDirectUdp>,
+            burst_cpu_weight_target: Option<(CgroupHandle, u32)>,
+        }
+
+        let commit_result: Result<StartVmCommit, (WorkerError, bool)> = {
             let mut shard = self
                 .shard_for(vm_id)
                 .lock()
@@ -3351,11 +3397,26 @@ impl MetalVmManager {
                         vm.record.phase = VmPhase::Running;
                         vm.record.stopped_at = None;
                         vm.record.restore_generation = None;
-                        Ok((
-                            vm.record.clone(),
-                            self.snapshot_control_manifest(vm),
+                        let burst_cpu_weight_target = if is_holder_backed
+                            && let Some(burst_vcpus) = vm.record.burst_vcpus
+                            && burst_vcpus > vm.record.resources.vcpus
+                        {
+                            let weight = vm
+                                .record
+                                .resources
+                                .vcpus
+                                .saturating_mul(100)
+                                .clamp(1, 10_000);
+                            Some((vm.cgroup.clone(), weight))
+                        } else {
+                            None
+                        };
+                        Ok(StartVmCommit {
+                            record: vm.record.clone(),
+                            manifest: self.snapshot_control_manifest(vm),
                             pending_direct_udp,
-                        ))
+                            burst_cpu_weight_target,
+                        })
                     }
                 }
                 _ => Err((WorkerError::NotFound(vm_id.to_owned()), false)),
@@ -3363,7 +3424,38 @@ impl MetalVmManager {
         };
 
         match commit_result {
-            Ok((mut record, mut manifest, pending_direct_udp)) => {
+            Ok(StartVmCommit {
+                mut record,
+                mut manifest,
+                pending_direct_udp,
+                burst_cpu_weight_target,
+            }) => {
+                if let Some((cgroup, weight)) = burst_cpu_weight_target {
+                    let cgroups = Arc::clone(&self.cgroups);
+                    match tokio::task::spawn_blocking(move || {
+                        cgroups.set_cpu_weight(&cgroup, weight)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                vm_id = %vm_id,
+                                weight,
+                                error = %err,
+                                "failed to re-apply burst cpu.weight after holder SpawnVm in start_vm"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                vm_id = %vm_id,
+                                weight,
+                                error = %err,
+                                "burst cpu.weight task failed after holder SpawnVm in start_vm"
+                            );
+                        }
+                    }
+                }
                 if let Some(pending) = pending_direct_udp {
                     let direct_udp = self
                         .activate_vm_direct_udp_async(
@@ -7516,5 +7608,150 @@ mod tests {
 
         let _ = shutdown.trigger();
         let _ = server_thread.join();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn provisioning_guard_drop_holds_uid_slot_until_async_holder_teardown_completes() {
+        use codewire_metal_holder::peer_auth::PeerAuthPolicy;
+        use codewire_metal_holder::protocol::{ProcessSpec, SpawnVmRequest, VmRole};
+        use codewire_metal_holder::server::linux::{HolderConfig, HolderServer};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("holder.sock");
+        // SAFETY: `geteuid` has no preconditions and cannot fail on Linux.
+        let uid = unsafe { libc::geteuid() };
+        let mut server = HolderServer::bind(HolderConfig {
+            socket_path: sock_path.clone(),
+            cgroup_root: None,
+            peer_auth: PeerAuthPolicy::for_uid(uid),
+        })
+        .expect("bind holder");
+        let shutdown = server.shutdown_handle().expect("shutdown handle");
+        let server_thread = std::thread::spawn(move || {
+            let _ = server.run();
+        });
+
+        let bridge =
+            Arc::new(crate::holder_client::HolderBridge::connect(sock_path).expect("connect"));
+
+        let standby_holder_vm_id = "warm-standby-async-uid-1";
+        let spawned = bridge
+            .spawn_vm(SpawnVmRequest {
+                vm_id: standby_holder_vm_id.to_owned(),
+                role: VmRole::Standby,
+                supervisor: ProcessSpec {
+                    program: PathBuf::from("/bin/sleep"),
+                    args: vec!["30".to_owned()],
+                    env: Vec::new(),
+                    working_dir: dir.path().to_path_buf(),
+                    uid: None,
+                    gid: None,
+                },
+                launcher: None,
+                cgroup_limits: None,
+                direct_udp_port: None,
+                vsock_api_socket_path: None,
+                capture_stdio: false,
+                pipe_stdin: false,
+                launcher_fd_env_var: None,
+                launcher_isolate_netns: false,
+                runtime_artifact_sha256: None,
+                image_disk_build_id: None,
+            })
+            .expect("spawn standby");
+
+        // Configure max_vms=1 so uid_pool has exactly 1 slot.
+        let manager = MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-guard-async-uid-test".into(),
+                state_root: dir.path().join("state"),
+                kernel_path: dir.path().join("vmlinux"),
+                snapshot_root: dir.path().join("snapshots"),
+                total_vcpus: 16,
+                total_memory_mib: 32_768,
+                max_vms: 1,
+                uid_base: 210_000,
+            },
+            Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+            Arc::new(crate::netns::InMemoryNetnsManager::default()),
+            Arc::new(crate::vmm::InProcessVmmBackend::default()),
+        )
+        .expect("manager")
+        .with_holder(Arc::clone(&bridge));
+
+        let slot0 = manager.uid_pool.allocate().expect("allocate sole uid slot");
+        {
+            let mut guard = ProvisioningGuard::new(&manager, "sandbox-async-1".to_owned());
+            guard.slot_reserved = false;
+            guard.uid_slot = Some(slot0);
+            guard.launched_vmm = Some(VmmHandle {
+                pid: spawned.supervisor_pid,
+                api_socket: dir.path().join("ch.sock"),
+            });
+            guard.holder_vm_id = Some(standby_holder_vm_id.to_owned());
+        }
+
+        // Synchronously after Drop (before the spawned teardown task executes),
+        // uid_slot must NOT have been released back to uid_pool.
+        assert!(
+            manager.uid_pool.allocate().is_err(),
+            "ProvisioningGuard::drop must hold uid_slot until async holder teardown completes"
+        );
+
+        // Once async holder teardown completes, the slot is released and reusable.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let reallocated = loop {
+            if let Ok(slot) = manager.uid_pool.allocate() {
+                break slot;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "uid_slot was not released after async holder teardown completed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(reallocated.slot_index, slot0.slot_index);
+        let status = bridge
+            .vm_status_async(standby_holder_vm_id.to_owned())
+            .await
+            .expect("vm_status after async teardown");
+        assert!(
+            !status.alive,
+            "holder VM must be dead before uid_slot is released"
+        );
+        assert_eq!(manager.quarantined_uid_count(), 0);
+
+        // Now shut down the holder so TeardownVm fails; ProvisioningGuard::drop
+        // must quarantine the uid_slot rather than releasing it.
+        let _ = shutdown.trigger();
+        let _ = server_thread.join();
+
+        {
+            let mut guard = ProvisioningGuard::new(&manager, "sandbox-async-fail".to_owned());
+            guard.slot_reserved = false;
+            guard.uid_slot = Some(reallocated);
+            guard.launched_vmm = Some(VmmHandle {
+                pid: spawned.supervisor_pid,
+                api_socket: dir.path().join("ch.sock"),
+            });
+            guard.holder_vm_id = Some("warm-standby-teardown-fail".to_owned());
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if manager.quarantined_uid_count() == 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "failed async holder teardown must quarantine uid_slot"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            manager.uid_pool.allocate().is_err(),
+            "quarantined uid_slot must never be reallocated"
+        );
     }
 }

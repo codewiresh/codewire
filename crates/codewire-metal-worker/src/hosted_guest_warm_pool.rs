@@ -211,6 +211,25 @@ pub(crate) async fn resize_standby_for_claim(
     Ok(())
 }
 
+/// Derive a [`CgroupHandle`] for a holder-backed warm-pool standby so
+/// [`update_standby_cgroup_and_resize_for_claim`] delegates `UpdateCgroup` to
+/// `cw-metal-holder` strictly before `PUT /api/v1/vm.resize` hotplugs guest
+/// vCPUs and RAM (#9191).
+pub(crate) fn standby_holder_cgroup_handle(
+    holder_meta: Option<&crate::holder_client::HolderVmMetadata>,
+    base_shape: WarmPoolShape,
+) -> Option<CgroupHandle> {
+    let path = holder_meta?.cgroup_path.clone()?;
+    Some(CgroupHandle {
+        path,
+        cpu_quota_us: u64::from(base_shape.vcpus)
+            .saturating_mul(crate::cgroup::DEFAULT_CPU_PERIOD_US),
+        cpu_period_us: crate::cgroup::DEFAULT_CPU_PERIOD_US,
+        memory_max_bytes: crate::cgroup::cgroup_memory_max_bytes(base_shape.memory_mib),
+        pids_max: crate::cgroup::DEFAULT_VMM_PIDS_MAX,
+    })
+}
+
 /// Update the standby's cgroup limits (off the Tokio reactor via
 /// `spawn_blocking`) and then hotplug vCPUs/`virtio-mem` RAM and/or grow the
 /// `cw-state` virtual disk via [`resize_standby_for_claim`], preserving the
@@ -1327,5 +1346,209 @@ mod tests {
             flag_check.load(Ordering::Acquire),
             "in-flight guard must be released once retry backoff completes"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn holder_mode_warm_pool_claim_updates_holder_cgroup_before_vm_resize() {
+        use codewire_metal_holder::peer_auth::PeerAuthPolicy;
+        use codewire_metal_holder::protocol::{CgroupLimits, ProcessSpec, SpawnVmRequest, VmRole};
+        use codewire_metal_holder::server::linux::{HolderConfig, HolderServer};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let holder_sock = dir.path().join("holder.sock");
+        let holder_cgroup_root = dir.path().join("holder-cgroup");
+        let worker_cgroup_root = dir.path().join("worker-cgroup");
+        std::fs::create_dir_all(&holder_cgroup_root).expect("holder cgroup root");
+        std::fs::create_dir_all(&worker_cgroup_root).expect("worker cgroup root");
+
+        // SAFETY: `geteuid` has no preconditions and cannot fail on Linux.
+        let uid = unsafe { libc::geteuid() };
+        let mut server = HolderServer::bind(HolderConfig {
+            socket_path: holder_sock.clone(),
+            cgroup_root: Some(holder_cgroup_root.clone()),
+            peer_auth: PeerAuthPolicy::for_uid(uid),
+        })
+        .expect("bind holder server");
+        let shutdown = server.shutdown_handle().expect("shutdown handle");
+        let server_thread = std::thread::spawn(move || {
+            let _ = server.run();
+        });
+
+        let bridge = Arc::new(
+            crate::holder_client::HolderBridge::connect(holder_sock)
+                .expect("connect holder bridge"),
+        );
+
+        let standby_holder_vm_id = "warm-standby-claim-42";
+        let spawned = bridge
+            .spawn_vm(SpawnVmRequest {
+                vm_id: standby_holder_vm_id.to_owned(),
+                role: VmRole::Standby,
+                supervisor: ProcessSpec {
+                    program: std::path::PathBuf::from("/bin/sleep"),
+                    args: vec!["30".to_owned()],
+                    env: Vec::new(),
+                    working_dir: dir.path().to_path_buf(),
+                    uid: None,
+                    gid: None,
+                },
+                launcher: None,
+                cgroup_limits: Some(CgroupLimits {
+                    cpu_quota_us: crate::cgroup::DEFAULT_CPU_PERIOD_US,
+                    cpu_period_us: crate::cgroup::DEFAULT_CPU_PERIOD_US,
+                    memory_max_bytes: crate::cgroup::cgroup_memory_max_bytes(
+                        UNIVERSAL_WARM_POOL_BASE_SHAPE.memory_mib,
+                    ),
+                    memory_high_bytes: Some(crate::cgroup::cgroup_memory_high_bytes(
+                        UNIVERSAL_WARM_POOL_BASE_SHAPE.memory_mib,
+                    )),
+                    pids_max: crate::cgroup::DEFAULT_VMM_PIDS_MAX,
+                    io_weight: None,
+                }),
+                direct_udp_port: None,
+                vsock_api_socket_path: None,
+                capture_stdio: false,
+                pipe_stdin: false,
+                launcher_fd_env_var: None,
+                launcher_isolate_netns: false,
+                runtime_artifact_sha256: None,
+                image_disk_build_id: None,
+            })
+            .expect("spawn standby in holder");
+        let real_holder_cg_dir = spawned
+            .cgroup_path
+            .clone()
+            .expect("holder must create standby cgroup");
+
+        let holder_meta = crate::holder_client::HolderVmMetadata {
+            holder_vm_id: Some(standby_holder_vm_id.to_owned()),
+            holder_vm_token: spawned.holder_vm_token,
+            supervisor_pid: spawned.supervisor_pid,
+            supervisor_start_ticks: spawned.supervisor_start_ticks,
+            launcher_pid: None,
+            launcher_start_ticks: None,
+            cgroup_path: spawned.cgroup_path,
+        };
+        let pre_standby_cgroup =
+            standby_holder_cgroup_handle(Some(&holder_meta), UNIVERSAL_WARM_POOL_BASE_SHAPE);
+        assert!(
+            pre_standby_cgroup.is_some(),
+            "holder-mode standby must derive pre_standby_cgroup from holder_metadata.cgroup_path"
+        );
+
+        let target = VmResources {
+            vcpus: 4,
+            memory_mib: 8_192,
+            disk_gib: 120,
+        };
+        let expected_cpu_max = format!(
+            "{} {}\n",
+            4 * crate::cgroup::DEFAULT_CPU_PERIOD_US,
+            crate::cgroup::DEFAULT_CPU_PERIOD_US
+        );
+        let expected_mem_max = format!("{}\n", crate::cgroup::cgroup_memory_max_bytes(8_192));
+        let expected_mem_high = format!("{}\n", crate::cgroup::cgroup_memory_high_bytes(8_192));
+
+        let sock_path = dir.path().join("ch.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock CH socket");
+        let vm_resize_saw_updated_holder_cgroup = Arc::new(AtomicBool::new(false));
+        let flag_srv = Arc::clone(&vm_resize_saw_updated_holder_cgroup);
+        let cg_dir_srv = real_holder_cg_dir.clone();
+        let expected_cpu_srv = expected_cpu_max.clone();
+        let expected_mem_srv = expected_mem_max.clone();
+        let expected_high_srv = expected_mem_high.clone();
+
+        let mock_ch = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let flag = Arc::clone(&flag_srv);
+                let cg_dir = cg_dir_srv.clone();
+                let expected_cpu = expected_cpu_srv.clone();
+                let expected_mem = expected_mem_srv.clone();
+                let expected_high = expected_high_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    if let Ok(n) = stream.read(&mut buf).await {
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.starts_with("PUT /api/v1/vm.resize ") {
+                            let cpu = std::fs::read_to_string(cg_dir.join("cpu.max")).unwrap();
+                            let mem = std::fs::read_to_string(cg_dir.join("memory.max")).unwrap();
+                            let high = std::fs::read_to_string(cg_dir.join("memory.high")).unwrap();
+                            assert_eq!(
+                                cpu, expected_cpu,
+                                "holder cpu.max must be updated strictly before vm.resize"
+                            );
+                            assert_eq!(
+                                mem, expected_mem,
+                                "holder memory.max must be updated strictly before vm.resize"
+                            );
+                            assert_eq!(
+                                high, expected_high,
+                                "holder memory.high must be updated strictly before vm.resize"
+                            );
+                            flag.store(true, Ordering::Release);
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        } else if req.starts_with("PUT /api/v1/vm.resize-disk ") {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        } else if req.starts_with("GET /api/v1/vm.info ") {
+                            let payload = r#"{"state":"Running","memory_actual_size":8589934592}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cgroups: Arc<dyn CgroupManager> = Arc::new(
+            crate::cgroup::LinuxCgroupV2Manager::new(worker_cgroup_root)
+                .with_holder(Arc::clone(&bridge)),
+        );
+        let updated = update_standby_cgroup_and_resize_for_claim(
+            pre_standby_cgroup,
+            Some(cgroups),
+            Some(&sock_path),
+            UNIVERSAL_WARM_POOL_BASE_SHAPE,
+            target,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("holder-mode standby claim resize must succeed")
+        .expect("updated standby CgroupHandle must be returned");
+
+        assert!(
+            vm_resize_saw_updated_holder_cgroup.load(Ordering::Acquire),
+            "PUT /api/v1/vm.resize must observe holder UpdateCgroup limits already applied"
+        );
+        assert_eq!(updated.path, real_holder_cg_dir);
+        assert_eq!(
+            updated.cpu_quota_us,
+            4 * crate::cgroup::DEFAULT_CPU_PERIOD_US
+        );
+        assert_eq!(
+            updated.memory_max_bytes,
+            crate::cgroup::cgroup_memory_max_bytes(8_192)
+        );
+
+        mock_ch.abort();
+        bridge
+            .teardown_vm(standby_holder_vm_id, Some(1_000))
+            .expect("teardown standby");
+        let _ = shutdown.trigger();
+        let _ = server_thread.join();
     }
 }
