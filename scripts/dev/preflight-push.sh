@@ -183,7 +183,7 @@ while IFS= read -r path; do
       ;;
   esac
   case "$path" in
-    crates/* | scripts/ci/select/* | scripts/ci/tests/test-select-verification.sh)
+    crates/*/Cargo.toml | scripts/ci/select/* | scripts/ci/tests/test-select-verification.sh)
       select_verification_changed=true
       ;;
   esac
@@ -559,10 +559,7 @@ fi
 if [ "$darwin_cli_changed" = true ]; then
   if [ "$compiles" = 1 ] && [ "$(uname -s)" = Linux ]; then
     step darwin-cross-cli scripts/ci/verify/check-darwin-cross.sh --cli
-  elif darwin_cross_toolchain_available; then
-    step darwin-cross-cli scripts/ci/verify/check-darwin-cross.sh --cli
   else
-    log 'darwin-cross-cli: skipped (Darwin cross-check toolchain unavailable)'
     left_to_ci+=(darwin-cross-cli)
   fi
 fi
@@ -642,7 +639,7 @@ for name in sorted(dependents):
   done <<<"$downstream_list"
 fi
 if [ "${#downstream_test_packages[@]}" -gt 0 ]; then
-  step rust-downstream-tests-check cargo check --locked --tests "${downstream_test_packages[@]}"
+  compile_step rust-downstream-tests-check cargo check --locked --tests "${downstream_test_packages[@]}"
 fi
 
 timed total pass "$waited_total" "$((SECONDS - waited_total))"

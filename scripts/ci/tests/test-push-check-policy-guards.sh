@@ -3,7 +3,7 @@
 # and manifest guards locally before push:
 #   1. kind-suite-rows (Cargo.toml, crates/*, kind/test-selected.sh, kind_suite_rows.py)
 #   2. workspace-hack (any Cargo.toml, .config/hakari.toml, check-workspace-hack.sh)
-#   3. select-verification (crates/*, scripts/ci/select/*, test-select-verification.sh)
+#   3. select-verification (crates/*/Cargo.toml, scripts/ci/select/*, test-select-verification.sh)
 # Unrelated docs and scripts skip all three so pushes stay instant.
 set -euo pipefail
 
@@ -167,10 +167,12 @@ push_check() {
   ) >"$work/out" 2>&1
 }
 
-# 1. Crate source change runs kind-suite-rows and select-verification, not workspace-hack.
+# 1. Crate source change runs kind-suite-rows, not select-verification or workspace-hack.
 push_check crates/demo/src/lib.rs || { cat "$work/out" >&2; fail 'crate source change failed'; }
 grep -qx kind-suite-rows "$work/ran" || fail 'crates/* change did not run kind-suite-rows'
-grep -qx select-verification "$work/ran" || fail 'crates/* change did not run select-verification'
+if grep -qx select-verification "$work/ran"; then
+  fail 'crate source-only change ran select-verification without a manifest or selector edit'
+fi
 if grep -qx workspace-hack "$work/ran"; then
   fail 'crate source-only change ran workspace-hack without a Cargo.toml edit'
 fi
@@ -400,9 +402,9 @@ CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
 grep -qx migration-integrity "$work/ran" ||
   fail 'migration change did not run migration-integrity'
 
-# 10. Targeted darwin-cross-cli auto-guard: runs on crates/codewire-cli/* or
-#     cfg(target_os diffs when the cross-target toolchain is available, skips
-#     cleanly when unavailable, and fast-fails on error.
+# 10. Targeted darwin-cross-cli guard: left to pull-request CI on fast pushes
+#     even when the cross-target toolchain is installed, and runs under
+#     PREFLIGHT_PUSH_COMPILES=1 on crates/codewire-cli/* or cfg(target_os diffs.
 if [ "$(uname -s)" = Linux ]; then
   mkdir -p "$repo/crates/codewire-cli/src" "$repo/crates/codewire-cli-bin/src"
   cat >"$repo/crates/codewire-cli/Cargo.toml" <<'EOF'
@@ -421,16 +423,6 @@ EOF
   git_fixture checkout -q -b darwin-auto-branch "$base_sha"
   git_fixture add crates/codewire-cli crates/codewire-cli-bin scripts/checks/repo_policy/os-splits.toml
   git_fixture commit -q -m 'add cli crates'
-
-  # Without cross-target toolchain pins/binaries, skips cleanly without failing.
-  CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
-    push_check crates/codewire-cli/src/lib.rs ||
-    { cat "$work/out" >&2; fail 'cli change without darwin toolchain did not skip cleanly'; }
-  grep -Fq 'darwin-cross-cli: skipped' "$work/out" ||
-    { cat "$work/out" >&2; fail 'cli change without darwin toolchain did not log skip'; }
-  if grep -qx darwin-cross-cli "$work/ran"; then
-    fail 'cli change ran darwin-cross-cli when toolchain was unavailable'
-  fi
 
   # Install pinned check-darwin-cross.sh stub and matching fake toolchain.
   fake_sysroot="$work/fake-sysroot"
@@ -462,18 +454,28 @@ printf 'darwin-cross %s\n' "\$*" >>"$work/calls"
 EOF
   chmod +x "$repo/scripts/ci/verify/check-darwin-cross.sh"
 
-  # With toolchain available, crates/codewire-cli/* runs darwin-cross-cli automatically.
+  # On a fast push (default), darwin-cross-cli is left to CI even when the toolchain is installed.
   HOME="$work/empty-home" CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
     push_check crates/codewire-cli/src/lib.rs ||
-    { cat "$work/out" >&2; fail 'cli change with darwin toolchain failed'; }
+    { cat "$work/out" >&2; fail 'cli change fast push failed'; }
+  if grep -qx darwin-cross-cli "$work/ran"; then
+    fail 'fast push ran darwin-cross-cli without PREFLIGHT_PUSH_COMPILES=1'
+  fi
+  grep -Fq 'darwin-cross-cli' "$work/out" ||
+    { cat "$work/out" >&2; fail 'cli fast push did not list darwin-cross-cli as left to CI'; }
+
+  # With PREFLIGHT_PUSH_COMPILES=1, crates/codewire-cli/* runs darwin-cross-cli.
+  PREFLIGHT_PUSH_COMPILES=1 HOME="$work/empty-home" CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+    push_check crates/codewire-cli/src/lib.rs ||
+    { cat "$work/out" >&2; fail 'cli change with PREFLIGHT_PUSH_COMPILES=1 failed'; }
   grep -qx darwin-cross-cli "$work/ran" ||
-    { cat "$work/out" >&2; fail 'cli change with darwin toolchain did not run darwin-cross-cli'; }
+    { cat "$work/out" >&2; fail 'cli change with PREFLIGHT_PUSH_COMPILES=1 did not run darwin-cross-cli'; }
   grep -Fxq 'darwin-cross --cli' "$work/calls" ||
     { cat "$work/calls" >&2; fail 'cli change did not invoke check-darwin-cross.sh --cli'; }
 
   # Fast-fails when check-darwin-cross.sh --cli fails.
   touch "$work/fail-darwin-cross"
-  if HOME="$work/empty-home" CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+  if PREFLIGHT_PUSH_COMPILES=1 HOME="$work/empty-home" CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
     push_check crates/codewire-cli/src/lib.rs; then
     fail 'failing darwin-cross-cli passed push check'
   fi
@@ -485,22 +487,29 @@ EOF
   printf 'pub fn plain() {}\n' >"$repo/crates/demo/src/lib.rs"
   git_fixture add crates/demo/src/lib.rs
   git_fixture commit -q -m 'plain demo change'
-  HOME="$work/empty-home" CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+  PREFLIGHT_PUSH_COMPILES=1 HOME="$work/empty-home" CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
     push_check crates/demo/src/lib.rs ||
     { cat "$work/out" >&2; fail 'plain demo change failed'; }
   if grep -qx darwin-cross-cli "$work/ran"; then
     fail 'non-CLI change without cfg(target_os ran darwin-cross-cli'
   fi
 
-  # Non-CLI crate modifying cfg(target_os DOES run darwin-cross-cli automatically.
+  # Non-CLI crate modifying cfg(target_os leaves darwin-cross-cli to CI on fast push
+  # and runs it under PREFLIGHT_PUSH_COMPILES=1.
   printf '#[cfg(target_os = "macos")]\npub fn mac_only() {}\n' >>"$repo/crates/demo/src/lib.rs"
   git_fixture add crates/demo/src/lib.rs
   git_fixture commit -q -m 'add macos cfg gate in demo'
   HOME="$work/empty-home" CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
     push_check crates/demo/src/lib.rs ||
-    { cat "$work/out" >&2; fail 'cfg(target_os demo change failed'; }
+    { cat "$work/out" >&2; fail 'cfg(target_os demo fast push failed'; }
+  if grep -qx darwin-cross-cli "$work/ran"; then
+    fail 'cfg(target_os fast push ran darwin-cross-cli without PREFLIGHT_PUSH_COMPILES=1'
+  fi
+  PREFLIGHT_PUSH_COMPILES=1 HOME="$work/empty-home" CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+    push_check crates/demo/src/lib.rs ||
+    { cat "$work/out" >&2; fail 'cfg(target_os demo compiled push failed'; }
   grep -qx darwin-cross-cli "$work/ran" ||
-    { cat "$work/out" >&2; fail 'cfg(target_os change did not run darwin-cross-cli'; }
+    { cat "$work/out" >&2; fail 'cfg(target_os change did not run darwin-cross-cli under PREFLIGHT_PUSH_COMPILES=1'; }
   grep -Fxq 'darwin-cross --cli' "$work/calls" ||
     { cat "$work/calls" >&2; fail 'cfg(target_os change did not invoke check-darwin-cross.sh --cli'; }
 fi
@@ -654,8 +663,9 @@ grep -Fq 'push check rust-credential-registry-completeness FAILED' "$work/out" |
   { cat "$work/out" >&2; fail 'failing credential-registry guard did not report failure'; }
 rm -f "$work/fail-credential-registry"
 
-# 14. Downstream --tests compile check runs when a shared library crate's src/
-#     or Cargo.toml changes, skips test-only edits, leaf crates, and workspace-hack.
+# 14. Downstream --tests compile check is left to CI on fast pushes and runs
+#     under PREFLIGHT_PUSH_COMPILES=1 when a shared library crate's src/ or
+#     Cargo.toml changes, skipping test-only edits, leaf crates, and workspace-hack.
 mkdir -p "$repo/crates/demo/tests"
 printf '// test only\n' >"$repo/crates/demo/tests/only_test.rs"
 git_fixture add crates/demo/tests/only_test.rs
@@ -687,7 +697,18 @@ cat >"$work/fake-metadata.json" <<EOF
 }
 EOF
 
+# On a fast push (default), rust-downstream-tests-check is left to CI.
 FAKE_CARGO_METADATA_FILE="$work/fake-metadata.json" \
+  CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
+  push_check crates/demo/src/lib.rs ||
+  { cat "$work/out" >&2; fail 'shared lib fast push failed'; }
+if grep -qx rust-downstream-tests-check "$work/ran"; then
+  fail 'fast push ran rust-downstream-tests-check without PREFLIGHT_PUSH_COMPILES=1'
+fi
+grep -Fq 'rust-downstream-tests-check' "$work/out" ||
+  { cat "$work/out" >&2; fail 'shared lib fast push did not list rust-downstream-tests-check as left to CI'; }
+
+PREFLIGHT_PUSH_COMPILES=1 FAKE_CARGO_METADATA_FILE="$work/fake-metadata.json" \
   CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
   push_check crates/demo/src/lib.rs ||
   { cat "$work/out" >&2; fail 'shared lib change failed downstream tests check'; }
@@ -697,7 +718,7 @@ grep -Fxq 'cargo check --locked --tests -p codewire-local-vmm -p codewire-metal-
   { cat "$work/cargo-calls" >&2; fail 'rust-downstream-tests-check did not check direct dependents'; }
 
 touch "$work/fail-downstream-tests"
-if FAKE_CARGO_METADATA_FILE="$work/fake-metadata.json" \
+if PREFLIGHT_PUSH_COMPILES=1 FAKE_CARGO_METADATA_FILE="$work/fake-metadata.json" \
   CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
   push_check crates/demo/src/lib.rs; then
   fail 'failing downstream --tests check passed push check'
@@ -707,7 +728,7 @@ grep -Fq 'push check rust-downstream-tests-check FAILED' "$work/out" ||
 rm -f "$work/fail-downstream-tests"
 
 # Test-only edits and leaf crates (no direct dependents) skip downstream check.
-FAKE_CARGO_METADATA_FILE="$work/fake-metadata.json" \
+PREFLIGHT_PUSH_COMPILES=1 FAKE_CARGO_METADATA_FILE="$work/fake-metadata.json" \
   CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
   push_check crates/demo/tests/only_test.rs ||
   { cat "$work/out" >&2; fail 'test-only change failed'; }
@@ -715,7 +736,7 @@ if grep -qx rust-downstream-tests-check "$work/ran"; then
   fail 'test-only edit ran rust-downstream-tests-check'
 fi
 
-FAKE_CARGO_METADATA_FILE="$work/fake-metadata.json" \
+PREFLIGHT_PUSH_COMPILES=1 FAKE_CARGO_METADATA_FILE="$work/fake-metadata.json" \
   CI=true MIRROR_PRIVATE_CONTENT_PATTERNS='' PUSH_CHECK_BASE="$base_sha" \
   push_check crates/codewire-metal-worker/src/lib.rs ||
   { cat "$work/out" >&2; fail 'leaf crate change failed'; }
