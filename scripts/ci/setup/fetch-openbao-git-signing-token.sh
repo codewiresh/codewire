@@ -4,8 +4,9 @@
 # `git-signing/keys/commit-signing`, and write it into one new private file.
 #
 # Modes:
-#   workspace-pin  Protected-main push of support-images.yaml (noel or merge queue)
-#   release-pin    Protected-main cli-release.yaml (owner dispatch or schedule #1)
+#   workspace-pin        Protected-main push of support-images.yaml (noel or merge queue)
+#   workspace-agents-bump Protected-main bump-workspace-agents.yaml (owner dispatch or schedule #1)
+#   release-pin          Protected-main cli-release.yaml (owner dispatch or schedule #1)
 #
 # The OpenBao role is authoritative; these checks refuse locally first. Keep
 # the output file private and shred it after committing.
@@ -19,7 +20,7 @@ fail() {
 }
 
 [[ $# -eq 2 ]] || {
-  printf 'usage: fetch-openbao-git-signing-token.sh <workspace-pin|release-pin> TOKEN_FILE\n' >&2
+  printf 'usage: fetch-openbao-git-signing-token.sh <workspace-pin|workspace-agents-bump|release-pin> TOKEN_FILE\n' >&2
   exit 2
 }
 readonly mode="$1"
@@ -49,6 +50,18 @@ case "$mode" in
     openbao_audience='openbao-git-signing-workspace-pin-propose'
     workflow_ref='codewire/codewire/.gitea/workflows/support-images.yaml@refs/heads/main'
     expected_event='push'
+    ;;
+  workspace-agents-bump)
+    # shellcheck source=scripts/ci/setup/release-run-identity.sh
+    . "$(dirname "$0")/release-run-identity.sh"
+    release_run_identity 'git-signing-workspace-agents-bump' 'openbao-git-signing-workspace-agents-bump' ||
+      fail 'only the owner dispatch or scheduled first attempt on main may request the workspace-agents-bump git-signing token'
+    openbao_role="$release_role"
+    openbao_audience="$release_audience"
+    workflow_ref='codewire/codewire/.gitea/workflows/bump-workspace-agents.yaml@refs/heads/main'
+    expected_event="$release_event"
+    expected_actor="$release_actor"
+    expected_attempt="$release_attempt"
     ;;
   release-pin)
     # shellcheck source=scripts/ci/setup/release-run-identity.sh

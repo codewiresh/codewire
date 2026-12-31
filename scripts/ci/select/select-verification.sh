@@ -2934,6 +2934,13 @@ if [ "$event_selected" = false ]; then
       .gitea/workflows/cw-release-dry-run.yaml|\
       .gitea/workflows/mirror-github.yaml|\
       .gitea/workflows/support-images.yaml|scripts/ci/images/support-superseded.sh|\
+      .gitea/workflows/bump-workspace-agents.yaml|\
+      scripts/ci/images/bump-workspace-agents.py|\
+      scripts/ci/images/propose-workspace-agents-bump.sh|\
+      scripts/ci/setup/fetch-openbao-workspace-agents-bot-token.sh|\
+      scripts/ci/tests/test-bump-workspace-agents.py|\
+      scripts/ci/tests/test-propose-workspace-agents-bump.sh|\
+      scripts/ci/tests/test-fetch-openbao-workspace-agents-bot-token.sh|\
       scripts/ci/images/alias-support-pair.sh|\
       keys/production-release.asc|\
       .gitea/workflows/observe-*.yaml|\

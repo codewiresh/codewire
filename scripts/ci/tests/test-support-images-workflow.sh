@@ -501,16 +501,20 @@ import sys
 
 package = json.load(open(sys.argv[1]))
 lock = json.load(open(sys.argv[2]))
-agents = {
-    "@anthropic-ai/claude-code": "2.1.332",
-    "@earendil-works/pi-coding-agent": "1.0.0",
-    "@earendil-works/pi-durable": "1.7.0",
-    "@google/gemini-cli": "0.62.0",
-    "@moonshot-ai/kimi-code": "2.1.1",
-    "@openai/codex": "0.172.0",
-    "@sourcegraph/amp": "0.0.1794830433-g119204",
+expected_packages = {
+    "@anthropic-ai/claude-code",
+    "@earendil-works/pi-coding-agent",
+    "@earendil-works/pi-durable",
+    "@google/gemini-cli",
+    "@moonshot-ai/kimi-code",
+    "@openai/codex",
+    "@sourcegraph/amp",
 }
-assert package["dependencies"] == agents
+version_re = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
+agents = package["dependencies"]
+assert set(agents) == expected_packages, sorted(agents)
+for name, version in agents.items():
+    assert isinstance(version, str) and version_re.fullmatch(version), (name, version)
 assert lock["lockfileVersion"] == 3
 assert lock["packages"][""]["dependencies"] == agents
 for path, entry in lock["packages"].items():
@@ -520,10 +524,12 @@ for path, entry in lock["packages"].items():
         assert entry["integrity"].startswith("sha512-"), path
 for name, version in agents.items():
     assert lock["packages"]["node_modules/" + name]["version"] == version, name
-allowed = [spec for spec, allow in package["allowScripts"].items() if allow is not False]
+amp_cli_version = lock["packages"]["node_modules/@ampcode/cli"]["version"]
+claude_version = agents["@anthropic-ai/claude-code"]
+allowed = sorted(spec for spec, allow in package["allowScripts"].items() if allow is not False)
 assert allowed == [
-    "@ampcode/cli@0.0.1794830433-g119204",
-    "@anthropic-ai/claude-code@2.1.332",
+    f"@ampcode/cli@{amp_cli_version}",
+    f"@anthropic-ai/claude-code@{claude_version}",
 ], allowed
 PY
   fail 'workspace agents are not one exact, registry-pinned lockfile'

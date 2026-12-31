@@ -1,0 +1,76 @@
+# zizmor: ignore[excessive-permissions] Forgejo ignores permissions; job profile and job-scoped OIDC enforce bot capabilities.
+name: Bump workspace coding agents
+
+# Checks npm latest versions for the pinned workspace coding agents in
+# images/workspace/agents/package.json, refreshes package-lock.json with
+# lifecycle scripts disabled, keeps allowScripts strictly default-deny,
+# verifies audit-js-supply-chain.sh and osv-scanner, and opens or updates a
+# normal Forgejo pull request on automation/workspace-agents-bump. The bot can
+# never merge; normal CI, source-approval.yml, review, and post-merge
+# support-images.yaml verify every bump.
+#
+# Live PR creation requires the OpenBao OIDC roles
+# codewire-source-workspace-agents-bump(-schedule) and
+# git-signing-workspace-agents-bump(-schedule) in the infrastructure repository.
+# Dispatch with dry_run=true to check versions and run supply-chain verification
+# without requesting credentials or pushing.
+on:
+  schedule:
+    - cron: '0 7 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Check versions, refresh lockfile, and run supply-chain audits without opening a PR
+        required: false
+        default: false
+        type: boolean
+      packages:
+        description: Optional comma-separated subset of managed agent packages to bump (empty = all)
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: bump-workspace-agents-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CODEWIRE_OPENBAO_ADDR: ${{ vars.CODEWIRE_OPENBAO_ADDR }}
+
+jobs:
+  bump-workspace-agents:
+    # zizmor: ignore[excessive-permissions] This exact protected job reads only the workspace-pin bot and git-signing tokens when not in dry_run mode.
+    name: Propose workspace coding-agent bump
+    runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
+    enable-openid-connect: true
+    timeout-minutes: 30
+    steps:
+      - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned Node toolchain
+        run: scripts/ci/setup/setup-node.sh 22.23.4
+
+      - name: Check and propose workspace coding-agent bump
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          PACKAGES: ${{ github.event_name == 'workflow_dispatch' && inputs.packages || '' }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "$PACKAGES" ]]; then
+            args+=(--packages "$PACKAGES")
+          fi
+          if [[ "$DRY_RUN" == 'true' ]]; then
+            scripts/ci/images/propose-workspace-agents-bump.sh --dry-run "${args[@]}"
+            exit 0
+          fi
+          bot_work="$(mktemp -d "$RUNNER_TEMP/workspace-agents-bot.XXXXXX")"
+          trap 'find "$bot_work" -type f -exec shred -u {} +; rm -rf "$bot_work"' EXIT
+          scripts/ci/setup/fetch-openbao-workspace-agents-bot-token.sh "$bot_work/token"
+          scripts/ci/setup/fetch-openbao-git-signing-token.sh workspace-agents-bump "$bot_work/git-signing.token"
+          WORKSPACE_PIN_BOT_TOKEN_FILE="$bot_work/token" \
+            GIT_SIGNING_TOKEN_FILE="$bot_work/git-signing.token" \
+            scripts/ci/images/propose-workspace-agents-bump.sh "${args[@]}"

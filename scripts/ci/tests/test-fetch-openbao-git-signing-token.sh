@@ -107,6 +107,27 @@ fetch release-pin "$work/output/rel-dispatch.token" env \
 [[ "$(cat "$FAKE_EVENTS")" == 'login:git-signing-release-pin-propose' ]] || fail 'unexpected dispatch login'
 pass
 
+# 2b. workspace-agents-bump succeeds for owner workflow_dispatch and schedule attempt 1.
+agents_dispatch_claims='{"aud":"openbao-git-signing-workspace-agents-bump","sub":"repo:codewire-41/codewire-58:ref:refs/heads/main","repository":"codewire/codewire","actor":"noel","workflow_ref":"codewire/codewire/.gitea/workflows/bump-workspace-agents.yaml@refs/heads/main","ref":"refs/heads/main","event_name":"workflow_dispatch"}'
+: >"$FAKE_EVENTS"
+fetch workspace-agents-bump "$work/output/agents-dispatch.token" env \
+  GITHUB_EVENT_NAME=workflow_dispatch GITHUB_ACTOR=noel \
+  EXPECTED_AUDIENCE=openbao-git-signing-workspace-agents-bump \
+  EXPECTED_ROLE=git-signing-workspace-agents-bump \
+  FAKE_FORGEJO_JWT="$(jwt "$agents_dispatch_claims")" >"$work/out.log" 2>&1 || fail "$(cat "$work/out.log")"
+[[ "$(cat "$FAKE_EVENTS")" == 'login:git-signing-workspace-agents-bump' ]] || fail 'unexpected agents dispatch login'
+pass
+
+agents_sched_claims='{"aud":"openbao-git-signing-workspace-agents-bump-schedule","sub":"repo:codewire-41/codewire-58:ref:refs/heads/main","repository":"codewire/codewire","actor":"forgejo-actions","workflow_ref":"codewire/codewire/.gitea/workflows/bump-workspace-agents.yaml@refs/heads/main","ref":"refs/heads/main","event_name":"schedule","run_attempt":"1"}'
+: >"$FAKE_EVENTS"
+fetch workspace-agents-bump "$work/output/agents-sched.token" env \
+  GITHUB_EVENT_NAME=schedule GITHUB_ACTOR=forgejo-actions GITHUB_RUN_ATTEMPT=1 \
+  EXPECTED_AUDIENCE=openbao-git-signing-workspace-agents-bump-schedule \
+  EXPECTED_ROLE=git-signing-workspace-agents-bump-schedule \
+  FAKE_FORGEJO_JWT="$(jwt "$agents_sched_claims")" >"$work/out.log" 2>&1 || fail "$(cat "$work/out.log")"
+[[ "$(cat "$FAKE_EVENTS")" == 'login:git-signing-workspace-agents-bump-schedule' ]] || fail 'unexpected agents schedule login'
+pass
+
 sched_claims='{"aud":"openbao-git-signing-release-pin-propose-schedule","sub":"repo:codewire-41/codewire-58:ref:refs/heads/main","repository":"codewire/codewire","actor":"forgejo-actions","workflow_ref":"codewire/codewire/.gitea/workflows/cli-release.yaml@refs/heads/main","ref":"refs/heads/main","event_name":"schedule","run_attempt":"1"}'
 : >"$FAKE_EVENTS"
 fetch release-pin "$work/output/rel-sched.token" env \

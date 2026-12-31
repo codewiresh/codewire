@@ -2249,6 +2249,9 @@ run_release() {
   scripts/ci/tests/test-support-images-workflow.sh
   scripts/ci/tests/test-run-workspace-contract-on-image.sh
   scripts/ci/tests/test-propose-workspace-image-pin.sh
+  python3 -B scripts/ci/tests/test-bump-workspace-agents.py
+  scripts/ci/tests/test-propose-workspace-agents-bump.sh
+  scripts/ci/tests/test-fetch-openbao-workspace-agents-bot-token.sh
   scripts/ci/tests/test-propose-egress-image-pin.sh
   scripts/ci/tests/test-egress-image-pin-verify.sh
   scripts/ci/tests/test-propose-metal-worker-image-pin.sh
