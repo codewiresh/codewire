@@ -148,12 +148,6 @@
       "title": "Integrations",
       "description": "Connect Codewire microVMs to agent frameworks, eval and RL harnesses, sandbox routers, and developer tools."
     },
-    "/docs/integrations/anchor-browser": {
-      "file": "og/integrations-anchor-browser.8f4215e666.jpg",
-      "hash": "8f4215e666",
-      "title": "Anchor Browser",
-      "description": "Run agent and automation code in a locked Codewire cloud sandbox or local VM and drive an Anchor Browser cloud session over HTTPS and CDP, with your Anchor API key held outside the VM."
-    },
     "/docs/integrations/harbor": {
       "file": "og/integrations-harbor.56185e644c.jpg",
       "hash": "56185e644c",
@@ -195,12 +189,6 @@
       "hash": "16f52ca19f",
       "title": "Rex",
       "description": "Run a persistent Rex server inside any Codewire environment over SSH, or drive environments from Rex's command palette with the Codewire plugin."
-    },
-    "/docs/integrations/rivet": {
-      "file": "og/integrations-rivet.8e2982f03b.jpg",
-      "hash": "8e2982f03b",
-      "title": "Rivet sandbox-agent",
-      "description": "Connect Rivet Actors and sandbox-agent to Codewire cloud microVMs using the stateless @codewire/rivet-sandbox provider adapter."
     },
     "/docs/integrations/t3-code": {
       "file": "og/integrations-t3-code.0fe7c4c08e.jpg",

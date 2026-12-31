@@ -146,12 +146,6 @@ source = "content/integrations/_index.md"
 output = "integrations/index.html"
 
 [[routes]]
-canonical = "/docs/integrations/anchor-browser"
-redirect_from = "/docs/integrations/anchor-browser/"
-source = "content/integrations/anchor-browser.md"
-output = "integrations/anchor-browser/index.html"
-
-[[routes]]
 canonical = "/docs/integrations/harbor"
 redirect_from = "/docs/integrations/harbor/"
 source = "content/integrations/harbor.md"
@@ -192,12 +186,6 @@ canonical = "/docs/integrations/rex"
 redirect_from = "/docs/integrations/rex/"
 source = "content/integrations/rex.md"
 output = "integrations/rex/index.html"
-
-[[routes]]
-canonical = "/docs/integrations/rivet"
-redirect_from = "/docs/integrations/rivet/"
-source = "content/integrations/rivet.md"
-output = "integrations/rivet/index.html"
 
 [[routes]]
 canonical = "/docs/integrations/t3-code"

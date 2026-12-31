@@ -24,8 +24,6 @@ CANONICAL_SDK_EXAMPLES: tuple[tuple[str, str], ...] = (
     ("libs/sdk-examples/run-agent/typescript/run_agent.ts", "typescript"),
     ("crates/codewire/examples/run_agent.rs", "rust"),
     ("libs/sdk-examples/pi-durable/typescript/durable.ts", "typescript"),
-    ("libs/sdk-examples/anchor-browser/python/anchor_browser.py", "python"),
-    ("libs/sdk-examples/anchor-browser/typescript/anchor_browser.ts", "typescript"),
     ("integrations/langchain-codewire/examples/deep_agent_quickstart.py", "python"),
 )
 
@@ -33,8 +31,6 @@ CANONICAL_SDK_EXAMPLES: tuple[tuple[str, str], ...] = (
 # defaults to "reference/sdks".
 SDK_EXAMPLE_PAGES: dict[str, str] = {
     "libs/sdk-examples/pi-durable/typescript/durable.ts": "integrations/pi-durable",
-    "libs/sdk-examples/anchor-browser/python/anchor_browser.py": "integrations/anchor-browser",
-    "libs/sdk-examples/anchor-browser/typescript/anchor_browser.ts": "integrations/anchor-browser",
     "integrations/langchain-codewire/examples/deep_agent_quickstart.py": "integrations/langchain-deep-agents",
 }
 

@@ -33,22 +33,16 @@ See the [Evals & RL](@/use-cases/evals-and-rl.md) recipe for end-to-end patterns
 
 ## 3. Sandbox routers
 
-Plug Codewire into multi-provider sandbox routers and actor runtimes so you can switch backends without rewriting agent orchestration.
-
-{{ card_grid(
-  titles=["Rivet sandbox-agent"],
-  hrefs=["/docs/integrations/rivet"],
-  descriptions=["@codewire/rivet-sandbox stateless provider adapter for Rivet Actors and sandbox-agent."]
-) }}
+Plug Codewire into multi-provider sandbox routers so you can switch backends without rewriting agent orchestration.
 
 Compare cross-provider cold and burst timings on the [ComputeSDK benchmarks leaderboard](https://github.com/computesdk/benchmarks). Dedicated **ComputeSDK** and **E2B-compatible gateway** adapters are tracked on [GitHub](https://github.com/codewiresh/codewire); in the meantime, all Codewire control-plane and sandbox APIs are available via the [Go, Python, TypeScript, and Rust SDKs](@/reference/sdks.md).
 
 ## 4. Developer tools
 
-Bring cloud sandboxes and local VMs into your terminal multiplexer, workspace manager, editor, or remote cloud browser.
+Bring cloud sandboxes and local VMs into your terminal multiplexer, workspace manager, or editor.
 
 {{ card_grid(
-  titles=["T3 Code", "Rex", "Orca", "herdr", "Anchor Browser", "SSH & VS Code"],
-  hrefs=["/docs/integrations/t3-code", "/docs/integrations/rex", "/docs/integrations/orca", "/docs/integrations/herdr", "/docs/integrations/anchor-browser", "/docs/access/ssh-and-vscode"],
-  descriptions=["Connect T3 Code Desktop or Mobile to any cloud sandbox or local VM over SSH, T3 Connect, or Preview URLs.", "Run a persistent Rex server inside any environment over SSH, or drive cw from Rex's command palette.", "Give each Orca worktree its own Codewire local VM or cloud sandbox with the Orca plugin.", "Open durable shells and Claude Code tabs in Codewire environments from herdr.", "Pair a locked Codewire sandbox with an Anchor Browser cloud session over HTTPS, CDP, or MCP.", "Connect OpenSSH, VS Code Remote, Cursor, SFTP, and SCP directly to any environment."]
+  titles=["T3 Code", "Rex", "Orca", "herdr", "SSH & VS Code"],
+  hrefs=["/docs/integrations/t3-code", "/docs/integrations/rex", "/docs/integrations/orca", "/docs/integrations/herdr", "/docs/access/ssh-and-vscode"],
+  descriptions=["Connect T3 Code Desktop or Mobile to any cloud sandbox or local VM over SSH, T3 Connect, or Preview URLs.", "Run a persistent Rex server inside any environment over SSH, or drive cw from Rex's command palette.", "Give each Orca worktree its own Codewire local VM or cloud sandbox with the Orca plugin.", "Open durable shells and Claude Code tabs in Codewire environments from herdr.", "Connect OpenSSH, VS Code Remote, Cursor, SFTP, and SCP directly to any environment."]
 ) }}

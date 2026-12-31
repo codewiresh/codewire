@@ -25,7 +25,7 @@ spec.loader.exec_module(verify_site)
 
 class SdkExampleEmbedTests(unittest.TestCase):
     def test_canonical_examples_exist_and_stage(self) -> None:
-        self.assertEqual(len(stage_sdk_examples.CANONICAL_SDK_EXAMPLES), 12)
+        self.assertEqual(len(stage_sdk_examples.CANONICAL_SDK_EXAMPLES), 10)
         for relative_path, _ in stage_sdk_examples.CANONICAL_SDK_EXAMPLES:
             text = stage_sdk_examples.read_example_source(SITE_ROOT, relative_path)
             self.assertTrue(text.strip(), f"empty example: {relative_path}")
@@ -84,7 +84,7 @@ class SdkExampleEmbedTests(unittest.TestCase):
             for slug, blocks in pages_blocks.items():
                 page_dir = output / slug
                 page_dir.mkdir(parents=True, exist_ok=True)
-                if slug == "integrations/anchor-browser":
+                if slug == "integrations/langchain-deep-agents":
                     (page_dir / "index.html").write_text(
                         '<pre><code data-lang="python">drifted</code></pre>',
                         encoding="utf-8",
@@ -95,7 +95,7 @@ class SdkExampleEmbedTests(unittest.TestCase):
             (output / "llms-full.txt").write_text("\n".join(llms_chunks), encoding="utf-8")
             with self.assertRaisesRegex(
                 RuntimeError,
-                r"rendered integrations/anchor-browser/index\.html drifted from libs/sdk-examples/anchor-browser/python/anchor_browser\.py",
+                r"rendered integrations/langchain-deep-agents/index\.html drifted from integrations/langchain-codewire/examples/deep_agent_quickstart\.py",
             ):
                 verify_site.verify_sdk_examples(SITE_ROOT, output)
 
