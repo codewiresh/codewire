@@ -10,6 +10,7 @@
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
+#[cfg(not(target_os = "linux"))]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,6 +33,7 @@ use tokio::net::UnixListener;
 use tokio::sync::{Mutex, Semaphore, watch};
 use zeroize::Zeroizing;
 
+#[cfg(not(target_os = "linux"))]
 use crate::credentials::chown_if_root;
 
 /// Local read-only sandbox identity endpoint served directly by the host proxy.
@@ -199,8 +201,7 @@ impl MetalApiProxyHandle {
         self.remove_socket_on_drop = true;
         let _ = self.shutdown.send(true);
         self.task.abort();
-        // Best-effort cleanup of the per-VM hybrid-vsock listener path.
-        let _ = fs::remove_file(&self.socket_path);
+        remove_socket_no_symlink(&self.socket_path);
     }
 
     /// Stop serving requests without unlinking the underlying Unix socket path
@@ -218,9 +219,26 @@ impl Drop for MetalApiProxyHandle {
         let _ = self.shutdown.send(true);
         self.task.abort();
         if self.remove_socket_on_drop {
-            // Best-effort cleanup of the per-VM hybrid-vsock listener path.
-            let _ = fs::remove_file(&self.socket_path);
+            remove_socket_no_symlink(&self.socket_path);
         }
+    }
+}
+
+fn remove_socket_no_symlink(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_socket()
+        {
+            // Best-effort cleanup of the per-VM hybrid-vsock listener path.
+            let _ = fs::remove_file(path);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -234,25 +252,167 @@ pub fn host_api_proxy_socket_path(vsock_socket: &Path) -> PathBuf {
 
 /// Binds `<vsock_socket>_7785` with `0600` permissions owned by `(owner_uid,
 /// owner_gid)` so only that VM's unprivileged Cloud Hypervisor process can
-/// connect to it.
+/// connect to it. Pins the parent directory with `O_NOFOLLOW` and refuses any
+/// symlink at the socket path to eliminate root symlink TOCTOU races.
 pub fn bind_host_api_proxy_listener(
     vsock_socket: &Path,
     owner_uid: u32,
     owner_gid: u32,
 ) -> Result<(UnixListener, PathBuf)> {
     let path = host_api_proxy_socket_path(vsock_socket);
-    match fs::remove_file(&path) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => {
-            return Err(err).with_context(|| format!("remove stale {}", path.display()));
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let parent = path.parent().ok_or_else(|| {
+            anyhow::anyhow!("vsock api proxy path has no parent: {}", path.display())
+        })?;
+        let file_name = path.file_name().ok_or_else(|| {
+            anyhow::anyhow!("vsock api proxy path has no filename: {}", path.display())
+        })?;
+        let parent_cstr = CString::new(parent.as_os_str().as_bytes())
+            .with_context(|| format!("invalid NUL in parent path {}", parent.display()))?;
+        let name_cstr = CString::new(file_name.as_bytes())
+            .with_context(|| format!("invalid NUL in socket name {}", path.display()))?;
+
+        // SAFETY: `parent_cstr` is a valid NUL-terminated path; `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+        // pins the parent directory fd without following a symlink.
+        let raw_parent = unsafe {
+            libc::open(
+                parent_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_parent < 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("open parent dir {}", parent.display()));
         }
-        _ => {}
+        // SAFETY: `raw_parent >= 0` is a newly opened directory descriptor.
+        let parent_fd = unsafe { OwnedFd::from_raw_fd(raw_parent) };
+
+        // SAFETY: `libc::stat` is a plain C struct where an all-zero bit pattern is valid.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `parent_fd` is valid, `name_cstr` is NUL-terminated, and `st` is writable.
+        let stat_rc = unsafe {
+            libc::fstatat(
+                parent_fd.as_raw_fd(),
+                name_cstr.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if stat_rc == 0 {
+            let file_type = st.st_mode & libc::S_IFMT;
+            if file_type == libc::S_IFLNK || file_type != libc::S_IFSOCK {
+                anyhow::bail!(
+                    "refusing to unlink non-socket or symlink at {}",
+                    path.display()
+                );
+            }
+            // SAFETY: verified non-symlink socket relative to pinned `parent_fd`.
+            if unsafe { libc::unlinkat(parent_fd.as_raw_fd(), name_cstr.as_ptr(), 0) } != 0 {
+                return Err(io::Error::last_os_error())
+                    .with_context(|| format!("unlink stale {}", path.display()));
+            }
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(err).with_context(|| format!("fstatat {}", path.display()));
+            }
+        }
+
+        let listener =
+            UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
+        // SAFETY: `libc::stat` is a plain C struct where an all-zero bit pattern is valid.
+        let mut bound_st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: verify the bound entry via `parent_fd` without following symlinks.
+        if unsafe {
+            libc::fstatat(
+                parent_fd.as_raw_fd(),
+                name_cstr.as_ptr(),
+                &mut bound_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("fstatat bound {}", path.display()));
+        }
+        if (bound_st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+            anyhow::bail!("bound path is not a socket: {}", path.display());
+        }
+        // SAFETY: `parent_fd` and `name_cstr` are valid; entry was verified as `S_IFSOCK`.
+        if unsafe { libc::fchmodat(parent_fd.as_raw_fd(), name_cstr.as_ptr(), 0o600, 0) } != 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("fchmodat 0600 {}", path.display()));
+        }
+        if crate::fs_guard::is_effective_root() {
+            // SAFETY: `AT_SYMLINK_NOFOLLOW` guarantees `fchownat` never follows symlinks.
+            if unsafe {
+                libc::fchownat(
+                    parent_fd.as_raw_fd(),
+                    name_cstr.as_ptr(),
+                    owner_uid,
+                    owner_gid,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error())
+                    .with_context(|| format!("fchownat {}", path.display()));
+            }
+        }
+        Ok((listener, path))
     }
-    let listener = UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod 0600 {}", path.display()))?;
-    chown_if_root(&path, owner_uid, owner_gid)
-        .map_err(|err| anyhow::anyhow!("chown {}: {err}", path.display()))?;
-    Ok((listener, path))
+    #[cfg(not(target_os = "linux"))]
+    {
+        match fs::remove_file(&path) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                return Err(err).with_context(|| format!("remove stale {}", path.display()));
+            }
+            _ => {}
+        }
+        let listener =
+            UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 {}", path.display()))?;
+        chown_if_root(&path, owner_uid, owner_gid)
+            .map_err(|err| anyhow::anyhow!("chown {}: {err}", path.display()))?;
+        Ok((listener, path))
+    }
+}
+
+/// `SO_PEERCRED` peer UID authorization policy for a VM's `<vsock_socket>_7785`
+/// sandbox API proxy listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApiProxyPeerPolicy {
+    /// Allow the VM's dedicated `owner_uid` (or `root` for host-side probes).
+    OwnerOrRoot(u32),
+    /// Require an exact UID match with no root exemption.
+    Exact(u32),
+}
+
+impl ApiProxyPeerPolicy {
+    /// Returns `true` when `peer_uid` satisfies this policy.
+    pub const fn allows(self, peer_uid: u32) -> bool {
+        match self {
+            Self::OwnerOrRoot(expected) => peer_uid == expected || peer_uid == 0,
+            Self::Exact(expected) => peer_uid == expected,
+        }
+    }
+}
+
+/// Resolve the `SO_PEERCRED` UID allowed to connect to a VM's `vsock:7785`
+/// sandbox API proxy: `owner_uid` when running as root, or the current
+/// effective UID in unprivileged tests.
+pub fn effective_api_proxy_peer_uid(owner_uid: u32) -> u32 {
+    if crate::fs_guard::is_effective_root() {
+        owner_uid
+    } else {
+        crate::fs_guard::current_euid()
+    }
 }
 
 /// Spawns the per-VM host-side `<vsock_socket>_7785` Sandbox API proxy task.
@@ -265,7 +425,17 @@ pub fn spawn_vm_api_proxy(
     host_token: Zeroizing<String>,
 ) -> Result<MetalApiProxyHandle> {
     let (listener, socket_path) = bind_host_api_proxy_listener(vsock_socket, owner_uid, owner_gid)?;
-    spawn_vm_api_proxy_from_listener(config, vm_id, listener, socket_path, host_token, true)
+    spawn_vm_api_proxy_from_listener(
+        config,
+        vm_id,
+        listener,
+        socket_path,
+        host_token,
+        true,
+        Some(ApiProxyPeerPolicy::OwnerOrRoot(
+            effective_api_proxy_peer_uid(owner_uid),
+        )),
+    )
 }
 
 /// Spawns the per-VM host-side `<vsock_socket>_7785` Sandbox API proxy task on
@@ -278,6 +448,7 @@ pub fn spawn_vm_api_proxy_from_listener(
     socket_path: PathBuf,
     host_token: Zeroizing<String>,
     remove_socket_on_drop: bool,
+    peer_policy: Option<ApiProxyPeerPolicy>,
 ) -> Result<MetalApiProxyHandle> {
     let source = config.build_source(vm_id, host_token)?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -291,6 +462,7 @@ pub fn spawn_vm_api_proxy_from_listener(
             api_addr,
             extra_roots_pem,
             upstream_clients,
+            peer_policy,
             shutdown_rx,
         )
         .await;
@@ -653,6 +825,7 @@ pub async fn serve_listener(
         api_addr,
         extra_roots_pem,
         Arc::new(Mutex::new(std::collections::HashMap::new())),
+        None,
         shutdown,
     )
     .await;
@@ -664,6 +837,7 @@ async fn serve_listener_with_pool(
     api_addr: Option<SocketAddr>,
     extra_roots_pem: Option<Vec<u8>>,
     upstream_clients: SharedUpstreamClients,
+    peer_policy: Option<ApiProxyPeerPolicy>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let state = Arc::new(ProxyState::new(
@@ -683,6 +857,32 @@ async fn serve_listener_with_pool(
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
+        #[cfg(target_os = "linux")]
+        if let Some(policy) = peer_policy {
+            match stream.peer_cred() {
+                Ok(cred) if policy.allows(cred.uid()) => {}
+                Ok(cred) => {
+                    tracing::warn!(
+                        peer_uid = cred.uid(),
+                        ?policy,
+                        "rejected unauthorized SO_PEERCRED uid on vsock:7785 api proxy"
+                    );
+                    drop(stream);
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        ?policy,
+                        "failed reading SO_PEERCRED on vsock:7785 api proxy; rejecting connection"
+                    );
+                    drop(stream);
+                    continue;
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = peer_policy;
         let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
             drop(stream);
             continue;
@@ -1145,5 +1345,79 @@ mod tests {
         handle.shutdown();
         assert!(!expected_path.exists());
         server_task.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bind_host_api_proxy_listener_refuses_symlink_and_rejects_mismatched_so_peercred() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, b"untouched").expect("write victim");
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).expect("chmod victim");
+
+        let vsock_socket = dir.path().join("vsock.sock");
+        let symlink_path = host_api_proxy_socket_path(&vsock_socket);
+        std::os::unix::fs::symlink(&victim, &symlink_path).expect("symlink");
+
+        let err = bind_host_api_proxy_listener(&vsock_socket, 200_000, 200_000)
+            .expect_err("must refuse symlink at vsock.sock_7785");
+        assert!(
+            err.to_string().contains("symlink"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(fs::read(&victim).expect("read victim"), b"untouched");
+        assert_eq!(
+            fs::metadata(&victim).expect("meta").permissions().mode() & 0o777,
+            0o644
+        );
+        fs::remove_file(&symlink_path).expect("remove test symlink");
+
+        // Now bind a real listener with a deliberately mismatched SO_PEERCRED
+        // allowed UID and verify our connection is immediately closed/rejected.
+        let (listener, sock_path) =
+            bind_host_api_proxy_listener(&vsock_socket, 200_000, 200_000).expect("bind");
+        let cfg = MetalApiProxyConfig::with_source_factory(
+            None,
+            None,
+            Arc::new(|_vm_id, _tok| {
+                Ok(Arc::new(CountingSource {
+                    server_url: "http://127.0.0.1:1".to_owned(),
+                    calls: Arc::new(AtomicUsize::new(0)),
+                }))
+            }),
+        );
+        // Verify OwnerOrRoot policy semantics for cross-tenant UID rejection.
+        assert!(ApiProxyPeerPolicy::OwnerOrRoot(200_000).allows(200_000));
+        assert!(ApiProxyPeerPolicy::OwnerOrRoot(200_000).allows(0));
+        assert!(!ApiProxyPeerPolicy::OwnerOrRoot(200_000).allows(200_001));
+
+        let mismatched_uid = crate::fs_guard::current_euid().saturating_add(1);
+        let handle = spawn_vm_api_proxy_from_listener(
+            &cfg,
+            "sandbox-peercred-test",
+            listener,
+            sock_path.clone(),
+            Zeroizing::new("cwmv2.sandbox-api.test.secret".into()),
+            true,
+            Some(ApiProxyPeerPolicy::Exact(mismatched_uid)),
+        )
+        .expect("spawn proxy with mismatched peer uid");
+
+        let client = reqwest::Client::builder()
+            .unix_socket(sock_path)
+            .no_proxy()
+            .build()
+            .expect("unix client");
+        let res = client
+            .get(format!("http://localhost{SANDBOX_API_SELF_PATH}"))
+            .send()
+            .await;
+        assert!(
+            res.is_err(),
+            "connection with mismatched SO_PEERCRED UID must be rejected"
+        );
+        handle.shutdown();
     }
 }

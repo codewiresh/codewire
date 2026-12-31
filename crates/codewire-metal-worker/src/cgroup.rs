@@ -497,6 +497,7 @@ pub trait CgroupManager: Send + Sync {
 #[derive(Debug)]
 pub struct LinuxCgroupV2Manager {
     root: PathBuf,
+    state_root: Option<PathBuf>,
     init_lock: Mutex<()>,
     cached_root: OnceLock<PathBuf>,
     io_device_maj_min: Option<String>,
@@ -506,6 +507,7 @@ impl LinuxCgroupV2Manager {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
+            state_root: None,
             init_lock: Mutex::new(()),
             cached_root: OnceLock::new(),
             io_device_maj_min: std::env::var("CW_METAL_CGROUP_IO_DEVICE")
@@ -513,6 +515,26 @@ impl LinuxCgroupV2Manager {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
         }
+    }
+
+    /// Derive the container-cgroup-namespace mount point from `state_root`
+    /// (`<state_root>/cgroup`) instead of a hardcoded `/var/lib/cw-metal-worker/cgroup`.
+    pub fn with_state_root(mut self, state_root: PathBuf) -> Self {
+        self.state_root = Some(state_root);
+        self
+    }
+
+    fn container_ns_cgroup_root(&self) -> PathBuf {
+        if let Some(state_root) = &self.state_root {
+            return state_root.join("cgroup");
+        }
+        if let Ok(raw) = std::env::var("CW_METAL_STATE_ROOT") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("cgroup");
+            }
+        }
+        PathBuf::from("/var/lib/cw-metal-worker/cgroup")
     }
 
     pub fn with_io_device(mut self, device_maj_min: impl Into<String>) -> Self {
@@ -548,7 +570,7 @@ impl LinuxCgroupV2Manager {
                 .unwrap_or(false);
 
         let effective_root = if in_container_cgroup_ns {
-            let ns_root = PathBuf::from("/var/lib/cw-metal-worker/cgroup");
+            let ns_root = self.container_ns_cgroup_root();
             fs::create_dir_all(&ns_root).map_err(|err| {
                 WorkerError::Cgroup(format!("create {}: {err}", ns_root.display()))
             })?;
@@ -1911,5 +1933,17 @@ mod tests {
         };
         let h_updated = mem_mgr.update(&h_inmem, res_16g).unwrap();
         assert_eq!(h_updated.memory_max_bytes, (16_384_u64 + 160) * 1024 * 1024);
+    }
+
+    #[test]
+    fn container_ns_cgroup_root_derives_from_state_root() {
+        let mgr = super::LinuxCgroupV2Manager::new(std::path::PathBuf::from(
+            "/sys/fs/cgroup/cw-metal-worker.slice",
+        ))
+        .with_state_root(std::path::PathBuf::from("/var/mnt/cw-metal-worker"));
+        assert_eq!(
+            mgr.container_ns_cgroup_root(),
+            std::path::PathBuf::from("/var/mnt/cw-metal-worker/cgroup")
+        );
     }
 }

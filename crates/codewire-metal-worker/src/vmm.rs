@@ -769,6 +769,17 @@ pub struct WarmStandbyEvictionOutcome {
     pub reclaimed_mib: u32,
 }
 
+/// Metadata passed to [`VmmBackend::register_adopted_vm`] when a live VM is
+/// re-adopted from `cw-metal-holder` after a `cw-metal-worker` restart.
+#[derive(Clone, Debug)]
+pub struct AdoptedVmmRegistration {
+    pub metadata: crate::holder_client::HolderVmMetadata,
+    pub vmm_pid: u32,
+    pub vsock_socket: PathBuf,
+    pub owner_uid: u32,
+    pub engine_root: Option<PathBuf>,
+}
+
 #[async_trait]
 pub trait VmmBackend: Send + Sync {
     async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError>;
@@ -962,6 +973,10 @@ pub trait VmmBackend: Send + Sync {
     fn holder_vm_metadata(&self, _vm_id: &str) -> Option<crate::holder_client::HolderVmMetadata> {
         None
     }
+    /// Register a live VM adopted from `cw-metal-holder` during worker startup
+    /// so subsequent `vsock_socket`, `holder_vm_metadata`, `stop`, and `destroy`
+    /// calls resolve the adopted process cleanly.
+    fn register_adopted_vm(&self, _vm_id: &str, _adopted: AdoptedVmmRegistration) {}
     /// Delegate a non-confidential VM's Direct-UDP WireGuard peer into its
     /// `__metal-hosted-supervisor` process so active `cw shell` sessions
     /// survive `cw-metal-worker` restarts (#8109). Returns `Ok(true)` if the

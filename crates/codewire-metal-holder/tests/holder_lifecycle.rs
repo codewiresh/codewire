@@ -3,7 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::thread;
@@ -104,6 +104,9 @@ fn spawn_survives_client_disconnect_and_reattaches_fds_via_scm_rights() {
             direct_udp_port: Some(61042),
             vsock_api_socket_path: Some(vsock_api_path.clone()),
             capture_stdio: true,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
             runtime_artifact_sha256: Some("deadbeef".to_owned()),
             image_disk_build_id: Some("build-42".to_owned()),
         })
@@ -304,6 +307,9 @@ fn natural_child_exit_is_reaped_via_pidfd_and_removed_from_inventory() {
             direct_udp_port: None,
             vsock_api_socket_path: None,
             capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
             runtime_artifact_sha256: None,
             image_disk_build_id: None,
         })
@@ -357,6 +363,9 @@ fn duplicate_vm_id_and_unknown_vm_return_typed_errors() {
         direct_udp_port: None,
         vsock_api_socket_path: None,
         capture_stdio: false,
+        pipe_stdin: false,
+        launcher_fd_env_var: None,
+        launcher_isolate_netns: false,
         runtime_artifact_sha256: None,
         image_disk_build_id: None,
     };
@@ -456,6 +465,9 @@ fn pdeathsig_kills_spawned_child_when_holder_process_dies() {
             direct_udp_port: None,
             vsock_api_socket_path: None,
             capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
             runtime_artifact_sha256: None,
             image_disk_build_id: None,
         })
@@ -486,4 +498,361 @@ fn pdeathsig_kills_spawned_child_when_holder_process_dies() {
             _ => break,
         }
     }
+}
+
+#[test]
+fn non_blocking_teardown_serves_concurrent_rpcs_during_grace_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("holder.sock");
+    let workdir = dir.path().join("work");
+    fs::create_dir_all(&workdir).expect("mkdir");
+
+    let (sock_path, shutdown, server_thread) = spawn_test_server(HolderConfig {
+        socket_path: sock_path,
+        cgroup_root: None,
+        peer_auth: PeerAuthPolicy::for_uid(current_euid()),
+    });
+
+    let mut client1 = HolderClient::connect(&sock_path).expect("client1 connect");
+    let ready_file = dir.path().join("trap-ready");
+    let spawned = client1
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-stubborn-teardown".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    format!(
+                        "trap '' TERM; touch '{}'; while :; do sleep 0.05; done",
+                        ready_file.display()
+                    ),
+                ],
+                env: vec![],
+                working_dir: workdir,
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn stubborn vm");
+
+    let arm_deadline = Instant::now() + Duration::from_secs(2);
+    while !ready_file.exists() {
+        assert!(
+            Instant::now() < arm_deadline,
+            "stubborn vm did not arm trap"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Start a 1.5s graceful teardown on client1 in a background thread.
+    let teardown_thread =
+        thread::spawn(move || client1.teardown_vm("vm-stubborn-teardown", Some(1_500)));
+
+    // Give client1 a brief moment to enter the grace window, then verify client2
+    // is NOT blocked by the single-threaded epoll loop.
+    thread::sleep(Duration::from_millis(50));
+    let mut client2 = HolderClient::connect(&sock_path).expect("client2 connect");
+    let ping_started = Instant::now();
+    let health = client2.ping().expect("concurrent ping during teardown");
+    let ping_elapsed = ping_started.elapsed();
+    assert!(health.ready);
+    assert!(
+        ping_elapsed < Duration::from_millis(300),
+        "epoll loop blocked during TeardownVm grace window: ping took {ping_elapsed:?}"
+    );
+
+    let td = teardown_thread
+        .join()
+        .expect("join teardown thread")
+        .expect("teardown_vm result");
+    assert_eq!(td.vm_id, "vm-stubborn-teardown");
+    assert!(
+        !td.exited_cleanly,
+        "TERM-ignoring process should escalate to SIGKILL after grace window"
+    );
+    assert!(
+        read_proc_start_ticks(spawned.supervisor_pid).is_err()
+            || matches!(
+                read_proc_state_and_start_ticks(spawned.supervisor_pid),
+                Ok(('Z' | 'X' | 'x', _))
+            ),
+        "stubborn process must be terminated after SIGKILL escalation"
+    );
+
+    drop(client2);
+    shutdown.trigger().expect("shutdown");
+    server_thread.join().expect("join").expect("clean exit");
+}
+
+#[test]
+fn pipe_stdin_launcher_socketpair_and_vsock_owner_permissions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("holder.sock");
+    let workdir = dir.path().join("work");
+    let vsock_api_path = dir.path().join("vsock.sock_7785");
+    fs::create_dir_all(&workdir).expect("mkdir");
+
+    let euid = current_euid();
+    // SAFETY: `getegid` has no preconditions and cannot fail on Linux.
+    let egid = unsafe { libc::getegid() };
+
+    let (sock_path, shutdown, server_thread) = spawn_test_server(HolderConfig {
+        socket_path: sock_path,
+        cgroup_root: None,
+        peer_auth: PeerAuthPolicy::for_uid(euid),
+    });
+
+    let mut client = HolderClient::connect(&sock_path).expect("connect");
+    let spawned = client
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-stdin-pair".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    "read line; echo \"got:$line:fd=$CW_TEST_PAIR_FD\"; sleep 30".to_owned(),
+                ],
+                env: vec![],
+                working_dir: workdir.clone(),
+                uid: Some(euid),
+                gid: Some(egid),
+            },
+            launcher: Some(ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), "sleep 30".to_owned()],
+                env: vec![],
+                working_dir: workdir,
+                uid: Some(euid),
+                gid: Some(egid),
+            }),
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: Some(vsock_api_path.clone()),
+            capture_stdio: true,
+            pipe_stdin: true,
+            launcher_fd_env_var: Some("CW_TEST_PAIR_FD".to_owned()),
+            // CI containers run as uid 0 without CAP_SYS_ADMIN, so skip CLONE_NEWNET here.
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn vm with pipe_stdin + launcher socketpair");
+    assert!(spawned.launcher_pid.is_some());
+
+    // Verify vsock.sock_7785 permissions and ownership.
+    let meta = fs::metadata(&vsock_api_path).expect("vsock_api metadata");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(meta.uid(), euid);
+    assert_eq!(meta.gid(), egid);
+
+    let (reattach_meta, mut fds) = client.reattach_fds("vm-stdin-pair").expect("reattach_fds");
+    assert_eq!(
+        reattach_meta.fds,
+        vec![
+            FdDescriptor::SupervisorStdin,
+            FdDescriptor::SupervisorStdout,
+            FdDescriptor::SupervisorStderr,
+            FdDescriptor::VsockApiListener,
+        ]
+    );
+    let _vsock_listener = UnixListener::from(fds.pop().unwrap());
+    let _stderr_file = File::from(fds.pop().unwrap());
+    let mut stdout_file = File::from(fds.pop().unwrap());
+    let mut stdin_file = File::from(fds.pop().unwrap());
+
+    stdin_file
+        .write_all(b"hello-holder\n")
+        .expect("write stdin");
+    stdin_file.flush().expect("flush stdin");
+
+    let mut out = vec![0_u8; 64];
+    let n = stdout_file.read(&mut out).expect("read stdout");
+    let text = String::from_utf8_lossy(&out[..n]);
+    assert!(
+        text.starts_with("got:hello-holder:fd="),
+        "expected echoed stdin + inherited pair fd, got {text:?}"
+    );
+    let fd_str = text
+        .trim()
+        .strip_prefix("got:hello-holder:fd=")
+        .expect("strip prefix");
+    let fd_num: i32 = fd_str.parse().expect("valid numeric inherited fd");
+    assert!(fd_num >= 3, "inherited pair fd must be >= 3, got {fd_num}");
+
+    let _ = client.teardown_vm("vm-stdin-pair", Some(200));
+    drop(client);
+    shutdown.trigger().expect("shutdown");
+    server_thread.join().expect("join").expect("clean exit");
+}
+
+#[test]
+fn teardown_clamps_unbounded_grace_timeout_without_panicking() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("holder.sock");
+    let workdir = dir.path().join("work");
+    fs::create_dir_all(&workdir).expect("mkdir");
+
+    let (sock_path, shutdown, server_thread) = spawn_test_server(HolderConfig {
+        socket_path: sock_path,
+        cgroup_root: None,
+        peer_auth: PeerAuthPolicy::for_uid(current_euid()),
+    });
+
+    let mut client = HolderClient::connect(&sock_path).expect("connect");
+    client
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-max-grace".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["60".to_owned()],
+                env: vec![],
+                working_dir: workdir,
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn vm");
+
+    // Passing u64::MAX must clamp to MAX_TEARDOWN_GRACE_MS and never panic
+    // Instant::now() + grace inside cw-metal-holder.
+    let td = client
+        .teardown_vm("vm-max-grace", Some(u64::MAX))
+        .expect("teardown with u64::MAX grace_timeout_ms");
+    assert_eq!(td.vm_id, "vm-max-grace");
+    assert!(td.exited_cleanly);
+    assert!(client.ping().expect("holder still alive").ready);
+
+    drop(client);
+    shutdown.trigger().expect("shutdown");
+    server_thread.join().expect("join").expect("clean exit");
+}
+
+#[test]
+fn bind_vsock_api_listener_refuses_symlink_and_sets_no_new_privs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("holder.sock");
+    let workdir = dir.path().join("work");
+    fs::create_dir_all(&workdir).expect("mkdir");
+
+    let victim = dir.path().join("victim.txt");
+    fs::write(&victim, b"do-not-touch").expect("write victim");
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).expect("chmod victim");
+    let symlink_sock = dir.path().join("vsock.sock_7785");
+    std::os::unix::fs::symlink(&victim, &symlink_sock).expect("create symlink");
+
+    let euid = current_euid();
+    let (sock_path, shutdown, server_thread) = spawn_test_server(HolderConfig {
+        socket_path: sock_path,
+        cgroup_root: None,
+        peer_auth: PeerAuthPolicy::for_uid(euid),
+    });
+
+    let mut client = HolderClient::connect(&sock_path).expect("connect");
+    let err = client
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-symlink-attack".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["5".to_owned()],
+                env: vec![],
+                working_dir: workdir.clone(),
+                uid: Some(euid),
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: Some(symlink_sock),
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        HolderError::Remote {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+    // Victim file must remain completely untouched.
+    assert_eq!(fs::read(&victim).expect("read victim"), b"do-not-touch");
+    assert_eq!(
+        fs::metadata(&victim)
+            .expect("victim meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+
+    // Also verify PR_SET_NO_NEW_PRIVS is armed when uid is set even if gid is omitted.
+    client
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-nnp".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    "grep '^NoNewPrivs:' /proc/self/status; sleep 30".to_owned(),
+                ],
+                env: vec![],
+                working_dir: workdir,
+                uid: Some(euid),
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: true,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn vm-nnp");
+    let (_, mut fds) = client.reattach_fds("vm-nnp").expect("reattach vm-nnp");
+    let mut stdout_file = File::from(fds.remove(0));
+    let mut buf = [0_u8; 32];
+    let n = stdout_file.read(&mut buf).expect("read nnp");
+    let line = String::from_utf8_lossy(&buf[..n]);
+    assert!(
+        line.contains("NoNewPrivs:\t1"),
+        "expected NoNewPrivs: 1 when uid is set, got {line:?}"
+    );
+    let _ = client.teardown_vm("vm-nnp", Some(200));
+
+    drop(client);
+    shutdown.trigger().expect("shutdown");
+    server_thread.join().expect("join").expect("clean exit");
 }

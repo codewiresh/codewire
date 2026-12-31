@@ -16,7 +16,7 @@
 
 use std::io;
 use std::os::fd::{AsRawFd as _, RawFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +24,7 @@ use std::time::Duration;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::error::WorkerError;
+use crate::holder_client::{HolderBridge, HolderVmMetadata};
 use crate::vm_logs::VmLogBuffer;
 
 /// Internal argv sentinel for the synchronous, zero-Tokio pre-isolated VMM
@@ -62,11 +63,24 @@ pub(crate) fn resolve_vmm_shim_binary(current_exe: &Path) -> (std::path::PathBuf
 /// (closing the launcher's control channel triggers immediate exit).
 const LAUNCHER_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
+enum SupervisorProcess {
+    Direct {
+        supervisor: Box<Child>,
+        vmm_launcher: Box<Child>,
+    },
+    #[cfg(target_os = "linux")]
+    Holder {
+        holder: Arc<HolderBridge>,
+        holder_vm_id: String,
+        metadata: HolderVmMetadata,
+    },
+}
+
 /// Paired unprivileged per-VM supervisor and its companion pre-isolated VMM
-/// netns launcher process.
+/// netns launcher process, either directly owned by `cw-metal-worker` or
+/// supervised across restarts by `cw-metal-holder`.
 pub(crate) struct SupervisorChild {
-    supervisor: Child,
-    vmm_launcher: Child,
+    process: SupervisorProcess,
     pub(crate) stdin: Option<ChildStdin>,
     pub(crate) stdout: Option<ChildStdout>,
     log_buffer: Arc<VmLogBuffer>,
@@ -79,30 +93,87 @@ impl SupervisorChild {
     }
 
     pub(crate) fn id(&self) -> Option<u32> {
-        self.supervisor.id()
+        match &self.process {
+            SupervisorProcess::Direct { supervisor, .. } => supervisor.id(),
+            #[cfg(target_os = "linux")]
+            SupervisorProcess::Holder { metadata, .. } => Some(metadata.supervisor_pid),
+        }
     }
 
     pub(crate) fn vmm_launcher_pid(&self) -> Option<u32> {
-        self.vmm_launcher.id()
+        match &self.process {
+            SupervisorProcess::Direct { vmm_launcher, .. } => vmm_launcher.id(),
+            #[cfg(target_os = "linux")]
+            SupervisorProcess::Holder { metadata, .. } => metadata.launcher_pid,
+        }
+    }
+
+    pub(crate) fn holder_metadata(&self) -> Option<HolderVmMetadata> {
+        match &self.process {
+            SupervisorProcess::Direct { .. } => None,
+            #[cfg(target_os = "linux")]
+            SupervisorProcess::Holder { metadata, .. } => Some(metadata.clone()),
+        }
     }
 
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        if let Some(status) = self.supervisor.try_wait()? {
-            return Ok(Some(status));
+        match &mut self.process {
+            SupervisorProcess::Direct {
+                supervisor,
+                vmm_launcher,
+            } => {
+                if let Some(status) = supervisor.try_wait()? {
+                    return Ok(Some(status));
+                }
+                // If the companion VMM netns launcher died while the supervisor is
+                // still alive, treat the standby/supervisor as unhealthy so it is
+                // discarded and replaced instead of failing on claim.
+                if let Some(status) = vmm_launcher.try_wait()? {
+                    return Ok(Some(status));
+                }
+                Ok(None)
+            }
+            #[cfg(target_os = "linux")]
+            SupervisorProcess::Holder { metadata, .. } => {
+                use std::os::unix::process::ExitStatusExt as _;
+                if crate::vmm_teardown::is_pid_exited_or_zombie(metadata.supervisor_pid) {
+                    return Ok(Some(ExitStatus::from_raw(0)));
+                }
+                if let Some(launcher_pid) = metadata.launcher_pid
+                    && crate::vmm_teardown::is_pid_exited_or_zombie(launcher_pid)
+                {
+                    return Ok(Some(ExitStatus::from_raw(0)));
+                }
+                Ok(None)
+            }
         }
-        // If the companion VMM netns launcher died while the supervisor is
-        // still alive, treat the standby/supervisor as unhealthy so it is
-        // discarded and replaced instead of failing on claim.
-        if let Some(status) = self.vmm_launcher.try_wait()? {
-            return Ok(Some(status));
-        }
-        Ok(None)
     }
 
     pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
-        let status = self.supervisor.wait().await;
-        reap_launcher(&mut self.vmm_launcher).await;
-        status
+        match &mut self.process {
+            SupervisorProcess::Direct {
+                supervisor,
+                vmm_launcher,
+            } => {
+                let status = supervisor.wait().await;
+                reap_launcher(vmm_launcher).await;
+                status
+            }
+            #[cfg(target_os = "linux")]
+            SupervisorProcess::Holder {
+                holder,
+                holder_vm_id,
+                ..
+            } => {
+                use std::os::unix::process::ExitStatusExt as _;
+                // Ensure the holder-owned process group is torn down when the
+                // caller awaits termination after an early boot failure.
+                let _ = holder
+                    .teardown_vm_async(holder_vm_id.clone(), Some(2_000))
+                    .await;
+                Ok(ExitStatus::from_raw(0))
+            }
+        }
     }
 
     #[cfg(test)]
@@ -115,14 +186,139 @@ impl SupervisorChild {
             .take()
             .map(|stderr| crate::vm_logs::spawn_stderr_drain(stderr, Arc::clone(&log_buffer)));
         Self {
-            supervisor,
-            vmm_launcher,
+            process: SupervisorProcess::Direct {
+                supervisor: Box::new(supervisor),
+                vmm_launcher: Box::new(vmm_launcher),
+            },
             stdin,
             stdout,
             log_buffer,
             _stderr_drain: stderr_drain,
         }
     }
+}
+
+/// Parameters for spawning a hosted-guest supervisor + netns launcher pair
+/// through `cw-metal-holder` so the VM survives `cw-metal-worker` restarts.
+#[cfg(target_os = "linux")]
+pub(crate) struct HolderSupervisorSpawnSpec<'a> {
+    pub(crate) holder: &'a Arc<HolderBridge>,
+    pub(crate) holder_vm_id: &'a str,
+    pub(crate) role: codewire_metal_holder::protocol::VmRole,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) working_dir: &'a Path,
+    pub(crate) cgroup_limits: Option<codewire_metal_holder::protocol::CgroupLimits>,
+    pub(crate) vsock_api_socket_path: Option<PathBuf>,
+    pub(crate) runtime_artifact_sha256: Option<String>,
+    pub(crate) image_disk_build_id: Option<String>,
+}
+
+/// Spawn a paired `__metal-hosted-supervisor` + `__metal-vmm-launcher` inside
+/// `cw-metal-holder` and immediately re-attach its stdio pipes via `SCM_RIGHTS`.
+#[cfg(target_os = "linux")]
+pub(crate) fn spawn_holder_supervisor(
+    spec: HolderSupervisorSpawnSpec<'_>,
+) -> Result<SupervisorChild, WorkerError> {
+    use codewire_metal_holder::protocol::{ProcessSpec, SpawnVmRequest};
+
+    let exe = std::env::current_exe()
+        .map_err(|err| WorkerError::Vmm(format!("resolve current_exe: {err}")))?;
+    let (launcher_exe, is_standalone_shim) = resolve_vmm_shim_binary(&exe);
+    let launcher_args = if is_standalone_shim {
+        Vec::new()
+    } else {
+        vec![VMM_NETNS_LAUNCHER_ARG.to_owned()]
+    };
+    let is_root = crate::fs_guard::is_effective_root();
+    let (target_uid, target_gid) = if is_root {
+        (Some(spec.uid), Some(spec.gid))
+    } else {
+        (None, None)
+    };
+
+    let req = SpawnVmRequest {
+        vm_id: spec.holder_vm_id.to_owned(),
+        role: spec.role,
+        supervisor: ProcessSpec {
+            program: exe,
+            args: vec![crate::hosted_guest::HOSTED_SUPERVISOR_ARG.to_owned()],
+            env: vec![(
+                "CW_METAL_SUPERVISOR_SURVIVE_STDIN_EOF".to_owned(),
+                "1".to_owned(),
+            )],
+            working_dir: spec.working_dir.to_path_buf(),
+            uid: target_uid,
+            gid: target_gid,
+        },
+        launcher: Some(ProcessSpec {
+            program: launcher_exe,
+            args: launcher_args,
+            env: Vec::new(),
+            working_dir: spec.working_dir.to_path_buf(),
+            uid: target_uid,
+            gid: target_gid,
+        }),
+        cgroup_limits: spec.cgroup_limits,
+        direct_udp_port: None,
+        vsock_api_socket_path: spec.vsock_api_socket_path,
+        capture_stdio: true,
+        pipe_stdin: true,
+        launcher_fd_env_var: Some(codewire_local_vmm::VMM_NETNS_LAUNCHER_FD_ENV.to_owned()),
+        launcher_isolate_netns: true,
+        runtime_artifact_sha256: spec.runtime_artifact_sha256,
+        image_disk_build_id: spec.image_disk_build_id,
+    };
+
+    let resp = spec.holder.spawn_vm(req)?;
+    let reattached = match spec.holder.reattach_fds(spec.holder_vm_id) {
+        Ok(fds) => fds,
+        Err(err) => {
+            // Best-effort teardown so a failed FD reattach does not leak the spawned VM.
+            let _ = spec.holder.teardown_vm(spec.holder_vm_id, Some(1_000));
+            return Err(err);
+        }
+    };
+
+    let stdin = reattached
+        .supervisor_stdin
+        .map(|fd| {
+            ChildStdin::from_std(std::process::ChildStdin::from(fd))
+                .map_err(|err| WorkerError::Vmm(format!("attach holder supervisor stdin: {err}")))
+        })
+        .transpose()?;
+    let stdout = reattached
+        .supervisor_stdout
+        .map(|fd| {
+            ChildStdout::from_std(std::process::ChildStdout::from(fd))
+                .map_err(|err| WorkerError::Vmm(format!("attach holder supervisor stdout: {err}")))
+        })
+        .transpose()?;
+    let log_buffer = Arc::new(VmLogBuffer::new());
+    let stderr_drain = reattached
+        .supervisor_stderr
+        .and_then(|fd| crate::vm_logs::spawn_owned_fd_drain(fd, Arc::clone(&log_buffer)));
+
+    let metadata = HolderVmMetadata {
+        holder_vm_token: resp.holder_vm_token,
+        supervisor_pid: resp.supervisor_pid,
+        supervisor_start_ticks: resp.supervisor_start_ticks,
+        launcher_pid: resp.launcher_pid,
+        launcher_start_ticks: resp.launcher_start_ticks,
+        cgroup_path: resp.cgroup_path,
+    };
+
+    Ok(SupervisorChild {
+        process: SupervisorProcess::Holder {
+            holder: Arc::clone(spec.holder),
+            holder_vm_id: spec.holder_vm_id.to_owned(),
+            metadata,
+        },
+        stdin,
+        stdout,
+        log_buffer,
+        _stderr_drain: stderr_drain,
+    })
 }
 
 /// Entrypoint for `cw-metal-worker __metal-vmm-launcher <control_fd>`.
@@ -292,8 +488,10 @@ pub(crate) fn spawn_unprivileged_supervisor(
         .take()
         .map(|stderr| crate::vm_logs::spawn_stderr_drain(stderr, Arc::clone(&log_buffer)));
     Ok(SupervisorChild {
-        supervisor,
-        vmm_launcher,
+        process: SupervisorProcess::Direct {
+            supervisor: Box::new(supervisor),
+            vmm_launcher: Box::new(vmm_launcher),
+        },
         stdin,
         stdout,
         log_buffer,
@@ -301,25 +499,47 @@ pub(crate) fn spawn_unprivileged_supervisor(
     })
 }
 
-pub(crate) async fn stop_supervisor_child_with_timeout(
-    mut child: SupervisorChild,
-    timeout: Duration,
-) {
-    if !matches!(child.supervisor.try_wait(), Ok(Some(_))) {
-        if let Some(pid) = child.supervisor.id() {
-            crate::vmm_teardown::send_sigterm_to_pid(pid);
+pub(crate) async fn stop_supervisor_child_with_timeout(child: SupervisorChild, timeout: Duration) {
+    match child.process {
+        SupervisorProcess::Direct {
+            mut supervisor,
+            mut vmm_launcher,
+        } => {
+            if !matches!(supervisor.try_wait(), Ok(Some(_))) {
+                if let Some(pid) = supervisor.id() {
+                    crate::vmm_teardown::send_sigterm_to_pid(pid);
+                }
+                if tokio::time::timeout(timeout, supervisor.wait())
+                    .await
+                    .is_err()
+                {
+                    // Fallback to SIGKILL only after graceful SIGTERM timed out;
+                    // bound the final reap so a stuck process cannot hang teardown.
+                    let _ = supervisor.kill().await;
+                    let _ = tokio::time::timeout(LAUNCHER_REAP_TIMEOUT, supervisor.wait()).await;
+                }
+            }
+            reap_launcher(&mut vmm_launcher).await;
         }
-        if tokio::time::timeout(timeout, child.supervisor.wait())
-            .await
-            .is_err()
-        {
-            // Fallback to SIGKILL only after graceful SIGTERM timed out;
-            // bound the final reap so a stuck process cannot hang teardown.
-            let _ = child.supervisor.kill().await;
-            let _ = tokio::time::timeout(LAUNCHER_REAP_TIMEOUT, child.supervisor.wait()).await;
+        #[cfg(target_os = "linux")]
+        SupervisorProcess::Holder {
+            holder,
+            holder_vm_id,
+            ..
+        } => {
+            let grace_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+            if let Err(err) = holder
+                .teardown_vm_async(holder_vm_id.clone(), Some(grace_ms))
+                .await
+            {
+                tracing::warn!(
+                    vm_id = %holder_vm_id,
+                    error = %err,
+                    "holder TeardownVm failed while stopping hosted supervisor"
+                );
+            }
         }
     }
-    reap_launcher(&mut child.vmm_launcher).await;
 }
 
 async fn reap_launcher(launcher: &mut Child) {
@@ -471,8 +691,10 @@ mod tests {
         assert!(ready_marker.exists(), "supervisor did not arm TERM trap");
 
         let child = SupervisorChild {
-            supervisor,
-            vmm_launcher,
+            process: SupervisorProcess::Direct {
+                supervisor: Box::new(supervisor),
+                vmm_launcher: Box::new(vmm_launcher),
+            },
             stdin: None,
             stdout: None,
             log_buffer: Arc::new(VmLogBuffer::new()),
@@ -518,8 +740,10 @@ mod tests {
 
         let started = std::time::Instant::now();
         let stubborn_child = SupervisorChild {
-            supervisor: stubborn,
-            vmm_launcher: launcher2,
+            process: SupervisorProcess::Direct {
+                supervisor: Box::new(stubborn),
+                vmm_launcher: Box::new(launcher2),
+            },
             stdin: None,
             stdout: None,
             log_buffer: Arc::new(VmLogBuffer::new()),

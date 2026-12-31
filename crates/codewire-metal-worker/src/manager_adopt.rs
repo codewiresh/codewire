@@ -89,6 +89,13 @@ impl MetalVmManager {
 
         for manifest in manifests {
             if !manifest.is_live() {
+                if let Err(err) = self.control_manifests.remove(&manifest.vm_id) {
+                    tracing::warn!(
+                        vm_id = %manifest.vm_id,
+                        error = %err,
+                        "failed removing non-live control manifest during holder adoption"
+                    );
+                }
                 report.skipped_manifests.push((
                     manifest.vm_id.clone(),
                     format!("manifest phase {:?} is not live", manifest.phase),
@@ -96,6 +103,13 @@ impl MetalVmManager {
                 continue;
             }
             let Some(entry) = workload_inventory.remove(&manifest.vm_id) else {
+                if let Err(err) = self.control_manifests.remove(&manifest.vm_id) {
+                    tracing::warn!(
+                        vm_id = %manifest.vm_id,
+                        error = %err,
+                        "failed removing stale control manifest absent from holder inventory"
+                    );
+                }
                 report.skipped_manifests.push((
                     manifest.vm_id.clone(),
                     "not present in holder inventory".to_owned(),
@@ -110,8 +124,32 @@ impl MetalVmManager {
                     tracing::warn!(
                         vm_id = %manifest.vm_id,
                         reason = %reason,
-                        "skipping workload manifest during holder re-adoption"
+                        "skipping unadoptable workload manifest; quarantining UID and cleaning up stale manifest + holder VM"
                     );
+                    // Never release a live holder VM's UID back to UidPool;
+                    // quarantine it so no new tenant can collide with it.
+                    self.uid_pool.quarantine_uid_if_in_range(manifest.uid);
+                    if let Err(err) = self.control_manifests.remove(&manifest.vm_id) {
+                        tracing::warn!(
+                            vm_id = %manifest.vm_id,
+                            error = %err,
+                            "failed removing unadoptable control manifest"
+                        );
+                    }
+                    let holder_for_cleanup = Arc::clone(&holder);
+                    let vm_id_for_cleanup = manifest.vm_id.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = holder_for_cleanup
+                            .teardown_vm_async(vm_id_for_cleanup.clone(), Some(2_000))
+                            .await
+                        {
+                            tracing::warn!(
+                                vm_id = %vm_id_for_cleanup,
+                                error = %err,
+                                "failed tearing down unadoptable workload VM from holder"
+                            );
+                        }
+                    });
                     report.skipped_manifests.push((manifest.vm_id, reason));
                 }
             }
@@ -119,8 +157,13 @@ impl MetalVmManager {
 
         // Adopt digest-matching warm standbys immediately and asynchronously
         // drain digest-mismatched standbys so the warm-pool refiller replaces
-        // them cleanly without blocking worker startup.
+        // them cleanly without blocking worker startup. Always quarantine any
+        // live standby's UID in `uid_pool` if it falls in the workload pool
+        // range so no cross-tenant UID collision can occur.
         for standby in standby_entries {
+            if let Some(proc_uid) = read_proc_uid(standby.supervisor_pid) {
+                self.uid_pool.quarantine_uid_if_in_range(proc_uid);
+            }
             let digest_matches = match (
                 self.runtime_artifact_sha256.as_deref(),
                 standby.runtime_artifact_sha256.as_deref(),
@@ -163,15 +206,37 @@ impl MetalVmManager {
             }
         }
 
-        let mut orphans: Vec<String> = workload_inventory.into_keys().collect();
-        orphans.sort();
-        for orphan_id in &orphans {
+        let mut orphans: Vec<(String, u32)> = workload_inventory
+            .into_iter()
+            .map(|(id, entry)| (id, entry.supervisor_pid))
+            .collect();
+        orphans.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut orphan_ids = Vec::with_capacity(orphans.len());
+        for (orphan_id, supervisor_pid) in orphans {
+            if let Some(proc_uid) = read_proc_uid(supervisor_pid) {
+                self.uid_pool.quarantine_uid_if_in_range(proc_uid);
+            }
             tracing::warn!(
                 vm_id = %orphan_id,
-                "holder reported live workload VM with no matching worker control manifest"
+                "holder reported orphan workload VM with no matching worker control manifest; quarantining UID and tearing down"
             );
+            let holder_for_orphan = Arc::clone(&holder);
+            let orphan_vm_id = orphan_id.clone();
+            tokio::spawn(async move {
+                if let Err(err) = holder_for_orphan
+                    .teardown_vm_async(orphan_vm_id.clone(), Some(2_000))
+                    .await
+                {
+                    tracing::warn!(
+                        vm_id = %orphan_vm_id,
+                        error = %err,
+                        "failed tearing down orphan workload VM from holder"
+                    );
+                }
+            });
+            orphan_ids.push(orphan_id);
         }
-        report.orphan_holder_vms = orphans;
+        report.orphan_holder_vms = orphan_ids;
 
         if !report.adopted_vms.is_empty() || !report.adopted_standbys.is_empty() {
             self.notify_capacity_changed();
@@ -282,7 +347,7 @@ impl MetalVmManager {
             match pool.reserve_adopted(port) {
                 Ok(lease) => Some(MetalDirectUdpHandle::from_lease(lease)),
                 Err(err) => {
-                    self.uid_pool.release(uid_slot);
+                    self.uid_pool.quarantine(uid_slot);
                     return Err(format!("reserve adopted direct-UDP port {port}: {err}"));
                 }
             }
@@ -306,7 +371,7 @@ impl MetalVmManager {
             .reattach_fds_async(manifest.vm_id.clone())
             .await
             .map_err(|err| {
-                self.uid_pool.release(uid_slot);
+                self.uid_pool.quarantine(uid_slot);
                 format!("holder ReattachFds failed: {err}")
             })?;
 
@@ -330,17 +395,16 @@ impl MetalVmManager {
                     &vsock_socket,
                     listener_fd,
                     &credentials,
+                    uid_slot.uid,
                 )
             } else {
                 None
             };
-            let log_fds = if reattached.supervisor_stdout.is_some()
-                || reattached.supervisor_stderr.is_some()
-            {
-                Some((reattached.supervisor_stdout, reattached.supervisor_stderr))
-            } else {
-                None
-            };
+            let log_fds = crate::vm_logs::AdoptedLogDrains::from_reattached(
+                reattached.supervisor_stdout,
+                reattached.supervisor_stderr,
+                Arc::new(crate::vm_logs::VmLogBuffer::new()),
+            );
             (api_proxy, log_fds)
         };
         #[cfg(not(target_os = "linux"))]
@@ -363,6 +427,22 @@ impl MetalVmManager {
         };
         let guest_ip = guest_ip_for_slot(uid_slot.slot_index)
             .unwrap_or_else(|_| manifest.virtual_ip.to_string());
+        let guest_ip_v4: std::net::Ipv4Addr = guest_ip
+            .parse()
+            .unwrap_or(std::net::Ipv4Addr::new(100, 64, 1, 1));
+        self.tap_ebpf
+            .attach_vm(
+                &manifest.vm_id,
+                &manifest.organization_id,
+                manifest.tenant_vni,
+                guest_ip_v4,
+                manifest.virtual_ip,
+            )
+            .map_err(|err| {
+                self.release_capacity(manifest.resources.vcpus, manifest.resources.memory_mib);
+                self.uid_pool.quarantine(uid_slot);
+                format!("re-attach tap_ebpf isolation for adopted VM: {err}")
+            })?;
         let daemon_addr = format!("{guest_ip}:{GUEST_DAEMON_PORT}");
         let ssh_addr = format!("{guest_ip}:{GUEST_SSH_PORT}");
         let netns = manifest.netns_path.as_ref().map(|path| NetnsHandle {
@@ -461,12 +541,33 @@ impl MetalVmManager {
                 .unwrap_or_else(PoisonError::into_inner);
             if shard.contains_key(&manifest.vm_id) {
                 drop(shard);
+                self.tap_ebpf.detach_vm(&manifest.vm_id);
                 self.release_capacity(manifest.resources.vcpus, manifest.resources.memory_mib);
-                self.uid_pool.release(uid_slot);
+                self.uid_pool.quarantine(uid_slot);
                 return Err(format!("vm_id {} already present in shard", manifest.vm_id));
             }
             shard.insert(manifest.vm_id.clone(), ShardSlot::Ready(Box::new(managed)));
         }
+        self.vmm.register_adopted_vm(
+            &manifest.vm_id,
+            crate::vmm::AdoptedVmmRegistration {
+                metadata: crate::holder_client::HolderVmMetadata {
+                    holder_vm_token: entry.holder_vm_token.clone(),
+                    supervisor_pid: entry.supervisor_pid,
+                    supervisor_start_ticks: entry.supervisor_start_ticks,
+                    launcher_pid: entry.launcher_pid,
+                    launcher_start_ticks: entry.launcher_start_ticks,
+                    cgroup_path: entry.cgroup_path.clone(),
+                },
+                vmm_pid: live_pid,
+                vsock_socket,
+                owner_uid: uid_slot.uid,
+                engine_root: manifest
+                    .runtime_dir_name
+                    .as_deref()
+                    .map(|name| self.config.state_root.join("r").join(name)),
+            },
+        );
         self.persist_control_manifest(&refreshed_manifest);
         Ok(())
     }
@@ -478,6 +579,45 @@ impl MetalVmManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Drain and return all adopted warm standbys so the caller can hand them
+    /// off to the warm pool or tear down unclaimable standbys cleanly.
+    pub fn take_adopted_standbys(&self) -> Vec<AdoptedStandby> {
+        std::mem::take(
+            &mut *self
+                .adopted_standbys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Consume any remaining [`AdoptedStandby`] entries that the warm pool
+    /// could not re-attach and tear them down asynchronously via
+    /// `cw-metal-holder` so standby processes never leak across restarts.
+    pub async fn drain_unclaimed_adopted_standbys(&self) -> usize {
+        let standbys = self.take_adopted_standbys();
+        let count = standbys.len();
+        let Some(holder) = self.holder.as_ref().map(Arc::clone) else {
+            return count;
+        };
+        for standby in standbys {
+            let holder_for_drain = Arc::clone(&holder);
+            let vm_id = standby.vm_id;
+            tokio::spawn(async move {
+                if let Err(err) = holder_for_drain
+                    .teardown_vm_async(vm_id.clone(), Some(2_000))
+                    .await
+                {
+                    tracing::warn!(
+                        vm_id = %vm_id,
+                        error = %err,
+                        "failed tearing down unclaimed adopted standby from holder"
+                    );
+                }
+            });
+        }
+        count
     }
 
     /// Graceful `SIGTERM` detach: mark worker shutting down (flipping
@@ -503,6 +643,8 @@ impl MetalVmManager {
                             // across the <2 s worker restart.
                             proxy.detach();
                         }
+                        #[cfg(target_os = "linux")]
+                        let _ = vm.adopted_log_fds.take();
                     }
                 }
                 out
@@ -576,12 +718,26 @@ fn verify_process_identity(
 }
 
 #[cfg(target_os = "linux")]
+fn read_proc_uid(pid: u32) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(format!("/proc/{pid}"))
+        .ok()
+        .map(|meta| meta.uid())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_proc_uid(_pid: u32) -> Option<u32> {
+    None
+}
+
+#[cfg(target_os = "linux")]
 fn attach_reattached_api_proxy(
     proxy_cfg: &crate::api_proxy::MetalApiProxyConfig,
     vm_id: &str,
     vsock_socket: &std::path::Path,
     listener_fd: std::os::fd::OwnedFd,
     credentials: &ScopedVmCredentials,
+    owner_uid: u32,
 ) -> Option<crate::api_proxy::MetalApiProxyHandle> {
     let token = match credentials.read_sandbox_api_token() {
         Ok(Some(token)) => token,
@@ -623,6 +779,9 @@ fn attach_reattached_api_proxy(
         socket_path,
         token,
         false,
+        Some(crate::api_proxy::ApiProxyPeerPolicy::OwnerOrRoot(
+            crate::api_proxy::effective_api_proxy_peer_uid(owner_uid),
+        )),
     ) {
         Ok(handle) => Some(handle),
         Err(err) => {

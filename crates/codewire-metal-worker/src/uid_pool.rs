@@ -172,7 +172,28 @@ impl UidPool {
         }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.in_use.remove(&slot.slot_index);
+        guard.free.retain(|&idx| idx != slot.slot_index);
+        guard.cooling.retain(|&(idx, _)| idx != slot.slot_index);
         guard.quarantined.insert(slot.slot_index);
+    }
+
+    /// Quarantine the slot corresponding to `uid` if it falls within this
+    /// pool's `[base, base + capacity)` range. Used during holder adoption to
+    /// prevent cross-tenant UID collisions with live orphan/standby/unadoptable
+    /// holder processes.
+    pub fn quarantine_uid_if_in_range(&self, uid: u32) -> bool {
+        let Some(slot_index) = uid.checked_sub(self.base) else {
+            return false;
+        };
+        if slot_index >= self.capacity {
+            return false;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.in_use.remove(&slot_index);
+        guard.free.retain(|&idx| idx != slot_index);
+        guard.cooling.retain(|&(idx, _)| idx != slot_index);
+        guard.quarantined.insert(slot_index);
+        true
     }
 
     pub fn active_count(&self) -> u32 {
@@ -247,5 +268,21 @@ mod tests {
         assert!(UidPool::new(0, 10).is_err());
         assert!(UidPool::new(999, 10).is_err());
         assert!(UidPool::new(200_000, 0).is_err());
+    }
+
+    #[test]
+    fn quarantine_uid_if_in_range_excludes_slot_from_future_allocations() {
+        let pool = UidPool::new(200_000, 2).expect("valid pool");
+        assert!(!pool.quarantine_uid_if_in_range(199_999));
+        assert!(!pool.quarantine_uid_if_in_range(200_002));
+        assert!(pool.quarantine_uid_if_in_range(200_000));
+        assert_eq!(pool.quarantined_count(), 1);
+
+        let allocated = pool.allocate().expect("only slot 1 remains free");
+        assert_eq!(allocated.uid, 200_001);
+        assert!(matches!(
+            pool.allocate(),
+            Err(WorkerError::UidPoolExhausted)
+        ));
     }
 }

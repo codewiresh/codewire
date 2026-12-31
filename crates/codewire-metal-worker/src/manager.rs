@@ -254,11 +254,11 @@ pub(crate) struct ManagedVm {
     /// `/proc/<pid>/stat` field 22 start ticks recorded at launch/adoption to
     /// defeat PID reuse across `cw-metal-worker` restarts.
     pub(crate) ch_start_ticks: Option<u64>,
-    /// Live supervisor log pipe FDs re-attached via `ReattachFds` (`SCM_RIGHTS`).
+    /// Active background tasks draining live supervisor log pipe FDs
+    /// re-attached via `ReattachFds` (`SCM_RIGHTS`) so >64 KiB output never
+    /// blocks the VMM on a full kernel pipe buffer.
     #[cfg(target_os = "linux")]
-    #[allow(dead_code)]
-    pub(crate) adopted_log_fds:
-        Option<(Option<std::os::fd::OwnedFd>, Option<std::os::fd::OwnedFd>)>,
+    pub(crate) adopted_log_fds: Option<crate::vm_logs::AdoptedLogDrains>,
 }
 
 pub(crate) struct LaunchingVm {
@@ -1065,6 +1065,62 @@ impl MetalVmManager {
             .vsock_socket(vm_id)
             .map(|(_, sock, uid)| (sock, uid))
             .unwrap_or_else(|| (vm_state_dir.join("vsock.sock"), uid_slot.uid));
+
+        // When `cw-metal-holder` already bound `vsock.sock_7785` for this VM,
+        // attach to its `SCM_RIGHTS` listening FD instead of unlinking and
+        // rebinding (which would orphan the holder's FD and break zero-drop
+        // reattach across worker restarts).
+        #[cfg(target_os = "linux")]
+        if let Some(holder) = self.holder.as_ref()
+            && self.vmm.holder_vm_metadata(vm_id).is_some()
+            && let Ok(reattached) = holder.reattach_fds(vm_id)
+            && let Some(listener_fd) = reattached.vsock_api_listener
+        {
+            let std_listener = std::os::unix::net::UnixListener::from(listener_fd);
+            if let Err(err) = std_listener.set_nonblocking(true) {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    error = %err,
+                    "failed setting holder-owned vsock:7785 listener nonblocking"
+                );
+                return None;
+            }
+            let tokio_listener = match tokio::net::UnixListener::from_std(std_listener) {
+                Ok(l) => l,
+                Err(err) => {
+                    tracing::warn!(
+                        vm_id = %vm_id,
+                        error = %err,
+                        "failed converting holder-owned vsock:7785 listener to Tokio"
+                    );
+                    return None;
+                }
+            };
+            let socket_path = crate::api_proxy::host_api_proxy_socket_path(&vsock_socket);
+            return match crate::api_proxy::spawn_vm_api_proxy_from_listener(
+                config,
+                vm_id,
+                tokio_listener,
+                socket_path,
+                host_token,
+                false,
+                Some(crate::api_proxy::ApiProxyPeerPolicy::OwnerOrRoot(
+                    crate::api_proxy::effective_api_proxy_peer_uid(owner_uid),
+                )),
+            ) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    tracing::warn!(
+                        vm_id = %vm_id,
+                        vsock_socket = %vsock_socket.display(),
+                        error = %format!("{err:#}"),
+                        "failed attaching host-side vsock:7785 sandbox API proxy to holder listener"
+                    );
+                    None
+                }
+            };
+        }
+
         match crate::api_proxy::spawn_vm_api_proxy(
             config,
             vm_id,

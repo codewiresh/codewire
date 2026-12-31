@@ -1874,6 +1874,14 @@ struct ActiveHostedVm {
     has_attached_volumes: bool,
 }
 
+struct AdoptedHostedVm {
+    metadata: crate::holder_client::HolderVmMetadata,
+    vmm_pid: u32,
+    vsock_root: PathBuf,
+    vsock_socket: PathBuf,
+    owner_uid: u32,
+}
+
 fn verify_supervisor_socket_path(
     engine_root: &Path,
     uid_socket_root: &Path,
@@ -2039,6 +2047,8 @@ pub struct HostedGuestVmmBackend {
     golden_pull_vm: GoldenPullVmState,
     oci_preseed: OciPreseedState,
     nvme_evictor: Mutex<Option<Arc<NvmePressureEvictor>>>,
+    holder: Option<Arc<crate::holder_client::HolderBridge>>,
+    adopted_vms: Mutex<HashMap<String, AdoptedHostedVm>>,
 }
 
 type HashMapEntry = HashMap<String, ActiveHostedVm>;
@@ -2334,7 +2344,22 @@ impl HostedGuestVmmBackend {
             golden_pull_vm,
             oci_preseed,
             nvme_evictor: Mutex::new(None),
+            holder: None,
+            adopted_vms: Mutex::new(HashMap::new()),
         }))
+    }
+
+    /// Attach a [`HolderBridge`](crate::holder_client::HolderBridge) so hosted-guest
+    /// workload VMs spawn, adopt, and tear down through `cw-metal-holder` instead
+    /// of directly under `cw-metal-worker` (#8109).
+    pub fn with_holder(mut self, holder: Arc<crate::holder_client::HolderBridge>) -> Self {
+        self.holder = Some(holder);
+        self
+    }
+
+    /// Return the configured `cw-metal-holder` bridge, if enabled.
+    pub fn holder(&self) -> Option<&Arc<crate::holder_client::HolderBridge>> {
+        self.holder.as_ref()
     }
 
     /// Attach the worker's cgroup v2 manager so warm-pool standbys boot inside
@@ -2613,7 +2638,9 @@ impl HostedGuestVmmBackend {
     /// is configured) and automatic golden snapshot capture (when
     /// `CW_METAL_AUTO_GOLDEN_SNAPSHOT=true`).
     pub fn start_warm_pool(self: &Arc<Self>) {
-        if let Some(pool) = &self.warm_pool {
+        if let Some(pool) = &self.warm_pool
+            && self.holder.is_none()
+        {
             tracing::info!(
                 shapes = ?pool.targets,
                 "cw-metal-worker local systemd warm pool enabled"
@@ -4297,10 +4324,11 @@ impl HostedGuestVmmBackend {
         };
         req_line.push('\n');
 
-        let mut child = match self.spawn_unprivileged_supervisor(
+        let mut child = match self.spawn_workload_supervisor(
+            spec,
             spec.uid_slot.uid,
             spec.uid_slot.gid,
-            spec.cgroup_path.as_deref(),
+            &engine_root,
         ) {
             Ok(child) => child,
             Err(err) => {
@@ -4924,6 +4952,42 @@ impl HostedGuestVmmBackend {
         cgroup_path: Option<&Path>,
     ) -> Result<SupervisorChild, WorkerError> {
         spawn_supervisor_pair(uid, gid, cgroup_path)
+    }
+
+    fn spawn_workload_supervisor(
+        &self,
+        spec: &VmmLaunchSpec,
+        uid: u32,
+        gid: u32,
+        working_dir: &Path,
+    ) -> Result<SupervisorChild, WorkerError> {
+        #[cfg(target_os = "linux")]
+        if let Some(holder) = self.holder.as_ref() {
+            let cgroup_limits = codewire_metal_holder::protocol::CgroupLimits {
+                cpu_quota_us: u64::from(spec.resources.vcpus)
+                    .saturating_mul(crate::cgroup::DEFAULT_CPU_PERIOD_US),
+                cpu_period_us: crate::cgroup::DEFAULT_CPU_PERIOD_US,
+                memory_max_bytes: crate::cgroup::cgroup_memory_max_bytes(spec.resources.memory_mib),
+                pids_max: crate::cgroup::DEFAULT_VMM_PIDS_MAX,
+                io_weight: None,
+            };
+            return crate::hosted_guest_launcher::spawn_holder_supervisor(
+                crate::hosted_guest_launcher::HolderSupervisorSpawnSpec {
+                    holder,
+                    holder_vm_id: &spec.vm_id,
+                    role: codewire_metal_holder::protocol::VmRole::Workload,
+                    uid,
+                    gid,
+                    working_dir,
+                    cgroup_limits: Some(cgroup_limits),
+                    vsock_api_socket_path: None,
+                    runtime_artifact_sha256: None,
+                    image_disk_build_id: Some(self.config.image_disk_build_id.clone()),
+                },
+            );
+        }
+        let _ = working_dir;
+        self.spawn_unprivileged_supervisor(uid, gid, spec.cgroup_path.as_deref())
     }
 
     fn try_stage_golden_for_standby(
@@ -5813,11 +5877,8 @@ impl HostedGuestVmmBackend {
         })?;
         req_line.push('\n');
 
-        let mut child = self.spawn_unprivileged_supervisor(
-            cold_boot_uid,
-            cold_boot_gid,
-            spec.cgroup_path.as_deref(),
-        )?;
+        let mut child =
+            self.spawn_workload_supervisor(spec, cold_boot_uid, cold_boot_gid, &engine_root)?;
         let mut stdin = child
             .stdin
             .take()
@@ -6085,7 +6146,7 @@ impl VmmBackend for HostedGuestVmmBackend {
         // content-addressed golden snapshots work on BOTH file-backed
         // (`FICLONE`) and `dm-thin` (O(1) thin snapshot LV clone) nodes.
         if should_use_fresh_fast_paths(spec, allow_fresh_fast_paths) {
-            if self.dm_thin.is_none() {
+            if self.dm_thin.is_none() && self.holder.is_none() {
                 let requested_shape = WarmPoolShape {
                     vcpus: spec.resources.vcpus,
                     memory_mib: spec.resources.memory_mib,
@@ -6590,11 +6651,8 @@ impl VmmBackend for HostedGuestVmmBackend {
         .map_err(|err| WorkerError::Vmm(format!("encode hosted supervisor request: {err}")))?;
         req_line.push('\n');
 
-        let mut child = self.spawn_unprivileged_supervisor(
-            cold_boot_uid,
-            cold_boot_gid,
-            spec.cgroup_path.as_deref(),
-        )?;
+        let mut child =
+            self.spawn_workload_supervisor(spec, cold_boot_uid, cold_boot_gid, &engine_root)?;
         let mut stdin = child
             .stdin
             .take()
@@ -6885,6 +6943,14 @@ impl VmmBackend for HostedGuestVmmBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
+        let adopted = if active.is_none() {
+            self.adopted_vms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(vm_id)
+        } else {
+            None
+        };
         if let Some(active) = active {
             let hibernate_armed = active.live.is_hibernate_armed();
             let timeout = if hibernate_armed {
@@ -6905,6 +6971,20 @@ impl VmmBackend for HostedGuestVmmBackend {
                 elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "stopped hosted guest supervisor"
             );
+        } else if let Some(adopted) = adopted {
+            crate::vmm_teardown::shutdown_ch_api_cleanly(
+                &handle.api_socket,
+                crate::vmm_teardown::CH_SHUTDOWN_API_TIMEOUT,
+            )
+            .await;
+            if let Some(holder) = self.holder.as_ref() {
+                let timeout_ms =
+                    u64::try_from(SUPERVISOR_STOP_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+                holder
+                    .teardown_vm_async(vm_id.to_owned(), Some(timeout_ms))
+                    .await?;
+            }
+            cleanup_uid_socket_root(adopted.owner_uid);
         }
         Ok(())
     }
@@ -6916,6 +6996,11 @@ impl VmmBackend for HostedGuestVmmBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
+        let adopted = self
+            .adopted_vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(vm_id);
         let tracked_root = self
             .engine_roots
             .lock()
@@ -6924,6 +7009,7 @@ impl VmmBackend for HostedGuestVmmBackend {
         let owner_uid = active
             .as_ref()
             .map(|a| a.owner_uid)
+            .or_else(|| adopted.as_ref().map(|a| a.owner_uid))
             .or_else(|| tracked_root.as_ref().map(|(_, uid)| *uid));
         if let Some(active) = active {
             // If persistent volumes are attached, cleanly sync and unmount them
@@ -6948,6 +7034,19 @@ impl VmmBackend for HostedGuestVmmBackend {
             .await;
             stop_supervisor_child_with_timeout(active.child, SUPERVISOR_DESTROY_TIMEOUT).await;
             active.live.finish_reader().await;
+        } else if adopted.is_some()
+            && let Some(holder) = self.holder.as_ref()
+        {
+            crate::vmm_teardown::shutdown_ch_api_cleanly(
+                &handle.api_socket,
+                crate::vmm_teardown::CH_SHUTDOWN_API_TIMEOUT,
+            )
+            .await;
+            let timeout_ms =
+                u64::try_from(SUPERVISOR_DESTROY_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+            holder
+                .teardown_vm_async(vm_id.to_owned(), Some(timeout_ms))
+                .await?;
         }
         // Remove `/tmp/cw-<uid>` synchronously after the supervisor exits and
         // before `destroy` returns so the UID slot is never recycled with a
@@ -7029,6 +7128,18 @@ impl VmmBackend for HostedGuestVmmBackend {
                     || crate::vmm_teardown::is_pid_exited_or_zombie(handle.pid);
             }
         }
+        {
+            let adopted = self
+                .adopted_vms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = adopted.get(vm_id) {
+                if entry.vmm_pid != handle.pid {
+                    return false;
+                }
+                return crate::vmm_teardown::is_pid_exited_or_zombie(handle.pid);
+            }
+        }
         self.bare_uffd_vms.is_exited(vm_id, handle.pid)
     }
 
@@ -7090,7 +7201,56 @@ impl VmmBackend for HostedGuestVmmBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .get(vm_id)
             .and_then(|active| active.child.id())
+            .or_else(|| {
+                self.adopted_vms
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(vm_id)
+                    .map(|adopted| adopted.metadata.supervisor_pid)
+            })
             .or_else(|| self.bare_uffd_vms.pid(vm_id))
+    }
+
+    fn holder_vm_metadata(&self, vm_id: &str) -> Option<crate::holder_client::HolderVmMetadata> {
+        self.vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .and_then(|active| active.child.holder_metadata())
+            .or_else(|| {
+                self.adopted_vms
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(vm_id)
+                    .map(|adopted| adopted.metadata.clone())
+            })
+    }
+
+    fn register_adopted_vm(&self, vm_id: &str, adopted: crate::vmm::AdoptedVmmRegistration) {
+        let vsock_root = adopted
+            .vsock_socket
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| adopted.vsock_socket.clone());
+        if let Some(engine_root) = adopted.engine_root {
+            self.engine_roots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(vm_id.to_owned(), (engine_root, adopted.owner_uid));
+        }
+        self.adopted_vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                vm_id.to_owned(),
+                AdoptedHostedVm {
+                    metadata: adopted.metadata,
+                    vmm_pid: adopted.vmm_pid,
+                    vsock_root,
+                    vsock_socket: adopted.vsock_socket,
+                    owner_uid: adopted.owner_uid,
+                },
+            );
     }
 
     async fn start_supervisor_direct_udp(
@@ -7112,24 +7272,48 @@ impl VmmBackend for HostedGuestVmmBackend {
     }
 
     fn auxiliary_supervisor_pids(&self, vm_id: &str) -> Vec<u32> {
-        self.vms
+        if let Some(pid) = self
+            .vms
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(vm_id)
             .and_then(|active| active.child.vmm_launcher_pid())
+        {
+            return vec![pid];
+        }
+        self.adopted_vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .and_then(|adopted| adopted.metadata.launcher_pid)
             .into_iter()
             .collect()
     }
 
     fn vsock_socket(&self, vm_id: &str) -> Option<(PathBuf, PathBuf, u32)> {
-        let guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.get(vm_id).map(|active| {
-            (
+        if let Some(active) = self
+            .vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+        {
+            return Some((
                 active.vsock_root.clone(),
                 active.vsock_socket.clone(),
                 active.owner_uid,
-            )
-        })
+            ));
+        }
+        self.adopted_vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .map(|adopted| {
+                (
+                    adopted.vsock_root.clone(),
+                    adopted.vsock_socket.clone(),
+                    adopted.owner_uid,
+                )
+            })
     }
 
     fn vm_volume_root(&self, vm_id: &str) -> Option<PathBuf> {
@@ -8006,6 +8190,8 @@ mod tests {
             ),
             oci_preseed: OciPreseedState::new(OciPreseedConfig::from_lookup(|_| None)),
             nvme_evictor: Mutex::new(None),
+            holder: None,
+            adopted_vms: Mutex::new(HashMap::new()),
         };
 
         // Fresh VM on empty slot gets a unique per-incarnation path under
@@ -8212,6 +8398,8 @@ mod tests {
             ),
             oci_preseed: OciPreseedState::new(OciPreseedConfig::from_lookup(|_| None)),
             nvme_evictor: Mutex::new(None),
+            holder: None,
+            adopted_vms: Mutex::new(HashMap::new()),
         };
 
         let slot = crate::uid_pool::UidSlot {
@@ -9053,6 +9241,8 @@ mod tests {
             ),
             oci_preseed: OciPreseedState::new(OciPreseedConfig::from_lookup(|_| None)),
             nvme_evictor: Mutex::new(None),
+            holder: None,
+            adopted_vms: Mutex::new(HashMap::new()),
         };
         let conf_spec = VmmLaunchSpec {
             vm_id: "sbx-conf-1".to_owned(),
@@ -9626,6 +9816,8 @@ mod tests {
             ),
             oci_preseed: crate::hosted_guest_oci_preseed::OciPreseedState::new(preseed_config),
             nvme_evictor: Mutex::new(None),
+            holder: None,
+            adopted_vms: Mutex::new(HashMap::new()),
         }
     }
 

@@ -857,10 +857,19 @@ pub(crate) fn is_cgroup_unpopulated(events: &str) -> bool {
 }
 
 /// Resolve the writable cgroup v2 root used for ephemeral helper leaf cgroups,
-/// preferring the container-local `/var/lib/cw-metal-worker/cgroup` when
-/// mounted, then `/sys/fs/cgroup/cw-metal-worker.slice`.
+/// preferring `<CW_METAL_STATE_ROOT>/cgroup` when configured and mounted, then
+/// `/var/lib/cw-metal-worker/cgroup`, then `/sys/fs/cgroup/cw-metal-worker.slice`.
 #[cfg(feature = "hosted-guest")]
 pub(crate) fn helper_cgroup_root() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("CW_METAL_STATE_ROOT") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed).join("cgroup");
+            if candidate.join("cgroup.controllers").exists() {
+                return Some(candidate);
+            }
+        }
+    }
     for candidate in [
         Path::new("/var/lib/cw-metal-worker/cgroup"),
         Path::new("/sys/fs/cgroup/cw-metal-worker.slice"),

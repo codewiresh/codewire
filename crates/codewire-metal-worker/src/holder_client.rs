@@ -56,6 +56,8 @@ pub struct HolderVmMetadata {
 pub struct ReattachedVmFds {
     pub response: ReattachFdsResponse,
     #[cfg(target_os = "linux")]
+    pub supervisor_stdin: Option<OwnedFd>,
+    #[cfg(target_os = "linux")]
     pub supervisor_stdout: Option<OwnedFd>,
     #[cfg(target_os = "linux")]
     pub supervisor_stderr: Option<OwnedFd>,
@@ -168,11 +170,13 @@ impl HolderBridge {
             use codewire_metal_holder::protocol::FdDescriptor;
 
             let (response, fds) = self.with_client_retry(|client| client.reattach_fds(vm_id))?;
+            let mut supervisor_stdin = None;
             let mut supervisor_stdout = None;
             let mut supervisor_stderr = None;
             let mut vsock_api_listener = None;
             for (desc, fd) in response.fds.iter().zip(fds) {
                 match desc {
+                    FdDescriptor::SupervisorStdin => supervisor_stdin = Some(fd),
                     FdDescriptor::SupervisorStdout => supervisor_stdout = Some(fd),
                     FdDescriptor::SupervisorStderr => supervisor_stderr = Some(fd),
                     FdDescriptor::VsockApiListener => vsock_api_listener = Some(fd),
@@ -180,6 +184,7 @@ impl HolderBridge {
             }
             Ok(ReattachedVmFds {
                 response,
+                supervisor_stdin,
                 supervisor_stdout,
                 supervisor_stderr,
                 vsock_api_listener,
@@ -411,6 +416,8 @@ pub struct HolderVmmBackend {
     runtime_artifact_sha256: Option<String>,
     require_existing_artifacts: bool,
     spawned: Mutex<HashMap<String, HolderVmMetadata>>,
+    #[cfg(target_os = "linux")]
+    log_drains: Mutex<HashMap<String, crate::vm_logs::AdoptedLogDrains>>,
 }
 
 impl HolderVmmBackend {
@@ -422,6 +429,8 @@ impl HolderVmmBackend {
             runtime_artifact_sha256: None,
             require_existing_artifacts: true,
             spawned: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "linux")]
+            log_drains: Mutex::new(HashMap::new()),
         }
     }
 
@@ -497,6 +506,9 @@ impl VmmBackend for HolderVmmBackend {
             direct_udp_port: None,
             vsock_api_socket_path,
             capture_stdio: true,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
             runtime_artifact_sha256: self.runtime_artifact_sha256.clone(),
             image_disk_build_id: None,
         };
@@ -514,6 +526,22 @@ impl VmmBackend for HolderVmmBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(spec.vm_id.clone(), metadata);
+
+        // Immediately drain holder-captured stdout/stderr pipes asynchronously
+        // so VMMs writing >64 KiB never block on full kernel pipe buffers.
+        #[cfg(target_os = "linux")]
+        if let Ok(reattached) = self.holder.reattach_fds_async(spec.vm_id.clone()).await
+            && let Some(drains) = crate::vm_logs::AdoptedLogDrains::from_reattached(
+                reattached.supervisor_stdout,
+                reattached.supervisor_stderr,
+                Arc::new(crate::vm_logs::VmLogBuffer::new()),
+            )
+        {
+            self.log_drains
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(spec.vm_id.clone(), drains);
+        }
 
         Ok(VmmHandle {
             pid: resp.supervisor_pid,
@@ -586,6 +614,11 @@ impl VmmBackend for HolderVmmBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
+        #[cfg(target_os = "linux")]
+        self.log_drains
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(vm_id);
         Ok(())
     }
 
@@ -632,5 +665,9 @@ impl VmmBackend for HolderVmmBackend {
 
     fn holder_vm_metadata(&self, vm_id: &str) -> Option<HolderVmMetadata> {
         self.metadata_for(vm_id)
+    }
+
+    fn register_adopted_vm(&self, vm_id: &str, adopted: crate::vmm::AdoptedVmmRegistration) {
+        self.record_adopted_metadata(vm_id.to_owned(), adopted.metadata);
     }
 }

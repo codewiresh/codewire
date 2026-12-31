@@ -4,6 +4,7 @@
 #![cfg(target_os = "linux")]
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -29,6 +30,7 @@ use codewire_metal_worker::memory_budget::{
     DEFAULT_WORKER_MEMORY_HEADROOM_MIB, vm_proportional_memory_footprint_mib,
 };
 use codewire_metal_worker::netns::InMemoryNetnsManager;
+use codewire_metal_worker::tap_ebpf::{TapIsolationConfig, TapIsolationEnforcer};
 use codewire_metal_worker::types::{
     AttestRequest, AttestTokenKind, LaunchMode, VmPhase, VmResources,
 };
@@ -210,6 +212,9 @@ async fn worker_restart_adopts_live_vms_preserves_confidential_invariants_and_te
             direct_udp_port: Some(45_101),
             vsock_api_socket_path: Some(std_api_proxy_sock.clone()),
             capture_stdio: true,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
             runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
             image_disk_build_id: None,
         })
@@ -239,6 +244,9 @@ async fn worker_restart_adopts_live_vms_preserves_confidential_invariants_and_te
             direct_udp_port: Some(45_102),
             vsock_api_socket_path: None,
             capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
             runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
             image_disk_build_id: None,
         })
@@ -262,6 +270,9 @@ async fn worker_restart_adopts_live_vms_preserves_confidential_invariants_and_te
             direct_udp_port: None,
             vsock_api_socket_path: None,
             capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
             runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
             image_disk_build_id: Some("img-v2".to_owned()),
         })
@@ -283,6 +294,9 @@ async fn worker_restart_adopts_live_vms_preserves_confidential_invariants_and_te
             direct_udp_port: None,
             vsock_api_socket_path: None,
             capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
             runtime_artifact_sha256: Some(STALE_RUNTIME_SHA.to_owned()),
             image_disk_build_id: Some("img-v1".to_owned()),
         })
@@ -487,12 +501,17 @@ async fn worker_restart_adopts_live_vms_preserves_confidential_invariants_and_te
         HolderBridge::connect(running_holder.socket_path.clone()).expect("reconnect holder"),
     );
     let pool_2 = DirectUdpPortPool::new(udp_cfg).expect("udp pool 2");
+    let tap_ebpf_2 = Arc::new(
+        TapIsolationEnforcer::new(TapIsolationConfig::for_node("metal-adopt-test"))
+            .expect("tap_ebpf 2"),
+    );
     let worker_2 = build_manager(
         &state_root,
         Arc::clone(&holder_bridge_2),
         Arc::clone(&pool_2),
         Arc::clone(&proxy_cfg),
-    );
+    )
+    .with_tap_isolation(Arc::clone(&tap_ebpf_2));
     let report_2 = worker_2
         .adopt_from_holder()
         .await
@@ -501,6 +520,15 @@ async fn worker_restart_adopts_live_vms_preserves_confidential_invariants_and_te
     assert_eq!(report_2.adopted_standbys, vec!["standby-match"]);
     assert!(report_2.draining_mismatched_standbys.is_empty());
     assert!(report_2.skipped_manifests.is_empty());
+    // F-02: every adopted VM must re-attach TapIsolationEnforcer state.
+    assert!(
+        tap_ebpf_2.policy_for_vm("vm-std-1").is_some(),
+        "adopted vm-std-1 must be re-attached to TapIsolationEnforcer"
+    );
+    assert!(
+        tap_ebpf_2.policy_for_vm("vm-conf-1").is_some(),
+        "adopted vm-conf-1 must be re-attached to TapIsolationEnforcer"
+    );
 
     // Buffered guest request over vsock.sock_7785 is served by Worker #2 with 0 drops!
     let mut response_buf = String::new();
@@ -595,4 +623,708 @@ async fn worker_restart_adopts_live_vms_preserves_confidential_invariants_and_te
 
     // Clean up matching standby before holder shutdown.
     let _ = holder_bridge_2.teardown_vm("standby-match", Some(1_000));
+}
+
+#[tokio::test]
+async fn adopted_vm_drains_over_64kib_stdio_without_pipe_deadlock() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_root = tmp.path().join("state");
+    let vm_dir = state_root.join("vms").join("vm-noisy-stdio");
+    std::fs::create_dir_all(&vm_dir).expect("create vm dir");
+
+    let running_holder = RunningHolder::start(tmp.path());
+    let holder = Arc::new(
+        HolderBridge::connect(running_holder.socket_path.clone()).expect("connect holder"),
+    );
+
+    let ch_sock = vm_dir.join("ch.sock");
+    let _ch_server = spawn_mock_ch_api(ch_sock.clone(), "Running", 256 * 1024 * 1024);
+    let done_marker = vm_dir.join("stdio-done.marker");
+
+    // Emit 256 KiB to stdout and 256 KiB to stderr (4x the 64 KiB Linux pipe
+    // buffer). Without asynchronous draining of adopted_log_fds, this blocks
+    // forever in the kernel and never writes done_marker.
+    let script = format!(
+        "dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'A'; \
+         dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'B' >&2; \
+         touch '{}'; sleep 60",
+        done_marker.display()
+    );
+    let spawned = holder
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-noisy-stdio".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), script],
+                env: Vec::new(),
+                working_dir: vm_dir.clone(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: true,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+            image_disk_build_id: None,
+        })
+        .expect("spawn noisy vm");
+
+    let creds = ScopedVmCredentials::materialize(
+        &vm_dir,
+        "daemon-secret-noisy",
+        "egress-secret-noisy",
+        200_010,
+        200_010,
+    )
+    .expect("materialize creds");
+    let store = ControlManifestStore::new(&state_root).expect("manifest store");
+    store
+        .write_atomic(&VmControlManifest {
+            schema_version: CONTROL_MANIFEST_SCHEMA_VERSION,
+            vm_id: "vm-noisy-stdio".to_owned(),
+            environment_id: "env-noisy".to_owned(),
+            organization_id: "org-1".to_owned(),
+            claim_uid: "claim-noisy".to_owned(),
+            pod_uid: "claim-noisy".to_owned(),
+            incarnation_uid: None,
+            phase: VmPhase::Running,
+            launch_mode: LaunchMode::ColdBoot,
+            confidential: false,
+            nested_kvm: false,
+            migration_epoch: 1,
+            created_at: OffsetDateTime::now_utc(),
+            holder_vm_token: Some(spawned.holder_vm_token),
+            supervisor_pid: Some(spawned.supervisor_pid),
+            launcher_pid: None,
+            ch_pid: Some(spawned.supervisor_pid),
+            ch_start_ticks: Some(spawned.supervisor_start_ticks),
+            uid_slot: 10,
+            uid: 200_010,
+            gid: 200_010,
+            cgroup_path: state_root.join("cg/vm-noisy-stdio"),
+            netns_path: None,
+            ch_api_socket: Some(ch_sock),
+            vsock_socket: Some(vm_dir.join("vsock.sock")),
+            disk_path: None,
+            dm_thin_lv: None,
+            attached_volumes: Vec::new(),
+            runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+            runtime_dir_name: None,
+            resources: VmResources {
+                vcpus: 1,
+                memory_mib: 256,
+                disk_gib: 10,
+            },
+            baseline_cpu_quota_us: 100_000,
+            throttled_cpu_percent: None,
+            quarantined: false,
+            balloon_target_mib: 0,
+            direct_udp_port: None,
+            tenant_vni: 1010,
+            virtual_ip: Ipv4Addr::new(10, 240, 0, 20),
+            credentials: creds.persisted_hashes(),
+        })
+        .expect("write noisy manifest");
+
+    let udp_cfg = DirectUdpConfig {
+        advertise_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11)),
+        bind_ip: Ipv4Addr::LOCALHOST,
+        port_start: 45_200,
+        port_end: 45_299,
+    };
+    let proxy_cfg = Arc::new(MetalApiProxyConfig::with_source_factory(
+        None,
+        None,
+        Arc::new(|vm_id, _tok| {
+            Ok(Arc::new(MockTokenSource {
+                env_id: format!("env-{vm_id}"),
+                org_id: "org-1".to_owned(),
+            }))
+        }),
+    ));
+    let pool = DirectUdpPortPool::new(udp_cfg).expect("udp pool");
+    let worker = build_manager(&state_root, Arc::clone(&holder), pool, proxy_cfg);
+
+    let report = worker.adopt_from_holder().await.expect("adopt noisy vm");
+    assert_eq!(report.adopted_vms, vec!["vm-noisy-stdio"]);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !done_marker.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("VM writing >64 KiB stdout+stderr must not deadlock once adopted");
+
+    worker
+        .destroy_vm("vm-noisy-stdio")
+        .await
+        .expect("destroy noisy vm");
+}
+
+#[tokio::test]
+async fn adopt_reconciles_dead_manifests_orphan_holder_vms_and_drains_adopted_standbys() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_root = tmp.path().join("state");
+    std::fs::create_dir_all(state_root.join("vms")).expect("create vms dir");
+
+    let running_holder = RunningHolder::start(tmp.path());
+    let holder = Arc::new(
+        HolderBridge::connect(running_holder.socket_path.clone()).expect("connect holder"),
+    );
+
+    // 1. Orphan workload VM in holder with NO control manifest.
+    let orphan_spawn = holder
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-orphan-1".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["60".to_owned()],
+                env: Vec::new(),
+                working_dir: state_root.clone(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+            image_disk_build_id: None,
+        })
+        .expect("spawn orphan");
+
+    // 2. Digest-matching standby in holder.
+    let standby_spawn = holder
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "standby-reconcile-1".to_owned(),
+            role: VmRole::Standby,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["60".to_owned()],
+                env: Vec::new(),
+                working_dir: state_root.clone(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+            image_disk_build_id: None,
+        })
+        .expect("spawn standby");
+
+    // 3. Dead (Stopped) manifest and stale (Running, missing in holder) manifest.
+    let store = ControlManifestStore::new(&state_root).expect("manifest store");
+    let dead_dir = state_root.join("vms").join("vm-dead-manifest");
+    std::fs::create_dir_all(&dead_dir).expect("mkdir dead");
+    let dead_creds =
+        ScopedVmCredentials::materialize(&dead_dir, "d1", "e1", 200_020, 200_020).expect("creds");
+    store
+        .write_atomic(&VmControlManifest {
+            schema_version: CONTROL_MANIFEST_SCHEMA_VERSION,
+            vm_id: "vm-dead-manifest".to_owned(),
+            environment_id: "env-dead".to_owned(),
+            organization_id: "org-1".to_owned(),
+            claim_uid: "claim-dead".to_owned(),
+            pod_uid: "claim-dead".to_owned(),
+            incarnation_uid: None,
+            phase: VmPhase::Stopped,
+            launch_mode: LaunchMode::ColdBoot,
+            confidential: false,
+            nested_kvm: false,
+            migration_epoch: 1,
+            created_at: OffsetDateTime::now_utc(),
+            holder_vm_token: None,
+            supervisor_pid: None,
+            launcher_pid: None,
+            ch_pid: None,
+            ch_start_ticks: None,
+            uid_slot: 20,
+            uid: 200_020,
+            gid: 200_020,
+            cgroup_path: state_root.join("cg/vm-dead-manifest"),
+            netns_path: None,
+            ch_api_socket: None,
+            vsock_socket: None,
+            disk_path: None,
+            dm_thin_lv: None,
+            attached_volumes: Vec::new(),
+            runtime_artifact_sha256: None,
+            runtime_dir_name: None,
+            resources: VmResources {
+                vcpus: 1,
+                memory_mib: 256,
+                disk_gib: 10,
+            },
+            baseline_cpu_quota_us: 100_000,
+            throttled_cpu_percent: None,
+            quarantined: false,
+            balloon_target_mib: 0,
+            direct_udp_port: None,
+            tenant_vni: 1020,
+            virtual_ip: Ipv4Addr::new(10, 240, 0, 30),
+            credentials: dead_creds.persisted_hashes(),
+        })
+        .expect("write dead manifest");
+
+    let stale_dir = state_root.join("vms").join("vm-stale-missing");
+    std::fs::create_dir_all(&stale_dir).expect("mkdir stale");
+    let stale_creds =
+        ScopedVmCredentials::materialize(&stale_dir, "d2", "e2", 200_021, 200_021).expect("creds");
+    store
+        .write_atomic(&VmControlManifest {
+            schema_version: CONTROL_MANIFEST_SCHEMA_VERSION,
+            vm_id: "vm-stale-missing".to_owned(),
+            environment_id: "env-stale".to_owned(),
+            organization_id: "org-1".to_owned(),
+            claim_uid: "claim-stale".to_owned(),
+            pod_uid: "claim-stale".to_owned(),
+            incarnation_uid: None,
+            phase: VmPhase::Running,
+            launch_mode: LaunchMode::ColdBoot,
+            confidential: false,
+            nested_kvm: false,
+            migration_epoch: 1,
+            created_at: OffsetDateTime::now_utc(),
+            holder_vm_token: Some("hvm-gone".to_owned()),
+            supervisor_pid: Some(999_999),
+            launcher_pid: None,
+            ch_pid: Some(999_999),
+            ch_start_ticks: Some(12345),
+            uid_slot: 21,
+            uid: 200_021,
+            gid: 200_021,
+            cgroup_path: state_root.join("cg/vm-stale-missing"),
+            netns_path: None,
+            ch_api_socket: None,
+            vsock_socket: None,
+            disk_path: None,
+            dm_thin_lv: None,
+            attached_volumes: Vec::new(),
+            runtime_artifact_sha256: None,
+            runtime_dir_name: None,
+            resources: VmResources {
+                vcpus: 1,
+                memory_mib: 256,
+                disk_gib: 10,
+            },
+            baseline_cpu_quota_us: 100_000,
+            throttled_cpu_percent: None,
+            quarantined: false,
+            balloon_target_mib: 0,
+            direct_udp_port: None,
+            tenant_vni: 1021,
+            virtual_ip: Ipv4Addr::new(10, 240, 0, 31),
+            credentials: stale_creds.persisted_hashes(),
+        })
+        .expect("write stale manifest");
+
+    let udp_cfg = DirectUdpConfig {
+        advertise_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 12)),
+        bind_ip: Ipv4Addr::LOCALHOST,
+        port_start: 45_300,
+        port_end: 45_399,
+    };
+    let proxy_cfg = Arc::new(MetalApiProxyConfig::with_source_factory(
+        None,
+        None,
+        Arc::new(|vm_id, _tok| {
+            Ok(Arc::new(MockTokenSource {
+                env_id: format!("env-{vm_id}"),
+                org_id: "org-1".to_owned(),
+            }))
+        }),
+    ));
+    let pool = DirectUdpPortPool::new(udp_cfg).expect("udp pool");
+    let worker = build_manager(&state_root, Arc::clone(&holder), pool, proxy_cfg);
+
+    let report = worker.adopt_from_holder().await.expect("adopt reconcile");
+    assert_eq!(report.orphan_holder_vms, vec!["vm-orphan-1"]);
+    assert_eq!(report.adopted_standbys, vec!["standby-reconcile-1"]);
+    assert_eq!(report.skipped_manifests.len(), 2);
+
+    // Dead and stale manifests must be cleaned up from disk.
+    assert!(
+        store.read("vm-dead-manifest").expect("read dead").is_none(),
+        "dead manifest must be removed during adoption"
+    );
+    assert!(
+        store
+            .read("vm-stale-missing")
+            .expect("read stale")
+            .is_none(),
+        "stale manifest absent from holder must be removed during adoption"
+    );
+
+    // Orphan holder VM must be torn down asynchronously.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while is_pid_alive(orphan_spawn.supervisor_pid) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("orphan holder VM must be torn down on adoption");
+
+    // Consuming unclaimed adopted standbys drains the list and tears them down.
+    let drained = worker.drain_unclaimed_adopted_standbys().await;
+    assert_eq!(drained, 1);
+    assert!(worker.adopted_standbys().is_empty());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while is_pid_alive(standby_spawn.supervisor_pid) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("unclaimed adopted standby must be torn down when drained");
+}
+
+#[tokio::test]
+async fn holder_vsock_api_socket_keeps_single_inode_without_double_bind() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_root = tmp.path().join("state");
+    let vm_dir = state_root.join("vms").join("vm-single-bind");
+    std::fs::create_dir_all(&vm_dir).expect("create vm dir");
+
+    let running_holder = RunningHolder::start(tmp.path());
+    let holder = Arc::new(
+        HolderBridge::connect(running_holder.socket_path.clone()).expect("connect holder"),
+    );
+    let vsock_sock = vm_dir.join("vsock.sock");
+    let api_sock = host_api_proxy_socket_path(&vsock_sock);
+    let ch_sock = vm_dir.join("ch.sock");
+    let _ch_server = spawn_mock_ch_api(ch_sock.clone(), "Running", 256 * 1024 * 1024);
+
+    let spawned = holder
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-single-bind".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["60".to_owned()],
+                env: Vec::new(),
+                working_dir: vm_dir.clone(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: Some(api_sock.clone()),
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+            image_disk_build_id: None,
+        })
+        .expect("spawn vm-single-bind");
+    let original_ino = std::fs::metadata(&api_sock)
+        .expect("original api_sock metadata")
+        .ino();
+
+    let creds = ScopedVmCredentials::materialize_with_sandbox_api_token(
+        &vm_dir,
+        "daemon-sb",
+        "egress-sb",
+        Some("cwmv2.sandbox-api.vm-single-bind.secret"),
+        200_030,
+        200_030,
+    )
+    .expect("materialize creds");
+    let store = ControlManifestStore::new(&state_root).expect("manifest store");
+    store
+        .write_atomic(&VmControlManifest {
+            schema_version: CONTROL_MANIFEST_SCHEMA_VERSION,
+            vm_id: "vm-single-bind".to_owned(),
+            environment_id: "env-single-bind".to_owned(),
+            organization_id: "org-1".to_owned(),
+            claim_uid: "claim-sb".to_owned(),
+            pod_uid: "claim-sb".to_owned(),
+            incarnation_uid: None,
+            phase: VmPhase::Running,
+            launch_mode: LaunchMode::ColdBoot,
+            confidential: false,
+            nested_kvm: false,
+            migration_epoch: 1,
+            created_at: OffsetDateTime::now_utc(),
+            holder_vm_token: Some(spawned.holder_vm_token),
+            supervisor_pid: Some(spawned.supervisor_pid),
+            launcher_pid: None,
+            ch_pid: Some(spawned.supervisor_pid),
+            ch_start_ticks: Some(spawned.supervisor_start_ticks),
+            uid_slot: 30,
+            uid: 200_030,
+            gid: 200_030,
+            cgroup_path: state_root.join("cg/vm-single-bind"),
+            netns_path: None,
+            ch_api_socket: Some(ch_sock),
+            vsock_socket: Some(vsock_sock),
+            disk_path: None,
+            dm_thin_lv: None,
+            attached_volumes: Vec::new(),
+            runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+            runtime_dir_name: None,
+            resources: VmResources {
+                vcpus: 1,
+                memory_mib: 256,
+                disk_gib: 10,
+            },
+            baseline_cpu_quota_us: 100_000,
+            throttled_cpu_percent: None,
+            quarantined: false,
+            balloon_target_mib: 0,
+            direct_udp_port: None,
+            tenant_vni: 1030,
+            virtual_ip: Ipv4Addr::new(10, 240, 0, 40),
+            credentials: creds.persisted_hashes(),
+        })
+        .expect("write manifest");
+
+    let udp_cfg = DirectUdpConfig {
+        advertise_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 13)),
+        bind_ip: Ipv4Addr::LOCALHOST,
+        port_start: 45_400,
+        port_end: 45_499,
+    };
+    let proxy_cfg = Arc::new(MetalApiProxyConfig::with_source_factory(
+        None,
+        None,
+        Arc::new(|vm_id, _tok| {
+            Ok(Arc::new(MockTokenSource {
+                env_id: format!("env-{vm_id}"),
+                org_id: "org-1".to_owned(),
+            }))
+        }),
+    ));
+    let pool = DirectUdpPortPool::new(udp_cfg).expect("udp pool");
+    let worker = build_manager(&state_root, Arc::clone(&holder), pool, proxy_cfg);
+
+    let report = worker.adopt_from_holder().await.expect("adopt");
+    assert_eq!(report.adopted_vms, vec!["vm-single-bind"]);
+    assert_eq!(
+        std::fs::metadata(&api_sock)
+            .expect("api_sock after adopt")
+            .ino(),
+        original_ino,
+        "vsock.sock_7785 inode must remain identical after adoption (no unlink/rebind)"
+    );
+
+    worker
+        .destroy_vm("vm-single-bind")
+        .await
+        .expect("destroy vm-single-bind");
+}
+
+#[cfg(feature = "hosted-guest")]
+#[tokio::test]
+async fn hosted_guest_vmm_backend_wires_holder_bridge_for_adopt_and_teardown() {
+    use codewire_metal_worker::hosted_guest::{
+        CW_METAL_GUEST_RUNTIME_ROOT_ENV, CW_METAL_IMAGE_DISK_BUILD_ID_ENV,
+        CW_METAL_IMAGE_DISK_ID_ENV, CW_METAL_PLATFORM_PEERS_ENV, CW_METAL_WORKSPACE_IMAGE_ENV,
+        HostedGuestVmmBackend,
+    };
+    use codewire_metal_worker::vmm::VmmBackend as _;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let state_root = tmp.path().join("state");
+    let runtime_root = tmp.path().join("runtime");
+    let vm_dir = state_root.join("vms").join("vm-hosted-holder-1");
+    std::fs::create_dir_all(&runtime_root).expect("mkdir runtime");
+    std::fs::create_dir_all(&vm_dir).expect("mkdir vm_dir");
+
+    // SAFETY: No other test in this integration test binary reads or mutates
+    // `CW_METAL_GUEST_RUNTIME_ROOT` or hosted-guest env vars.
+    unsafe {
+        std::env::set_var(CW_METAL_GUEST_RUNTIME_ROOT_ENV, &runtime_root);
+        std::env::set_var(CW_METAL_WORKSPACE_IMAGE_ENV, "ghcr.io/codewire/test:latest");
+        std::env::set_var(CW_METAL_IMAGE_DISK_ID_ENV, "img-disk-test");
+        std::env::set_var(CW_METAL_IMAGE_DISK_BUILD_ID_ENV, "img-build-test");
+        std::env::set_var(CW_METAL_PLATFORM_PEERS_ENV, "127.0.0.1:8087");
+    }
+
+    let running_holder = RunningHolder::start(tmp.path());
+    let holder = Arc::new(
+        HolderBridge::connect(running_holder.socket_path.clone()).expect("connect holder"),
+    );
+
+    let hosted = Arc::new(
+        HostedGuestVmmBackend::from_env(state_root.clone())
+            .expect("from_env")
+            .expect("hosted backend enabled")
+            .with_holder(Arc::clone(&holder)),
+    );
+    assert!(hosted.holder().is_some());
+
+    let ch_sock = vm_dir.join("ch.sock");
+    let vsock_sock = vm_dir.join("vsock.sock");
+    let _ch_server = spawn_mock_ch_api(ch_sock.clone(), "Running", 512 * 1024 * 1024);
+
+    let spawned = holder
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-hosted-holder-1".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["60".to_owned()],
+                env: Vec::new(),
+                working_dir: vm_dir.clone(),
+                uid: None,
+                gid: None,
+            },
+            launcher: Some(ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["60".to_owned()],
+                env: Vec::new(),
+                working_dir: vm_dir.clone(),
+                uid: None,
+                gid: None,
+            }),
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: true,
+            pipe_stdin: true,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+            image_disk_build_id: Some("img-build-test".to_owned()),
+        })
+        .expect("spawn hosted-holder vm");
+
+    let creds = ScopedVmCredentials::materialize(
+        &vm_dir,
+        "daemon-hosted-1",
+        "egress-hosted-1",
+        200_040,
+        200_040,
+    )
+    .expect("materialize creds");
+    let store = ControlManifestStore::new(&state_root).expect("manifest store");
+    store
+        .write_atomic(&VmControlManifest {
+            schema_version: CONTROL_MANIFEST_SCHEMA_VERSION,
+            vm_id: "vm-hosted-holder-1".to_owned(),
+            environment_id: "env-hosted-1".to_owned(),
+            organization_id: "org-1".to_owned(),
+            claim_uid: "claim-hosted-1".to_owned(),
+            pod_uid: "claim-hosted-1".to_owned(),
+            incarnation_uid: None,
+            phase: VmPhase::Running,
+            launch_mode: LaunchMode::ColdBoot,
+            confidential: false,
+            nested_kvm: false,
+            migration_epoch: 1,
+            created_at: OffsetDateTime::now_utc(),
+            holder_vm_token: Some(spawned.holder_vm_token.clone()),
+            supervisor_pid: Some(spawned.supervisor_pid),
+            launcher_pid: spawned.launcher_pid,
+            ch_pid: Some(spawned.supervisor_pid),
+            ch_start_ticks: Some(spawned.supervisor_start_ticks),
+            uid_slot: 40,
+            uid: 200_040,
+            gid: 200_040,
+            cgroup_path: state_root.join("cg/vm-hosted-holder-1"),
+            netns_path: None,
+            ch_api_socket: Some(ch_sock),
+            vsock_socket: Some(vsock_sock.clone()),
+            disk_path: None,
+            dm_thin_lv: None,
+            attached_volumes: Vec::new(),
+            runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+            runtime_dir_name: None,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 512,
+                disk_gib: 10,
+            },
+            baseline_cpu_quota_us: 200_000,
+            throttled_cpu_percent: None,
+            quarantined: false,
+            balloon_target_mib: 0,
+            direct_udp_port: None,
+            tenant_vni: 1040,
+            virtual_ip: Ipv4Addr::new(10, 240, 0, 50),
+            credentials: creds.persisted_hashes(),
+        })
+        .expect("write manifest");
+
+    let config = WorkerConfig {
+        node_name: "metal-hosted-adopt-test".to_owned(),
+        state_root: state_root.clone(),
+        kernel_path: state_root.join("vmlinux"),
+        snapshot_root: state_root.join("snapshots"),
+        total_vcpus: 16,
+        total_memory_mib: 16_384,
+        max_vms: 64,
+        uid_base: 200_000,
+    };
+    let manager = MetalVmManager::new(
+        config,
+        Arc::new(InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        Arc::clone(&hosted) as Arc<dyn codewire_metal_worker::vmm::VmmBackend>,
+    )
+    .expect("init manager")
+    .with_holder(Arc::clone(&holder))
+    .with_runtime_artifact_sha256(CURRENT_RUNTIME_SHA.to_owned());
+
+    let report = manager
+        .adopt_from_holder()
+        .await
+        .expect("adopt into HostedGuestVmmBackend");
+    assert_eq!(report.adopted_vms, vec!["vm-hosted-holder-1"]);
+
+    // HostedGuestVmmBackend must resolve adopted VM's holder metadata, PIDs, and vsock socket.
+    let meta = hosted
+        .holder_vm_metadata("vm-hosted-holder-1")
+        .expect("holder_vm_metadata for adopted hosted VM");
+    assert_eq!(meta.holder_vm_token, spawned.holder_vm_token);
+    assert_eq!(meta.supervisor_pid, spawned.supervisor_pid);
+    assert_eq!(meta.launcher_pid, spawned.launcher_pid);
+    assert_eq!(
+        hosted.supervisor_pid("vm-hosted-holder-1"),
+        Some(spawned.supervisor_pid)
+    );
+    assert_eq!(
+        hosted
+            .vsock_socket("vm-hosted-holder-1")
+            .map(|(_, s, u)| (s, u)),
+        Some((vsock_sock, 200_040))
+    );
+
+    // Destroying the adopted VM via MetalVmManager tears down both supervisor
+    // and launcher inside cw-metal-holder.
+    manager
+        .destroy_vm("vm-hosted-holder-1")
+        .await
+        .expect("destroy adopted hosted VM");
+    assert!(!is_pid_alive(spawned.supervisor_pid));
+    if let Some(lpid) = spawned.launcher_pid {
+        assert!(!is_pid_alive(lpid));
+    }
+    assert!(
+        holder
+            .adopt_inventory()
+            .expect("inventory after destroy")
+            .vms
+            .is_empty()
+    );
 }

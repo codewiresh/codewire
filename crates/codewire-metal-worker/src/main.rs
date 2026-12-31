@@ -723,7 +723,8 @@ async fn run_worker() -> anyhow::Result<()> {
         None => None,
     };
 
-    let cgroups = Arc::new(LinuxCgroupV2Manager::new(cgroup_root));
+    let cgroups =
+        Arc::new(LinuxCgroupV2Manager::new(cgroup_root).with_state_root(config.state_root.clone()));
     #[cfg(feature = "hosted-guest")]
     let cgroups_for_hosted: Arc<dyn codewire_metal_worker::cgroup::CgroupManager> =
         Arc::clone(&cgroups) as Arc<dyn codewire_metal_worker::cgroup::CgroupManager>;
@@ -735,15 +736,22 @@ async fn run_worker() -> anyhow::Result<()> {
     let vmm: Arc<dyn codewire_metal_worker::vmm::VmmBackend> = {
         #[cfg(feature = "hosted-guest")]
         {
-            if let Some(hosted) =
+            if let Some(mut hosted) =
                 codewire_metal_worker::hosted_guest::HostedGuestVmmBackend::from_env(
                     config.state_root.clone(),
                 )
                 .context("initialize hosted-guest VMM backend")?
             {
+                if let Some(holder) = holder_bridge.as_ref() {
+                    hosted = hosted.with_holder(Arc::clone(holder));
+                    tracing::info!(
+                        "cw-metal-worker hosted-guest VMM backend wired to cw-metal-holder"
+                    );
+                } else {
+                    tracing::info!("cw-metal-worker hosted-guest VMM backend enabled");
+                }
                 let hosted = Arc::new(hosted);
                 hosted_backend = Some(Arc::clone(&hosted));
-                tracing::info!("cw-metal-worker hosted-guest VMM backend enabled");
                 hosted
             } else if let Some(holder) = holder_bridge.as_ref() {
                 Arc::new(
@@ -947,9 +955,11 @@ async fn run_worker() -> anyhow::Result<()> {
             .adopt_from_holder()
             .await
             .context("adopt live VMs from cw-metal-holder before binding control API")?;
+        let drained_standbys = manager.drain_unclaimed_adopted_standbys().await;
         tracing::info!(
             adopted_vms = report.adopted_vms.len(),
             adopted_standbys = report.adopted_standbys.len(),
+            drained_unclaimed_standbys = drained_standbys,
             draining_mismatched_standbys = report.draining_mismatched_standbys.len(),
             skipped_manifests = report.skipped_manifests.len(),
             orphan_holder_vms = report.orphan_holder_vms.len(),

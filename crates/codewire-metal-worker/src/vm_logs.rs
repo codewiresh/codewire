@@ -198,6 +198,69 @@ pub fn spawn_stderr_drain(
     })
 }
 
+/// Active background tasks draining re-attached holder stdout/stderr pipes into
+/// a bounded [`VmLogBuffer`] so holder-owned VMMs writing >64 KiB never block
+/// on full OS pipe buffers (#8109).
+#[cfg(target_os = "linux")]
+pub struct AdoptedLogDrains {
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    _buffer: Arc<VmLogBuffer>,
+}
+
+#[cfg(target_os = "linux")]
+impl AdoptedLogDrains {
+    /// Spawns asynchronous drain tasks for any present stdout/stderr `OwnedFd`
+    /// pipes, returning `None` when both descriptors are absent.
+    pub fn from_reattached(
+        stdout: Option<std::os::fd::OwnedFd>,
+        stderr: Option<std::os::fd::OwnedFd>,
+        buf: Arc<VmLogBuffer>,
+    ) -> Option<Self> {
+        let mut handles = Vec::new();
+        for fd in [stdout, stderr].into_iter().flatten() {
+            if let Some(handle) = spawn_owned_fd_drain(fd, Arc::clone(&buf)) {
+                handles.push(handle);
+            }
+        }
+        if handles.is_empty() {
+            None
+        } else {
+            Some(Self {
+                handles,
+                _buffer: buf,
+            })
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AdoptedLogDrains {
+    fn drop(&mut self) {
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
+}
+
+/// Spawns a background task draining an `OwnedFd` pipe into `buf`.
+#[cfg(target_os = "linux")]
+pub fn spawn_owned_fd_drain(
+    fd: std::os::fd::OwnedFd,
+    buf: Arc<VmLogBuffer>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let std_stderr = std::process::ChildStderr::from(fd);
+    match ChildStderr::from_std(std_stderr) {
+        Ok(async_pipe) => Some(spawn_stderr_drain(async_pipe, buf)),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed converting reattached holder log pipe to async reader"
+            );
+            None
+        }
+    }
+}
+
 /// Reads the trailing `tail_lines` of a regular log file (such as
 /// `<vm_state_dir>/ch.stderr.log`), bounded strictly to `max_bytes`, without
 /// following symlinks or hardlinks.

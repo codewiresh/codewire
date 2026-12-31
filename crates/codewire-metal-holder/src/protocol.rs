@@ -21,6 +21,11 @@ pub const DEFAULT_CPU_PERIOD_US: u64 = 100_000;
 /// `SIGKILL` + `cgroup.kill`.
 pub const DEFAULT_TEARDOWN_GRACE_MS: u64 = 2_000;
 
+/// Hard upper bound on `TeardownVmRequest.grace_timeout_ms` (60 s) so an
+/// unbounded client value can never overflow `Instant::now() + grace` or pin
+/// teardown state indefinitely.
+pub const MAX_TEARDOWN_GRACE_MS: u64 = 60_000;
+
 /// Default SELinux context required on `holder.sock` peers in production
 /// (Talos `metal_worker_t` with dedicated MCS categories).
 pub const DEFAULT_REQUIRED_SELINUX_CONTEXT: &str = "metal_worker_t:s0:c412,c819";
@@ -182,6 +187,19 @@ pub struct SpawnVmRequest {
     pub vsock_api_socket_path: Option<PathBuf>,
     #[serde(default)]
     pub capture_stdio: bool,
+    /// When true, create an OS pipe for supervisor stdin and retain the write
+    /// end in the holder for `ReattachFds` (`FdDescriptor::SupervisorStdin`).
+    #[serde(default)]
+    pub pipe_stdin: bool,
+    /// When set alongside `launcher`, create an `AF_UNIX` `SOCK_SEQPACKET`
+    /// socketpair between supervisor and launcher, exposing the supervisor end
+    /// in this env var and appending the launcher end fd number to `launcher.args`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_fd_env_var: Option<String>,
+    /// When true, call `unshare(CLONE_NEWNET)` in `launcher`'s `pre_exec`
+    /// before dropping privileges (when running as root).
+    #[serde(default)]
+    pub launcher_isolate_netns: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_artifact_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,6 +288,7 @@ pub struct ReattachFdsRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FdDescriptor {
+    SupervisorStdin,
     SupervisorStdout,
     SupervisorStderr,
     VsockApiListener,
@@ -428,6 +447,9 @@ mod tests {
             direct_udp_port: Some(61001),
             vsock_api_socket_path: Some(PathBuf::from("/tmp/vsock.sock_7785")),
             capture_stdio: true,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
             runtime_artifact_sha256: Some("abc123".to_owned()),
             image_disk_build_id: None,
         }));
