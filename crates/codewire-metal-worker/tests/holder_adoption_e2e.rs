@@ -1680,3 +1680,283 @@ async fn parallel_adoption_completes_healthy_vms_quickly_despite_wedged_vm() {
         handle.abort();
     }
 }
+
+#[tokio::test]
+async fn holder_adoption_succeeds_across_separate_pid_namespaces_and_fails_closed() {
+    use std::os::fd::AsFd as _;
+    use std::os::unix::net::UnixListener as StdUnixListener;
+
+    use codewire_metal_holder::protocol::{
+        AdoptInventoryResponse, AdoptedVmEntry, ErrorCode, HealthResponse, HolderRequest,
+        HolderResponse, PROTOCOL_VERSION, ReattachFdsResponse, TeardownVmResponse,
+    };
+    use codewire_metal_holder::wire::linux::{recv_frame_with_fds, send_frame_with_fds};
+
+    // Synthetic PIDs belonging to cw-metal-vmm-holder's separate Pod PID
+    // namespace; neither PID exists in cw-metal-worker's /proc.
+    let remote_live_pid = u32::MAX - 100;
+    let remote_mismatch_pid = u32::MAX - 101;
+    assert!(
+        !Path::new(&format!("/proc/{remote_live_pid}")).exists(),
+        "remote_live_pid must not exist in worker /proc"
+    );
+    assert!(
+        !Path::new(&format!("/proc/{remote_mismatch_pid}")).exists(),
+        "remote_mismatch_pid must not exist in worker /proc"
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let state_root = tmp.path().join("state");
+    let socket_path = tmp.path().join("mock-holder-pidns.sock");
+
+    let live_vm_dir = state_root.join("vms").join("vm-remote-pidns");
+    let live_ch_sock = live_vm_dir.join("ch.sock");
+    let _live_ch_task = spawn_mock_ch_api(live_ch_sock.clone(), "Running", 512 * 1024 * 1024);
+
+    let mismatch_vm_dir = state_root.join("vms").join("vm-remote-ticks-mismatch");
+    let mismatch_ch_sock = mismatch_vm_dir.join("ch.sock");
+    let _mismatch_ch_task =
+        spawn_mock_ch_api(mismatch_ch_sock.clone(), "Running", 512 * 1024 * 1024);
+
+    let dead_vm_dir = state_root.join("vms").join("vm-remote-dead");
+    std::fs::create_dir_all(&dead_vm_dir).expect("mkdir dead vm dir");
+
+    let inventory = AdoptInventoryResponse {
+        vms: vec![
+            AdoptedVmEntry {
+                vm_id: "vm-remote-pidns".to_owned(),
+                holder_vm_token: "hvm-remote-1".to_owned(),
+                role: VmRole::Workload,
+                supervisor_pid: remote_live_pid,
+                supervisor_start_ticks: 987_654,
+                launcher_pid: None,
+                launcher_start_ticks: None,
+                ch_pid: Some(remote_live_pid),
+                ch_start_ticks: Some(987_654),
+                cgroup_path: Some(state_root.join("cg/vm-remote-pidns")),
+                direct_udp_port: None,
+                has_vsock_api_fd: false,
+                has_log_fds: false,
+                runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+                image_disk_build_id: None,
+            },
+            AdoptedVmEntry {
+                vm_id: "vm-remote-ticks-mismatch".to_owned(),
+                holder_vm_token: "hvm-remote-2".to_owned(),
+                role: VmRole::Workload,
+                supervisor_pid: remote_mismatch_pid,
+                supervisor_start_ticks: 111_111,
+                launcher_pid: None,
+                launcher_start_ticks: None,
+                ch_pid: Some(remote_mismatch_pid),
+                ch_start_ticks: Some(111_111),
+                cgroup_path: Some(state_root.join("cg/vm-remote-ticks-mismatch")),
+                direct_udp_port: None,
+                has_vsock_api_fd: false,
+                has_log_fds: false,
+                runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+                image_disk_build_id: None,
+            },
+        ],
+    };
+
+    let listener = StdUnixListener::bind(&socket_path).expect("bind mock holder socket");
+    let server_inventory = inventory.clone();
+    let _mock_holder_thread = thread::spawn(move || {
+        while let Ok((stream, _)) = listener.accept() {
+            let inv = server_inventory.clone();
+            thread::spawn(move || {
+                while let Ok(Some((payload, _fds))) = recv_frame_with_fds(stream.as_fd()) {
+                    let req: HolderRequest =
+                        serde_json::from_slice(&payload).expect("decode HolderRequest");
+                    let resp = match req {
+                        HolderRequest::Ping => HolderResponse::Pong(HealthResponse {
+                            protocol_version: PROTOCOL_VERSION,
+                            holder_pid: 1,
+                            uptime_secs: 10,
+                            live_vms: inv.vms.len(),
+                            ready: true,
+                        }),
+                        HolderRequest::AdoptInventory => {
+                            HolderResponse::AdoptInventory(inv.clone())
+                        }
+                        HolderRequest::ReattachFds(r) => {
+                            HolderResponse::ReattachFds(ReattachFdsResponse {
+                                vm_id: r.vm_id,
+                                holder_vm_token: "hvm-remote-1".to_owned(),
+                                fds: Vec::new(),
+                            })
+                        }
+                        HolderRequest::TeardownVm(r) => {
+                            HolderResponse::TeardownVm(TeardownVmResponse {
+                                vm_id: r.vm_id,
+                                exited_cleanly: true,
+                                cgroup_killed: true,
+                            })
+                        }
+                        _ => HolderResponse::Error {
+                            code: ErrorCode::InvalidRequest,
+                            message: "unexpected request in mock holder".to_owned(),
+                        },
+                    };
+                    let bytes = serde_json::to_vec(&resp).expect("encode HolderResponse");
+                    if send_frame_with_fds(stream.as_fd(), &bytes, &[]).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let store = ControlManifestStore::new(&state_root).expect("manifest store");
+    let write_manifest = |vm_id: &str,
+                          token: &str,
+                          pid: u32,
+                          ticks: u64,
+                          uid_slot: u32,
+                          vm_dir: &Path,
+                          ch_sock: Option<PathBuf>| {
+        let uid = 200_000 + uid_slot;
+        let creds = ScopedVmCredentials::materialize(vm_dir, "d", "e", uid, uid).expect("creds");
+        store
+            .write_atomic(&VmControlManifest {
+                schema_version: CONTROL_MANIFEST_SCHEMA_VERSION,
+                vm_id: vm_id.to_owned(),
+                environment_id: format!("env-{vm_id}"),
+                organization_id: "org-1".to_owned(),
+                claim_uid: format!("claim-{vm_id}"),
+                pod_uid: format!("claim-{vm_id}"),
+                incarnation_uid: None,
+                phase: VmPhase::Running,
+                launch_mode: LaunchMode::ColdBoot,
+                confidential: false,
+                nested_kvm: false,
+                migration_epoch: 1,
+                created_at: OffsetDateTime::now_utc(),
+                holder_vm_token: Some(token.to_owned()),
+                supervisor_pid: Some(pid),
+                launcher_pid: None,
+                ch_pid: Some(pid),
+                ch_start_ticks: Some(ticks),
+                uid_slot,
+                uid,
+                gid: uid,
+                cgroup_path: state_root.join("cg").join(vm_id),
+                netns_path: None,
+                ch_api_socket: ch_sock,
+                vsock_socket: Some(vm_dir.join("vsock.sock")),
+                disk_path: Some(vm_dir.join("workspace.raw")),
+                dm_thin_lv: None,
+                attached_volumes: Vec::new(),
+                runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+                runtime_dir_name: None,
+                resources: VmResources {
+                    vcpus: 2,
+                    memory_mib: 512,
+                    disk_gib: 10,
+                },
+                baseline_cpu_quota_us: 200_000,
+                throttled_cpu_percent: None,
+                quarantined: false,
+                balloon_target_mib: 0,
+                direct_udp_port: None,
+                tenant_vni: 1050 + uid_slot,
+                virtual_ip: Ipv4Addr::new(10, 240, 0, 60 + uid_slot as u8),
+                credentials: creds.persisted_hashes(),
+            })
+            .expect("write manifest");
+    };
+
+    write_manifest(
+        "vm-remote-pidns",
+        "hvm-remote-1",
+        remote_live_pid,
+        987_654,
+        50,
+        &live_vm_dir,
+        Some(live_ch_sock),
+    );
+    write_manifest(
+        "vm-remote-ticks-mismatch",
+        "hvm-remote-2",
+        remote_mismatch_pid,
+        987_654,
+        51,
+        &mismatch_vm_dir,
+        Some(mismatch_ch_sock),
+    );
+    write_manifest(
+        "vm-remote-dead",
+        "hvm-remote-3",
+        u32::MAX - 102,
+        555_555,
+        52,
+        &dead_vm_dir,
+        None,
+    );
+
+    let holder = Arc::new(HolderBridge::connect(socket_path).expect("connect mock holder"));
+    let udp_cfg = DirectUdpConfig {
+        advertise_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 15)),
+        bind_ip: Ipv4Addr::LOCALHOST,
+        port_start: 45_500,
+        port_end: 45_599,
+    };
+    let proxy_cfg = Arc::new(MetalApiProxyConfig::with_source_factory(
+        None,
+        None,
+        Arc::new(|vm_id, _tok| {
+            Ok(Arc::new(MockTokenSource {
+                env_id: format!("env-{vm_id}"),
+                org_id: "org-1".to_owned(),
+            }))
+        }),
+    ));
+    let pool = DirectUdpPortPool::new(udp_cfg).expect("udp pool");
+    let worker = build_manager(&state_root, holder, pool, proxy_cfg);
+
+    let report = worker
+        .adopt_from_holder()
+        .await
+        .expect("adopt_from_holder across separate PID namespaces");
+
+    // 1. Live VM in holder's separate PID namespace must be adopted even though
+    //    its PID does not exist in cw-metal-worker's /proc.
+    assert_eq!(report.adopted_vms, vec!["vm-remote-pidns"]);
+    assert_eq!(worker.capacity().active_vms, 1);
+
+    // 2. Starttime mismatch and holder-reported dead VM must both fail closed.
+    let mismatch_skip = report
+        .skipped_manifests
+        .iter()
+        .find(|(id, _)| id == "vm-remote-ticks-mismatch")
+        .expect("ticks-mismatch manifest must be skipped");
+    assert!(
+        mismatch_skip.1.contains("ch_start_ticks mismatch"),
+        "unexpected mismatch skip reason: {}",
+        mismatch_skip.1
+    );
+
+    let dead_skip = report
+        .skipped_manifests
+        .iter()
+        .find(|(id, _)| id == "vm-remote-dead")
+        .expect("dead VM absent from holder inventory must be skipped");
+    assert!(
+        dead_skip.1.contains("not present in holder inventory"),
+        "unexpected dead skip reason: {}",
+        dead_skip.1
+    );
+
+    assert!(
+        store
+            .read("vm-remote-ticks-mismatch")
+            .expect("read mismatch")
+            .is_none(),
+        "rejected mismatch manifest must be removed"
+    );
+    assert!(
+        store.read("vm-remote-dead").expect("read dead").is_none(),
+        "dead manifest must be removed"
+    );
+}

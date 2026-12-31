@@ -16,7 +16,7 @@ use crate::cgroup::{
     validate_cgroup_v2_limits,
 };
 use crate::ch_api;
-use crate::control_manifest::{VmControlManifest, read_proc_start_ticks};
+use crate::control_manifest::VmControlManifest;
 use crate::credentials::ScopedVmCredentials;
 use crate::direct_udp::MetalDirectUdpHandle;
 use crate::error::WorkerError;
@@ -326,26 +326,13 @@ impl MetalVmManager {
             ));
         }
 
+        // PID liveness and anti-PID-reuse start_ticks verification in /proc are
+        // performed by cw-metal-holder inside AdoptInventory (which runs in the
+        // VMM's PID namespace). cw-metal-worker runs in a separate Pod with its
+        // own PID namespace, so local /proc/<pid>/stat checks on holder PIDs
+        // cannot work; verify_process_identity cross-checks the manifest against
+        // the holder-verified inventory and ch_api::vm_info proves VMM liveness.
         let (live_pid, live_start_ticks) = verify_process_identity(manifest, entry)?;
-
-        #[cfg(target_os = "linux")]
-        if let Some(expected_ticks) = live_start_ticks
-            && expected_ticks > 0
-        {
-            match read_proc_start_ticks(live_pid) {
-                Some(actual_ticks) if actual_ticks == expected_ticks => {}
-                Some(actual_ticks) => {
-                    return Err(format!(
-                        "PID {live_pid} start_ticks mismatch (expected {expected_ticks}, /proc reports {actual_ticks})"
-                    ));
-                }
-                None => {
-                    return Err(format!(
-                        "PID {live_pid} is not alive in /proc during adoption"
-                    ));
-                }
-            }
-        }
 
         let cgroup_path = entry
             .cgroup_path

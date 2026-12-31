@@ -903,22 +903,33 @@ pub mod linux {
         fn handle_adopt_inventory(&self) -> AdoptInventoryResponse {
             let mut vms = Vec::with_capacity(self.vms.len());
             for vm in self.vms.values() {
-                let (ch_pid, ch_start_ticks) = match vm
+                // Verify supervisor liveness and anti-PID-reuse starttime in
+                // the holder's PID namespace before advertising the VM for
+                // adoption (cw-metal-worker runs in a separate PID namespace
+                // and cannot inspect holder-namespace /proc entries).
+                if !procfs::is_proc_alive_with_start_ticks(
+                    vm.supervisor.pid,
+                    vm.supervisor.start_ticks,
+                ) {
+                    continue;
+                }
+                let live_launcher = vm
                     .launcher
                     .as_ref()
-                    .and_then(|l| procfs::find_first_child(l.pid))
-                {
-                    Some((pid, ticks)) => (Some(pid), Some(ticks)),
-                    None => (None, None),
-                };
+                    .filter(|l| procfs::is_proc_alive_with_start_ticks(l.pid, l.start_ticks));
+                let (ch_pid, ch_start_ticks) =
+                    match live_launcher.and_then(|l| procfs::find_first_child(l.pid)) {
+                        Some((pid, ticks)) => (Some(pid), Some(ticks)),
+                        None => (None, None),
+                    };
                 vms.push(AdoptedVmEntry {
                     vm_id: vm.vm_id.clone(),
                     holder_vm_token: vm.holder_vm_token.clone(),
                     role: vm.role,
                     supervisor_pid: vm.supervisor.pid,
                     supervisor_start_ticks: vm.supervisor.start_ticks,
-                    launcher_pid: vm.launcher.as_ref().map(|p| p.pid),
-                    launcher_start_ticks: vm.launcher.as_ref().map(|p| p.start_ticks),
+                    launcher_pid: live_launcher.map(|p| p.pid),
+                    launcher_start_ticks: live_launcher.map(|p| p.start_ticks),
                     ch_pid,
                     ch_start_ticks,
                     cgroup_path: vm.cgroup_path.clone(),
