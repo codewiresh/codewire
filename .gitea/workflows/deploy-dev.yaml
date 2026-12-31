@@ -2507,12 +2507,15 @@ jobs:
   # behind it, however this one ended (#4476; owner, 2026-11-10, #4071: when
   # the in-flight delivery finishes, the waiting one starts). It reruns that
   # run's turn job with the job token, as main CI's Dev delivery job does.
+  # Wait until signing and :fp-* tag publication finish before handing the turn
+  # on so the next delivery immediately reuses newly published :fp-* tags
+  # instead of racing missing_tag and rebuilding daemon/pod-runtime from scratch.
   dev-delivery-hand-on:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; the job token reads runs and reruns one Deploy Dev turn job.
     name: Hand the Dev delivery turn on
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_UNTRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_LIGHT' }}
     timeout-minutes: 15
-    needs: [deploy-selection, dev-delivery-turn, build-service-images, build-daemon-image, publish-runtime-images, build-egress-image, build-kvm-device-plugin-image, build-metal-worker-image, build-trustee-custody-image, build-pod-runtime-image]
+    needs: [deploy-selection, dev-delivery-turn, build-service-images, build-daemon-image, publish-runtime-images, build-egress-image, build-kvm-device-plugin-image, build-metal-worker-image, build-trustee-custody-image, build-pod-runtime-image, publish-release-manifest]
     if: ${{ always() && needs.deploy-selection.outputs.deploy_dev == 'true' && needs.dev-delivery-turn.outputs.turn == 'go' }}
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

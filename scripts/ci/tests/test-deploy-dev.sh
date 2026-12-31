@@ -233,6 +233,7 @@ assert set(hand_on["needs"]) == {
     "build-metal-worker-image",
     "build-trustee-custody-image",
     "build-pod-runtime-image",
+    "publish-release-manifest",
 }, hand_on["needs"]
 assert hand_on["if"].startswith("${{ always() && ") and "needs.dev-delivery-turn.outputs.turn == 'go'" in hand_on["if"]
 for job in (deferred, hand_on):
