@@ -3,18 +3,17 @@
 //!
 //! Control-plane replicas atomically persist the latest signed
 //! [`SyncOverlayRouteRequest`] in the Valkey hash `cw:metal:overlay:state`
-//! (guarded by `epoch >= stored_epoch` via Lua `EVAL`) and publish an
-//! Ed25519-signed [`OverlayRouteBroadcast`] message on
-//! `cw:metal:overlay:routes:v1`. Each worker runs a background subscriber
-//! that, immediately after every `SUBSCRIBE` ack, runs `HGETALL
-//! cw:metal:overlay:state` on a pooled control connection, verifies every
-//! [`EpochCertificate`] through [`MetalVmManager::verify_overlay_certificate`],
-//! upserts via [`MetalVmManager::sync_overlay_route`], and prunes stale local
-//! routes without ever regressing local higher-epoch watermarks. If Valkey is
-//! unreachable, the subscriber falls back to pulling signed routes from the
-//! orchestration `GET /v1/overlay/routes` endpoint when configured.
+//! (guarded per `vm_id` against epoch regression and delayed `HDEL`
+//! resurrection via Lua `EVAL`) and publish an Ed25519-signed
+//! [`OverlayRouteBroadcast`] message on `cw:metal:overlay:routes:v1`. Each
+//! worker runs a background subscriber that, immediately after every
+//! `SUBSCRIBE` ack, runs `HGETALL cw:metal:overlay:state` on a pooled control
+//! connection and reconciles local routes in a single blocking pass without
+//! rejecting live VMs whose initial certificate TTL has elapsed or poisoning
+//! epoch watermarks. If Valkey is unreachable, the subscriber falls back to
+//! pulling signed routes from the orchestration `GET /v1/overlay/routes`
+//! endpoint when configured.
 
-use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,10 +25,9 @@ use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::error::WorkerError;
 use crate::manager::MetalVmManager;
 use crate::migration::{RemoveOverlayRouteRequest, SyncOverlayRouteRequest};
-use crate::overlay::OverlayRouteKey;
+use crate::uffd_peer::PeerTlsConfig;
 
 /// Valkey pub/sub channel carrying signed metal-v2 overlay route updates.
 pub const OVERLAY_PUBSUB_CHANNEL: &str = "cw:metal:overlay:routes:v1";
@@ -72,40 +70,66 @@ const MAX_RESP_BULK_BYTES: usize = 256 * 1024;
 const MAX_RESP_ARRAY_LEN: usize = 16;
 /// Maximum elements accepted from `HGETALL cw:metal:overlay:state` (32,768 routes).
 const MAX_HGETALL_ARRAY_LEN: usize = 65_536;
+/// TTL (seconds) for per-VM removal tombstones in Valkey so delayed upserts
+/// cannot resurrect an `HDEL`ed VM while memory remains bounded. Exceeds
+/// [`crate::migration::DEFAULT_EPOCH_CERT_TTL_SECS`] (300s).
+const OVERLAY_REMOVE_TOMBSTONE_TTL_SECS: u64 = 600;
 
-/// Atomic 4-line Lua script: `HSET cw:metal:overlay:state <field> <json>` only
-/// when `epoch >= stored_epoch`, then `PUBLISH <channel> <broadcast>`.
+/// Atomic Lua script: `HSET cw:metal:overlay:state <field> <json>` only when
+/// `vm_id` has no removal tombstone `>= epoch` and (when `<field>` currently
+/// holds the same `vm_id`) `epoch >= stored_epoch`, then `PUBLISH`.
+///
+/// When `<field>` holds a different `vm_id` (VIP reuse after teardown), the
+/// new `vm_id` cleanly replaces the dead VM's entry.
 ///
 /// - `KEYS[1]`: state hash key (`cw:metal:overlay:state`)
+/// - `KEYS[2]`: per-VM removal tombstone key (`<state_key>:removed:<vm_id>`)
 /// - `ARGV[1]`: hash field (`"{tenant_vni}:{virtual_ip}"`)
 /// - `ARGV[2]`: JSON-encoded [`SyncOverlayRouteRequest`]
 /// - `ARGV[3]`: candidate epoch (decimal u64)
 /// - `ARGV[4]`: pub/sub channel
 /// - `ARGV[5]`: JSON-encoded [`OverlayRouteBroadcast::Upsert`]
+/// - `ARGV[6]`: candidate `vm_id`
 pub(crate) const UPSERT_STATE_AND_PUBLISH_LUA: &str = "\
+local rm = tonumber(redis.call('GET', KEYS[2]))
+if rm and tonumber(ARGV[3]) <= rm then return 0 end
 local cur = redis.call('HGET', KEYS[1], ARGV[1])
-if cur then local ok, p = pcall(cjson.decode, cur); local se = ok and p and p.certificate and tonumber(p.certificate.epoch); if se and tonumber(ARGV[3]) < se then return 0 end end
+if cur then local ok, p = pcall(cjson.decode, cur); if ok and p and p.certificate and p.certificate.vm_id == ARGV[6] then local se = tonumber(p.certificate.epoch); if se and tonumber(ARGV[3]) < se then return 0 end end end
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 return redis.call('PUBLISH', ARGV[4], ARGV[5])";
 
-/// Atomic 4-line Lua script: `HDEL cw:metal:overlay:state <field>` only when
-/// `epoch >= stored_epoch`, then `PUBLISH <channel> <broadcast>`.
+/// Atomic Lua script: `HDEL cw:metal:overlay:state <field>` only when the
+/// stored entry belongs to `vm_id` and `epoch >= stored_epoch`, record a
+/// bounded-TTL monotonic removal tombstone for `vm_id` to prevent delayed
+/// upsert resurrection, then `PUBLISH`.
+///
+/// If `<field>` already belongs to a different `vm_id` (VIP reuse), the live
+/// entry is left untouched while the old `vm_id`'s tombstone is still recorded.
 ///
 /// - `KEYS[1]`: state hash key (`cw:metal:overlay:state`)
+/// - `KEYS[2]`: per-VM removal tombstone key (`<state_key>:removed:<vm_id>`)
 /// - `ARGV[1]`: hash field (`"{tenant_vni}:{virtual_ip}"`)
 /// - `ARGV[2]`: removal epoch (decimal u64)
 /// - `ARGV[3]`: pub/sub channel
 /// - `ARGV[4]`: JSON-encoded [`OverlayRouteBroadcast::Remove`]
+/// - `ARGV[5]`: removal `vm_id`
+/// - `ARGV[6]`: tombstone TTL in seconds
 pub(crate) const REMOVE_STATE_AND_PUBLISH_LUA: &str = "\
 local cur = redis.call('HGET', KEYS[1], ARGV[1])
-if cur then local ok, p = pcall(cjson.decode, cur); local se = ok and p and p.certificate and tonumber(p.certificate.epoch); if se and tonumber(ARGV[2]) < se then return 0 end end
-redis.call('HDEL', KEYS[1], ARGV[1])
+if cur then local ok, p = pcall(cjson.decode, cur); if ok and p and p.certificate and p.certificate.vm_id == ARGV[5] then local se = tonumber(p.certificate.epoch); if se and tonumber(ARGV[2]) < se then return 0 end; redis.call('HDEL', KEYS[1], ARGV[1]) end end
+local rm = tonumber(redis.call('GET', KEYS[2]))
+if not rm or tonumber(ARGV[2]) > rm then redis.call('SET', KEYS[2], ARGV[2], 'EX', tonumber(ARGV[6])) end
 return redis.call('PUBLISH', ARGV[3], ARGV[4])";
 
 /// Deterministic Valkey hash field for an overlay route in
 /// `cw:metal:overlay:state`.
 pub fn overlay_state_field(tenant_vni: u32, virtual_ip: Ipv4Addr) -> String {
     format!("{tenant_vni}:{virtual_ip}")
+}
+
+/// Deterministic Valkey tombstone key for an explicitly removed VM.
+pub fn overlay_remove_tombstone_key(state_key: &str, vm_id: &str) -> String {
+    format!("{state_key}:removed:{vm_id}")
 }
 
 /// Parsed Valkey TCP endpoint for overlay pub/sub.
@@ -202,14 +226,22 @@ impl OverlayPubSubEndpoint {
 pub struct OverlayPullFallback {
     pub base_url: String,
     pub bearer_token: Option<String>,
+    pub tls: Option<PeerTlsConfig>,
 }
 
 impl OverlayPullFallback {
     /// Parse an HTTP/HTTPS orchestration base URL and optional bearer token.
     pub fn parse(raw_url: &str, bearer_token: Option<&str>) -> Result<Self, String> {
         let trimmed = raw_url.trim().trim_end_matches('/');
-        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-            return Err("overlay pull fallback URL must use http:// or https:// scheme".to_owned());
+        let after_scheme = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .ok_or_else(|| {
+                "overlay pull fallback URL must use http:// or https:// scheme".to_owned()
+            })?;
+        let authority = after_scheme.split('/').next().unwrap_or("");
+        if authority.is_empty() || authority.starts_with(':') {
+            return Err("overlay pull fallback URL must include a non-empty host".to_owned());
         }
         let token = bearer_token
             .map(str::trim)
@@ -218,7 +250,14 @@ impl OverlayPullFallback {
         Ok(Self {
             base_url: trimmed.to_owned(),
             bearer_token: token,
+            tls: None,
         })
+    }
+
+    /// Attach optional mTLS client/CA configuration for `https://` fallback pulls.
+    pub fn with_tls(mut self, tls: Option<PeerTlsConfig>) -> Self {
+        self.tls = tls;
+        self
     }
 
     /// Resolve the optional orchestration pull fallback from process env vars.
@@ -245,7 +284,63 @@ impl OverlayPullFallback {
     }
 
     fn routes_url(&self) -> String {
-        format!("{}/v1/overlay/routes", self.base_url)
+        if self.base_url.ends_with("/v1/overlay/routes") {
+            self.base_url.clone()
+        } else {
+            format!("{}/v1/overlay/routes", self.base_url)
+        }
+    }
+
+    /// Build a `reqwest::Client` configured with mTLS CA + client identity when
+    /// pulling over `https://` with [`PeerTlsConfig`], or a standard timeout-bounded
+    /// client otherwise.
+    pub fn build_http_client(&self) -> Result<reqwest::Client, String> {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(RESYNC_IO_TIMEOUT)
+            .timeout(RESYNC_IO_TIMEOUT);
+        if self.base_url.starts_with("https://")
+            && let Some(tls) = self.tls.as_ref()
+        {
+            let ca_pem = std::fs::read(&tls.ca_cert_path)
+                .map_err(|err| format!("read fallback TLS CA {:?}: {err}", tls.ca_cert_path))?;
+            let ca_certs = reqwest::Certificate::from_pem_bundle(&ca_pem)
+                .map_err(|err| format!("parse fallback TLS CA {:?}: {err}", tls.ca_cert_path))?;
+            if ca_certs.is_empty() {
+                return Err(format!(
+                    "fallback TLS CA bundle {:?} contains no certificates",
+                    tls.ca_cert_path
+                ));
+            }
+            let mut combined = std::fs::read(&tls.client_cert_path).map_err(|err| {
+                format!(
+                    "read fallback TLS client cert {:?}: {err}",
+                    tls.client_cert_path
+                )
+            })?;
+            if !combined.ends_with(b"\n") {
+                combined.push(b'\n');
+            }
+            let key_pem = std::fs::read(&tls.client_key_path).map_err(|err| {
+                format!(
+                    "read fallback TLS client key {:?}: {err}",
+                    tls.client_key_path
+                )
+            })?;
+            combined.extend_from_slice(&key_pem);
+            let identity = reqwest::Identity::from_pem(&combined).map_err(|err| {
+                format!(
+                    "parse fallback TLS identity {:?}: {err}",
+                    tls.client_cert_path
+                )
+            })?;
+            builder = builder.tls_built_in_root_certs(false).identity(identity);
+            for cert in ca_certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        builder
+            .build()
+            .map_err(|err| format!("build overlay pull fallback HTTP client: {err}"))
     }
 }
 
@@ -393,6 +488,7 @@ impl OverlayPubSubPublisher {
 
     pub async fn publish_upsert(&self, req: &SyncOverlayRouteRequest) -> Result<i64, String> {
         let field = overlay_state_field(req.certificate.tenant_vni, req.certificate.virtual_ip);
+        let tombstone_key = overlay_remove_tombstone_key(&self.state_key, &req.certificate.vm_id);
         let state_payload = serde_json::to_string(req)
             .map_err(|err| format!("serialize overlay state upsert: {err}"))?;
         let epoch_str = req.certificate.epoch.to_string();
@@ -401,13 +497,15 @@ impl OverlayPubSubPublisher {
         let cmd = encode_resp_array(&[
             "EVAL",
             UPSERT_STATE_AND_PUBLISH_LUA,
-            "1",
+            "2",
             &self.state_key,
+            &tombstone_key,
             &field,
             &state_payload,
             &epoch_str,
             &self.channel,
             &broadcast_payload,
+            &req.certificate.vm_id,
         ]);
         match self
             .pool
@@ -422,18 +520,23 @@ impl OverlayPubSubPublisher {
 
     pub async fn publish_remove(&self, req: &RemoveOverlayRouteRequest) -> Result<i64, String> {
         let field = overlay_state_field(req.certificate.tenant_vni, req.certificate.virtual_ip);
+        let tombstone_key = overlay_remove_tombstone_key(&self.state_key, &req.certificate.vm_id);
         let epoch_str = req.certificate.epoch.to_string();
+        let ttl_str = OVERLAY_REMOVE_TOMBSTONE_TTL_SECS.to_string();
         let broadcast_payload = serde_json::to_string(&OverlayRouteBroadcast::Remove(req.clone()))
             .map_err(|err| format!("serialize overlay pub/sub remove: {err}"))?;
         let cmd = encode_resp_array(&[
             "EVAL",
             REMOVE_STATE_AND_PUBLISH_LUA,
-            "1",
+            "2",
             &self.state_key,
+            &tombstone_key,
             &field,
             &epoch_str,
             &self.channel,
             &broadcast_payload,
+            &req.certificate.vm_id,
+            &ttl_str,
         ]);
         match self
             .pool
@@ -551,10 +654,20 @@ pub(crate) fn spawn_overlay_pubsub_subscriber_with_options(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let control_pool = ValkeyConnPool::new(endpoint.clone(), SUBSCRIBER_RESYNC_POOL_SIZE);
-        let http_client = reqwest::Client::builder()
-            .timeout(RESYNC_IO_TIMEOUT)
-            .build()
-            .ok();
+        let http_client = opts
+            .fallback
+            .as_ref()
+            .and_then(|fb| match fb.build_http_client() {
+                Ok(client) => Some(client),
+                Err(err) => {
+                    tracing::warn!(
+                        fallback_url = %fb.base_url,
+                        error = %err,
+                        "failed to configure orchestration overlay pull fallback HTTP/TLS client"
+                    );
+                    None
+                }
+            });
         let mut backoff = SUBSCRIBER_INITIAL_BACKOFF;
         while !*shutdown.borrow() {
             let mut subscribed = false;
@@ -584,8 +697,12 @@ pub(crate) fn spawn_overlay_pubsub_subscriber_with_options(
                     );
                     if let (Some(fallback), Some(client)) =
                         (opts.fallback.as_ref(), http_client.as_ref())
-                        && let Err(pull_err) =
-                            pull_overlay_routes_from_orchestration(fallback, client, &manager).await
+                        && let Err(pull_err) = pull_overlay_routes_from_orchestration(
+                            fallback,
+                            client,
+                            Arc::clone(&manager),
+                        )
+                        .await
                     {
                         tracing::debug!(
                             error = %pull_err,
@@ -612,7 +729,7 @@ async fn run_subscriber_session(
     control_pool: &ValkeyConnPool,
     opts: &SubscriberOptions,
     http_client: Option<&reqwest::Client>,
-    manager: &MetalVmManager,
+    manager: &Arc<MetalVmManager>,
     shutdown: &mut watch::Receiver<bool>,
     subscribed: &mut bool,
 ) -> Result<(), String> {
@@ -624,8 +741,7 @@ async fn run_subscriber_session(
         .map_err(|e| format!("valkey SUBSCRIBE write: {e}"))?;
 
     // Wait for the initial SUBSCRIBE acknowledgement with a bounded timeout so
-    // a blackholed socket fails promptly and reconnect backoff resets only
-    // after subscription actually succeeds.
+    // a blackholed socket fails promptly.
     let ack = tokio::select! {
         changed = shutdown.changed() => {
             if changed.is_err() || *shutdown.borrow() {
@@ -637,12 +753,12 @@ async fn run_subscriber_session(
             res.map_err(|_| "valkey SUBSCRIBE ack timeout".to_owned())??
         }
     };
-    *subscribed = true;
     handle_subscriber_frame(&opts.channel, manager, ack);
 
     // Immediately after SUBSCRIBE ack (so any subsequent PUBLISH is buffered on
     // the SUBSCRIBE socket), run HGETALL on a pooled control connection to
-    // converge local overlay state and prune routes removed during any outage.
+    // converge local overlay state. Reset reconnect backoff (`*subscribed = true`)
+    // only after resync succeeds so persistent HGETALL failures still back off.
     if let Err(err) = resync_from_valkey(control_pool, &opts.state_key, manager).await {
         tracing::warn!(
             state_key = %opts.state_key,
@@ -650,11 +766,12 @@ async fn run_subscriber_session(
             "Valkey overlay HGETALL resync failed after SUBSCRIBE ack"
         );
         if let (Some(fallback), Some(client)) = (opts.fallback.as_ref(), http_client) {
-            pull_overlay_routes_from_orchestration(fallback, client, manager).await?;
+            pull_overlay_routes_from_orchestration(fallback, client, Arc::clone(manager)).await?;
         } else {
             return Err(err);
         }
     }
+    *subscribed = true;
 
     let ping_cmd = encode_resp_array(&["PING"]);
     let mut awaiting_pong = false;
@@ -700,7 +817,7 @@ async fn run_subscriber_session(
 async fn resync_from_valkey(
     control_pool: &ValkeyConnPool,
     state_key: &str,
-    manager: &MetalVmManager,
+    manager: &Arc<MetalVmManager>,
 ) -> Result<(), String> {
     let cmd = encode_resp_array(&["HGETALL", state_key]);
     let reply = control_pool
@@ -749,7 +866,7 @@ async fn resync_from_valkey(
         routes.push(req);
     }
 
-    apply_full_state_snapshot(manager, routes);
+    apply_full_state_snapshot(Arc::clone(manager), routes).await;
     Ok(())
 }
 
@@ -758,7 +875,7 @@ async fn resync_from_valkey(
 pub async fn pull_overlay_routes_from_orchestration(
     fallback: &OverlayPullFallback,
     client: &reqwest::Client,
-    manager: &MetalVmManager,
+    manager: Arc<MetalVmManager>,
 ) -> Result<(), String> {
     let url = fallback.routes_url();
     let mut req = client.get(&url);
@@ -776,49 +893,34 @@ pub async fn pull_overlay_routes_from_orchestration(
         .json()
         .await
         .map_err(|err| format!("decode GET {url} overlay snapshot: {err}"))?;
-    apply_full_state_snapshot(manager, snapshot.routes);
+    apply_full_state_snapshot(manager, snapshot.routes).await;
     Ok(())
 }
 
-fn apply_full_state_snapshot(manager: &MetalVmManager, routes: Vec<SyncOverlayRouteRequest>) {
-    let mut authoritative_keys = HashSet::with_capacity(routes.len());
-    for req in routes {
-        let vm_id = req.certificate.vm_id.clone();
-        let epoch = req.certificate.epoch;
-        if let Err(err) = manager.verify_overlay_certificate(&req.certificate) {
-            tracing::warn!(
-                vm_id = %vm_id,
-                epoch,
-                error = %err,
-                "ignoring overlay resync route with invalid epoch certificate"
-            );
-            continue;
-        }
-        let key = OverlayRouteKey::new(req.certificate.tenant_vni, req.certificate.virtual_ip);
-        authoritative_keys.insert(key);
-        match manager.sync_overlay_route(req) {
-            Ok(_) => {}
-            Err(WorkerError::StaleEpoch { .. }) => {
-                // Local route or monotonic watermark is already at >= this
-                // epoch; keep local state without regressing.
-            }
-            Err(err) => {
+async fn apply_full_state_snapshot(
+    manager: Arc<MetalVmManager>,
+    routes: Vec<SyncOverlayRouteRequest>,
+) {
+    // Offload single-pass Ed25519 verification + route reconciliation off
+    // Tokio async worker threads so large fleet resyncs never starve I/O.
+    match tokio::task::spawn_blocking(move || manager.reconcile_overlay_snapshot(routes)).await {
+        Ok(report) => {
+            if report.pruned > 0 || report.invalid > 0 {
                 tracing::debug!(
-                    vm_id = %vm_id,
-                    epoch,
-                    error = %err,
-                    "overlay resync route upsert rejected"
+                    authoritative = report.authoritative,
+                    upserted = report.upserted,
+                    pruned = report.pruned,
+                    invalid = report.invalid,
+                    "reconciled local overlay routes after full-state resync"
                 );
             }
         }
-    }
-    let pruned = manager.prune_stale_overlay_routes(&authoritative_keys);
-    if pruned > 0 {
-        tracing::debug!(
-            pruned,
-            authoritative = authoritative_keys.len(),
-            "pruned stale local overlay routes after full-state resync"
-        );
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "overlay full-state resync blocking task failed"
+            );
+        }
     }
 }
 

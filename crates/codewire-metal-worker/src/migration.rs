@@ -260,6 +260,28 @@ impl EpochVerifier {
         cert: &EpochCertificate,
         now_unix_secs: i64,
     ) -> Result<(), WorkerError> {
+        self.verify_certificate_inner(cert, Some(now_unix_secs))
+    }
+
+    /// Verify the Ed25519 signature and structural invariants of `cert`
+    /// without enforcing the short-lived `expires_at_unix_secs` freshness
+    /// window.
+    ///
+    /// Used when reconciling authoritative full-state snapshots (Valkey
+    /// `HGETALL` or orchestration fallback), where long-lived VMs legitimately
+    /// retain the certificate minted at their last epoch transition.
+    pub fn verify_certificate_ignoring_expiry(
+        &self,
+        cert: &EpochCertificate,
+    ) -> Result<(), WorkerError> {
+        self.verify_certificate_inner(cert, None)
+    }
+
+    fn verify_certificate_inner(
+        &self,
+        cert: &EpochCertificate,
+        now_unix_secs: Option<i64>,
+    ) -> Result<(), WorkerError> {
         if cert.epoch == 0 {
             return Err(WorkerError::EpochFencingViolation(
                 "epoch certificate has zero epoch".into(),
@@ -270,7 +292,9 @@ impl EpochVerifier {
                 "epoch certificate expiry precedes issued_at".into(),
             ));
         }
-        if now_unix_secs > cert.expires_at_unix_secs {
+        if let Some(now) = now_unix_secs
+            && now > cert.expires_at_unix_secs
+        {
             return Err(WorkerError::EpochFencingViolation(format!(
                 "epoch certificate for VM {} epoch {} expired at {}",
                 cert.vm_id, cert.epoch, cert.expires_at_unix_secs

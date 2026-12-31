@@ -25,6 +25,7 @@ use crate::vmm::InProcessVmmBackend;
 use super::*;
 
 type MockHashStore = Arc<StdMutex<HashMap<String, HashMap<String, String>>>>;
+type MockTombstoneStore = Arc<StdMutex<HashMap<String, u64>>>;
 
 async fn read_mock_resp_command(
     reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
@@ -58,10 +59,12 @@ fn encode_hgetall_reply(map: &HashMap<String, String>) -> Vec<u8> {
     out
 }
 
-/// Emulate our two 4-line Lua `EVAL` scripts in the mock Valkey server.
+/// Emulate our two Lua `EVAL` scripts (state hash + per-VM removal tombstone)
+/// in the mock Valkey server.
 fn eval_mock_lua(
     cmd: &[String],
     store: &MockHashStore,
+    tombstones: &MockTombstoneStore,
     tx: &broadcast::Sender<(String, String)>,
 ) -> Result<i64, String> {
     if cmd.len() < 4 {
@@ -71,22 +74,28 @@ fn eval_mock_lua(
     let numkeys: usize = cmd[2]
         .parse()
         .map_err(|_| "ERR invalid numkeys".to_owned())?;
-    if numkeys != 1 || cmd.len() < 4 + numkeys {
-        return Err("ERR expected 1 key".to_owned());
+    if numkeys != 2 || cmd.len() < 4 + numkeys {
+        return Err("ERR expected 2 keys".to_owned());
     }
     let key = &cmd[3];
-    let args = &cmd[4..];
+    let tombstone_key = &cmd[4];
+    let args = &cmd[5..];
 
-    let stored_epoch = {
+    let stored_entry: Option<(String, u64)> = {
         let guard = store.lock().expect("lock store");
         guard
             .get(key)
             .and_then(|h| h.get(&args[0]))
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .and_then(|v| v.get("certificate")?.get("epoch")?.as_u64())
+            .and_then(|v| {
+                let cert = v.get("certificate")?;
+                let vm_id = cert.get("vm_id")?.as_str()?.to_owned();
+                let epoch = cert.get("epoch")?.as_u64()?;
+                Some((vm_id, epoch))
+            })
     };
 
-    if script == UPSERT_STATE_AND_PUBLISH_LUA && args.len() == 5 {
+    if script == UPSERT_STATE_AND_PUBLISH_LUA && args.len() == 6 {
         let field = &args[0];
         let state_json = &args[1];
         let new_epoch: u64 = args[2]
@@ -94,7 +103,21 @@ fn eval_mock_lua(
             .map_err(|_| "ERR invalid upsert epoch".to_owned())?;
         let channel = &args[3];
         let broadcast_json = &args[4];
-        if stored_epoch.is_some_and(|se| new_epoch < se) {
+        let candidate_vm_id = &args[5];
+
+        if let Some(rm_epoch) = tombstones
+            .lock()
+            .expect("lock tombstones")
+            .get(tombstone_key)
+            .copied()
+            && new_epoch <= rm_epoch
+        {
+            return Ok(0);
+        }
+        if let Some((stored_vm_id, se)) = stored_entry
+            && stored_vm_id == *candidate_vm_id
+            && new_epoch < se
+        {
             return Ok(0);
         }
         {
@@ -108,20 +131,34 @@ fn eval_mock_lua(
             .send((channel.clone(), broadcast_json.clone()))
             .unwrap_or(0);
         Ok(i64::try_from(receivers).unwrap_or(i64::MAX))
-    } else if script == REMOVE_STATE_AND_PUBLISH_LUA && args.len() == 4 {
+    } else if script == REMOVE_STATE_AND_PUBLISH_LUA && args.len() == 6 {
         let field = &args[0];
         let remove_epoch: u64 = args[1]
             .parse()
             .map_err(|_| "ERR invalid remove epoch".to_owned())?;
         let channel = &args[2];
         let broadcast_json = &args[3];
-        if stored_epoch.is_some_and(|se| remove_epoch < se) {
-            return Ok(0);
-        }
+        let remove_vm_id = &args[4];
+        let _ttl_secs: u64 = args[5]
+            .parse()
+            .map_err(|_| "ERR invalid tombstone ttl".to_owned())?;
+
+        if let Some((stored_vm_id, se)) = stored_entry
+            && stored_vm_id == *remove_vm_id
         {
+            if remove_epoch < se {
+                return Ok(0);
+            }
             let mut guard = store.lock().expect("lock store");
             if let Some(h) = guard.get_mut(key) {
                 h.remove(field);
+            }
+        }
+        {
+            let mut ts = tombstones.lock().expect("lock tombstones");
+            let entry = ts.entry(tombstone_key.clone()).or_insert(0);
+            if remove_epoch > *entry {
+                *entry = remove_epoch;
             }
         }
         let receivers = tx
@@ -136,6 +173,7 @@ fn eval_mock_lua(
 struct MockValkeyHandle {
     port: u16,
     store: MockHashStore,
+    tombstones: MockTombstoneStore,
     hgetall_count: Arc<AtomicUsize>,
     partition_subscribers: Arc<AtomicBool>,
     partition_notify: watch::Sender<bool>,
@@ -166,6 +204,11 @@ impl MockValkeyHandle {
             .or_default()
             .insert(field, raw_json);
     }
+
+    fn simulate_restart_wipe(&self) {
+        self.store.lock().expect("lock store").clear();
+        self.tombstones.lock().expect("lock tombstones").clear();
+    }
 }
 
 async fn spawn_mock_valkey_pubsub() -> MockValkeyHandle {
@@ -173,11 +216,13 @@ async fn spawn_mock_valkey_pubsub() -> MockValkeyHandle {
     let port = listener.local_addr().expect("addr").port();
     let (tx, _) = broadcast::channel::<(String, String)>(256);
     let store: MockHashStore = Arc::new(StdMutex::new(HashMap::new()));
+    let tombstones: MockTombstoneStore = Arc::new(StdMutex::new(HashMap::new()));
     let hgetall_count = Arc::new(AtomicUsize::new(0));
     let partition_subscribers = Arc::new(AtomicBool::new(false));
     let (partition_tx, partition_rx) = watch::channel(false);
 
     let store_srv = Arc::clone(&store);
+    let tombstones_srv = Arc::clone(&tombstones);
     let hgetall_srv = Arc::clone(&hgetall_count);
     let part_flag_srv = Arc::clone(&partition_subscribers);
 
@@ -188,6 +233,7 @@ async fn spawn_mock_valkey_pubsub() -> MockValkeyHandle {
             };
             let tx = tx.clone();
             let store = Arc::clone(&store_srv);
+            let tombstones = Arc::clone(&tombstones_srv);
             let hgetall_count = Arc::clone(&hgetall_srv);
             let part_flag = Arc::clone(&part_flag_srv);
             let mut part_rx = partition_rx.clone();
@@ -205,7 +251,7 @@ async fn spawn_mock_valkey_pubsub() -> MockValkeyHandle {
                                 .write_all(format!(":{receivers}\r\n").as_bytes())
                                 .await;
                         }
-                        "EVAL" => match eval_mock_lua(&cmd, &store, &tx) {
+                        "EVAL" => match eval_mock_lua(&cmd, &store, &tombstones, &tx) {
                             Ok(receivers) => {
                                 let _ = writer
                                     .write_all(format!(":{receivers}\r\n").as_bytes())
@@ -283,6 +329,7 @@ async fn spawn_mock_valkey_pubsub() -> MockValkeyHandle {
     MockValkeyHandle {
         port,
         store,
+        tombstones,
         hgetall_count,
         partition_subscribers,
         partition_notify: partition_tx,
@@ -753,8 +800,9 @@ async fn overlay_pubsub_partition_and_reconnect_converges_via_hgetall_and_prunes
         assert_eq!(entry.owner_node, "worker-c");
     }
 
-    // Pruned routes must retain their monotonic epoch watermark (>= 2), so
-    // replaying an old epoch-2 cert cannot resurrect a pruned VM.
+    // Valkey's per-VM removal tombstone must prevent delayed epoch-2 upserts
+    // from resurrecting vm-remove-0 in Valkey, while local bulk resync pruning
+    // must NOT poison local epoch_watermarks.
     let stale_resurrect = make_upsert_req(
         &authority,
         "vm-remove-0",
@@ -764,9 +812,13 @@ async fn overlay_pubsub_partition_and_reconnect_converges_via_hgetall_and_prunes
         "worker-a",
         Ipv4Addr::new(10, 60, 0, 1),
     );
-    assert!(
-        manager.sync_overlay_route(stale_resurrect).is_err(),
-        "stale epoch-2 certificate must not resurrect pruned route"
+    assert_eq!(
+        publisher
+            .publish_upsert(&stale_resurrect)
+            .await
+            .expect("publish stale resurrect"),
+        0,
+        "Valkey removal tombstone must reject delayed epoch-2 upsert"
     );
 
     let _ = shutdown_tx.send(true);
@@ -984,8 +1036,10 @@ async fn overlay_pubsub_orchestration_pull_fallback_when_valkey_unreachable() {
     assert_eq!(routes[0].active_epoch, 4);
     assert_eq!(routes[0].owner_node, "worker-target");
 
-    // Stale pruned VM must still reject epoch-2 replay.
-    let replay = make_upsert_req(
+    // Bulk fallback resync pruning must NOT poison epoch_watermarks: if a live
+    // VM was temporarily absent from a fallback snapshot, re-syncing it at the
+    // same epoch must succeed without StaleEpoch fencing.
+    let resync_same_epoch = make_upsert_req(
         &authority,
         "vm-stale-before-outage",
         "org-fb",
@@ -994,7 +1048,10 @@ async fn overlay_pubsub_orchestration_pull_fallback_when_valkey_unreachable() {
         "worker-old",
         Ipv4Addr::new(10, 60, 0, 1),
     );
-    assert!(manager.sync_overlay_route(replay).is_err());
+    assert!(
+        manager.sync_overlay_route(resync_same_epoch).is_ok(),
+        "bulk fallback prune must not poison epoch_watermarks with StaleEpoch"
+    );
 
     let _ = shutdown_tx.send(true);
     tokio::time::timeout(Duration::from_secs(1), sub_handle)
@@ -1011,11 +1068,13 @@ async fn overlay_pubsub_subscriber_ping_keepalive_keeps_healthy_socket_and_recon
     let port = listener.local_addr().expect("addr").port();
     let (tx, _) = broadcast::channel::<(String, String)>(64);
     let store: MockHashStore = Arc::new(StdMutex::new(HashMap::new()));
+    let tombstones: MockTombstoneStore = Arc::new(StdMutex::new(HashMap::new()));
     let subscribe_conns = Arc::new(AtomicUsize::new(0));
     let pings_answered = Arc::new(AtomicUsize::new(0));
     let subscribe_conns_srv = Arc::clone(&subscribe_conns);
     let pings_answered_srv = Arc::clone(&pings_answered);
     let store_srv = Arc::clone(&store);
+    let tombstones_srv = Arc::clone(&tombstones);
 
     // Mock broker:
     // - Connection 1 (SUBSCRIBE): accepts SUBSCRIBE, then blackholes (ignores PING,
@@ -1026,6 +1085,7 @@ async fn overlay_pubsub_subscriber_ping_keepalive_keeps_healthy_socket_and_recon
         while let Ok((stream, _)) = listener.accept().await {
             let tx = tx.clone();
             let store = Arc::clone(&store_srv);
+            let tombstones = Arc::clone(&tombstones_srv);
             let subscribe_conns = Arc::clone(&subscribe_conns_srv);
             let pings_answered = Arc::clone(&pings_answered_srv);
             tokio::spawn(async move {
@@ -1042,7 +1102,7 @@ async fn overlay_pubsub_subscriber_ping_keepalive_keeps_healthy_socket_and_recon
                                 .write_all(format!(":{receivers}\r\n").as_bytes())
                                 .await;
                         }
-                        "EVAL" => match eval_mock_lua(&cmd, &store, &tx) {
+                        "EVAL" => match eval_mock_lua(&cmd, &store, &tombstones, &tx) {
                             Ok(receivers) => {
                                 let _ = writer
                                     .write_all(format!(":{receivers}\r\n").as_bytes())
@@ -1189,4 +1249,437 @@ async fn overlay_pubsub_subscriber_ping_keepalive_keeps_healthy_socket_and_recon
         .expect("subscriber exits on shutdown")
         .expect("join ok");
     broker_task.abort();
+}
+
+fn make_upsert_req_at(
+    authority: &EpochAuthority,
+    vm_id: &str,
+    org_id: &str,
+    vip: Ipv4Addr,
+    epoch: u64,
+    owner: (&str, Ipv4Addr),
+    issued_at_unix_secs: i64,
+) -> SyncOverlayRouteRequest {
+    let (owner_node, owner_node_ip) = owner;
+    let cert = authority
+        .issue_certificate(EpochIssueParams {
+            vm_id: vm_id.into(),
+            organization_id: org_id.into(),
+            tenant_vni: derive_tenant_vni(org_id),
+            virtual_ip: vip,
+            epoch,
+            owner_node: owner_node.into(),
+            previous_owner_node: None,
+            migration_id: format!("mig-{vm_id}-e{epoch}"),
+            now_unix_secs: issued_at_unix_secs,
+            ttl_secs: DEFAULT_EPOCH_CERT_TTL_SECS,
+        })
+        .expect("issue cert");
+    SyncOverlayRouteRequest {
+        certificate: cert,
+        owner_node_ip,
+        geneve_port: DEFAULT_GENEVE_PORT,
+    }
+}
+
+#[tokio::test]
+async fn live_vm_older_than_10m_survives_valkey_reconnect_resync_without_prune_or_watermark_poison()
+{
+    let broker = spawn_mock_valkey_pubsub().await;
+    let authority = EpochAuthority::generate();
+    let (_dir_existing, existing_worker) = new_test_manager("worker-existing", &authority);
+    let (_dir_fresh, fresh_worker) = new_test_manager("worker-fresh", &authority);
+
+    let vip = Ipv4Addr::new(100, 96, 40, 1);
+    let vni = derive_tenant_vni("org-longlived");
+    let field = overlay_state_field(vni, vip);
+
+    // Install the VM on `existing_worker` while its epoch-2 cert was fresh.
+    let fresh_install = make_upsert_req(
+        &authority,
+        "vm-longlived-1",
+        "org-longlived",
+        vip,
+        2,
+        "worker-a",
+        Ipv4Addr::new(10, 60, 0, 11),
+    );
+    existing_worker
+        .sync_overlay_route(fresh_install)
+        .expect("install live vm");
+
+    // In Valkey, the stored certificate was minted >10 minutes ago (660s ago,
+    // well past the 300s DEFAULT_EPOCH_CERT_TTL_SECS).
+    let old_issued_at = OffsetDateTime::now_utc().unix_timestamp() - 660;
+    let aged_valkey_req = make_upsert_req_at(
+        &authority,
+        "vm-longlived-1",
+        "org-longlived",
+        vip,
+        2,
+        ("worker-a", Ipv4Addr::new(10, 60, 0, 11)),
+        old_issued_at,
+    );
+    broker.insert_raw_state(
+        OVERLAY_STATE_HASH_KEY,
+        field,
+        serde_json::to_string(&aged_valkey_req).expect("encode aged route"),
+    );
+
+    let endpoint =
+        OverlayPubSubEndpoint::parse(&format!("valkey://127.0.0.1:{}", broker.port), None)
+            .expect("ep");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let sub_existing = spawn_overlay_pubsub_subscriber(
+        endpoint.clone(),
+        Arc::clone(&existing_worker),
+        shutdown_rx.clone(),
+    );
+    let sub_fresh =
+        spawn_overlay_pubsub_subscriber(endpoint, Arc::clone(&fresh_worker), shutdown_rx);
+
+    for _ in 0..80 {
+        if broker.hgetall_count.load(Ordering::SeqCst) >= 2
+            && fresh_worker.list_overlay_routes().routes.len() == 1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Existing worker MUST keep its live >10m old VM without pruning or poisoning.
+    let existing_routes = existing_worker.list_overlay_routes().routes;
+    assert_eq!(existing_routes.len(), 1);
+    assert_eq!(existing_routes[0].vm_id, "vm-longlived-1");
+    assert_eq!(existing_routes[0].active_epoch, 2);
+
+    // Fresh worker MUST also learn the live >10m old VM from HGETALL.
+    let fresh_routes = fresh_worker.list_overlay_routes().routes;
+    assert_eq!(fresh_routes.len(), 1);
+    assert_eq!(fresh_routes[0].vm_id, "vm-longlived-1");
+    assert_eq!(fresh_routes[0].active_epoch, 2);
+
+    // Neither worker's watermark map should have been poisoned by resync.
+    let next_epoch = make_upsert_req(
+        &authority,
+        "vm-longlived-1",
+        "org-longlived",
+        vip,
+        3,
+        "worker-b",
+        Ipv4Addr::new(10, 60, 0, 12),
+    );
+    existing_worker
+        .sync_overlay_route(next_epoch.clone())
+        .expect("future migration epoch 3 succeeds on existing worker");
+    fresh_worker
+        .sync_overlay_route(next_epoch)
+        .expect("future migration epoch 3 succeeds on fresh worker");
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(1), sub_existing).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), sub_fresh).await;
+    broker.task.abort();
+}
+
+#[tokio::test]
+async fn empty_valkey_restart_and_fallback_resync_do_not_fence_live_vms_with_stale_epoch() {
+    let broker = spawn_mock_valkey_pubsub().await;
+    let authority = EpochAuthority::generate();
+    let (_dir, manager) = new_test_manager("worker-restart-safe", &authority);
+
+    let vip = Ipv4Addr::new(100, 96, 41, 1);
+    let live_vm = make_upsert_req(
+        &authority,
+        "vm-survives-restart",
+        "org-restart",
+        vip,
+        3,
+        "worker-a",
+        Ipv4Addr::new(10, 60, 0, 21),
+    );
+    let endpoint =
+        OverlayPubSubEndpoint::parse(&format!("valkey://127.0.0.1:{}", broker.port), None)
+            .expect("ep");
+    let publisher = OverlayPubSubPublisher::new(endpoint.clone());
+    publisher
+        .publish_upsert(&live_vm)
+        .await
+        .expect("seed live vm");
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let sub_handle = spawn_overlay_pubsub_subscriber(endpoint, Arc::clone(&manager), shutdown_rx);
+
+    for _ in 0..80 {
+        if manager.list_overlay_routes().routes.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(manager.list_overlay_routes().routes.len(), 1);
+    let hgetall_before = broker.hgetall_count.load(Ordering::SeqCst);
+
+    // Simulate Valkey restart wiping its in-memory state hash + dropping subscriber.
+    broker.simulate_restart_wipe();
+    broker.set_subscriber_partitioned(true);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    broker.set_subscriber_partitioned(false);
+
+    for _ in 0..100 {
+        if broker.hgetall_count.load(Ordering::SeqCst) > hgetall_before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(broker.hgetall_count.load(Ordering::SeqCst) > hgetall_before);
+
+    // Empty Valkey restart snapshot must NOT wipe live local routes!
+    let routes = manager.list_overlay_routes().routes;
+    assert_eq!(
+        routes.len(),
+        1,
+        "empty Valkey restart snapshot must not prune live local routes"
+    );
+    assert_eq!(routes[0].vm_id, "vm-survives-restart");
+    assert_eq!(routes[0].active_epoch, 3);
+
+    // Now simulate a partial/racy fallback snapshot containing only another VM
+    // (temporarily omitting `vm-survives-restart`). It prunes the route diff
+    // WITHOUT poisoning `epoch_watermarks`, so re-syncing `vm-survives-restart`
+    // at the SAME epoch 3 must NOT fail with StaleEpoch.
+    let other_vm = make_upsert_req(
+        &authority,
+        "vm-other",
+        "org-restart",
+        Ipv4Addr::new(100, 96, 41, 2),
+        1,
+        "worker-b",
+        Ipv4Addr::new(10, 60, 0, 22),
+    );
+    let report = manager.reconcile_overlay_snapshot(vec![other_vm]);
+    assert_eq!(report.pruned, 1);
+    manager
+        .sync_overlay_route(live_vm.clone())
+        .expect("re-syncing live VM at same epoch after resync diff must not fail with StaleEpoch");
+
+    // In contrast, an explicit authoritative Remove DOES advance the watermark
+    // and permanently fences stale epoch <= 3.
+    let explicit_rm = make_remove_req(
+        &authority,
+        "vm-survives-restart",
+        "org-restart",
+        vip,
+        3,
+        "worker-a",
+    );
+    manager
+        .remove_overlay_route(explicit_rm)
+        .expect("explicit remove");
+    assert!(matches!(
+        manager.sync_overlay_route(live_vm),
+        Err(crate::error::WorkerError::StaleEpoch { .. })
+    ));
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(1), sub_handle).await;
+    broker.task.abort();
+}
+
+#[tokio::test]
+async fn vip_reuse_after_missed_remove_cleanly_switches_to_new_vm_id() {
+    let broker = spawn_mock_valkey_pubsub().await;
+    let authority = EpochAuthority::generate();
+    let (_dir, manager) = new_test_manager("worker-vip-reuse", &authority);
+
+    let shared_vip = Ipv4Addr::new(100, 96, 42, 7);
+    let endpoint =
+        OverlayPubSubEndpoint::parse(&format!("valkey://127.0.0.1:{}", broker.port), None)
+            .expect("ep");
+    let publisher = OverlayPubSubPublisher::new(endpoint.clone());
+
+    // Initial owner `vm-dead` at epoch 4.
+    let dead_vm = make_upsert_req(
+        &authority,
+        "vm-dead",
+        "org-reuse",
+        shared_vip,
+        4,
+        "worker-a",
+        Ipv4Addr::new(10, 60, 0, 31),
+    );
+    publisher.publish_upsert(&dead_vm).await.expect("seed dead");
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let sub_handle = spawn_overlay_pubsub_subscriber(endpoint, Arc::clone(&manager), shutdown_rx);
+
+    for _ in 0..80 {
+        if manager.list_overlay_routes().routes.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(manager.list_overlay_routes().routes[0].vm_id, "vm-dead");
+    let hgetall_before = broker.hgetall_count.load(Ordering::SeqCst);
+
+    // Partition worker so it misses `Remove(vm-dead, epoch 4)` and `Upsert(vm-new, epoch 1)`.
+    broker.set_subscriber_partitioned(true);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let rm_dead = make_remove_req(
+        &authority,
+        "vm-dead",
+        "org-reuse",
+        shared_vip,
+        4,
+        "worker-a",
+    );
+    publisher.publish_remove(&rm_dead).await.expect("rm dead");
+
+    let new_vm = make_upsert_req(
+        &authority,
+        "vm-new",
+        "org-reuse",
+        shared_vip,
+        1,
+        "worker-b",
+        Ipv4Addr::new(10, 60, 0, 32),
+    );
+    publisher
+        .publish_upsert(&new_vm)
+        .await
+        .expect("upsert new vm reusing vip");
+
+    // Heal partition: worker reconnects, runs HGETALL, and MUST switch cleanly
+    // from `vm-dead` (epoch 4) to `vm-new` (epoch 1) on `shared_vip`.
+    broker.set_subscriber_partitioned(false);
+    for _ in 0..100 {
+        if broker.hgetall_count.load(Ordering::SeqCst) > hgetall_before {
+            let routes = manager.list_overlay_routes().routes;
+            if routes.len() == 1 && routes[0].vm_id == "vm-new" {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let routes = manager.list_overlay_routes().routes;
+    assert_eq!(routes.len(), 1);
+    assert_eq!(
+        routes[0].vm_id, "vm-new",
+        "VIP reuse after missed Remove must cleanly switch from dead VM to new VM"
+    );
+    assert_eq!(routes[0].active_epoch, 1);
+    assert_eq!(routes[0].owner_node, "worker-b");
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(1), sub_handle).await;
+    broker.task.abort();
+}
+
+#[tokio::test]
+async fn lua_scripts_prevent_hdel_resurrection_and_protect_vip_reuse() {
+    let broker = spawn_mock_valkey_pubsub().await;
+    let authority = EpochAuthority::generate();
+    let endpoint =
+        OverlayPubSubEndpoint::parse(&format!("valkey://127.0.0.1:{}", broker.port), None)
+            .expect("ep");
+    let publisher = OverlayPubSubPublisher::new(endpoint);
+
+    let vip = Ipv4Addr::new(100, 96, 43, 1);
+    let field = overlay_state_field(derive_tenant_vni("org-lua-guard"), vip);
+
+    // 1. Upsert vm-old at epoch 5, then Remove at epoch 5.
+    let old_e5 = make_upsert_req(
+        &authority,
+        "vm-old",
+        "org-lua-guard",
+        vip,
+        5,
+        "worker-a",
+        Ipv4Addr::new(10, 60, 0, 1),
+    );
+    publisher.publish_upsert(&old_e5).await.expect("upsert old");
+    let rm_old_e5 = make_remove_req(&authority, "vm-old", "org-lua-guard", vip, 5, "worker-a");
+    publisher
+        .publish_remove(&rm_old_e5)
+        .await
+        .expect("remove old");
+    assert!(
+        !broker
+            .stored_fields(OVERLAY_STATE_HASH_KEY)
+            .contains_key(&field)
+    );
+
+    // 2. Delayed upsert for vm-old at epoch 5 must NOT resurrect the HDELed entry.
+    assert_eq!(
+        publisher
+            .publish_upsert(&old_e5)
+            .await
+            .expect("delayed upsert old"),
+        0
+    );
+    assert!(
+        !broker
+            .stored_fields(OVERLAY_STATE_HASH_KEY)
+            .contains_key(&field)
+    );
+
+    // 3. New VM `vm-new` reuses the VIP at epoch 1 -> must succeed.
+    let new_e1 = make_upsert_req(
+        &authority,
+        "vm-new",
+        "org-lua-guard",
+        vip,
+        1,
+        "worker-b",
+        Ipv4Addr::new(10, 60, 0, 2),
+    );
+    publisher
+        .publish_upsert(&new_e1)
+        .await
+        .expect("upsert new vip owner");
+    let stored = broker.stored_fields(OVERLAY_STATE_HASH_KEY);
+    let stored_req: SyncOverlayRouteRequest =
+        serde_json::from_str(stored.get(&field).expect("vm-new stored")).expect("decode");
+    assert_eq!(stored_req.certificate.vm_id, "vm-new");
+    assert_eq!(stored_req.certificate.epoch, 1);
+
+    // 4. Delayed Remove for `vm-old` at epoch 5 must NOT delete `vm-new`!
+    publisher
+        .publish_remove(&rm_old_e5)
+        .await
+        .expect("delayed remove old");
+    let stored_after = broker.stored_fields(OVERLAY_STATE_HASH_KEY);
+    let stored_req: SyncOverlayRouteRequest =
+        serde_json::from_str(stored_after.get(&field).expect("vm-new still stored"))
+            .expect("decode");
+    assert_eq!(stored_req.certificate.vm_id, "vm-new");
+
+    broker.task.abort();
+}
+
+#[test]
+fn overlay_pull_fallback_validates_host_path_and_tls_errors() {
+    assert!(OverlayPullFallback::parse("https://", None).is_err());
+    assert!(OverlayPullFallback::parse("http://:8080", None).is_err());
+
+    let already_full =
+        OverlayPullFallback::parse("https://orch.internal:8443/v1/overlay/routes", None)
+            .expect("parse full path");
+    assert_eq!(
+        already_full.routes_url(),
+        "https://orch.internal:8443/v1/overlay/routes"
+    );
+
+    let missing_tls = OverlayPullFallback::parse("https://orch.internal:8443", None)
+        .expect("parse https")
+        .with_tls(Some(PeerTlsConfig {
+            ca_cert_path: PathBuf::from("/nonexistent/ca.pem"),
+            client_cert_path: PathBuf::from("/nonexistent/client.pem"),
+            client_key_path: PathBuf::from("/nonexistent/client.key"),
+        }));
+    assert!(
+        missing_tls.build_http_client().is_err(),
+        "missing TLS files must surface an error rather than silently falling back"
+    );
 }

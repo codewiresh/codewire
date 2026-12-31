@@ -1152,7 +1152,8 @@ async fn run_worker() -> anyhow::Result<()> {
         && let Some(valkey_endpoint) =
             codewire_metal_worker::overlay_pubsub::OverlayPubSubEndpoint::from_env()
     {
-        let fallback = codewire_metal_worker::overlay_pubsub::OverlayPullFallback::from_env();
+        let fallback = codewire_metal_worker::overlay_pubsub::OverlayPullFallback::from_env()
+            .map(|fb| fb.with_tls(peer_tls_config.clone()));
         tracing::info!(
             host = %valkey_endpoint.host,
             port = valkey_endpoint.port,

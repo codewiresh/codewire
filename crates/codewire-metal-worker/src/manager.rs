@@ -1780,19 +1780,32 @@ impl MetalVmManager {
         overlay.verify_certificate(cert, OffsetDateTime::now_utc().unix_timestamp())
     }
 
-    /// Prune local overlay routes absent from `authoritative_keys`, preserving
-    /// all monotonic epoch watermarks so removed routes cannot be resurrected
-    /// by stale certificates.
+    /// Prune local overlay routes whose `(key, vm_id)` pair is absent from
+    /// `authoritative_owners` without writing or poisoning `epoch_watermarks`.
     pub fn prune_stale_overlay_routes(
         &self,
-        authoritative_keys: &std::collections::HashSet<crate::overlay::OverlayRouteKey>,
+        authoritative_owners: &std::collections::HashMap<crate::overlay::OverlayRouteKey, String>,
     ) -> usize {
         match &self.overlay {
-            Some(overlay) => overlay.prune_stale_routes(
-                authoritative_keys,
-                OffsetDateTime::now_utc().unix_timestamp(),
-            ),
+            Some(overlay) => overlay.prune_stale_routes(authoritative_owners),
             None => 0,
+        }
+    }
+
+    /// Reconcile a full-state overlay route snapshot (Valkey `HGETALL` or
+    /// orchestration fallback) in a single pass, verifying each Ed25519
+    /// signature once without enforcing short-lived TTL expiry, pruning stale
+    /// `(key, vm_id)` entries before upserting, and never poisoning
+    /// `epoch_watermarks`.
+    pub fn reconcile_overlay_snapshot(
+        &self,
+        routes: Vec<SyncOverlayRouteRequest>,
+    ) -> crate::overlay::OverlayReconcileReport {
+        match &self.overlay {
+            Some(overlay) => {
+                overlay.reconcile_snapshot(routes, OffsetDateTime::now_utc().unix_timestamp())
+            }
+            None => crate::overlay::OverlayReconcileReport::default(),
         }
     }
 

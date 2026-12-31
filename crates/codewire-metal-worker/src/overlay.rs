@@ -25,7 +25,7 @@ use time::OffsetDateTime;
 
 use crate::epoch_watermark::EpochWatermarkMap;
 use crate::error::WorkerError;
-use crate::migration::{EpochCertificate, EpochVerifier};
+use crate::migration::{EpochCertificate, EpochVerifier, SyncOverlayRouteRequest};
 
 /// Standard UDP port for Geneve encapsulation between Talos metal workers.
 pub const DEFAULT_GENEVE_PORT: u16 = 6_081;
@@ -152,6 +152,15 @@ pub struct OverlayRouteUpdate {
     pub entry: OverlayRouteEntry,
 }
 
+/// Summary of a single-pass full-state overlay snapshot reconciliation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OverlayReconcileReport {
+    pub authoritative: usize,
+    pub upserted: usize,
+    pub pruned: usize,
+    pub invalid: usize,
+}
+
 /// Abstract eBPF-ready overlay dataplane managing tenant-scoped virtual-IP
 /// routes and cryptographic epoch fencing across Talos metal workers.
 pub trait OverlayDataplane: Send + Sync {
@@ -195,14 +204,27 @@ pub trait OverlayDataplane: Send + Sync {
         now_unix_secs: i64,
     ) -> Result<(), WorkerError>;
 
-    /// Prune local routes whose `(tenant_vni, virtual_ip)` key is absent from
-    /// `authoritative_keys`, preserving monotonic epoch watermarks so removed
-    /// routes can never be resurrected by stale certificates.
-    fn prune_stale_routes(
+    /// Prune local routes whose `(key, vm_id)` pair is absent from
+    /// `authoritative_owners` without writing or poisoning `epoch_watermarks`.
+    fn prune_stale_routes(&self, authoritative_owners: &HashMap<OverlayRouteKey, String>) -> usize;
+
+    /// Reconcile a full-state overlay snapshot (Valkey `HGETALL` or
+    /// orchestration fallback) in a single pass:
+    ///
+    /// 1. Verify each certificate's Ed25519 signature and tenant VNI once,
+    ///    ignoring short-lived TTL expiry so live VMs older than 5 minutes are
+    ///    never rejected or pruned on reconnect resync.
+    /// 2. When the verified snapshot is non-empty, prune local routes whose
+    ///    `(key, vm_id)` does not match the snapshot before applying upserts
+    ///    (handling VIP reuse after a missed `Remove`), without poisoning
+    ///    `epoch_watermarks`.
+    /// 3. Apply verified upserts without re-verifying Ed25519 signatures,
+    ///    preserving higher local epochs and explicit-`Remove` watermarks.
+    fn reconcile_snapshot(
         &self,
-        authoritative_keys: &HashSet<OverlayRouteKey>,
+        routes: Vec<SyncOverlayRouteRequest>,
         now_unix_secs: i64,
-    ) -> usize;
+    ) -> OverlayReconcileReport;
 
     /// Export a deterministic snapshot of all `(OverlayRouteKey, OverlayRouteValue)`
     /// entries ready to program into an `aya::maps::HashMap`.
@@ -272,25 +294,9 @@ impl InMemoryOverlayDataplane {
             .epoch_watermarks
             .len()
     }
-}
 
-impl std::fmt::Debug for OverlayTableState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OverlayTableState")
-            .field("route_count", &self.routes.len())
-            .finish()
-    }
-}
-
-impl OverlayDataplane for InMemoryOverlayDataplane {
-    fn upsert_route(
-        &self,
-        cert: &EpochCertificate,
-        owner_node_ip: Ipv4Addr,
-        geneve_port: u16,
-        now_unix_secs: i64,
-    ) -> Result<OverlayRouteUpdate, WorkerError> {
-        self.verifier.verify_certificate(cert, now_unix_secs)?;
+    fn verify_certificate_for_resync(&self, cert: &EpochCertificate) -> Result<(), WorkerError> {
+        self.verifier.verify_certificate_ignoring_expiry(cert)?;
         let expected_vni = derive_tenant_vni(&cert.organization_id);
         if cert.tenant_vni != expected_vni {
             return Err(WorkerError::EpochFencingViolation(format!(
@@ -298,12 +304,20 @@ impl OverlayDataplane for InMemoryOverlayDataplane {
                 cert.tenant_vni, cert.organization_id, expected_vni
             )));
         }
+        Ok(())
+    }
 
+    fn upsert_verified_locked(
+        state: &mut OverlayTableState,
+        cert: &EpochCertificate,
+        owner_node_ip: Ipv4Addr,
+        geneve_port: u16,
+        now_unix_secs: i64,
+    ) -> Result<OverlayRouteUpdate, WorkerError> {
         let key = OverlayRouteKey::new(cert.tenant_vni, cert.virtual_ip);
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
 
-        // Enforce global monotonic watermark per VM so replay of an older
-        // epoch certificate is unconditionally refused even after teardown.
+        // Enforce monotonic watermark recorded by explicit authoritative Remove
+        // events so a deleted VM cannot be resurrected by stale certificates.
         let is_active = state.vm_index.contains_key(&cert.vm_id);
         if let Some(watermark) =
             state
@@ -372,23 +386,34 @@ impl OverlayDataplane for InMemoryOverlayDataplane {
 
         state.routes.insert(key, entry.clone());
         state.vm_index.insert(cert.vm_id.clone(), key);
-        let OverlayTableState {
-            vm_index,
-            epoch_watermarks,
-            ..
-        } = &mut *state;
-        epoch_watermarks.record_with_protected(
-            cert.vm_id.clone(),
-            cert.epoch,
-            now_unix_secs,
-            |id| vm_index.contains_key(id),
-        );
 
         Ok(OverlayRouteUpdate {
             previous_owner_node,
             previous_epoch,
             entry,
         })
+    }
+}
+
+impl std::fmt::Debug for OverlayTableState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OverlayTableState")
+            .field("route_count", &self.routes.len())
+            .finish()
+    }
+}
+
+impl OverlayDataplane for InMemoryOverlayDataplane {
+    fn upsert_route(
+        &self,
+        cert: &EpochCertificate,
+        owner_node_ip: Ipv4Addr,
+        geneve_port: u16,
+        now_unix_secs: i64,
+    ) -> Result<OverlayRouteUpdate, WorkerError> {
+        self.verify_certificate(cert, now_unix_secs)?;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::upsert_verified_locked(&mut state, cert, owner_node_ip, geneve_port, now_unix_secs)
     }
 
     fn lookup_route(&self, tenant_vni: u32, virtual_ip: Ipv4Addr) -> Option<OverlayRouteEntry> {
@@ -444,7 +469,7 @@ impl OverlayDataplane for InMemoryOverlayDataplane {
     }
 
     fn remove_route(&self, cert: &EpochCertificate, now_unix_secs: i64) -> Result<(), WorkerError> {
-        self.verifier.verify_certificate(cert, now_unix_secs)?;
+        self.verify_certificate(cert, now_unix_secs)?;
         let key = OverlayRouteKey::new(cert.tenant_vni, cert.virtual_ip);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(existing) = state.routes.get(&key) {
@@ -463,18 +488,20 @@ impl OverlayDataplane for InMemoryOverlayDataplane {
             }
             state.routes.remove(&key);
             state.vm_index.remove(&cert.vm_id);
-            let OverlayTableState {
-                vm_index,
-                epoch_watermarks,
-                ..
-            } = &mut *state;
-            epoch_watermarks.record_with_protected(
-                cert.vm_id.clone(),
-                cert.epoch,
-                now_unix_secs,
-                |id| vm_index.contains_key(id),
-            );
         }
+        // Only explicit authoritative Remove events advance monotonic
+        // watermarks so bulk resync diffs can never fence live VMs.
+        let OverlayTableState {
+            vm_index,
+            epoch_watermarks,
+            ..
+        } = &mut *state;
+        epoch_watermarks.record_with_protected(
+            cert.vm_id.clone(),
+            cert.epoch,
+            now_unix_secs,
+            |id| vm_index.contains_key(id),
+        );
         Ok(())
     }
 
@@ -494,17 +521,13 @@ impl OverlayDataplane for InMemoryOverlayDataplane {
         Ok(())
     }
 
-    fn prune_stale_routes(
-        &self,
-        authoritative_keys: &HashSet<OverlayRouteKey>,
-        now_unix_secs: i64,
-    ) -> usize {
+    fn prune_stale_routes(&self, authoritative_owners: &HashMap<OverlayRouteKey, String>) -> usize {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let stale_keys: Vec<OverlayRouteKey> = state
             .routes
-            .keys()
-            .copied()
-            .filter(|k| !authoritative_keys.contains(k))
+            .iter()
+            .filter(|(k, entry)| authoritative_owners.get(k) != Some(&entry.vm_id))
+            .map(|(k, _)| *k)
             .collect();
         let mut pruned = 0_usize;
         for key in stale_keys {
@@ -512,21 +535,99 @@ impl OverlayDataplane for InMemoryOverlayDataplane {
                 if state.vm_index.get(&entry.vm_id) == Some(&key) {
                     state.vm_index.remove(&entry.vm_id);
                 }
-                let OverlayTableState {
-                    vm_index,
-                    epoch_watermarks,
-                    ..
-                } = &mut *state;
-                epoch_watermarks.record_with_protected(
-                    entry.vm_id,
-                    entry.active_epoch,
-                    now_unix_secs,
-                    |id| vm_index.contains_key(id),
-                );
                 pruned += 1;
             }
         }
         pruned
+    }
+
+    fn reconcile_snapshot(
+        &self,
+        routes: Vec<SyncOverlayRouteRequest>,
+        now_unix_secs: i64,
+    ) -> OverlayReconcileReport {
+        let mut verified = Vec::with_capacity(routes.len());
+        let mut invalid = 0_usize;
+        for req in routes {
+            if let Err(err) = self.verify_certificate_for_resync(&req.certificate) {
+                tracing::warn!(
+                    vm_id = %req.certificate.vm_id,
+                    epoch = req.certificate.epoch,
+                    error = %err,
+                    "ignoring overlay resync route with invalid epoch certificate"
+                );
+                invalid += 1;
+                continue;
+            }
+            verified.push(req);
+        }
+
+        let mut authoritative: HashMap<OverlayRouteKey, String> =
+            HashMap::with_capacity(verified.len());
+        for req in &verified {
+            let key = OverlayRouteKey::new(req.certificate.tenant_vni, req.certificate.virtual_ip);
+            authoritative.insert(key, req.certificate.vm_id.clone());
+        }
+
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+
+        // Prune stale `(key, vm_id)` entries before upserting so VIP reuse
+        // after a missed Remove replaces the dead VM cleanly. Skip pruning on
+        // an empty snapshot (e.g. Valkey restart) so live VMs are never wiped
+        // or fenced.
+        let mut pruned = 0_usize;
+        if !authoritative.is_empty() {
+            let stale_keys: Vec<OverlayRouteKey> = state
+                .routes
+                .iter()
+                .filter(|(k, entry)| authoritative.get(k) != Some(&entry.vm_id))
+                .map(|(k, _)| *k)
+                .collect();
+            for key in stale_keys {
+                if let Some(entry) = state.routes.remove(&key) {
+                    if state.vm_index.get(&entry.vm_id) == Some(&key) {
+                        state.vm_index.remove(&entry.vm_id);
+                    }
+                    pruned += 1;
+                }
+            }
+        }
+
+        let mut upserted = 0_usize;
+        for req in verified {
+            let vm_id = req.certificate.vm_id.clone();
+            let epoch = req.certificate.epoch;
+            match Self::upsert_verified_locked(
+                &mut state,
+                &req.certificate,
+                req.owner_node_ip,
+                req.geneve_port,
+                now_unix_secs,
+            ) {
+                Ok(_) => {
+                    upserted += 1;
+                }
+                Err(WorkerError::StaleEpoch { .. }) => {
+                    // Local route or explicit-Remove watermark is already at
+                    // >= this epoch; keep local state without regressing.
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        vm_id = %vm_id,
+                        epoch,
+                        error = %err,
+                        "overlay resync route upsert rejected"
+                    );
+                }
+            }
+        }
+
+        OverlayReconcileReport {
+            authoritative: authoritative.len(),
+            upserted,
+            pruned,
+            invalid,
+        }
     }
 
     fn export_bpf_map_entries(&self) -> Vec<(OverlayRouteKey, OverlayRouteValue)> {
