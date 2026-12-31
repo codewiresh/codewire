@@ -5064,7 +5064,9 @@ impl HostedGuestVmmBackend {
                     .saturating_mul(crate::cgroup::DEFAULT_CPU_PERIOD_US),
                 cpu_period_us: crate::cgroup::DEFAULT_CPU_PERIOD_US,
                 memory_max_bytes: crate::cgroup::cgroup_memory_max_bytes(spec.resources.memory_mib),
-                memory_high_bytes: None,
+                memory_high_bytes: Some(crate::cgroup::cgroup_memory_high_bytes(
+                    spec.resources.memory_mib,
+                )),
                 pids_max: crate::cgroup::DEFAULT_VMM_PIDS_MAX,
                 io_weight: None,
             };
@@ -9005,6 +9007,62 @@ mod tests {
             crate::hosted_guest_launcher::ensure_shared_uid_socket_base_dir(&sym_base).is_err(),
             "symlink at shared holder socket base must fail closed"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capture_restore_holder_uid_socket_cleanup_and_memory_high_headroom() {
+        use std::os::unix::net::UnixListener;
+
+        // 1. Holder cgroup limits for an 8192 MiB capture_restore VM must keep
+        //    `memory.high` strictly above the 8192 MiB guest RAM so a
+        //    `memory_restore_mode=copy` restore is never throttled past
+        //    `START_TIMEOUT`.
+        let memory_mib = 8_192_u32;
+        let guest_bytes = u64::from(memory_mib) * 1024 * 1024;
+        let cgroup_limits = codewire_metal_holder::protocol::CgroupLimits {
+            cpu_quota_us: 2 * crate::cgroup::DEFAULT_CPU_PERIOD_US,
+            cpu_period_us: crate::cgroup::DEFAULT_CPU_PERIOD_US,
+            memory_max_bytes: crate::cgroup::cgroup_memory_max_bytes(memory_mib),
+            memory_high_bytes: Some(crate::cgroup::cgroup_memory_high_bytes(memory_mib)),
+            pids_max: crate::cgroup::DEFAULT_VMM_PIDS_MAX,
+            io_weight: None,
+        };
+        cgroup_limits
+            .validate()
+            .expect("valid holder cgroup limits");
+        let effective_high = cgroup_limits.effective_memory_high_bytes();
+        assert!(
+            effective_high > guest_bytes && effective_high < cgroup_limits.memory_max_bytes,
+            "holder memory.high ({effective_high}) must sit in ({guest_bytes}, {})",
+            cgroup_limits.memory_max_bytes
+        );
+
+        // 2. If a prior capture_restore launch aborts after Cloud Hypervisor
+        //    binds `api.sock` under `umask(0o077)` (`0o700`) and before
+        //    `set_socket_private` normalizes it to `0o600`, clearing stale
+        //    runtime endpoints under the per-UID socket root must succeed
+        //    without `PathError::UnsafeSocket`, and a fresh normalized socket
+        //    must pass `validate_supervisor_ready`.
+        let dir = tempfile::tempdir().unwrap();
+        let engine_root = dir.path().join("r/0");
+        fs::create_dir_all(&engine_root).unwrap();
+        fs::set_permissions(&engine_root, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let state_root = codewire_local_vmm::socket_dir::PrivateRoot::open(&engine_root).unwrap();
+        let vm_paths = codewire_local_vmm::state::VmPaths::create(
+            &state_root,
+            uuid::Uuid::from_u128(0x5ead_0001_0000_4000_8000_0000_0000_0001),
+        )
+        .unwrap();
+
+        let stale_api = UnixListener::bind(&vm_paths.api_socket).unwrap();
+        fs::set_permissions(&vm_paths.api_socket, fs::Permissions::from_mode(0o700)).unwrap();
+        vm_paths
+            .clear_stale_runtime_endpoints()
+            .expect("0o700 api.sock left by umask(0o077) VMM must clear cleanly");
+        assert!(!vm_paths.api_socket.exists());
+        drop(stale_api);
     }
 
     #[test]

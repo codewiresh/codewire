@@ -604,7 +604,9 @@ impl VmmBackend for HolderVmmBackend {
             cpu_quota_us: u64::from(spec.resources.vcpus).saturating_mul(DEFAULT_CPU_PERIOD_US),
             cpu_period_us: DEFAULT_CPU_PERIOD_US,
             memory_max_bytes: cgroup_memory_max_bytes(spec.resources.memory_mib),
-            memory_high_bytes: None,
+            memory_high_bytes: Some(crate::cgroup::cgroup_memory_high_bytes(
+                spec.resources.memory_mib,
+            )),
             pids_max: DEFAULT_VMM_PIDS_MAX,
             io_weight: None,
         };

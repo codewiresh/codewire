@@ -212,6 +212,11 @@ use worker_descriptors::pass_to_worker;
 use worker_frames::WorkerFrames;
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// Checkpoint restores using `memory_restore_mode=copy` (e.g. hotplugged
+/// 8-16 GiB VMs) copy guest RAM before binding `vsock.sock`; allow extra
+/// headroom so healthy restores never hit a premature cold-boot fallback.
+#[cfg(target_os = "linux")]
+const RESTORE_START_TIMEOUT: Duration = Duration::from_secs(30);
 // Guest cleanup can drain daemon, workspace, Docker and network for five
 // seconds each before sync/reboot. One overall bound includes RPC dispatch.
 const GUEST_POWEROFF_TIMEOUT: Duration = Duration::from_secs(30);
@@ -964,10 +969,16 @@ impl CloudHypervisorRunner {
         }
 
         let finalized = async {
-            let (api, hybrid) = wait_for_endpoints(
+            let endpoint_timeout = if prepared.request.checkpoint.is_some() {
+                RESTORE_START_TIMEOUT
+            } else {
+                START_TIMEOUT
+            };
+            let (api, hybrid) = wait_for_endpoints_with_timeout(
                 &prepared.paths,
                 startup.process(),
                 prepared.request.daemon_vsock_port,
+                endpoint_timeout,
             )
             .await?;
             api.ping().await?;

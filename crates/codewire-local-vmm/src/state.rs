@@ -35,6 +35,10 @@ const EXT4_SUPERBLOCK_OFFSET: u64 = 1024;
 const EXT4_SUPERBLOCK_BYTES: usize = 0x78;
 const EXT4_MAGIC_OFFSET: usize = 0x38;
 const EXT4_UUID_OFFSET: usize = 0x68;
+/// Owner-only Unix socket modes produced by VMM children under `umask(0o077)`:
+/// `0o700` at initial `bind(2)` and `0o600` after `set_socket_private` normalizes
+/// a healthy endpoint.
+const VMM_SOCKET_MODES: &[u32] = &[0o600, 0o700];
 
 /// A VM's paths. State, disks and logs live in `vm_dir` under the state
 /// root; its sockets live in a short private per-user directory
@@ -184,27 +188,33 @@ impl VmPaths {
     /// releases before #2735 used are removed with their stale sockets.
     pub fn clear_stale_runtime_endpoints(&self) -> Result<(), StateError> {
         let api = PrivateRoot::open(&self.api_dir)?;
-        api.remove_private_socket(Path::new("api.sock"))?;
+        api.remove_private_socket_with_permissions(Path::new("api.sock"), VMM_SOCKET_MODES)?;
         api.remove_private_regular(Path::new("api.sock.lock"), 0o600)?;
-        PrivateRoot::open(&self.vsock_dir)?.remove_private_socket(Path::new(VSOCK_SOCKET_NAME))?;
+        PrivateRoot::open(&self.vsock_dir)?.remove_private_socket_with_permissions(
+            Path::new(VSOCK_SOCKET_NAME),
+            VMM_SOCKET_MODES,
+        )?;
         let virtiofs = PrivateRoot::open(&self.virtiofs_dir)?;
         for index in 0..MAX_DIRECT_SHARES {
             virtiofs.remove_private_socket_with_permissions(
                 Path::new(&direct_share_socket_name(index)),
-                &[0o600, 0o700],
+                VMM_SOCKET_MODES,
             )?;
             virtiofs
                 .remove_private_regular(Path::new(&direct_share_pid_file_name(index)), 0o600)?;
         }
         let vm = self.open_vm_root()?;
         if let Some(api) = optional_private_directory(&vm, Path::new("api"))? {
-            api.remove_private_socket(Path::new("api.sock"))?;
+            api.remove_private_socket_with_permissions(Path::new("api.sock"), VMM_SOCKET_MODES)?;
             api.remove_private_regular(Path::new("api.sock.lock"), 0o600)?;
             vm.remove_empty_private_directory(Path::new("api"))?;
         }
         if let Some(vsock) = optional_private_directory(&vm, Path::new("vsock"))? {
-            vsock.remove_private_socket(Path::new("vsock.sock"))?;
-            vsock.remove_private_socket(Path::new("v"))?;
+            vsock.remove_private_socket_with_permissions(
+                Path::new("vsock.sock"),
+                VMM_SOCKET_MODES,
+            )?;
+            vsock.remove_private_socket_with_permissions(Path::new("v"), VMM_SOCKET_MODES)?;
             vm.remove_empty_private_directory(Path::new("vsock"))?;
         }
         if let Some(virtiofs) = optional_private_directory(&vm, Path::new("fs"))? {
@@ -718,13 +728,19 @@ pub fn cleanup_trashed_vm(
 
     validate_owned_vm_tree(&vm)?;
     if let Some(api) = optional_private_directory(&vm, Path::new("api"))? {
-        api.remove_private_socket(Path::new("api.sock"))?;
+        api.remove_private_socket_with_permissions(Path::new("api.sock"), VMM_SOCKET_MODES)?;
         api.remove_private_regular(Path::new("api.sock.lock"), 0o600)?;
         vm.remove_empty_private_directory(Path::new("api"))?;
     }
     if let Some(vsock) = optional_private_directory(&vm, Path::new("vsock"))? {
-        vsock.remove_private_socket(Path::new(VSOCK_SOCKET_NAME))?;
-        vsock.remove_private_socket(Path::new(VSOCK_API_PROXY_SOCKET_NAME))?;
+        vsock.remove_private_socket_with_permissions(
+            Path::new(VSOCK_SOCKET_NAME),
+            VMM_SOCKET_MODES,
+        )?;
+        vsock.remove_private_socket_with_permissions(
+            Path::new(VSOCK_API_PROXY_SOCKET_NAME),
+            VMM_SOCKET_MODES,
+        )?;
         vm.remove_empty_private_directory(Path::new("vsock"))?;
     }
     if let Some(virtiofs) = optional_private_directory(&vm, Path::new("fs"))? {
@@ -804,13 +820,19 @@ fn remove_vm_sockets(state_root: &Path, vm_id: Uuid) -> Result<(), StateError> {
         return Ok(());
     };
     if let Some(api) = optional_private_directory(&sockets, Path::new("api"))? {
-        api.remove_private_socket(Path::new("api.sock"))?;
+        api.remove_private_socket_with_permissions(Path::new("api.sock"), VMM_SOCKET_MODES)?;
         api.remove_private_regular(Path::new("api.sock.lock"), 0o600)?;
         sockets.remove_empty_private_directory(Path::new("api"))?;
     }
     if let Some(vsock) = optional_private_directory(&sockets, Path::new("vsock"))? {
-        vsock.remove_private_socket(Path::new(VSOCK_SOCKET_NAME))?;
-        vsock.remove_private_socket(Path::new(VSOCK_API_PROXY_SOCKET_NAME))?;
+        vsock.remove_private_socket_with_permissions(
+            Path::new(VSOCK_SOCKET_NAME),
+            VMM_SOCKET_MODES,
+        )?;
+        vsock.remove_private_socket_with_permissions(
+            Path::new(VSOCK_API_PROXY_SOCKET_NAME),
+            VMM_SOCKET_MODES,
+        )?;
         sockets.remove_empty_private_directory(Path::new("vsock"))?;
     }
     if let Some(virtiofs) = optional_private_directory(&sockets, Path::new("fs"))? {
@@ -1002,7 +1024,10 @@ pub(crate) fn validate_owned_vm_tree(vm: &PrivateRoot) -> Result<(), StateError>
         for (name, mode, socket) in files {
             let relative = Path::new(name);
             if *socket {
-                match SocketIdentity::capture(&root.path().join(relative)) {
+                match SocketIdentity::capture_with_permissions(
+                    &root.path().join(relative),
+                    VMM_SOCKET_MODES,
+                ) {
                     Ok(_) => {}
                     Err(error) if path_error_is_not_found(&error) => {}
                     Err(error) => return Err(error.into()),
@@ -1668,6 +1693,39 @@ mod tests {
             paths.direct_share_socket(MAX_DIRECT_SHARES),
             Err(StateError::InvalidDirectShareIndex(MAX_DIRECT_SHARES))
         ));
+    }
+
+    #[test]
+    fn clear_stale_runtime_endpoints_admits_0700_api_and_vsock_sockets_and_rejects_world_readable()
+    {
+        let (_parent, root) = private_root();
+        let paths = VmPaths::create(&root, Uuid::new_v4()).unwrap();
+
+        // Cloud Hypervisor spawned under `umask(0o077)` binds `api.sock` and
+        // `vsock.sock` with mode `0o700`. If startup aborts or times out
+        // before `wait_for_endpoints` normalizes them to `0o600` (e.g. during
+        // a capture-restore cold-boot fallback), `clear_stale_runtime_endpoints`
+        // must cleanly remove the `0o700` sockets rather than failing with
+        // `PathError::UnsafeSocket`.
+        let api_listener = UnixListener::bind(&paths.api_socket).unwrap();
+        fs::set_permissions(&paths.api_socket, fs::Permissions::from_mode(0o700)).unwrap();
+        let vsock_listener = UnixListener::bind(&paths.vsock_socket).unwrap();
+        fs::set_permissions(&paths.vsock_socket, fs::Permissions::from_mode(0o700)).unwrap();
+
+        paths.clear_stale_runtime_endpoints().unwrap();
+        assert!(!paths.api_socket.exists());
+        assert!(!paths.vsock_socket.exists());
+        drop(api_listener);
+        drop(vsock_listener);
+
+        // Non-owner-only permissions (0o755) must still fail closed.
+        let unsafe_listener = UnixListener::bind(&paths.api_socket).unwrap();
+        fs::set_permissions(&paths.api_socket, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            paths.clear_stale_runtime_endpoints(),
+            Err(StateError::Path(PathError::UnsafeSocket(_)))
+        ));
+        drop(unsafe_listener);
     }
 
     // VM checkpoints are Linux-only (#3803); macOS creates no checkpoints directory.

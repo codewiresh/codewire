@@ -32,6 +32,20 @@ pub const fn cgroup_memory_max_bytes(guest_memory_mib: u32) -> u64 {
         .saturating_mul(1024 * 1024)
 }
 
+/// Compute the per-VM cgroup v2 `memory.high` soft-reclaim threshold (bytes).
+///
+/// Places `memory.high` at the midpoint of the proportional VMM overhead band
+/// (strictly above `guest_memory_mib` and below `memory.max`, 4 KiB aligned) so
+/// a guest using 100% of its allocated RAM — including `memory_restore_mode=copy`
+/// live checkpoint restores — is never throttled by `memory.high`, while
+/// runaway host-side VMM allocations still enter soft reclaim before `memory.max`.
+pub const fn cgroup_memory_high_bytes(guest_memory_mib: u32) -> u64 {
+    let guest_bytes = (guest_memory_mib as u64).saturating_mul(1024 * 1024);
+    let max_bytes = cgroup_memory_max_bytes(guest_memory_mib);
+    let overhead = max_bytes.saturating_sub(guest_bytes);
+    guest_bytes.saturating_add(overhead / 2) & !4095_u64
+}
+
 /// Handle to a created per-VM cgroup v2 directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CgroupHandle {
@@ -1957,6 +1971,37 @@ mod tests {
         };
         let h_updated = mem_mgr.update(&h_inmem, res_16g).unwrap();
         assert_eq!(h_updated.memory_max_bytes, (16_384_u64 + 160) * 1024 * 1024);
+    }
+
+    #[test]
+    fn cgroup_memory_high_exceeds_guest_ram_and_stays_below_memory_max() {
+        for memory_mib in [512_u32, 1_024, 2_048, 4_096, 8_192, 16_384, 32_768] {
+            let guest_bytes = u64::from(memory_mib) * 1024 * 1024;
+            let max_bytes = super::cgroup_memory_max_bytes(memory_mib);
+            let high_bytes = super::cgroup_memory_high_bytes(memory_mib);
+            assert!(
+                high_bytes > guest_bytes,
+                "memory.high ({high_bytes}) must exceed guest RAM ({guest_bytes}) for {memory_mib} MiB so full-RAM copy restores never throttle"
+            );
+            assert!(
+                high_bytes < max_bytes,
+                "memory.high ({high_bytes}) must stay below memory.max ({max_bytes}) for {memory_mib} MiB"
+            );
+            assert_eq!(high_bytes % 4096, 0, "memory.high must be 4 KiB aligned");
+
+            let limits = codewire_metal_holder::protocol::CgroupLimits {
+                cpu_quota_us: 2 * super::DEFAULT_CPU_PERIOD_US,
+                cpu_period_us: super::DEFAULT_CPU_PERIOD_US,
+                memory_max_bytes: max_bytes,
+                memory_high_bytes: Some(high_bytes),
+                pids_max: super::DEFAULT_VMM_PIDS_MAX,
+                io_weight: None,
+            };
+            limits
+                .validate()
+                .expect("holder CgroupLimits must validate");
+            assert_eq!(limits.effective_memory_high_bytes(), high_bytes);
+        }
     }
 
     #[test]
