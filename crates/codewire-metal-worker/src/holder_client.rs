@@ -540,6 +540,23 @@ impl VmmBackend for HolderVmmBackend {
         };
 
         let resp = self.holder.spawn_vm_async(req).await?;
+        struct HolderSpawnGuard<'a> {
+            holder: &'a HolderBridge,
+            vm_id: &'a str,
+            armed: bool,
+        }
+        impl Drop for HolderSpawnGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self.holder.teardown_vm(self.vm_id, Some(0));
+                }
+            }
+        }
+        let mut spawn_guard = HolderSpawnGuard {
+            holder: &self.holder,
+            vm_id: &spec.vm_id,
+            armed: true,
+        };
         let metadata = HolderVmMetadata {
             holder_vm_token: resp.holder_vm_token,
             supervisor_pid: resp.supervisor_pid,
@@ -569,6 +586,7 @@ impl VmmBackend for HolderVmmBackend {
                 .insert(spec.vm_id.clone(), drains);
         }
 
+        spawn_guard.armed = false;
         Ok(VmmHandle {
             pid: resp.supervisor_pid,
             api_socket: ch_args.api_socket,

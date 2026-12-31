@@ -45,7 +45,12 @@ pub const DEFAULT_MAX_INLINE_CAPTURE_OPS: usize = 16;
 pub const INLINE_CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Tight inline budget for same-node live fork (capture + restore) before
 /// handing off to Temporal.
-pub const INLINE_FORK_TIMEOUT: Duration = Duration::from_secs(10);
+pub const INLINE_FORK_TIMEOUT: Duration = Duration::from_secs(15);
+/// Minimum remaining budget required before starting the synchronous inline
+/// target live-restore after `capture_raw` completes. If less than this remains,
+/// hand target create directly to Temporal instead of launching a live-restore
+/// VM that will be cancelled mid-boot.
+const MIN_INLINE_FORK_RESTORE_BUDGET: Duration = Duration::from_secs(3);
 /// Tight inline budget for in-place checkpoint restore before handing off to
 /// Temporal.
 pub const INLINE_CHECKPOINT_RESTORE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -698,7 +703,17 @@ pub async fn fork_local_metal_core(
     }
 
     // Capture is already durable & `ready`. Start the target Sandbox inline
-    // under generation-1 fencing; any fallback here triggers ONLY target create.
+    // under generation-1 fencing only when enough budget remains to finish
+    // synchronous live-restore without cancelling mid-launch; any fallback here
+    // triggers ONLY target create.
+    if deadline.saturating_duration_since(Instant::now()) < MIN_INLINE_FORK_RESTORE_BUDGET {
+        tracing::warn!(
+            fork_capture_id,
+            target_environment_id,
+            "inline metal-v2 live fork capture consumed remaining budget; handing target create to Temporal"
+        );
+        return InlineForkOutcome::TriggerTargetCreate;
+    }
     let run_id = inline_create_active_run_id(target_environment_id);
     let Ok(authority) = ActivityAuthority::claim_inline_creating(
         &wctx.pool,

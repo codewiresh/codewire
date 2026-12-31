@@ -410,7 +410,8 @@ pub mod linux {
 
         fn handle_spawn_vm(&mut self, req: SpawnVmRequest) -> Result<SpawnVmResponse, HolderError> {
             req.validate()?;
-            if self.vms.contains_key(&req.vm_id) {
+            if self.vms.contains_key(&req.vm_id) || self.pending_teardowns.contains_key(&req.vm_id)
+            {
                 return Err(HolderError::VmAlreadyExists(req.vm_id));
             }
 

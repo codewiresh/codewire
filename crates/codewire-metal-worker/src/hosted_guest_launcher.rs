@@ -85,9 +85,54 @@ pub(crate) struct SupervisorChild {
     pub(crate) stdout: Option<ChildStdout>,
     log_buffer: Arc<VmLogBuffer>,
     _stderr_drain: Option<tokio::task::JoinHandle<()>>,
+    /// Armed while this child represents an uncommitted launch so early `?`
+    /// returns or async future cancellation (e.g. HTTP client disconnect on
+    /// `POST /v1/vms?sync_live_restore=true`) tear down the spawned process
+    /// group before `ProvisioningGuard` releases the worker shard slot.
+    /// Disarmed once committed into `ActiveHostedVm` (so graceful worker
+    /// shutdown never tears down live holder-owned VMs) or explicitly stopped.
+    teardown_on_drop: bool,
+}
+
+impl Drop for SupervisorChild {
+    fn drop(&mut self) {
+        if !self.teardown_on_drop {
+            return;
+        }
+        match &mut self.process {
+            SupervisorProcess::Direct {
+                supervisor,
+                vmm_launcher,
+            } => {
+                let _ = supervisor.start_kill();
+                let _ = vmm_launcher.start_kill();
+            }
+            #[cfg(target_os = "linux")]
+            SupervisorProcess::Holder {
+                holder,
+                holder_vm_id,
+                ..
+            } => {
+                if let Err(err) = holder.teardown_vm(holder_vm_id, Some(0)) {
+                    tracing::warn!(
+                        vm_id = %holder_vm_id,
+                        error = %err,
+                        "holder TeardownVm failed while dropping uncommitted hosted supervisor"
+                    );
+                }
+            }
+        }
+    }
 }
 
 impl SupervisorChild {
+    /// Disarm automatic drop teardown once this supervisor is committed into a
+    /// live VM entry (which must survive graceful `cw-metal-worker` restart in
+    /// holder mode) or explicitly stopped.
+    pub(crate) fn disarm_drop_teardown(&mut self) {
+        self.teardown_on_drop = false;
+    }
+
     pub(crate) fn log_buffer(&self) -> Arc<VmLogBuffer> {
         Arc::clone(&self.log_buffer)
     }
@@ -150,6 +195,7 @@ impl SupervisorChild {
     }
 
     pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.teardown_on_drop = false;
         match &mut self.process {
             SupervisorProcess::Direct {
                 supervisor,
@@ -194,6 +240,7 @@ impl SupervisorChild {
             stdout,
             log_buffer,
             _stderr_drain: stderr_drain,
+            teardown_on_drop: false,
         }
     }
 }
@@ -396,6 +443,7 @@ pub(crate) fn spawn_holder_supervisor(
         stdout,
         log_buffer,
         _stderr_drain: stderr_drain,
+        teardown_on_drop: true,
     })
 }
 
@@ -574,14 +622,19 @@ pub(crate) fn spawn_unprivileged_supervisor(
         stdout,
         log_buffer,
         _stderr_drain: stderr_drain,
+        teardown_on_drop: true,
     })
 }
 
-pub(crate) async fn stop_supervisor_child_with_timeout(child: SupervisorChild, timeout: Duration) {
-    match child.process {
+pub(crate) async fn stop_supervisor_child_with_timeout(
+    mut child: SupervisorChild,
+    timeout: Duration,
+) {
+    child.disarm_drop_teardown();
+    match &mut child.process {
         SupervisorProcess::Direct {
-            mut supervisor,
-            mut vmm_launcher,
+            supervisor,
+            vmm_launcher,
         } => {
             if !matches!(supervisor.try_wait(), Ok(Some(_))) {
                 if let Some(pid) = supervisor.id() {
@@ -597,7 +650,7 @@ pub(crate) async fn stop_supervisor_child_with_timeout(child: SupervisorChild, t
                     let _ = tokio::time::timeout(LAUNCHER_REAP_TIMEOUT, supervisor.wait()).await;
                 }
             }
-            reap_launcher(&mut vmm_launcher).await;
+            reap_launcher(vmm_launcher).await;
         }
         #[cfg(target_os = "linux")]
         SupervisorProcess::Holder {
@@ -777,6 +830,7 @@ mod tests {
             stdout: None,
             log_buffer: Arc::new(VmLogBuffer::new()),
             _stderr_drain: None,
+            teardown_on_drop: false,
         };
         stop_supervisor_child_with_timeout(child, Duration::from_secs(2)).await;
         assert!(
@@ -826,11 +880,145 @@ mod tests {
             stdout: None,
             log_buffer: Arc::new(VmLogBuffer::new()),
             _stderr_drain: None,
+            teardown_on_drop: false,
         };
         stop_supervisor_child_with_timeout(stubborn_child, Duration::from_millis(200)).await;
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "stubborn supervisor must fall back to SIGKILL without hanging"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_uncommitted_holder_supervisor_tears_down_vm_so_retry_succeeds() {
+        use codewire_metal_holder::peer_auth::PeerAuthPolicy;
+        use codewire_metal_holder::protocol::{ProcessSpec, SpawnVmRequest, VmRole};
+        use codewire_metal_holder::server::linux::{HolderConfig, HolderServer};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("holder.sock");
+        let mut server = HolderServer::bind(HolderConfig {
+            socket_path: sock_path.clone(),
+            cgroup_root: None,
+            peer_auth: PeerAuthPolicy {
+                required_uid: None,
+                required_selinux_context: None,
+            },
+        })
+        .expect("bind holder server");
+        let shutdown = server.shutdown_handle().expect("shutdown handle");
+        let server_thread = std::thread::spawn(move || {
+            let _ = server.run();
+        });
+
+        let holder = Arc::new(HolderBridge::connect(sock_path).expect("connect holder"));
+        let make_req = |vm_id: &str| SpawnVmRequest {
+            vm_id: vm_id.to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), "sleep 30".to_owned()],
+                env: Vec::new(),
+                working_dir: dir.path().to_path_buf(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        };
+
+        let vm_id = "sandbox-fork-cancel-1";
+        let resp = holder
+            .spawn_vm(make_req(vm_id))
+            .expect("initial holder spawn");
+        assert_eq!(
+            holder.adopt_inventory().expect("inventory").vms.len(),
+            1,
+            "holder must track newly spawned VM"
+        );
+
+        let uncommitted = SupervisorChild {
+            process: SupervisorProcess::Holder {
+                holder: Arc::clone(&holder),
+                holder_vm_id: vm_id.to_owned(),
+                metadata: HolderVmMetadata {
+                    holder_vm_token: resp.holder_vm_token,
+                    supervisor_pid: resp.supervisor_pid,
+                    supervisor_start_ticks: resp.supervisor_start_ticks,
+                    launcher_pid: resp.launcher_pid,
+                    launcher_start_ticks: resp.launcher_start_ticks,
+                    cgroup_path: resp.cgroup_path,
+                },
+            },
+            stdin: None,
+            stdout: None,
+            log_buffer: Arc::new(VmLogBuffer::new()),
+            _stderr_drain: None,
+            teardown_on_drop: true,
+        };
+
+        // Simulating HTTP cancellation / early `?` return mid-launch: dropping
+        // the uncommitted SupervisorChild must tear down the holder VM synchronously.
+        drop(uncommitted);
+        assert!(
+            holder
+                .adopt_inventory()
+                .expect("inventory after drop")
+                .vms
+                .is_empty(),
+            "dropping uncommitted holder supervisor must tear down VM in holder"
+        );
+
+        // An immediate retry for the exact same vm_id must succeed without
+        // hitting HolderError::VmAlreadyExists.
+        let retry_resp = holder
+            .spawn_vm(make_req(vm_id))
+            .expect("retry spawn for same vm_id after drop rollback must succeed");
+        let mut committed = SupervisorChild {
+            process: SupervisorProcess::Holder {
+                holder: Arc::clone(&holder),
+                holder_vm_id: vm_id.to_owned(),
+                metadata: HolderVmMetadata {
+                    holder_vm_token: retry_resp.holder_vm_token,
+                    supervisor_pid: retry_resp.supervisor_pid,
+                    supervisor_start_ticks: retry_resp.supervisor_start_ticks,
+                    launcher_pid: retry_resp.launcher_pid,
+                    launcher_start_ticks: retry_resp.launcher_start_ticks,
+                    cgroup_path: retry_resp.cgroup_path,
+                },
+            },
+            stdin: None,
+            stdout: None,
+            log_buffer: Arc::new(VmLogBuffer::new()),
+            _stderr_drain: None,
+            teardown_on_drop: true,
+        };
+
+        // Once committed (disarmed), dropping during graceful worker restart
+        // must preserve the live VM inside cw-metal-holder.
+        committed.disarm_drop_teardown();
+        drop(committed);
+        assert_eq!(
+            holder
+                .adopt_inventory()
+                .expect("inventory after disarmed drop")
+                .vms
+                .len(),
+            1,
+            "committed holder supervisor must survive worker drop"
+        );
+
+        holder.teardown_vm(vm_id, Some(0)).expect("cleanup live vm");
+        shutdown.trigger().expect("shutdown holder");
+        server_thread.join().expect("join holder thread");
     }
 }

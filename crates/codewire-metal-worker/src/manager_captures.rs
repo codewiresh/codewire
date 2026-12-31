@@ -1465,6 +1465,7 @@ impl MetalVmManager {
             }
         };
         let vmm_launch_ms = u64::try_from(t_vmm_launch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        guard.launched_vmm = Some(vmm_handle.clone());
         guard.uffd_session = uffd_session.clone();
         if let Some(selected_uid) = claim_uid_override {
             record.claim_uid = selected_uid;

@@ -4588,6 +4588,7 @@ impl HostedGuestVmmBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(spec.vm_id.clone(), (engine_root, spec.uid_slot.uid));
+        child.disarm_drop_teardown();
         self.vms
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -5803,6 +5804,13 @@ fn required_env(key: &str) -> anyhow::Result<String> {
 }
 
 async fn stop_supervisor_child(child: SupervisorChild) {
+    // Holder-backed failed-boot supervisors must complete `TeardownVm` before
+    // returning so `ProvisioningGuard` never releases the worker shard slot
+    // while `cw-metal-holder` still owns `vm_id`.
+    if child.holder_metadata().is_some() {
+        stop_supervisor_child_with_timeout(child, Duration::ZERO).await;
+        return;
+    }
     // Reap discarded warm-pool standbys and failed-boot supervisors strictly
     // asynchronously off create/burst and warm-pool refill paths (#8841).
     crate::vmm_teardown::spawn_background_teardown(async move {
@@ -6065,6 +6073,7 @@ impl HostedGuestVmmBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(spec.vm_id.clone(), (engine_root, cold_boot_uid));
+        child.disarm_drop_teardown();
         self.vms
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -6350,7 +6359,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                         Ok((
                             updated_cg,
                             (
-                                child,
+                                mut child,
                                 stdin,
                                 stdout,
                                 engine_root,
@@ -6567,6 +6576,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                     spec.vm_id.clone(),
                                                     (engine_root, owner_uid),
                                                 );
+                                            child.disarm_drop_teardown();
                                             self.vms
                                                 .lock()
                                                 .unwrap_or_else(PoisonError::into_inner)
@@ -6848,6 +6858,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(spec.vm_id.clone(), (engine_root, cold_boot_uid));
         engine_root_guard.defuse();
+        child.disarm_drop_teardown();
         let mut guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
         guard.insert(
             spec.vm_id.clone(),

@@ -312,6 +312,7 @@ pub(crate) struct ProvisioningGuard<M: std::borrow::Borrow<MetalVmManager>> {
     pub(crate) net_egress_attached: bool,
     pub(crate) dm_thin_vm_id: Option<String>,
     pub(crate) volumes_attached: bool,
+    pub(crate) launched_vmm: Option<VmmHandle>,
 }
 
 impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
@@ -332,6 +333,7 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
             net_egress_attached: false,
             dm_thin_vm_id: None,
             volumes_attached: false,
+            launched_vmm: None,
         }
     }
 
@@ -353,12 +355,31 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
         self.net_egress_attached = false;
         self.dm_thin_vm_id = None;
         self.volumes_attached = false;
+        self.launched_vmm = None;
     }
 }
 
 impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
     fn drop(&mut self) {
         let manager = self.manager.borrow();
+        if let Some(vmm_handle) = self.launched_vmm.take() {
+            if let Some(holder) = manager.holder.as_ref()
+                && let Err(err) = holder.teardown_vm(&self.vm_id, Some(0))
+            {
+                tracing::warn!(
+                    vm_id = %self.vm_id,
+                    error = %err,
+                    "holder TeardownVm failed during provisioning rollback"
+                );
+            }
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let vmm = Arc::clone(&manager.vmm);
+                let vm_id = self.vm_id.clone();
+                rt.spawn(async move {
+                    let _ = vmm.destroy(&vm_id, &vmm_handle).await;
+                });
+            }
+        }
         if let Some((key, credit_mib)) = self.warm_standby_credit.take() {
             manager.release_warm_standby_credit(&key, credit_mib);
         }
