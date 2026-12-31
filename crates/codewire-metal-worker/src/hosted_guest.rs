@@ -927,7 +927,7 @@ struct InFlightWarmStandby {
     nested_kvm: bool,
 }
 
-struct WarmPoolState {
+pub(crate) struct WarmPoolState {
     targets: Vec<WarmPoolTarget>,
     universal_enabled: bool,
     memory_cap: crate::memory_budget::WarmPoolMemoryCap,
@@ -960,6 +960,33 @@ struct WarmPoolState {
 }
 
 impl WarmPoolState {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(uid_base: u32) -> Self {
+        Self {
+            targets: Vec::new(),
+            universal_enabled: true,
+            memory_cap: crate::memory_budget::WarmPoolMemoryCap {
+                max_memory_mib: None,
+                max_memory_percent: Some(100),
+            },
+            cow_working_set_mib: 128,
+            ready: Mutex::new(HashMap::new()),
+            in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
+            in_flight_standbys: Mutex::new(HashMap::new()),
+            refill_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            in_flight_done: Notify::new(),
+            oci_lru_max: 0,
+            oci_lru_ttl: Duration::from_secs(600),
+            oci_targets: Mutex::new(VecDeque::new()),
+            paused: std::sync::atomic::AtomicBool::new(false),
+            refill_notify: Notify::new(),
+            uid_pool: Arc::new(
+                crate::uid_pool::UidPool::new(uid_base, 16).expect("test warm pool uid_pool"),
+            ),
+            next_seq: AtomicU64::new(0),
+        }
+    }
+
     pub(crate) fn allocate_standby_engine_root_name(&self) -> String {
         // 13-char random directory name (`w<12-hex>`) keeps
         // `<state_root>/r/<dir>/vms/<uuid>/vsock.sock` well below Linux's
@@ -5048,7 +5075,64 @@ impl HostedGuestVmmBackend {
         Ok(())
     }
 
-    fn prepare_engine_root_dir(
+    #[cfg(test)]
+    pub(crate) fn new_for_test(state_root: &Path) -> Self {
+        let config = MetalHostedGuestConfig {
+            runtime_root: state_root.join("runtime"),
+            cw_binary: state_root.join("cw"),
+            image_disk_dir: state_root.join("image"),
+            workspace_image: "ghcr.io/example/workspace:test".to_owned(),
+            image_disk_id: "img-test".to_owned(),
+            image_disk_build_id: "build-test".to_owned(),
+            platform_peers: vec!["127.0.0.1:443".parse().expect("valid loopback peer")],
+            binding_tls_roots_dir: state_root.join("roots"),
+            hosted_env: std::collections::BTreeMap::new(),
+            oci_mirror_addr: None,
+            pre_admitted_runtime: None,
+            inline_binding_pubkey: None,
+            disk_rate_limiter: None,
+            hotplug_volumes_dir: None,
+            host_tailnet_enabled: false,
+        };
+        Self {
+            state_root: state_root.to_path_buf(),
+            config,
+            pre_admitted_runtime: Arc::new(tokio::sync::OnceCell::new()),
+            guest_capabilities: Arc::new(tokio::sync::OnceCell::new()),
+            vms: Mutex::new(HashMapEntry::new()),
+            bare_uffd_vms: crate::hosted_guest_uffd::BareUffdVmmRegistry::new(),
+            engine_roots: Mutex::new(HashMap::new()),
+            standby_uid_slots: Mutex::new(HashMap::new()),
+            cgroups: Mutex::new(None),
+            runtime_logs: Arc::new(RuntimeLogStore::default()),
+            vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
+            warm_pool: None,
+            raw_warm_pool_targets: Vec::new(),
+            warm_pool_metrics: Mutex::new(None),
+            memory_budget: Mutex::new(None),
+            golden_snapshots: None,
+            dm_thin: None,
+            oci_image_cache: OciImageCacheState::new(
+                state_root.join("oci-images"),
+                state_root.join("oci-images-staging"),
+                230_000,
+                crate::hosted_guest_golden::DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
+            ),
+            golden_pull_vm: crate::hosted_guest_oci_pull::GoldenPullVmState::new(
+                state_root.join("golden-pull-vm"),
+                state_root.join("golden-pull-vm-staging"),
+                crate::hosted_guest_oci_pull::GoldenPullVmConfig::disabled(),
+            ),
+            oci_preseed: crate::hosted_guest_oci_preseed::OciPreseedState::new(
+                crate::hosted_guest_oci_preseed::OciPreseedConfig::from_lookup(|_| None),
+            ),
+            nvme_evictor: Mutex::new(None),
+            holder: None,
+            adopted_vms: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn prepare_engine_root_dir(
         &self,
         engine_root: &Path,
         uid: u32,

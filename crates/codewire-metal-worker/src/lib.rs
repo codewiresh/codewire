@@ -70,6 +70,8 @@ pub mod periodic_r2_backup;
 pub mod runtime_cache;
 pub mod server;
 pub mod session;
+#[cfg(all(test, target_os = "linux", feature = "hosted-guest"))]
+mod split_pod_holder_contract_tests;
 pub mod tap_ebpf;
 pub mod telemetry;
 pub mod tunnel_slab;

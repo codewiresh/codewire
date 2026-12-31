@@ -1,0 +1,848 @@
+//! Hermetic split-Pod `cw-metal-holder` contract tests (#8109, #9183, #9191,
+//! #9192, #9194).
+//!
+//! Spins up a real `cw-metal-holder` UDS server with its own cgroup root that
+//! is absent from the worker's local cgroup root and verifies the four
+//! cross-Pod boundary invariants end-to-end in `<5 s`:
+//!
+//! (a) Universal warm-pool standby claim for a shape larger than `1c/1G`
+//!     invokes `UpdateCgroup` on the holder with the standby's `holder_vm_id`
+//!     strictly BEFORE `PUT /api/v1/vm.resize` (never `None`-short-circuited
+//!     and never writing worker-local cgroupfs).
+//! (b) Live resize (`MetalVmManager::resize_vm`) on a claimed holder-mode warm
+//!     standby routes cgroup updates via `UpdateCgroup` RPC without local FS
+//!     `ENOENT`.
+//! (c) Two fresh `WarmPoolState` instances (simulating a worker restart after
+//!     adoption) never collide on `<state_root>/r/w*` engine-root directories,
+//!     and `prepare_engine_root_dir` fails closed on `AlreadyExists`.
+//! (d) `ProvisioningGuard::drop` after holder launch holds `uid_slot` until
+//!     async holder teardown completes (never releasing UID early while the VM
+//!     is alive, and quarantining `uid_slot` if holder teardown fails).
+
+use std::collections::HashSet;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use codewire_metal_holder::peer_auth::PeerAuthPolicy;
+use codewire_metal_holder::protocol::{CgroupLimits, ProcessSpec, SpawnVmRequest, VmRole};
+use codewire_metal_holder::server::linux::{HolderConfig, HolderServer, ShutdownHandle};
+use tempfile::TempDir;
+use time::OffsetDateTime;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::UnixListener;
+
+use crate::cgroup::{
+    CgroupHandle, CgroupManager, DEFAULT_CPU_PERIOD_US, DEFAULT_VMM_PIDS_MAX, LinuxCgroupV2Manager,
+    cgroup_memory_high_bytes, cgroup_memory_max_bytes,
+};
+use crate::ch_api::MigrationTransportUrl;
+use crate::credentials::ScopedVmCredentials;
+use crate::error::WorkerError;
+use crate::holder_client::{HolderBridge, HolderVmMetadata};
+use crate::hosted_guest::{HostedGuestVmmBackend, WarmPoolState};
+use crate::hosted_guest_warm_pool::{
+    UNIVERSAL_WARM_POOL_BASE_SHAPE, standby_holder_cgroup_handle,
+    update_standby_cgroup_and_resize_for_claim,
+};
+use crate::manager::{ManagedVm, MetalVmManager, ProvisioningGuard, ShardSlot, WorkerConfig};
+use crate::manager_sleep::DirectSleepTracker;
+use crate::netns::InMemoryNetnsManager;
+use crate::types::{LaunchMode, ResizeVmRequest, VmPhase, VmRecord, VmResources};
+use crate::vmm::{
+    InProcessVmmBackend, MigrationTransferStats, VmmBackend, VmmHandle, VmmLaunchSpec,
+};
+
+struct SplitPodHolderFixture {
+    dir: TempDir,
+    holder_cgroup_root: PathBuf,
+    worker_cgroup_root: PathBuf,
+    bridge: Arc<HolderBridge>,
+    shutdown: Option<ShutdownHandle>,
+    server_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl SplitPodHolderFixture {
+    fn start() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let holder_cgroup_root = dir.path().join("holder-pod-cgroup");
+        let worker_cgroup_root = dir.path().join("worker-pod-cgroup");
+        std::fs::create_dir_all(&holder_cgroup_root).expect("create holder cgroup root");
+        std::fs::create_dir_all(&worker_cgroup_root).expect("create worker cgroup root");
+        // Seed root cgroup memory telemetry files in the holder's temp cgroupfs
+        // so `GetMemoryTelemetry` RPC succeeds for admission checks in holder mode.
+        std::fs::write(holder_cgroup_root.join("memory.current"), "536870912\n")
+            .expect("seed holder memory.current");
+        std::fs::write(holder_cgroup_root.join("memory.max"), "34359738368\n")
+            .expect("seed holder memory.max");
+
+        let socket_path = dir.path().join("holder.sock");
+        // SAFETY: `geteuid` has no preconditions and cannot fail on Linux.
+        let uid = unsafe { libc::geteuid() };
+        let mut server = HolderServer::bind(HolderConfig {
+            socket_path: socket_path.clone(),
+            cgroup_root: Some(holder_cgroup_root.clone()),
+            peer_auth: PeerAuthPolicy::for_uid(uid),
+        })
+        .expect("bind real HolderServer");
+        let shutdown = server.shutdown_handle().expect("shutdown handle");
+        let server_thread = thread::spawn(move || {
+            let _ = server.run();
+        });
+
+        let bridge = Arc::new(HolderBridge::connect(socket_path).expect("connect HolderBridge"));
+        Self {
+            dir,
+            holder_cgroup_root,
+            worker_cgroup_root,
+            bridge,
+            shutdown: Some(shutdown),
+            server_thread: Some(server_thread),
+        }
+    }
+
+    fn spawn_standby(&self, holder_vm_id: &str, res: VmResources) -> (u32, PathBuf, String) {
+        let spawned = self
+            .bridge
+            .spawn_vm(SpawnVmRequest {
+                vm_id: holder_vm_id.to_owned(),
+                role: VmRole::Standby,
+                supervisor: ProcessSpec {
+                    program: PathBuf::from("/bin/sleep"),
+                    args: vec!["30".to_owned()],
+                    env: Vec::new(),
+                    working_dir: self.dir.path().to_path_buf(),
+                    uid: None,
+                    gid: None,
+                },
+                launcher: None,
+                cgroup_limits: Some(CgroupLimits {
+                    cpu_quota_us: u64::from(res.vcpus) * DEFAULT_CPU_PERIOD_US,
+                    cpu_period_us: DEFAULT_CPU_PERIOD_US,
+                    memory_max_bytes: cgroup_memory_max_bytes(res.memory_mib),
+                    memory_high_bytes: Some(cgroup_memory_high_bytes(res.memory_mib)),
+                    pids_max: DEFAULT_VMM_PIDS_MAX,
+                    io_weight: None,
+                }),
+                direct_udp_port: None,
+                vsock_api_socket_path: None,
+                capture_stdio: false,
+                pipe_stdin: false,
+                launcher_fd_env_var: None,
+                launcher_isolate_netns: false,
+                runtime_artifact_sha256: None,
+                image_disk_build_id: None,
+            })
+            .expect("spawn standby in holder");
+        let real_cg_dir = spawned
+            .cgroup_path
+            .expect("holder must create per-standby cgroup");
+        assert!(
+            real_cg_dir.starts_with(&self.holder_cgroup_root),
+            "holder cgroup must live under holder_cgroup_root"
+        );
+        (spawned.supervisor_pid, real_cg_dir, spawned.holder_vm_token)
+    }
+
+    /// Build a split-Pod cgroup path that ends in `vm-<holder_vm_id>` but does
+    /// NOT exist in the worker Pod's local filesystem.
+    fn unmounted_worker_cgroup_path(&self, holder_vm_id: &str) -> PathBuf {
+        let p = self
+            .dir
+            .path()
+            .join("not-in-worker-pod")
+            .join("cgroup")
+            .join(format!("vm-{holder_vm_id}"));
+        assert!(
+            !p.exists(),
+            "test precondition: split-Pod holder cgroup path must not exist locally"
+        );
+        p
+    }
+
+    fn worker_cgroup_manager(&self) -> Arc<LinuxCgroupV2Manager> {
+        Arc::new(
+            LinuxCgroupV2Manager::new(self.worker_cgroup_root.clone())
+                .with_holder(Arc::clone(&self.bridge)),
+        )
+    }
+
+    fn assert_worker_cgroup_root_untouched(&self) {
+        let entries: Vec<_> = std::fs::read_dir(&self.worker_cgroup_root)
+            .expect("read worker_cgroup_root")
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "worker must never write to local worker_cgroup_root in holder mode, found {entries:?}"
+        );
+    }
+
+    fn stop_server(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.trigger();
+        }
+        if let Some(thread) = self.server_thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for SplitPodHolderFixture {
+    fn drop(&mut self) {
+        self.stop_server();
+    }
+}
+
+fn assert_holder_cgroup_limits(cg_dir: &Path, expected: VmResources) {
+    let expected_cpu_max = format!(
+        "{} {}\n",
+        u64::from(expected.vcpus) * DEFAULT_CPU_PERIOD_US,
+        DEFAULT_CPU_PERIOD_US
+    );
+    let expected_mem_max = format!("{}\n", cgroup_memory_max_bytes(expected.memory_mib));
+    let expected_mem_high = format!("{}\n", cgroup_memory_high_bytes(expected.memory_mib));
+
+    assert_eq!(
+        std::fs::read_to_string(cg_dir.join("cpu.max")).expect("read holder cpu.max"),
+        expected_cpu_max,
+        "holder cpu.max mismatch"
+    );
+    assert_eq!(
+        std::fs::read_to_string(cg_dir.join("memory.max")).expect("read holder memory.max"),
+        expected_mem_max,
+        "holder memory.max mismatch"
+    );
+    assert_eq!(
+        std::fs::read_to_string(cg_dir.join("memory.high")).expect("read holder memory.high"),
+        expected_mem_high,
+        "holder memory.high mismatch"
+    );
+}
+
+/// Contract (a): Universal warm-pool standby claim for a shape larger than
+/// `1c/1G` must derive a non-`None` `CgroupHandle` from holder metadata and
+/// invoke `UpdateCgroup` on `cw-metal-holder` with the standby's `holder_vm_id`
+/// strictly BEFORE `PUT /api/v1/vm.resize`, never touching worker-local
+/// cgroupfs.
+#[tokio::test]
+async fn contract_a_universal_warm_standby_claim_updates_holder_cgroup_before_vm_resize() {
+    let fx = SplitPodHolderFixture::start();
+    let standby_holder_vm_id = "standby-contract-claim-a";
+    let base_res = VmResources {
+        vcpus: UNIVERSAL_WARM_POOL_BASE_SHAPE.vcpus,
+        memory_mib: UNIVERSAL_WARM_POOL_BASE_SHAPE.memory_mib,
+        disk_gib: UNIVERSAL_WARM_POOL_BASE_SHAPE.disk_gib,
+    };
+    let (sup_pid, real_holder_cg_dir, token) = fx.spawn_standby(standby_holder_vm_id, base_res);
+    assert_holder_cgroup_limits(&real_holder_cg_dir, base_res);
+
+    let unmounted_worker_path = fx.unmounted_worker_cgroup_path(standby_holder_vm_id);
+    let holder_meta = HolderVmMetadata {
+        holder_vm_id: Some(standby_holder_vm_id.to_owned()),
+        holder_vm_token: token,
+        supervisor_pid: sup_pid,
+        supervisor_start_ticks: 1,
+        launcher_pid: None,
+        launcher_start_ticks: None,
+        cgroup_path: Some(unmounted_worker_path.clone()),
+    };
+
+    // Production helper must NEVER short-circuit to None for a holder standby.
+    let standby_cg =
+        standby_holder_cgroup_handle(Some(&holder_meta), UNIVERSAL_WARM_POOL_BASE_SHAPE)
+            .expect("holder standby must produce a CgroupHandle for claim resize");
+    assert_eq!(standby_cg.path, unmounted_worker_path);
+
+    let target = VmResources {
+        vcpus: 4,
+        memory_mib: 4_096,
+        disk_gib: UNIVERSAL_WARM_POOL_BASE_SHAPE.disk_gib,
+    };
+
+    // Mock Cloud Hypervisor API socket that checks the holder's real cgroupfs
+    // files at the exact moment `PUT /api/v1/vm.resize` arrives.
+    let ch_sock = fx.dir.path().join("ch-claim-a.sock");
+    let listener = UnixListener::bind(&ch_sock).expect("bind mock CH socket");
+    let resize_observed_updated_cgroup = Arc::new(AtomicBool::new(false));
+    let resize_calls = Arc::new(AtomicUsize::new(0));
+    let real_cg_srv = real_holder_cg_dir.clone();
+    let unmounted_srv = unmounted_worker_path.clone();
+    let observed_srv = Arc::clone(&resize_observed_updated_cgroup);
+    let calls_srv = Arc::clone(&resize_calls);
+
+    let ch_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let real_cg = real_cg_srv.clone();
+            let unmounted = unmounted_srv.clone();
+            let observed = Arc::clone(&observed_srv);
+            let calls = Arc::clone(&calls_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 4096];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("PUT /api/v1/vm.resize ") {
+                        assert_holder_cgroup_limits(&real_cg, target);
+                        assert!(
+                            !unmounted.exists(),
+                            "worker must never create local cgroupfs path before vm.resize"
+                        );
+                        observed.store(true, Ordering::Release);
+                        calls.fetch_add(1, Ordering::AcqRel);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    } else if req.starts_with("GET /api/v1/vm.info ") {
+                        let target_bytes = u64::from(target.memory_mib) * 1024 * 1024;
+                        let payload =
+                            format!(r#"{{"state":"Running","memory_actual_size":{target_bytes}}}"#);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let cgroups: Arc<dyn CgroupManager> = fx.worker_cgroup_manager();
+    let updated_cg = update_standby_cgroup_and_resize_for_claim(
+        Some(standby_cg),
+        Some(cgroups),
+        Some(&ch_sock),
+        UNIVERSAL_WARM_POOL_BASE_SHAPE,
+        target,
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("universal standby claim cgroup update + vm.resize must succeed")
+    .expect("updated CgroupHandle must be returned");
+
+    assert_eq!(resize_calls.load(Ordering::Acquire), 1);
+    assert!(
+        resize_observed_updated_cgroup.load(Ordering::Acquire),
+        "UpdateCgroup RPC must land on holder BEFORE PUT /api/v1/vm.resize"
+    );
+    assert_eq!(updated_cg.path, unmounted_worker_path);
+    assert_eq!(
+        updated_cg.cpu_quota_us,
+        u64::from(target.vcpus) * DEFAULT_CPU_PERIOD_US
+    );
+    assert_eq!(
+        updated_cg.memory_max_bytes,
+        cgroup_memory_max_bytes(target.memory_mib)
+    );
+    assert_holder_cgroup_limits(&real_holder_cg_dir, target);
+    assert!(!unmounted_worker_path.exists());
+    fx.assert_worker_cgroup_root_untouched();
+
+    ch_server.abort();
+    fx.bridge
+        .teardown_vm(standby_holder_vm_id, Some(1_000))
+        .expect("teardown standby");
+}
+
+/// Minimal `VmmBackend` for Contract (b) that records `resize()` calls and
+/// verifies holder cgroup limits were updated via RPC before `vmm.resize`.
+struct HolderContractResizeVmm {
+    real_holder_cg_dir: PathBuf,
+    unmounted_worker_path: PathBuf,
+    expected_pre_resize_limits: Mutex<Option<VmResources>>,
+    resize_calls: AtomicUsize,
+}
+
+#[async_trait]
+impl VmmBackend for HolderContractResizeVmm {
+    async fn launch(&self, _spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+        unreachable!("Contract (b) inserts a claimed standby directly into the shard")
+    }
+
+    async fn pause(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+        Ok(())
+    }
+
+    async fn resume(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+        Ok(())
+    }
+
+    async fn snapshot(
+        &self,
+        _vm_id: &str,
+        _handle: &VmmHandle,
+        _destination_dir: &Path,
+    ) -> Result<(), WorkerError> {
+        Ok(())
+    }
+
+    async fn receive_migration(
+        &self,
+        _vm_id: &str,
+        _handle: &VmmHandle,
+        _receiver_url: &MigrationTransportUrl,
+    ) -> Result<(), WorkerError> {
+        Ok(())
+    }
+
+    async fn send_migration(
+        &self,
+        _vm_id: &str,
+        _handle: &VmmHandle,
+        _destination_url: &MigrationTransportUrl,
+    ) -> Result<MigrationTransferStats, WorkerError> {
+        Ok(MigrationTransferStats {
+            bytes_transferred: 0,
+            transfer_duration_ms: 0,
+            sparse_pagemap_enabled: false,
+        })
+    }
+
+    async fn stop(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+        Ok(())
+    }
+
+    async fn destroy(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+        Ok(())
+    }
+
+    async fn resize(
+        &self,
+        _vm_id: &str,
+        _handle: &VmmHandle,
+        _desired_vcpus: Option<u32>,
+        _desired_memory_mib: Option<u32>,
+    ) -> Result<(), WorkerError> {
+        self.resize_calls.fetch_add(1, Ordering::AcqRel);
+        if let Some(expected) = *self
+            .expected_pre_resize_limits
+            .lock()
+            .expect("lock expected_pre_resize_limits")
+        {
+            assert_holder_cgroup_limits(&self.real_holder_cg_dir, expected);
+        }
+        assert!(
+            !self.unmounted_worker_path.exists(),
+            "worker must never touch local cgroupfs during live resize"
+        );
+        Ok(())
+    }
+
+    fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+        Ok(true)
+    }
+
+    fn requires_existing_artifact_paths(&self) -> bool {
+        false
+    }
+}
+
+/// Contract (b): Live `MetalVmManager::resize_vm` on a claimed holder-mode
+/// warm standby whose `CgroupHandle.path` is NOT present on the worker Pod's
+/// local filesystem must route all cgroup updates via `UpdateCgroup` RPC
+/// without hitting local FS `ENOENT`.
+#[tokio::test]
+async fn contract_b_live_resize_on_claimed_holder_standby_routes_via_update_cgroup_rpc() {
+    let fx = SplitPodHolderFixture::start();
+    let standby_holder_vm_id = "standby-contract-resize-b";
+    let workload_vm_id = "sandbox-claimed-standby-b";
+    let initial_res = VmResources {
+        vcpus: 2,
+        memory_mib: 2_048,
+        disk_gib: 32,
+    };
+    let (sup_pid, real_holder_cg_dir, token) = fx.spawn_standby(standby_holder_vm_id, initial_res);
+    let unmounted_worker_path = fx.unmounted_worker_cgroup_path(standby_holder_vm_id);
+
+    let vmm = Arc::new(HolderContractResizeVmm {
+        real_holder_cg_dir: real_holder_cg_dir.clone(),
+        unmounted_worker_path: unmounted_worker_path.clone(),
+        expected_pre_resize_limits: Mutex::new(None),
+        resize_calls: AtomicUsize::new(0),
+    });
+
+    let state_root = fx.dir.path().join("state");
+    let snapshot_root = fx.dir.path().join("snapshots");
+    std::fs::create_dir_all(&state_root).expect("state_root");
+    std::fs::create_dir_all(&snapshot_root).expect("snapshot_root");
+    let manager = MetalVmManager::new(
+        WorkerConfig {
+            node_name: "metal-split-pod-contract-b".to_owned(),
+            state_root: state_root.clone(),
+            kernel_path: fx.dir.path().join("vmlinux"),
+            snapshot_root,
+            total_vcpus: 16,
+            total_memory_mib: 32_768,
+            max_vms: 16,
+            uid_base: 210_000,
+        },
+        fx.worker_cgroup_manager(),
+        Arc::new(InMemoryNetnsManager::default()),
+        Arc::clone(&vmm) as Arc<dyn VmmBackend>,
+    )
+    .expect("create MetalVmManager")
+    .with_holder(Arc::clone(&fx.bridge));
+
+    let uid_slot = manager.uid_pool.allocate().expect("allocate uid_slot");
+    let vm_state_dir = state_root.join("vms").join(workload_vm_id);
+    std::fs::create_dir_all(&vm_state_dir).expect("vm_state_dir");
+    let credentials = ScopedVmCredentials::materialize(
+        &vm_state_dir,
+        "daemon-tok-b",
+        "egress-tok-b",
+        uid_slot.uid,
+        uid_slot.gid,
+    )
+    .expect("materialize credentials");
+
+    let initial_cgroup = CgroupHandle {
+        path: unmounted_worker_path.clone(),
+        cpu_quota_us: u64::from(initial_res.vcpus) * DEFAULT_CPU_PERIOD_US,
+        cpu_period_us: DEFAULT_CPU_PERIOD_US,
+        memory_max_bytes: cgroup_memory_max_bytes(initial_res.memory_mib),
+        pids_max: DEFAULT_VMM_PIDS_MAX,
+    };
+    let record = VmRecord {
+        vm_id: workload_vm_id.to_owned(),
+        environment_id: "env-contract-b".to_owned(),
+        organization_id: "org-contract-b".to_owned(),
+        claim_uid: "claim-contract-b".to_owned(),
+        incarnation_uid: None,
+        operation_generation: 1,
+        node_name: "metal-split-pod-contract-b".to_owned(),
+        phase: VmPhase::Running,
+        resources: initial_res,
+        burst_vcpus: None,
+        uid: uid_slot.uid,
+        gid: uid_slot.gid,
+        cgroup_path: unmounted_worker_path.display().to_string(),
+        netns_name: "cw-test-b".to_owned(),
+        guest_ip: "10.200.0.10".to_owned(),
+        virtual_ip: Ipv4Addr::new(10, 200, 0, 10),
+        worker_ip: None,
+        tenant_vni: 10,
+        migration_epoch: 1,
+        daemon_addr: "10.200.0.10:7777".to_owned(),
+        ssh_addr: "10.200.0.10:22".to_owned(),
+        shared_memory_disabled: true,
+        pagemap_verified: true,
+        image_digest: None,
+        image_ref: None,
+        created_at: OffsetDateTime::now_utc(),
+        stopped_at: None,
+        inline_bound: true,
+        inline_interception: None,
+        host_public_key_openssh: None,
+        defaults_generation: None,
+        daemon_ready: true,
+        restore_generation: None,
+        confidential: false,
+        nested_kvm: false,
+        desired_resources: None,
+        transport_zone: None,
+        direct_udp_endpoint: None,
+    };
+
+    manager
+        .used_vcpus
+        .fetch_add(initial_res.vcpus, Ordering::AcqRel);
+    manager
+        .used_memory_mib
+        .fetch_add(initial_res.memory_mib, Ordering::AcqRel);
+    {
+        let mut shard = manager
+            .shard_for(workload_vm_id)
+            .lock()
+            .expect("lock shard");
+        shard.insert(
+            workload_vm_id.to_owned(),
+            ShardSlot::Ready(Box::new(ManagedVm {
+                record,
+                uid_slot,
+                cgroup: initial_cgroup,
+                baseline_cpu_quota_us: u64::from(initial_res.vcpus) * DEFAULT_CPU_PERIOD_US,
+                throttled_cpu_percent: None,
+                quarantined: false,
+                netns: None,
+                vmm: Some(VmmHandle {
+                    pid: sup_pid,
+                    api_socket: fx.dir.path().join("ch-b.sock"),
+                }),
+                credentials,
+                vm_state_dir,
+                launch_mode: LaunchMode::ColdBoot,
+                pending_migration: None,
+                uffd_session: None,
+                restore_generation: None,
+                stopping: false,
+                replacing: false,
+                dedicated_cpu: true,
+                confidential: None,
+                direct_sleep: DirectSleepTracker::default(),
+                api_proxy: None,
+                direct_udp: None,
+                balloon_target_mib: 0,
+                last_fstrim_at: None,
+                last_fstrim_io_sample: None,
+                holder_vm_id: Some(standby_holder_vm_id.to_owned()),
+                holder_vm_token: Some(token),
+                supervisor_pid: Some(sup_pid),
+                supervisor_start_ticks: Some(1),
+                launcher_pid: None,
+                launcher_start_ticks: None,
+                ch_start_ticks: None,
+                runtime_dir_name: None,
+                adopted_log_fds: None,
+            })),
+        );
+    }
+
+    // 1. Live grow 2c/2048M -> 4c/4096M: UpdateCgroup must apply 4c/4096M on
+    //    the holder BEFORE vmm.resize runs, with zero local FS ENOENT.
+    let grown = VmResources {
+        vcpus: 4,
+        memory_mib: 4_096,
+        disk_gib: 32,
+    };
+    *vmm.expected_pre_resize_limits
+        .lock()
+        .expect("lock expected_pre_resize_limits") = Some(grown);
+    let rec = manager
+        .resize_vm(
+            workload_vm_id,
+            ResizeVmRequest {
+                vcpus: grown.vcpus,
+                memory_mib: grown.memory_mib,
+                expected_incarnation_uid: None,
+            },
+        )
+        .await
+        .expect("live grow resize on claimed holder standby must route via UpdateCgroup RPC");
+    assert_eq!(rec.resources, grown);
+    assert_eq!(vmm.resize_calls.load(Ordering::Acquire), 1);
+    assert_holder_cgroup_limits(&real_holder_cg_dir, grown);
+
+    // 2. Live shrink 4c/4096M -> 2c/1024M: UpdateCgroup must lower limits on
+    //    the holder AFTER vmm.resize runs, still never touching local cgroupfs.
+    let shrunk = VmResources {
+        vcpus: 2,
+        memory_mib: 1_024,
+        disk_gib: 32,
+    };
+    *vmm.expected_pre_resize_limits
+        .lock()
+        .expect("lock expected_pre_resize_limits") = Some(grown);
+    let rec = manager
+        .resize_vm(
+            workload_vm_id,
+            ResizeVmRequest {
+                vcpus: shrunk.vcpus,
+                memory_mib: shrunk.memory_mib,
+                expected_incarnation_uid: None,
+            },
+        )
+        .await
+        .expect("live shrink resize on claimed holder standby must route via UpdateCgroup RPC");
+    assert_eq!(rec.resources, shrunk);
+    assert_eq!(vmm.resize_calls.load(Ordering::Acquire), 2);
+    assert_holder_cgroup_limits(&real_holder_cg_dir, shrunk);
+
+    assert!(!unmounted_worker_path.exists());
+    fx.assert_worker_cgroup_root_untouched();
+
+    fx.bridge
+        .teardown_vm(standby_holder_vm_id, Some(1_000))
+        .expect("teardown standby");
+}
+
+/// Contract (c): Two fresh `WarmPoolState` instances (simulating a worker
+/// restart after adopting existing VMs) must never collide on
+/// `<state_root>/r/w*` engine-root directories, and `prepare_engine_root_dir`
+/// must fail closed on `AlreadyExists`.
+#[test]
+fn contract_c_warm_pool_restart_engine_root_isolation_and_fail_closed_already_exists() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_root = dir.path().join("state");
+
+    // Simulate two independent worker incarnations starting from fresh state.
+    let pool_before_restart = WarmPoolState::new_for_test(210_000);
+    let pool_after_restart = WarmPoolState::new_for_test(210_000);
+
+    let mut before_names = HashSet::new();
+    let mut after_names = HashSet::new();
+    for _ in 0..64 {
+        let name_a = pool_before_restart.allocate_standby_engine_root_name();
+        let name_b = pool_after_restart.allocate_standby_engine_root_name();
+        for name in [&name_a, &name_b] {
+            assert!(
+                name.starts_with('w') && name.len() == 13,
+                "engine-root name must stay compact w<12-hex> for sun_path headroom, got {name}"
+            );
+        }
+        assert!(
+            before_names.insert(name_a),
+            "intra-process standby engine-root name collision"
+        );
+        assert!(
+            after_names.insert(name_b),
+            "post-restart standby engine-root name collision"
+        );
+    }
+    assert!(
+        before_names.is_disjoint(&after_names),
+        "fresh WarmPoolState after worker restart must never collide with pre-restart w* dirs"
+    );
+
+    let backend = HostedGuestVmmBackend::new_for_test(&state_root);
+    let dir_name = pool_before_restart.allocate_standby_engine_root_name();
+    let engine_root = state_root.join("r").join(&dir_name);
+    // SAFETY: `geteuid` has no preconditions and cannot fail on Linux.
+    let uid = unsafe { libc::geteuid() };
+    // SAFETY: `getegid` has no preconditions and cannot fail on Linux.
+    let gid = unsafe { libc::getegid() };
+
+    backend
+        .prepare_engine_root_dir(&engine_root, uid, gid)
+        .expect("initial prepare_engine_root_dir must succeed");
+    assert!(engine_root.is_dir());
+
+    let err = backend
+        .prepare_engine_root_dir(&engine_root, uid, gid)
+        .expect_err("prepare_engine_root_dir must fail closed on AlreadyExists");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("File exists") || msg.contains("AlreadyExists"),
+        "expected AlreadyExists error, got: {msg}"
+    );
+}
+
+/// Contract (d): `ProvisioningGuard::drop` after holder launch must hold
+/// `uid_slot` until async holder teardown completes (never releasing the UID
+/// synchronously while the VM is still alive in the holder), release it once
+/// teardown succeeds, and quarantine it if holder teardown fails.
+#[tokio::test]
+async fn contract_d_provisioning_guard_drop_holds_uid_slot_until_async_holder_teardown_completes() {
+    let mut fx = SplitPodHolderFixture::start();
+    let standby_holder_vm_id = "standby-contract-guard-d";
+    let base_res = VmResources {
+        vcpus: 1,
+        memory_mib: 1_024,
+        disk_gib: 32,
+    };
+    let (sup_pid, _real_cg, _token) = fx.spawn_standby(standby_holder_vm_id, base_res);
+
+    // Single-slot UidPool (`max_vms: 1`) makes early release vs deferred
+    // release directly observable via `uid_pool.allocate()`.
+    let manager = MetalVmManager::new(
+        WorkerConfig {
+            node_name: "metal-split-pod-contract-d".to_owned(),
+            state_root: fx.dir.path().join("state-d"),
+            kernel_path: fx.dir.path().join("vmlinux"),
+            snapshot_root: fx.dir.path().join("snapshots-d"),
+            total_vcpus: 16,
+            total_memory_mib: 32_768,
+            max_vms: 1,
+            uid_base: 215_000,
+        },
+        Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        Arc::new(InProcessVmmBackend::default()),
+    )
+    .expect("manager")
+    .with_holder(Arc::clone(&fx.bridge));
+
+    let uid_slot = manager.uid_pool.allocate().expect("allocate sole uid_slot");
+    let original_uid = uid_slot.uid;
+    {
+        let mut guard = ProvisioningGuard::new(&manager, "sandbox-aborted-d".to_owned());
+        guard.slot_reserved = false;
+        guard.uid_slot = Some(uid_slot);
+        guard.launched_vmm = Some(VmmHandle {
+            pid: sup_pid,
+            api_socket: fx.dir.path().join("ch-d.sock"),
+        });
+        guard.holder_vm_id = Some(standby_holder_vm_id.to_owned());
+        // Drop without defusing on a Tokio runtime: schedules async holder
+        // teardown and transfers `uid_slot` into the teardown task.
+    }
+
+    // Immediately after Drop (before yielding to the current_thread executor):
+    // the VM is still alive in the holder AND `uid_slot` MUST still be held.
+    let status_before_yield = fx
+        .bridge
+        .vm_status(standby_holder_vm_id)
+        .expect("vm_status before teardown task runs");
+    assert!(
+        status_before_yield.alive,
+        "precondition: holder VM is still alive before async teardown runs"
+    );
+    assert!(
+        manager.uid_pool.allocate().is_err(),
+        "ProvisioningGuard::drop must NOT release uid_slot while holder VM is still alive"
+    );
+
+    // Yield and wait for the spawned async holder teardown task to complete.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let reallocated = loop {
+        tokio::task::yield_now().await;
+        if let Ok(slot) = manager.uid_pool.allocate() {
+            break slot;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for ProvisioningGuard async teardown to release uid_slot"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        reallocated.uid, original_uid,
+        "uid_slot must be returned to the pool once holder teardown succeeds"
+    );
+    let status_after = fx
+        .bridge
+        .vm_status(standby_holder_vm_id)
+        .expect("vm_status after teardown");
+    assert!(
+        !status_after.alive,
+        "holder VM must already be dead by the time uid_slot is released"
+    );
+    assert!(
+        fx.bridge
+            .adopt_inventory()
+            .expect("adopt_inventory")
+            .vms
+            .is_empty(),
+        "holder must have zero leaked VMs after ProvisioningGuard rollback"
+    );
+
+    // Fail-closed quarantine check: when holder TeardownVm fails (holder
+    // unreachable), `uid_slot` must be quarantined and never reallocated.
+    fx.stop_server();
+    {
+        let mut guard = ProvisioningGuard::new(&manager, "sandbox-aborted-d2".to_owned());
+        guard.slot_reserved = false;
+        guard.uid_slot = Some(reallocated);
+        guard.launched_vmm = Some(VmmHandle {
+            pid: 999_999,
+            api_socket: fx.dir.path().join("ch-d2.sock"),
+        });
+        guard.holder_vm_id = Some("standby-unreachable-d2".to_owned());
+    }
+    // Give the async teardown task time to observe the holder RPC error and
+    // quarantine the slot.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        manager.uid_pool.allocate().is_err(),
+        "failed holder teardown in ProvisioningGuard::drop must quarantine uid_slot"
+    );
+}
