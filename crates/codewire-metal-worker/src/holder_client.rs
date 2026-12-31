@@ -286,6 +286,10 @@ impl HolderBridge {
 
     /// RPC 6: `TeardownVm`. Returns `Ok(None)` when the holder reports
     /// `NotFound` (idempotent teardown).
+    ///
+    /// Opens a dedicated connection to `holder.sock` so a long graceful stop
+    /// or hibernate capture never holds the shared client mutex and stalls
+    /// concurrent `SpawnVm`, `VmStatus`, or telemetry RPCs.
     pub fn teardown_vm(
         &self,
         vm_id: &str,
@@ -293,20 +297,16 @@ impl HolderBridge {
     ) -> Result<Option<TeardownVmResponse>, WorkerError> {
         #[cfg(target_os = "linux")]
         {
-            let mut guard = self.client.lock().unwrap_or_else(PoisonError::into_inner);
-            let client = self.ensure_connected_locked(&mut guard)?;
+            let mut client =
+                codewire_metal_holder::client::linux::HolderClient::connect(&self.socket_path)
+                    .map_err(|err| map_holder_error("TeardownVm", err))?;
             match client.teardown_vm(vm_id, grace_timeout_ms) {
                 Ok(resp) => Ok(Some(resp)),
                 Err(HolderError::Remote {
                     code: ErrorCode::NotFound,
                     ..
                 }) => Ok(None),
-                Err(err) => {
-                    if is_transport_error(&err) {
-                        *guard = None;
-                    }
-                    Err(map_holder_error("TeardownVm", err))
-                }
+                Err(err) => Err(map_holder_error("TeardownVm", err)),
             }
         }
         #[cfg(not(target_os = "linux"))]

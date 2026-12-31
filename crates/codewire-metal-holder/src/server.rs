@@ -1134,13 +1134,18 @@ pub mod linux {
                 return;
             };
 
-            // Phase 1: send SIGTERM without blocking the single-threaded epoll loop.
+            // Phase 1: send SIGTERM ONLY to the supervisor without blocking
+            // the single-threaded epoll loop. Never signal the companion VMM
+            // netns launcher while the supervisor is still alive: killing the
+            // launcher delivers PR_SET_PDEATHSIG(SIGKILL) to Cloud Hypervisor
+            // mid-hibernate or mid-ACPI shutdown, aborting checkpoint capture
+            // and losing unflushed guest disk state.
             send_pidfd_signal(&vm.supervisor.pidfd, vm.supervisor.pid, libc::SIGTERM);
-            if let Some(launcher) = &vm.launcher {
-                send_pidfd_signal(&launcher.pidfd, launcher.pid, libc::SIGTERM);
-            }
 
             let sup_exited = matches!(vm.supervisor.child.try_wait(), Ok(Some(_)));
+            if sup_exited && let Some(launcher) = &vm.launcher {
+                send_pidfd_signal(&launcher.pidfd, launcher.pid, libc::SIGTERM);
+            }
             let launch_exited = match &mut vm.launcher {
                 Some(launcher) => matches!(launcher.child.try_wait(), Ok(Some(_))),
                 None => true,
@@ -1159,7 +1164,14 @@ pub mod linux {
             let clamped_ms = grace_timeout_ms
                 .unwrap_or(DEFAULT_TEARDOWN_GRACE_MS)
                 .min(MAX_TEARDOWN_GRACE_MS);
-            let grace = Duration::from_millis(clamped_ms);
+            // If the supervisor has already exited, bound the remaining wait
+            // for the companion launcher to the short reap grace window.
+            let effective_ms = if sup_exited && !launch_exited {
+                clamped_ms.min(DEFAULT_TEARDOWN_GRACE_MS)
+            } else {
+                clamped_ms
+            };
+            let grace = Duration::from_millis(effective_ms);
             let now = Instant::now();
             let deadline = now.checked_add(grace).unwrap_or(now);
             let pending = PendingTeardown {
@@ -1200,6 +1212,25 @@ pub mod linux {
                             epoll::delete(self.epoll_fd.as_fd(), pending.supervisor.pidfd.as_fd());
                         let _ = pending.supervisor.child.try_wait();
                         pending.sup_exited = true;
+                        // Now that the supervisor has exited (after completing
+                        // hibernate checkpoint or clean shutdown), signal the
+                        // companion launcher if still running and tighten the
+                        // remaining deadline to the short launcher reap window.
+                        if !pending.launch_exited
+                            && let Some(launcher) = &mut pending.launcher
+                        {
+                            send_pidfd_signal(&launcher.pidfd, launcher.pid, libc::SIGTERM);
+                            if matches!(launcher.child.try_wait(), Ok(Some(_))) {
+                                self.pidfd_index.remove(&launcher.epoll_token);
+                                let _ =
+                                    epoll::delete(self.epoll_fd.as_fd(), launcher.pidfd.as_fd());
+                                pending.launch_exited = true;
+                            } else {
+                                let launcher_deadline = Instant::now()
+                                    + Duration::from_millis(DEFAULT_TEARDOWN_GRACE_MS);
+                                pending.deadline = pending.deadline.min(launcher_deadline);
+                            }
+                        }
                     }
                     PidfdRole::Launcher => {
                         if let Some(launcher) = &mut pending.launcher {

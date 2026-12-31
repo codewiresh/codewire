@@ -252,6 +252,28 @@ impl SupervisorChild {
             teardown_on_drop: false,
         }
     }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn from_holder_for_test(
+        holder: Arc<HolderBridge>,
+        holder_vm_id: String,
+        metadata: HolderVmMetadata,
+        stdin: Option<ChildStdin>,
+        stdout: Option<ChildStdout>,
+    ) -> Self {
+        Self {
+            process: SupervisorProcess::Holder {
+                holder,
+                holder_vm_id,
+                metadata,
+            },
+            stdin,
+            stdout,
+            log_buffer: Arc::new(VmLogBuffer::new()),
+            _stderr_drain: None,
+            teardown_on_drop: false,
+        }
+    }
 }
 
 /// Parameters for spawning a hosted-guest supervisor + netns launcher pair

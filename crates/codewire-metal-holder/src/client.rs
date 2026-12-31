@@ -9,11 +9,12 @@ pub mod linux {
 
     use crate::error::HolderError;
     use crate::protocol::{
-        AdoptInventoryResponse, BindVsockApiRequest, BindVsockApiResponse, HealthResponse,
-        HolderRequest, HolderResponse, MemoryTelemetryResponse, ReattachFdsRequest,
-        ReattachFdsResponse, SignalVmRequest, SignalVmResponse, SpawnVmRequest, SpawnVmResponse,
-        TeardownVmRequest, TeardownVmResponse, UpdateCgroupRequest, UpdateCgroupResponse, VmSignal,
-        VmStatusRequest, VmStatusResponse,
+        AdoptInventoryResponse, BindVsockApiRequest, BindVsockApiResponse,
+        DEFAULT_TEARDOWN_GRACE_MS, HealthResponse, HolderRequest, HolderResponse,
+        MAX_TEARDOWN_GRACE_MS, MemoryTelemetryResponse, ReattachFdsRequest, ReattachFdsResponse,
+        SignalVmRequest, SignalVmResponse, SpawnVmRequest, SpawnVmResponse, TeardownVmRequest,
+        TeardownVmResponse, UpdateCgroupRequest, UpdateCgroupResponse, VmSignal, VmStatusRequest,
+        VmStatusResponse,
     };
     use crate::wire::linux as wire_linux;
 
@@ -105,13 +106,19 @@ pub mod linux {
             vm_id: impl Into<String>,
             grace_timeout_ms: Option<u64>,
         ) -> Result<TeardownVmResponse, HolderError> {
-            match self
-                .call(&HolderRequest::TeardownVm(TeardownVmRequest {
-                    vm_id: vm_id.into(),
-                    grace_timeout_ms,
-                }))?
-                .0
-            {
+            let clamped_grace_ms = grace_timeout_ms
+                .unwrap_or(DEFAULT_TEARDOWN_GRACE_MS)
+                .min(MAX_TEARDOWN_GRACE_MS);
+            let read_timeout =
+                Duration::from_millis(clamped_grace_ms).saturating_add(DEFAULT_CLIENT_TIMEOUT);
+            self.stream.set_read_timeout(Some(read_timeout))?;
+            let result = self.call(&HolderRequest::TeardownVm(TeardownVmRequest {
+                vm_id: vm_id.into(),
+                grace_timeout_ms,
+            }));
+            // Restore the default RPC timeout before returning.
+            let _ = self.stream.set_read_timeout(Some(DEFAULT_CLIENT_TIMEOUT));
+            match result?.0 {
                 HolderResponse::TeardownVm(resp) => Ok(resp),
                 other => Err(unexpected_response("TeardownVm", other)),
             }

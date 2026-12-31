@@ -1102,3 +1102,119 @@ fn teardown_storm_with_slow_cgroup_drain_does_not_stall_concurrent_rpcs() {
     shutdown.trigger().expect("shutdown");
     server_thread.join().expect("join").expect("clean exit");
 }
+
+#[test]
+fn teardown_keeps_launcher_alive_until_supervisor_completes_hibernate_on_sigterm() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("holder-hibernate.sock");
+    let (sock_path, shutdown, server_thread) = spawn_test_server(HolderConfig {
+        socket_path: sock_path,
+        cgroup_root: None,
+        peer_auth: PeerAuthPolicy::for_uid(current_euid()),
+    });
+
+    let sup_ready = dir.path().join("sup.ready");
+    let launcher_ready = dir.path().join("launcher.ready");
+    let launcher_alive = dir.path().join("launcher.alive");
+    let launcher_killed_early = dir.path().join("launcher.killed_early");
+    let sup_done = dir.path().join("sup.done");
+    let checkpoint = dir.path().join("checkpoint.ok");
+
+    // Launcher simulates `__metal-vmm-launcher` + Cloud Hypervisor:
+    // if SIGTERM arrives before supervisor writes `sup.done`, it marks
+    // `launcher.killed_early` and removes `launcher.alive`.
+    let launcher_script = format!(
+        "touch '{ready}' '{alive}'; \
+         trap \"if [ ! -f '{sup_done}' ]; then touch '{early}'; fi; rm -f '{alive}'; exit 0\" TERM; \
+         while :; do sleep 0.05; done",
+        ready = launcher_ready.display(),
+        alive = launcher_alive.display(),
+        sup_done = sup_done.display(),
+        early = launcher_killed_early.display(),
+    );
+
+    // Supervisor simulates `__metal-hosted-supervisor` armed for hibernate:
+    // on SIGTERM, it takes 250ms to capture a snapshot, verifies `launcher.alive`
+    // is still present, writes `checkpoint.ok` and `sup.done`, then exits 0.
+    let sup_script = format!(
+        "touch '{ready}'; \
+         trap \"sleep 0.25; if [ -f '{alive}' ]; then echo hib-ok > '{ckpt}'; fi; touch '{sup_done}'; exit 0\" TERM; \
+         while :; do sleep 0.05; done",
+        ready = sup_ready.display(),
+        alive = launcher_alive.display(),
+        ckpt = checkpoint.display(),
+        sup_done = sup_done.display(),
+    );
+
+    let mut client = HolderClient::connect(&sock_path).expect("connect");
+    client
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-hibernate-order".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), sup_script],
+                env: Vec::new(),
+                working_dir: dir.path().to_path_buf(),
+                uid: None,
+                gid: None,
+            },
+            launcher: Some(ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), launcher_script],
+                env: Vec::new(),
+                working_dir: dir.path().to_path_buf(),
+                uid: None,
+                gid: None,
+            }),
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn hibernate vm");
+
+    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    while (!sup_ready.exists() || !launcher_ready.exists()) && Instant::now() < wait_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(sup_ready.exists(), "supervisor did not arm TERM trap");
+    assert!(launcher_ready.exists(), "launcher did not arm TERM trap");
+
+    let td = client
+        .teardown_vm("vm-hibernate-order", Some(360_000))
+        .expect("teardown_vm");
+    assert!(
+        td.exited_cleanly,
+        "supervisor + launcher should exit cleanly"
+    );
+    assert!(
+        !launcher_killed_early.exists(),
+        "launcher received SIGTERM before supervisor finished hibernate"
+    );
+    assert_eq!(
+        fs::read_to_string(&checkpoint).unwrap_or_default().trim(),
+        "hib-ok",
+        "supervisor must observe live launcher throughout SIGTERM hibernate capture"
+    );
+    assert!(
+        !launcher_alive.exists(),
+        "launcher must be signaled and reaped once supervisor exits"
+    );
+    assert!(
+        client
+            .adopt_inventory()
+            .expect("adopt_inventory")
+            .vms
+            .is_empty()
+    );
+
+    drop(client);
+    shutdown.trigger().expect("shutdown");
+    server_thread.join().expect("join").expect("clean exit");
+}

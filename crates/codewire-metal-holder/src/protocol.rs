@@ -21,10 +21,11 @@ pub const DEFAULT_CPU_PERIOD_US: u64 = 100_000;
 /// `SIGKILL` + `cgroup.kill`.
 pub const DEFAULT_TEARDOWN_GRACE_MS: u64 = 2_000;
 
-/// Hard upper bound on `TeardownVmRequest.grace_timeout_ms` (60 s) so an
-/// unbounded client value can never overflow `Instant::now() + grace` or pin
-/// teardown state indefinitely.
-pub const MAX_TEARDOWN_GRACE_MS: u64 = 60_000;
+/// Hard upper bound on `TeardownVmRequest.grace_timeout_ms` (360 s, matching
+/// the hosted-guest hibernate stop timeout) so large-RAM hibernate captures
+/// complete cleanly while an unbounded client value can never overflow
+/// `Instant::now() + grace` or pin teardown state indefinitely.
+pub const MAX_TEARDOWN_GRACE_MS: u64 = 360_000;
 
 /// Default SELinux context required on `holder.sock` peers in production
 /// (Talos `metal_worker_t` with dedicated MCS categories).

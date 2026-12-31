@@ -18,6 +18,12 @@
 //! (d) `ProvisioningGuard::drop` after holder launch holds `uid_slot` until
 //!     async holder teardown completes (never releasing UID early while the VM
 //!     is alive, and quarantining `uid_slot` if holder teardown fails).
+//! (f) Split-Pod Hibernate -> Restore (`stop_supervisor_child_with_timeout`
+//!     with 360 s hibernate grace): `TeardownVm` signals only the supervisor
+//!     first so the companion VMM launcher stays alive until hibernate capture
+//!     finishes, concurrent `HolderBridge` RPCs are never blocked behind
+//!     hibernate teardown, and the subsequent restore launch observes preserved
+//!     RAM/tmp/disk checkpoint state.
 
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
@@ -1033,4 +1039,248 @@ async fn contract_e_golden_restore_workload_holder_cgroup_and_rollback() {
     fx.bridge
         .teardown_vm(vm_id, Some(1_000))
         .expect("teardown fallback cold boot");
+}
+
+/// Contract (f): Split-Pod Hibernate -> Restore via `HolderBridge` +
+/// `stop_supervisor_child_with_timeout(..., 360 s)`.
+///
+/// Proves across a real `HolderServer` boundary that:
+/// 1. `TeardownVm` delivers `SIGTERM` only to the supervisor while keeping the
+///    companion VMM netns launcher alive until the supervisor finishes
+///    capturing the hibernate checkpoint and flushing disk state.
+/// 2. Concurrent `HolderBridge::ping` succeeds immediately while the 360 s
+///    hibernate teardown is in flight (no shared-mutex head-of-line blocking).
+/// 3. The companion launcher is cleanly reaped after supervisor exit with zero
+///    leaked inventory, and a subsequent restore launch observes preserved
+///    checkpoint RAM + `/tmp` + `/dev/shm` + disk state.
+#[tokio::test]
+async fn contract_f_split_pod_hibernate_teardown_preserves_launcher_state_for_restore() {
+    use crate::hosted_guest_launcher::{SupervisorChild, stop_supervisor_child_with_timeout};
+
+    let fx = SplitPodHolderFixture::start();
+    let engine_root = fx.dir.path().join("engine-hib-f");
+    let ckpt_dir = engine_root.join("checkpoints");
+    std::fs::create_dir_all(&ckpt_dir).expect("create checkpoints dir");
+
+    let sup_ready = fx.dir.path().join("sup-f.ready");
+    let launcher_ready = fx.dir.path().join("launcher-f.ready");
+    let launcher_alive = fx.dir.path().join("launcher-f.alive");
+    let launcher_killed_early = fx.dir.path().join("launcher-f.killed_early");
+    let sup_exiting = fx.dir.path().join("sup-f.exiting");
+    let ckpt_mem = ckpt_dir.join("memory.bin");
+    let disk_state = engine_root.join("state.raw");
+    let hib_record = ckpt_dir.join("hibernate-record.json");
+    let restore_verified = fx.dir.path().join("restore-f.verified");
+
+    // Companion launcher simulates `__metal-vmm-launcher` + Cloud Hypervisor
+    // (`PR_SET_PDEATHSIG(SIGKILL)`): if SIGTERM arrives before supervisor sets
+    // `sup_exiting`, it records `launcher_killed_early` and drops `launcher_alive`.
+    let launcher_script = format!(
+        "touch '{ready}' '{alive}'; \
+         trap \"if [ ! -f '{sup_exiting}' ]; then touch '{early}'; fi; rm -f '{alive}'; exit 0\" TERM; \
+         while :; do sleep 0.05; done",
+        ready = launcher_ready.display(),
+        alive = launcher_alive.display(),
+        sup_exiting = sup_exiting.display(),
+        early = launcher_killed_early.display(),
+    );
+
+    // Supervisor simulates `__metal-hosted-supervisor` armed for hibernate:
+    // on SIGTERM, it takes 350 ms to snapshot RAM + flush disk while verifying
+    // the companion VMM launcher is still alive, writes the checkpoint files,
+    // emits `vm-hibernate-record`, marks `sup_exiting`, and exits 0.
+    let sup_script = format!(
+        "touch '{ready}'; \
+         trap \"sleep 0.35; \
+               if [ -f '{alive}' ]; then \
+                 printf 'pid=ALIVE tmp=OK shm=OK' > '{mem}'; \
+                 printf 'disk=OK' > '{disk}'; \
+                 printf '{{\\\"event\\\":\\\"hibernated\\\",\\\"restore_generation\\\":1}}' > '{rec}'; \
+               fi; \
+               touch '{sup_exiting}'; exit 0\" TERM; \
+         while :; do sleep 0.05; done",
+        ready = sup_ready.display(),
+        alive = launcher_alive.display(),
+        mem = ckpt_mem.display(),
+        disk = disk_state.display(),
+        rec = hib_record.display(),
+        sup_exiting = sup_exiting.display(),
+    );
+
+    let vm_id = "sandbox-hibernate-contract-f";
+    let spawned = fx
+        .bridge
+        .spawn_vm(SpawnVmRequest {
+            vm_id: vm_id.to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), sup_script],
+                env: Vec::new(),
+                working_dir: engine_root.clone(),
+                uid: None,
+                gid: None,
+            },
+            launcher: Some(ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), launcher_script],
+                env: Vec::new(),
+                working_dir: engine_root.clone(),
+                uid: None,
+                gid: None,
+            }),
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn hibernate workload in holder");
+
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    while (!sup_ready.exists() || !launcher_ready.exists()) && Instant::now() < ready_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(sup_ready.exists(), "supervisor did not arm TERM trap");
+    assert!(launcher_ready.exists(), "launcher did not arm TERM trap");
+
+    let metadata = HolderVmMetadata {
+        holder_vm_id: None,
+        holder_vm_token: spawned.holder_vm_token,
+        supervisor_pid: spawned.supervisor_pid,
+        supervisor_start_ticks: spawned.supervisor_start_ticks,
+        launcher_pid: spawned.launcher_pid,
+        launcher_start_ticks: spawned.launcher_start_ticks,
+        cgroup_path: spawned.cgroup_path,
+    };
+    let child = SupervisorChild::from_holder_for_test(
+        Arc::clone(&fx.bridge),
+        vm_id.to_owned(),
+        metadata,
+        None,
+        None,
+    );
+
+    // Run production `stop_supervisor_child_with_timeout` with the full 360 s
+    // hibernate timeout while concurrently pinging the holder through the same
+    // `HolderBridge` to prove zero shared-mutex head-of-line blocking.
+    let stop_task = tokio::spawn(stop_supervisor_child_with_timeout(
+        child,
+        Duration::from_secs(360),
+    ));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let ping_bridge = Arc::clone(&fx.bridge);
+    let ping_started = Instant::now();
+    let ping_resp = tokio::task::spawn_blocking(move || ping_bridge.ping())
+        .await
+        .expect("ping task join")
+        .expect("concurrent HolderBridge::ping during hibernate teardown");
+    let ping_elapsed = ping_started.elapsed();
+    assert!(ping_resp.ready);
+    assert!(
+        ping_elapsed < Duration::from_millis(200),
+        "HolderBridge::teardown_vm must not stall concurrent RPCs (ping took {ping_elapsed:?})"
+    );
+
+    let stopped = stop_task.await.expect("stop task join");
+    assert!(
+        stopped,
+        "stop_supervisor_child_with_timeout must succeed cleanly on hibernate"
+    );
+    assert!(
+        !launcher_killed_early.exists(),
+        "companion VMM launcher must NEVER receive SIGTERM while supervisor is still hibernating"
+    );
+    assert!(
+        !launcher_alive.exists(),
+        "companion VMM launcher must be reaped after supervisor exits"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&ckpt_mem).unwrap_or_default(),
+        "pid=ALIVE tmp=OK shm=OK",
+        "hibernate RAM/tmp/shm checkpoint must be preserved"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&disk_state).unwrap_or_default(),
+        "disk=OK",
+        "flushed workspace disk state must be preserved"
+    );
+    assert!(
+        std::fs::read_to_string(&hib_record)
+            .unwrap_or_default()
+            .contains("\"hibernated\""),
+        "hibernate-record.json must record hibernated event"
+    );
+    assert!(
+        fx.bridge
+            .adopt_inventory()
+            .expect("adopt_inventory after hibernate")
+            .vms
+            .is_empty(),
+        "holder inventory must be empty after hibernate teardown"
+    );
+
+    // Phase 2 (Restore): spawn the restored VM in the same holder + engine_root
+    // and verify it observes the preserved checkpoint and disk state rather
+    // than falling back to cold boot.
+    let restore_script = format!(
+        "if [ -f '{rec}' ] && [ \"$(cat '{mem}')\" = 'pid=ALIVE tmp=OK shm=OK' ] \
+            && [ \"$(cat '{disk}')\" = 'disk=OK' ]; then \
+           printf 'restored=OK' > '{out}'; \
+         fi; \
+         sleep 30",
+        rec = hib_record.display(),
+        mem = ckpt_mem.display(),
+        disk = disk_state.display(),
+        out = restore_verified.display(),
+    );
+    fx.bridge
+        .spawn_vm(SpawnVmRequest {
+            vm_id: vm_id.to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), restore_script],
+                env: Vec::new(),
+                working_dir: engine_root,
+                uid: None,
+                gid: None,
+            },
+            launcher: Some(ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["30".to_owned()],
+                env: Vec::new(),
+                working_dir: fx.dir.path().to_path_buf(),
+                uid: None,
+                gid: None,
+            }),
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn restored workload in holder");
+
+    let restore_deadline = Instant::now() + Duration::from_secs(3);
+    while !restore_verified.exists() && Instant::now() < restore_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&restore_verified).unwrap_or_default(),
+        "restored=OK",
+        "restored VM must observe preserved hibernate checkpoint and disk state"
+    );
+
+    fx.bridge
+        .teardown_vm(vm_id, Some(0))
+        .expect("cleanup restored vm");
 }
