@@ -22,6 +22,9 @@ use crate::confidential::{
     ConfidentialLaunchSpec, ConfidentialVmmSpec, stage_init_data_disk, validate_sev_snp_resources,
 };
 use crate::credentials::{ScopedVmCredentials, chown_if_root};
+use crate::epoch_watermark::{
+    DEFAULT_EPOCH_WATERMARK_TTL_SECS, DEFAULT_MAX_EPOCH_WATERMARKS, EpochWatermarkMap,
+};
 use crate::error::WorkerError;
 use crate::memory_budget::{
     DEFAULT_WORKER_MEMORY_HEADROOM_MIB, MemoryOvercommitRatio, PER_VM_MEMORY_OVERHEAD_MIB,
@@ -487,9 +490,13 @@ pub struct MetalVmManager {
     pub(crate) inline_binding_metrics: Arc<InlineBindingMetrics>,
     pub(crate) latest_telemetry: Mutex<HashMap<String, VmTelemetrySnapshot>>,
     pub(crate) shards: Vec<Arc<Mutex<HashMap<String, ShardSlot>>>>,
-    /// Per-VM highest locally fenced epoch so a fenced source VM can never be
-    /// resumed, attested, or replayed at a stale epoch on this node.
-    pub(crate) fenced_epochs: Mutex<HashMap<String, u64>>,
+    /// Bounded, disk-persisted per-VM highest locally fenced epoch so a fenced
+    /// source VM can never be resumed, attested, or replayed at a stale epoch
+    /// on this node (even across worker restarts) without leaking memory.
+    pub(crate) fenced_epochs: Mutex<EpochWatermarkMap>,
+    /// Atomic persistence path (`<state_root>/control/fenced_epochs.json`) for
+    /// [`Self::fenced_epochs`].
+    pub(crate) fenced_epochs_path: PathBuf,
     /// Public-key-only Ed25519 verifier for cryptographic epoch fencing
     /// (Guardrail #4). Required before any staged migration target can unpause.
     pub(crate) epoch_verifier: Option<EpochVerifier>,
@@ -684,6 +691,13 @@ impl MetalVmManager {
         let volumes = crate::volumes::VolumeStore::new(&config.state_root, None)?;
         let control_manifests =
             crate::control_manifest::ControlManifestStore::new(&config.state_root)?;
+        let fenced_epochs_path = config.state_root.join("control").join("fenced_epochs.json");
+        let fenced_epochs = EpochWatermarkMap::load_persisted(
+            &fenced_epochs_path,
+            DEFAULT_MAX_EPOCH_WATERMARKS,
+            DEFAULT_EPOCH_WATERMARK_TTL_SECS,
+            OffsetDateTime::now_utc().unix_timestamp(),
+        );
         Ok(Self {
             config,
             uid_pool,
@@ -707,7 +721,8 @@ impl MetalVmManager {
             inline_binding_metrics,
             latest_telemetry: Mutex::new(HashMap::new()),
             shards,
-            fenced_epochs: Mutex::new(HashMap::new()),
+            fenced_epochs: Mutex::new(fenced_epochs),
+            fenced_epochs_path,
             epoch_verifier,
             overlay,
             migration_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -1439,6 +1454,26 @@ impl MetalVmManager {
         &self.net_egress
     }
 
+    /// Attach kernel TC `tbf` + `fq_codel` shaping to `vm_id`'s TAP interface
+    /// on the live VM network launch/restart/adoption path when TC shaping is
+    /// enabled and the VMM backend exposes a kernel TAP interface.
+    pub(crate) fn attach_vm_net_egress_kernel_tap(&self, vm_id: &str) -> Result<(), WorkerError> {
+        if !self.net_egress.is_enabled() {
+            return Ok(());
+        }
+        let Some(tap) = self.vmm.tap_interface(vm_id) else {
+            return Ok(());
+        };
+        match tap {
+            crate::vmm::VmTapInterface::IfIndex(ifindex) => {
+                self.net_egress.attach_vm_kernel_tap(vm_id, ifindex)
+            }
+            crate::vmm::VmTapInterface::IfName(ifname) => {
+                self.net_egress.attach_vm_kernel_tap_by_name(vm_id, &ifname)
+            }
+        }
+    }
+
     /// Encode Prometheus telemetry registered on this worker (admission gate,
     /// TAP eBPF isolation counters/conntrack gauges, host-side VM cgroup
     /// v2/PSI/vm.counters aggregates, and warm-pool standby readiness metrics).
@@ -1572,11 +1607,52 @@ impl MetalVmManager {
     }
 
     pub fn fenced_epoch_for(&self, vm_id: &str) -> Option<u64> {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         self.fenced_epochs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(vm_id)
-            .copied()
+            .get(vm_id, now)
+    }
+
+    /// Record a locally fenced epoch for `vm_id`, preserving monotonicity and
+    /// persisting atomically to `<state_root>/control/fenced_epochs.json`.
+    pub(crate) fn record_fenced_epoch(&self, vm_id: &str, epoch: u64) {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let mut guard = self
+            .fenced_epochs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.record(vm_id.to_owned(), epoch, now);
+        if let Err(err) = guard.persist_atomic(&self.fenced_epochs_path, now) {
+            tracing::warn!(
+                vm_id = %vm_id,
+                epoch,
+                path = %self.fenced_epochs_path.display(),
+                error = %err,
+                "failed persisting fenced epochs atomically"
+            );
+        }
+    }
+
+    /// Number of currently tracked locally fenced epoch watermarks.
+    pub fn fenced_epoch_count(&self) -> usize {
+        self.fenced_epochs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Override the bounded capacity and TTL for `fenced_epochs` (primarily
+    /// for eviction tests).
+    pub fn with_fenced_epoch_limits(self, max_entries: usize, ttl_secs: i64) -> Self {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let reloaded =
+            EpochWatermarkMap::load_persisted(&self.fenced_epochs_path, max_entries, ttl_secs, now);
+        *self
+            .fenced_epochs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = reloaded;
+        self
     }
 
     /// Reference to this worker's local eBPF-ready overlay dataplane, when
@@ -2517,6 +2593,15 @@ impl MetalVmManager {
         guard.net_egress_attached = true;
 
         let migration_epoch = req.migration_epoch.unwrap_or(INITIAL_MIGRATION_EPOCH);
+        if let Some(fenced_epoch) = self.fenced_epoch_for(&req.vm_id)
+            && migration_epoch <= fenced_epoch
+        {
+            return Err(WorkerError::StaleEpoch {
+                vm_id: req.vm_id,
+                active_epoch: fenced_epoch.saturating_add(1),
+                presented_epoch: migration_epoch,
+            });
+        }
         let daemon_addr = if req.virtual_ip.is_some() {
             format!("{virtual_ip}:{GUEST_DAEMON_PORT}")
         } else {
@@ -2684,6 +2769,7 @@ impl MetalVmManager {
             }
             return Err(err);
         }
+        self.net_egress.detach_vm_kernel_tap(vm_id);
         self.volumes.detach_all_for_vm(vm_id);
         let (record, manifest) = {
             let mut shard = self
@@ -2960,6 +3046,20 @@ impl MetalVmManager {
             }
         };
         let handle = outcome.handle;
+        if let Err(err) = self.attach_vm_net_egress_kernel_tap(vm_id) {
+            if let Some(session) = &uffd_session {
+                session.cancel_and_abort();
+            }
+            let _ = self.vmm.stop(vm_id, &handle).await;
+            self.rollback_start_vm(
+                vm_id,
+                &job.launch_spec.vm_state_dir,
+                job.reserved_resources,
+                job.previous_incarnation_uid,
+                &job.previous_pod_uid,
+            );
+            return Err(err);
+        }
         struct PendingRestartDirectUdp {
             lease: crate::direct_udp::DirectUdpLease,
             pod_uid: String,
@@ -3936,6 +4036,35 @@ impl MetalVmManager {
         if !valid {
             return Err(WorkerError::Unauthorized);
         }
+        if let Some(fenced_epoch) = self.fenced_epoch_for(&req.vm_id)
+            && record.migration_epoch <= fenced_epoch
+        {
+            return Err(WorkerError::StaleEpoch {
+                vm_id: req.vm_id.clone(),
+                active_epoch: fenced_epoch.saturating_add(1),
+                presented_epoch: record.migration_epoch,
+            });
+        }
+        if let Some(presented_epoch) = req.presented_epoch
+            && presented_epoch < record.migration_epoch
+        {
+            return Err(WorkerError::StaleEpoch {
+                vm_id: req.vm_id.clone(),
+                active_epoch: record.migration_epoch,
+                presented_epoch,
+            });
+        }
+        if let Some(overlay) = &self.overlay
+            && let Some(route) = overlay.lookup_by_vm(&req.vm_id)
+            && (route.active_epoch > record.migration_epoch
+                || route.owner_node != self.config.node_name)
+        {
+            return Err(WorkerError::StaleEpoch {
+                vm_id: req.vm_id.clone(),
+                active_epoch: route.active_epoch,
+                presented_epoch: record.migration_epoch,
+            });
+        }
         Ok(AttestResponse {
             record: record.clone(),
         })
@@ -4518,6 +4647,7 @@ mod tests {
                 vm_id: "sandbox-launch-cleanup".into(),
                 daemon_token: "daemon-tok-valid".into(),
                 token_kind: AttestTokenKind::Daemon,
+                presented_epoch: None,
             })
             .expect("attest_vm succeeds during launch with valid token");
         assert!(matches!(
@@ -4525,6 +4655,7 @@ mod tests {
                 vm_id: "sandbox-launch-cleanup".into(),
                 daemon_token: "wrong-token".into(),
                 token_kind: AttestTokenKind::Daemon,
+                presented_epoch: None,
             }),
             Err(WorkerError::Unauthorized)
         ));
@@ -4546,6 +4677,7 @@ mod tests {
                 vm_id: "sandbox-launch-cleanup".into(),
                 daemon_token: "daemon-tok-valid".into(),
                 token_kind: AttestTokenKind::Daemon,
+                presented_epoch: None,
             }),
             Err(WorkerError::NotFound(_))
         ));
@@ -4947,6 +5079,7 @@ mod tests {
                 vm_id: "sandbox-standby-uid-1".into(),
                 daemon_token: "daemon-tok-standby".into(),
                 token_kind: AttestTokenKind::Daemon,
+                presented_epoch: None,
             })
             .expect("attest_vm must return adopted standby claim_uid");
         assert_eq!(attested.record.claim_uid, standby_uid);
@@ -6065,6 +6198,7 @@ mod tests {
                     vm_id: "sandbox-api-proxy-1".into(),
                     daemon_token: host_token.into(),
                     token_kind: AttestTokenKind::SandboxApiProxy,
+                    presented_epoch: None,
                 })
                 .is_ok()
         );
@@ -6073,6 +6207,7 @@ mod tests {
                 vm_id: "sandbox-api-proxy-1".into(),
                 daemon_token: daemon_token.into(),
                 token_kind: AttestTokenKind::SandboxApiProxy,
+                presented_epoch: None,
             }),
             Err(WorkerError::Unauthorized)
         ));
@@ -6081,6 +6216,7 @@ mod tests {
                 vm_id: "sandbox-api-proxy-1".into(),
                 daemon_token: host_token.into(),
                 token_kind: AttestTokenKind::Daemon,
+                presented_epoch: None,
             }),
             Err(WorkerError::Unauthorized)
         ));

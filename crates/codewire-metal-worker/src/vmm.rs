@@ -702,6 +702,14 @@ impl CloudHypervisorArgs {
     }
 }
 
+/// Kernel TAP interface identifier exposed by a [`VmmBackend`] for per-VM TC
+/// egress bandwidth shaping (`net_egress::attach_vm_kernel_tap*`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VmTapInterface {
+    IfIndex(u32),
+    IfName(String),
+}
+
 /// Handle to a running VMM process managed by a [`VmmBackend`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmmHandle {
@@ -961,6 +969,13 @@ pub trait VmmBackend: Send + Sync {
             Some(io_limits),
         )
     }
+    /// Optional kernel TAP interface for `vm_id` once launched, used to wire
+    /// per-VM TC egress shaping (`net_egress::attach_vm_kernel_tap*`) on the
+    /// live VM network path.
+    fn tap_interface(&self, _vm_id: &str) -> Option<VmTapInterface> {
+        None
+    }
+
     /// Optional per-VM supervisor process PID (e.g. `__metal-hosted-supervisor`)
     /// that owns the VMM and helper children (`__network-worker`) so cgroup
     /// attachment covers the entire per-VM process tree.
@@ -1541,6 +1556,8 @@ pub struct InProcessVmmBackend {
     auxiliary_supervisor_pids: Mutex<HashMap<String, Vec<u32>>>,
     balloon_bytes: Mutex<HashMap<String, u64>>,
     balloon_calls: Mutex<Vec<(String, u64)>>,
+    tap_interfaces: Mutex<HashMap<String, VmTapInterface>>,
+    next_auto_tap_ifindex: AtomicU32,
 }
 
 impl InProcessVmmBackend {
@@ -1565,7 +1582,26 @@ impl InProcessVmmBackend {
             auxiliary_supervisor_pids: Mutex::new(HashMap::new()),
             balloon_bytes: Mutex::new(HashMap::new()),
             balloon_calls: Mutex::new(Vec::new()),
+            tap_interfaces: Mutex::new(HashMap::new()),
+            next_auto_tap_ifindex: AtomicU32::new(0),
         }
+    }
+
+    /// Register a kernel TAP interface for `vm_id` so live VM launch path tests
+    /// exercise `net_egress::attach_vm_kernel_tap*`.
+    pub fn set_tap_interface(&self, vm_id: &str, tap: VmTapInterface) {
+        self.tap_interfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(vm_id.to_owned(), tap);
+    }
+
+    /// Enable automatic sequential TAP `ifindex` assignment starting at
+    /// `base_ifindex` (must be > 0) whenever `launch()` runs for a VM without
+    /// an explicit [`Self::set_tap_interface`] entry.
+    pub fn enable_auto_tap_ifindex(&self, base_ifindex: u32) {
+        self.next_auto_tap_ifindex
+            .store(base_ifindex, Ordering::Release);
     }
 
     /// Inject synthetic `GET /api/v1/vm.counters` values for `vm_id` in tests.
@@ -1753,6 +1789,17 @@ impl VmmBackend for InProcessVmmBackend {
             })
         {
             slot.ready_count -= 1;
+        }
+        let auto_base = self.next_auto_tap_ifindex.load(Ordering::Acquire);
+        if auto_base > 0 {
+            let mut taps = self
+                .tap_interfaces
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            taps.entry(spec.vm_id.clone()).or_insert_with(|| {
+                let idx = self.next_auto_tap_ifindex.fetch_add(1, Ordering::Relaxed);
+                VmTapInterface::IfIndex(idx.max(1))
+            });
         }
         Ok(VmmHandle {
             pid,
@@ -1970,6 +2017,14 @@ impl VmmBackend for InProcessVmmBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .get(vm_id)
             .copied()
+    }
+
+    fn tap_interface(&self, vm_id: &str) -> Option<VmTapInterface> {
+        self.tap_interfaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .cloned()
     }
 
     fn auxiliary_supervisor_pids(&self, vm_id: &str) -> Vec<u32> {

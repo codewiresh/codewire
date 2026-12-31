@@ -164,6 +164,16 @@ fn format_metal_v2_token(kind: AttestTokenKind, vm_id: &str) -> String {
 }
 
 fn parse_metal_v2_token(token: &str) -> Option<(AttestTokenKind, &str)> {
+    let (kind, vm_id, _) = parse_metal_v2_token_with_epoch(token)?;
+    Some((kind, vm_id))
+}
+
+/// Parse a `metal-v2` scoped credential (`cwmv2.<kind>.<vm_id>.<secret>` or
+/// `cwmv2.<kind>.<vm_id>.<secret>.e<epoch>`) and return `(kind, vm_id,
+/// presented_epoch)`.
+pub(super) fn parse_metal_v2_token_with_epoch(
+    token: &str,
+) -> Option<(AttestTokenKind, &str, Option<u64>)> {
     let rest = token.strip_prefix(METAL_V2_TOKEN_PREFIX)?;
     let (kind_str, rest) = rest.split_once('.')?;
     let (vm_id, secret) = rest.split_once('.')?;
@@ -176,7 +186,15 @@ fn parse_metal_v2_token(token: &str) -> Option<(AttestTokenKind, &str)> {
         "sandbox-api" => AttestTokenKind::SandboxApiProxy,
         _ => return None,
     };
-    Some((kind, vm_id))
+    let presented_epoch = secret
+        .rsplit_once(".e")
+        .and_then(|(base, epoch_str)| {
+            (!base.is_empty() && !epoch_str.is_empty())
+                .then(|| epoch_str.parse::<u64>().ok())
+                .flatten()
+        })
+        .filter(|&epoch| epoch > 0);
+    Some((kind, vm_id, presented_epoch))
 }
 
 /// Per-VM scoped credentials cached by [`MetalDriver`] so live migration
@@ -243,6 +261,10 @@ pub struct MetalDriver {
     /// Active SSH, `cw-egress`, preview ingress, and raw TCP session registry
     /// keyed on stable `(tenant_vni, virtual_ip)`.
     sessions: Arc<SessionRegistry>,
+    /// Bounded monotonic high-water mark of committed `migration_epoch` per
+    /// `vm_id` so stale/fenced source workers or stale epoch-tagged tokens can
+    /// never attest egress or workspace credentials after a migration cutover.
+    pub(super) committed_epochs: Mutex<codewire_metal_worker::epoch_watermark::EpochWatermarkMap>,
     /// B2c-authorized confidential launch specs staged by `prepare_cold_claim`,
     /// `publish_measured_runtime`, or `refresh_bootstrap` keyed by `vm_id`.
     prepared_confidential:
@@ -350,6 +372,9 @@ impl MetalDriver {
             vip_allocator: VirtualIpAllocator::default(),
             overlay,
             sessions: Arc::new(SessionRegistry::new()),
+            committed_epochs: Mutex::new(
+                codewire_metal_worker::epoch_watermark::EpochWatermarkMap::default(),
+            ),
             prepared_confidential: Mutex::new(HashMap::new()),
             prepared_restores: Mutex::new(HashMap::new()),
             hibernated_uffd: Mutex::new(HashMap::new()),

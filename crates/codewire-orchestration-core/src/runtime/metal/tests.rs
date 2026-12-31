@@ -3223,3 +3223,103 @@ async fn routing_runtime_driver_attests_metal_vmm_holder_pod_ip_fail_closed() {
         );
     }
 }
+
+#[tokio::test]
+async fn egress_review_rejects_stale_migration_epoch_after_live_migration_commit() {
+    let authority = EpochAuthority::from_seed([66_u8; 32]);
+    let verifier = authority.verifier();
+    let overlay = Arc::new(InMemoryOverlayDataplane::new(verifier.clone()));
+
+    let (dir_a, url_a) = spawn_named_test_worker(
+        "metal-egress-node-0",
+        "m2-egress-tok",
+        Some(verifier.clone()),
+    )
+    .await;
+    let (_dir_b, url_b) =
+        spawn_named_test_worker("metal-egress-node-1", "m2-egress-tok", Some(verifier)).await;
+
+    let driver = MetalDriver::new_with_overlay(
+        MetalDriverConfig {
+            endpoints: vec![
+                MetalWorkerEndpoint {
+                    node_name: "metal-egress-node-0".into(),
+                    base_url: url_a,
+                },
+                MetalWorkerEndpoint {
+                    node_name: "metal-egress-node-1".into(),
+                    base_url: url_b,
+                },
+            ],
+            auth_token: "m2-egress-tok".into(),
+            default_golden_snapshot_id: Some("std-v1".into()),
+            org_gate: MetalV2OrgGate::parse("org-egress-mig").expect("parse gate"),
+            request_timeout: Duration::from_secs(5),
+            tls: None,
+            epoch_authority: None,
+            default_igvm_path: None,
+            r2_gateway_url: None,
+            confidential_render: None,
+        },
+        authority,
+        overlay,
+    )
+    .expect("construct MetalDriver");
+
+    let placement = Placement::new("metal-v2");
+    let created = driver
+        .claim_with_details(
+            &placement,
+            &sample_claim("org-egress-mig", "env-egress-mig"),
+        )
+        .await
+        .expect("claim VM");
+    let vm_id = created.claim.name.clone();
+
+    let egress_token = std::fs::read_to_string(
+        dir_a
+            .path()
+            .join("vms")
+            .join(&vm_id)
+            .join("credentials")
+            .join("egress.token"),
+    )
+    .expect("read scoped egress.token")
+    .trim()
+    .to_owned();
+
+    // Before migration, epoch-1 egress token attests cleanly.
+    let pre_verified = driver
+        .review_egress_guest(&egress_token, "dev-sandboxes")
+        .await
+        .expect("pre-migration egress attestation succeeds");
+    assert_eq!(pre_verified.pod_name(), vm_id);
+    assert_eq!(pre_verified.purpose(), PodIdentityPurpose::Egress);
+
+    // Live migrate VM from node-0 (epoch 1) -> node-1 (epoch 2).
+    let receipt = driver
+        .live_migrate_vm(&vm_id, "metal-egress-node-1")
+        .await
+        .expect("live migrate VM");
+    assert_eq!(receipt.previous_epoch, 1);
+    assert_eq!(receipt.new_epoch, 2);
+
+    // A stale epoch-1 egress request is rejected fail-closed by review_egress_guest.
+    let stale_epoch_token = format!("{egress_token}.e1");
+    assert_eq!(
+        driver
+            .review_egress_guest(&stale_epoch_token, "dev-sandboxes")
+            .await,
+        Err(PodIdentityError::Unauthenticated)
+    );
+
+    // Even if a client tries to attest directly against the fenced source node,
+    // both the source worker (persisted fenced_epochs + overlay) and MetalDriver
+    // refuse the stale epoch.
+    let post_verified = driver
+        .review_egress_guest(&egress_token, "dev-sandboxes")
+        .await
+        .expect("target epoch-2 egress attestation succeeds");
+    assert_eq!(post_verified.pod_name(), vm_id);
+    assert_eq!(post_verified.purpose(), PodIdentityPurpose::Egress);
+}

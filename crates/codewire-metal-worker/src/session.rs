@@ -19,6 +19,7 @@ use std::sync::{Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+use crate::epoch_watermark::EpochWatermarkMap;
 use crate::error::WorkerError;
 use crate::migration::{EpochCertificate, EpochVerifier};
 use crate::overlay::{OverlayDataplane, OverlayRouteKey, SessionIdentity, derive_tenant_vni};
@@ -115,9 +116,10 @@ struct RegistryState {
     /// Index from `(tenant_vni, virtual_ip)` to active `session_id`s so
     /// cutover handoff is O(sessions-on-vm) rather than scanning all tenants.
     by_route: HashMap<OverlayRouteKey, Vec<String>>,
-    /// Per-VM highest handed-off epoch so a stale certificate can never
-    /// rewind an active session back to a fenced source node.
-    vm_epoch_watermarks: HashMap<String, u64>,
+    /// Bounded per-VM highest handed-off epoch (TTL/LRU evicted when inactive)
+    /// so a stale certificate can never rewind an active session back to a
+    /// fenced source node without leaking unbounded memory.
+    vm_epoch_watermarks: EpochWatermarkMap,
 }
 
 /// Thread-safe, lock-poison-recovering registry of active SSH, `cw-egress`,
@@ -144,6 +146,23 @@ impl std::fmt::Debug for SessionRegistry {
 impl SessionRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_watermark_limits(max_watermarks: usize, watermark_ttl_secs: i64) -> Self {
+        Self {
+            state: Mutex::new(RegistryState {
+                vm_epoch_watermarks: EpochWatermarkMap::new(max_watermarks, watermark_ttl_secs),
+                ..RegistryState::default()
+            }),
+        }
+    }
+
+    pub fn watermark_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .vm_epoch_watermarks
+            .len()
     }
 
     /// Bind a new session to an active, epoch-fenced VM route in `overlay`.
@@ -218,8 +237,18 @@ impl SessionRegistry {
             .entry(key)
             .or_default()
             .push(params.session_id);
-        let watermark = state.vm_epoch_watermarks.entry(params.vm_id).or_insert(0);
-        *watermark = (*watermark).max(route.active_epoch);
+        let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+        let RegistryState {
+            sessions,
+            vm_epoch_watermarks,
+            ..
+        } = &mut *state;
+        vm_epoch_watermarks.record_with_protected(
+            params.vm_id,
+            route.active_epoch,
+            now_unix,
+            |id| sessions.values().any(|s| s.vm_id == id),
+        );
         Ok(session)
     }
 
@@ -248,7 +277,11 @@ impl SessionRegistry {
 
         let key = OverlayRouteKey::new(cert.tenant_vni, cert.virtual_ip);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(&watermark) = state.vm_epoch_watermarks.get(&cert.vm_id)
+        let has_active_sessions = state.sessions.values().any(|s| s.vm_id == cert.vm_id);
+        if let Some(watermark) =
+            state
+                .vm_epoch_watermarks
+                .get_with_protected(&cert.vm_id, now_unix_secs, |_| has_active_sessions)
             && cert.epoch <= watermark
         {
             return Err(WorkerError::StaleEpoch {
@@ -304,9 +337,17 @@ impl SessionRegistry {
             }
         }
 
-        state
-            .vm_epoch_watermarks
-            .insert(cert.vm_id.clone(), cert.epoch);
+        let RegistryState {
+            sessions,
+            vm_epoch_watermarks,
+            ..
+        } = &mut *state;
+        vm_epoch_watermarks.record_with_protected(
+            cert.vm_id.clone(),
+            cert.epoch,
+            now_unix_secs,
+            |id| sessions.values().any(|s| s.vm_id == id),
+        );
 
         Ok(SessionHandoffReceipt {
             vm_id: cert.vm_id.clone(),

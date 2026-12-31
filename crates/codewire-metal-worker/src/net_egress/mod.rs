@@ -37,6 +37,8 @@ pub const CW_METAL_NET_EGRESS_BURST_BYTES_ENV: &str = "CW_METAL_NET_EGRESS_BURST
 pub const CW_METAL_NET_EGRESS_LATENCY_MS_ENV: &str = "CW_METAL_NET_EGRESS_LATENCY_MS";
 /// Env var toggling fail-closed kernel TC attachment (`true`/`1` vs `false`/`0`).
 pub const CW_METAL_NET_EGRESS_FAIL_CLOSED_ENV: &str = "CW_METAL_NET_EGRESS_FAIL_CLOSED";
+/// Env var enabling or disabling live kernel TC egress qdisc attachment (`true`/`1` vs `false`/`0`).
+pub const CW_METAL_NET_EGRESS_ENABLED_ENV: &str = "CW_METAL_NET_EGRESS_ENABLED";
 
 /// Default baseline sustained egress rate per `<= 2 vCPU` VM (500 Mbps).
 pub const DEFAULT_NET_EGRESS_RATE_MBPS: u64 = 500;
@@ -185,6 +187,10 @@ pub struct EffectiveEgressShaping {
     pub fq_codel_limit_packets: u32,
 }
 
+fn default_net_egress_enabled() -> bool {
+    true
+}
+
 /// Worker-wide configuration for per-VM TC egress shaping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkEgressConfig {
@@ -193,6 +199,10 @@ pub struct NetworkEgressConfig {
     /// fail-closed. When `false`, errors are logged and counted in metrics
     /// without blocking VM startup.
     pub fail_closed: bool,
+    /// When `true` (default), live VM launches with a kernel TAP interface
+    /// install per-VM `tbf` + `fq_codel` qdiscs via `attach_vm_kernel_tap*`.
+    #[serde(default = "default_net_egress_enabled")]
+    pub enabled: bool,
 }
 
 impl Default for NetworkEgressConfig {
@@ -200,6 +210,7 @@ impl Default for NetworkEgressConfig {
         Self {
             limits: NetworkEgressLimits::default(),
             fail_closed: true,
+            enabled: true,
         }
     }
 }
@@ -218,13 +229,30 @@ pub fn parse_network_egress_config_from_env() -> Result<NetworkEgressConfig, Wor
     let burst_raw = std::env::var(CW_METAL_NET_EGRESS_BURST_BYTES_ENV).ok();
     let latency_raw = std::env::var(CW_METAL_NET_EGRESS_LATENCY_MS_ENV).ok();
     let fail_closed_raw = std::env::var(CW_METAL_NET_EGRESS_FAIL_CLOSED_ENV).ok();
-    parse_network_egress_config(
+    let enabled_raw = std::env::var(CW_METAL_NET_EGRESS_ENABLED_ENV).ok();
+    let mut cfg = parse_network_egress_config(
         rate_raw.as_deref(),
         ceiling_raw.as_deref(),
         burst_raw.as_deref(),
         latency_raw.as_deref(),
         fail_closed_raw.as_deref(),
-    )
+    )?;
+    if let Some(raw) = enabled_raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cfg.enabled = match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => true,
+            "false" | "0" | "no" => false,
+            _ => {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "invalid {CW_METAL_NET_EGRESS_ENABLED_ENV} {raw:?}: expected true/false/1/0"
+                )));
+            }
+        };
+    }
+    Ok(cfg)
 }
 
 /// Pure parser for per-VM network egress shaping configuration overrides.
@@ -534,6 +562,10 @@ impl NetworkEgressShaper {
         self.config
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.config.enabled
+    }
+
     pub fn metrics(&self) -> &Arc<NetworkEgressMetrics> {
         &self.metrics
     }
@@ -772,6 +804,47 @@ impl NetworkEgressShaper {
             "updated per-VM network egress shaping policy"
         );
         Ok(next_shaping)
+    }
+
+    /// Remove the kernel root qdisc for `vm_id` while retaining its registered
+    /// shaping policy (used on `stop_vm` so a subsequent `start_vm` can
+    /// re-attach a fresh TAP qdisc cleanly).
+    pub fn detach_vm_kernel_tap(&self, vm_id: &str) {
+        let ifindex = {
+            let mut guard = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
+            let detached_ifindex = {
+                let Some(entry) = guard.vms.get_mut(vm_id) else {
+                    return;
+                };
+                if entry.kernel_attached {
+                    entry.kernel_attached = false;
+                    entry.ifindex.take()
+                } else {
+                    entry.ifindex = None;
+                    None
+                }
+            };
+            if detached_ifindex.is_some() {
+                guard.kernel_qdiscs = guard.kernel_qdiscs.saturating_sub(1);
+            }
+            self.metrics
+                .set_gauges(guard.vms.len(), guard.kernel_qdiscs, guard.allocated_mbps);
+            detached_ifindex
+        };
+        if let Some(ifindex) = ifindex {
+            match self.backend.remove_qdisc(ifindex) {
+                Ok(()) => self.metrics.record_op("detach", true),
+                Err(err) => {
+                    self.metrics.record_op("detach", false);
+                    tracing::warn!(
+                        vm_id = %vm_id,
+                        ifindex,
+                        error = %err,
+                        "best-effort removal of per-VM TC egress qdisc on VM stop failed"
+                    );
+                }
+            }
+        }
     }
 
     /// Detach `vm_id`, removing its kernel root qdisc (best-effort) if attached.

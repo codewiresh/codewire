@@ -25,7 +25,7 @@ use codewire_metal_worker::overlay::{
 };
 use codewire_metal_worker::session::{RegisterSessionParams, SessionKind, SessionRegistry};
 use codewire_metal_worker::types::{
-    AttestRequest, CreateVmRequest, LaunchMode, VmPhase, VmResources,
+    AttestRequest, AttestTokenKind, CreateVmRequest, LaunchMode, VmPhase, VmResources,
 };
 use codewire_metal_worker::uid_pool::DEFAULT_UID_BASE;
 use codewire_metal_worker::vmm::InProcessVmmBackend;
@@ -424,6 +424,7 @@ async fn worker_blocks_unverified_target_unpause_and_permanently_fences_source_e
             vm_id: "sandbox-mig-1".into(),
             daemon_token: "dst-daemon-secret".into(),
             token_kind: Default::default(),
+            presented_epoch: None,
         }),
         Err(WorkerError::EpochFencingViolation(_))
     ));
@@ -450,6 +451,7 @@ async fn worker_blocks_unverified_target_unpause_and_permanently_fences_source_e
             vm_id: "sandbox-mig-1".into(),
             daemon_token: "src-daemon-secret".into(),
             token_kind: Default::default(),
+            presented_epoch: None,
         }),
         Err(WorkerError::StaleEpoch { .. })
     ));
@@ -704,6 +706,7 @@ async fn transfer_failure_rolls_back_source_and_prepare_failure_cleans_target() 
             vm_id: "sandbox-rb-1".into(),
             daemon_token: "rb-daemon".into(),
             token_kind: Default::default(),
+            presented_epoch: None,
         })
         .expect("source attestation remains valid after transfer rollback");
 
@@ -1854,4 +1857,247 @@ async fn nested_kvm_vm_refuses_transfer_and_quiesce_without_killing_or_fencing()
     assert_eq!(still_running.migration_epoch, 1);
     assert_eq!(source.fenced_epoch_for("sandbox-nested-1"), None);
     assert_eq!(source.capacity().active_vms, 1);
+}
+
+#[tokio::test]
+async fn fenced_epochs_persist_across_worker_restart_and_reject_stale_attest_and_create() {
+    let authority = EpochAuthority::from_seed([88_u8; 32]);
+    let verifier = authority.verifier();
+    let dir = tempfile::tempdir().unwrap();
+    let state_root = dir.path().join("state");
+    let snapshot_root = dir.path().join("snapshots");
+    let kernel_path = dir.path().join("vmlinux");
+
+    let build_worker = || {
+        MetalVmManager::new_with_epoch_verifier(
+            WorkerConfig {
+                node_name: "metal-persist-src".into(),
+                state_root: state_root.clone(),
+                snapshot_root: snapshot_root.clone(),
+                kernel_path: kernel_path.clone(),
+                total_vcpus: 16,
+                total_memory_mib: 16_384,
+                max_vms: 16,
+                uid_base: 120_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(InProcessVmmBackend::default()),
+            Some(verifier.clone()),
+        )
+        .unwrap()
+    };
+
+    let source = build_worker();
+    let vni = derive_tenant_vni("org-persist");
+    let vip = Ipv4Addr::new(100, 96, 10, 10);
+    source
+        .create_vm(CreateVmRequest {
+            vm_id: "sandbox-persist-1".into(),
+            environment_id: "env-persist-1".into(),
+            organization_id: "org-persist".into(),
+            claim_uid: "claim-persist-1".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "persist-daemon-tok".into(),
+            egress_token: "persist-egress-tok".into(),
+            sandbox_api_token: None,
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: Some(vip),
+            tenant_vni: Some(vni),
+            migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: None,
+            nested_kvm: false,
+            volumes: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    // Fence source at epoch 1 and simulate a full worker restart.
+    source
+        .quiesce_and_fence_source(
+            "sandbox-persist-1",
+            QuiesceAndFenceRequest {
+                migration_id: "mig-persist-1".into(),
+                expected_epoch: 1,
+                target_node: "metal-persist-dst".into(),
+            },
+        )
+        .await
+        .unwrap();
+    drop(source);
+
+    let restarted = build_worker();
+    assert_eq!(restarted.fenced_epoch_for("sandbox-persist-1"), Some(1));
+
+    // Attesting the fenced VM after restart must fail closed with StaleEpoch.
+    assert!(matches!(
+        restarted.attest_vm(&AttestRequest {
+            vm_id: "sandbox-persist-1".into(),
+            daemon_token: "persist-egress-tok".into(),
+            token_kind: AttestTokenKind::Egress,
+            presented_epoch: Some(1),
+        }),
+        Err(WorkerError::StaleEpoch {
+            active_epoch: 2,
+            presented_epoch: 1,
+            ..
+        })
+    ));
+
+    // Re-creating the VM at the fenced epoch 1 must also be rejected.
+    assert!(matches!(
+        restarted
+            .create_vm(CreateVmRequest {
+                vm_id: "sandbox-persist-1".into(),
+                environment_id: "env-persist-1".into(),
+                organization_id: "org-persist".into(),
+                claim_uid: "claim-persist-1".into(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 2,
+                    memory_mib: 2048,
+                    disk_gib: 20,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: "persist-daemon-tok".into(),
+                egress_token: "persist-egress-tok".into(),
+                sandbox_api_token: None,
+                image_digest: None,
+                image_ref: None,
+                virtual_ip: Some(vip),
+                tenant_vni: Some(vni),
+                migration_epoch: Some(1),
+                dedicated_cpu: false,
+                inline_binding: None,
+                confidential: None,
+                nested_kvm: false,
+                volumes: Vec::new(),
+            })
+            .await,
+        Err(WorkerError::StaleEpoch {
+            active_epoch: 2,
+            presented_epoch: 1,
+            ..
+        })
+    ));
+
+    // A live VM at epoch 2 must reject an attestation presenting stale epoch 1.
+    restarted
+        .create_vm(CreateVmRequest {
+            vm_id: "sandbox-persist-1".into(),
+            environment_id: "env-persist-1".into(),
+            organization_id: "org-persist".into(),
+            claim_uid: "claim-persist-1".into(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 2048,
+                disk_gib: 20,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "persist-daemon-tok".into(),
+            egress_token: "persist-egress-tok".into(),
+            sandbox_api_token: None,
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: Some(vip),
+            tenant_vni: Some(vni),
+            migration_epoch: Some(2),
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: None,
+            nested_kvm: false,
+            volumes: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        restarted.attest_vm(&AttestRequest {
+            vm_id: "sandbox-persist-1".into(),
+            daemon_token: "persist-egress-tok".into(),
+            token_kind: AttestTokenKind::Egress,
+            presented_epoch: Some(1),
+        }),
+        Err(WorkerError::StaleEpoch {
+            active_epoch: 2,
+            presented_epoch: 1,
+            ..
+        })
+    ));
+    let ok = restarted
+        .attest_vm(&AttestRequest {
+            vm_id: "sandbox-persist-1".into(),
+            daemon_token: "persist-egress-tok".into(),
+            token_kind: AttestTokenKind::Egress,
+            presented_epoch: Some(2),
+        })
+        .expect("epoch-2 attestation succeeds");
+    assert_eq!(ok.record.migration_epoch, 2);
+}
+
+#[test]
+fn overlay_and_session_epoch_watermarks_stay_bounded_under_churn() {
+    let authority = EpochAuthority::from_seed([91_u8; 32]);
+    let verifier = authority.verifier();
+    let overlay = InMemoryOverlayDataplane::with_watermark_limits(verifier.clone(), 4, 300);
+    let sessions = SessionRegistry::with_watermark_limits(4, 300);
+    let vni = derive_tenant_vni("org-bounded");
+    let now = 1_700_000_000_i64;
+
+    for idx in 1..=20_u32 {
+        let vm_id = format!("sandbox-churn-{idx}");
+        let vip = Ipv4Addr::new(100, 96, 1, u8::try_from(idx).unwrap());
+        let cert = authority
+            .issue_certificate(EpochIssueParams {
+                vm_id: vm_id.clone(),
+                organization_id: "org-bounded".into(),
+                tenant_vni: vni,
+                virtual_ip: vip,
+                epoch: 1,
+                owner_node: "node-a".into(),
+                previous_owner_node: None,
+                migration_id: format!("init-{idx}"),
+                now_unix_secs: now + i64::from(idx),
+                ttl_secs: DEFAULT_EPOCH_CERT_TTL_SECS,
+            })
+            .unwrap();
+        overlay
+            .upsert_route(
+                &cert,
+                Ipv4Addr::new(10, 0, 0, 1),
+                DEFAULT_GENEVE_PORT,
+                now + i64::from(idx),
+            )
+            .unwrap();
+        sessions
+            .register_session(
+                RegisterSessionParams {
+                    session_id: format!("sess-{idx}"),
+                    vm_id: vm_id.clone(),
+                    organization_id: "org-bounded".into(),
+                    tenant_vni: vni,
+                    virtual_ip: vip,
+                    kind: SessionKind::EgressHttp,
+                    ssh_host_key_fingerprint: None,
+                },
+                &overlay,
+            )
+            .unwrap();
+        // Close session and remove route so the watermark becomes eligible for LRU eviction.
+        sessions.close_session(&format!("sess-{idx}"));
+        overlay.remove_route(&cert, now + i64::from(idx)).unwrap();
+    }
+
+    assert!(overlay.watermark_count() <= 4);
+    assert!(sessions.watermark_count() <= 4);
 }

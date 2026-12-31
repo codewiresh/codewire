@@ -149,6 +149,7 @@ impl MetalDriver {
             .overlay
             .upsert_route(&cert, owner_ip, DEFAULT_GENEVE_PORT, now)
             .context("install initial overlay route")?;
+        self.record_committed_epoch(&record.vm_id, cert.epoch);
         // O(1) Valkey pub/sub publish (or async bounded HTTP fallback when
         // Valkey is not configured or unreachable) so create never blocks on
         // cross-fleet broadcasts. Live migration fences only source + target
@@ -387,6 +388,10 @@ impl MetalDriver {
         };
         sm.record_source_fenced(source_fence_receipt.clone())
             .context("record source fence receipt")?;
+        // Immediately advance the authoritative epoch watermark and evict any
+        // cached claim for the fenced source epoch before target unpause.
+        self.record_committed_epoch(vm_id, sm.target_epoch);
+        self.invalidate_verified_claim(vm_id);
 
         // Step 4 (Guardrail #4): Mint Ed25519 EpochCertificate(epoch + 1),
         // flip control-plane overlay route, and synchronously fence source +

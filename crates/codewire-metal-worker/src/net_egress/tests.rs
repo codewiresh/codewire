@@ -224,6 +224,7 @@ fn shaper_fail_closed_vs_degraded_semantics_on_kernel_error() {
         NetworkEgressConfig {
             limits: NetworkEgressLimits::default(),
             fail_closed: true,
+            enabled: true,
         },
         Arc::clone(&backend_fc) as Arc<dyn super::TcQdiscBackend>,
     )
@@ -242,6 +243,7 @@ fn shaper_fail_closed_vs_degraded_semantics_on_kernel_error() {
         NetworkEgressConfig {
             limits: NetworkEgressLimits::default(),
             fail_closed: false,
+            enabled: true,
         },
         Arc::clone(&backend_open) as Arc<dyn super::TcQdiscBackend>,
     )
@@ -481,4 +483,253 @@ fn incremental_counters_stay_exact_across_overwrite_reattach_and_1000_vms() {
     assert!(prom_empty.contains(&format!("{NET_EGRESS_KERNEL_QDISCS_METRIC} 0")));
     assert!(prom_empty.contains(&format!("{NET_EGRESS_ALLOCATED_MBPS_METRIC} 0")));
     assert_eq!(backend.installed_count(), 0);
+}
+
+#[tokio::test]
+async fn live_vm_launch_path_invokes_kernel_tap_attach_resize_stop_restart_and_destroy() {
+    use crate::cgroup::InMemoryCgroupManager;
+    use crate::manager::{MetalVmManager, WorkerConfig};
+    use crate::netns::InMemoryNetnsManager;
+    use crate::types::{CreateVmRequest, LaunchMode, ResizeVmRequest};
+    use crate::vmm::{InProcessVmmBackend, VmTapInterface};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = WorkerConfig {
+        node_name: "metal-egress-live-tap".into(),
+        state_root: tmp.path().join("state"),
+        snapshot_root: tmp.path().join("snapshots"),
+        kernel_path: tmp.path().join("vmlinux"),
+        total_vcpus: 32,
+        total_memory_mib: 32_768,
+        max_vms: 32,
+        uid_base: 100_000,
+    };
+    let tc_backend = Arc::new(InMemoryTcBackend::new());
+    let shaper = Arc::new(
+        NetworkEgressShaper::new(
+            NetworkEgressConfig::default(),
+            Arc::clone(&tc_backend) as Arc<dyn super::TcQdiscBackend>,
+        )
+        .unwrap(),
+    );
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    vmm.set_tap_interface("vm-live-tap", VmTapInterface::IfIndex(77));
+
+    let manager = MetalVmManager::new(
+        cfg,
+        Arc::new(InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        vmm,
+    )
+    .unwrap()
+    .with_net_egress_shaper(shaper);
+
+    let create_req = CreateVmRequest {
+        vm_id: "vm-live-tap".into(),
+        environment_id: "env-live-tap".into(),
+        organization_id: "org-live-tap".into(),
+        claim_uid: "claim-live-tap".into(),
+        operation_generation: 1,
+        resources: resources(2),
+        dedicated_cpu: false,
+        launch_mode: LaunchMode::ColdBoot,
+        daemon_token: "daemon-tok-live".into(),
+        egress_token: "egress-tok-live".into(),
+        sandbox_api_token: None,
+        image_digest: None,
+        image_ref: None,
+        tenant_vni: None,
+        virtual_ip: None,
+        migration_epoch: None,
+        inline_binding: None,
+        confidential: None,
+        nested_kvm: false,
+        volumes: Vec::new(),
+    };
+    manager.create_vm(create_req).await.unwrap();
+
+    // Live launch path must have invoked attach_vm_kernel_tap on ifindex 77.
+    let attached = manager
+        .net_egress_shaper()
+        .attached_for("vm-live-tap")
+        .expect("egress policy attached");
+    assert!(attached.kernel_attached);
+    assert_eq!(attached.ifindex, Some(77));
+    assert_eq!(tc_backend.installed_for(77).unwrap().rate_mbps, 500);
+    assert!(
+        manager
+            .render_metrics()
+            .unwrap()
+            .contains(&format!("{NET_EGRESS_KERNEL_QDISCS_METRIC} 1"))
+    );
+
+    // Live resize updates the installed kernel qdisc in-place.
+    manager
+        .resize_vm(
+            "vm-live-tap",
+            ResizeVmRequest {
+                vcpus: 8,
+                memory_mib: 2048,
+                expected_incarnation_uid: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(tc_backend.installed_for(77).unwrap().rate_mbps, 2_000);
+
+    // Stop tears down the kernel qdisc while keeping the VM policy; start re-attaches it.
+    manager.stop_vm("vm-live-tap").await.unwrap();
+    assert!(tc_backend.installed_for(77).is_none());
+    assert!(
+        !manager
+            .net_egress_shaper()
+            .attached_for("vm-live-tap")
+            .unwrap()
+            .kernel_attached
+    );
+
+    manager.start_vm("vm-live-tap").await.unwrap();
+    assert_eq!(tc_backend.installed_for(77).unwrap().rate_mbps, 2_000);
+    assert!(
+        manager
+            .net_egress_shaper()
+            .attached_for("vm-live-tap")
+            .unwrap()
+            .kernel_attached
+    );
+
+    // Destroy tears down both kernel qdisc and policy entry.
+    manager.destroy_vm("vm-live-tap").await.unwrap();
+    assert_eq!(tc_backend.installed_count(), 0);
+    assert!(
+        manager
+            .net_egress_shaper()
+            .attached_for("vm-live-tap")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn live_vm_launch_path_gates_tc_shaping_when_disabled_and_rolls_back_on_fail_closed() {
+    use crate::cgroup::InMemoryCgroupManager;
+    use crate::manager::{MetalVmManager, WorkerConfig};
+    use crate::netns::InMemoryNetnsManager;
+    use crate::types::{CreateVmRequest, LaunchMode};
+    use crate::vmm::{InProcessVmmBackend, VmTapInterface};
+
+    // 1. Disabled TC shaping skips kernel TAP attachment cleanly.
+    let tmp_disabled = tempfile::tempdir().unwrap();
+    let tc_disabled = Arc::new(InMemoryTcBackend::new());
+    let shaper_disabled = Arc::new(
+        NetworkEgressShaper::new(
+            NetworkEgressConfig {
+                limits: NetworkEgressLimits::default(),
+                fail_closed: true,
+                enabled: false,
+            },
+            Arc::clone(&tc_disabled) as Arc<dyn super::TcQdiscBackend>,
+        )
+        .unwrap(),
+    );
+    let vmm_disabled = Arc::new(InProcessVmmBackend::new());
+    vmm_disabled.set_tap_interface("vm-disabled-tap", VmTapInterface::IfIndex(88));
+    let mgr_disabled = MetalVmManager::new(
+        WorkerConfig {
+            node_name: "metal-egress-disabled".into(),
+            state_root: tmp_disabled.path().join("state"),
+            snapshot_root: tmp_disabled.path().join("snapshots"),
+            kernel_path: tmp_disabled.path().join("vmlinux"),
+            total_vcpus: 16,
+            total_memory_mib: 16_384,
+            max_vms: 16,
+            uid_base: 100_000,
+        },
+        Arc::new(InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        vmm_disabled,
+    )
+    .unwrap()
+    .with_net_egress_shaper(shaper_disabled);
+
+    let make_req = |vm_id: &str| CreateVmRequest {
+        vm_id: vm_id.into(),
+        environment_id: format!("env-{vm_id}"),
+        organization_id: "org-egress-gate".into(),
+        claim_uid: format!("claim-{vm_id}"),
+        operation_generation: 1,
+        resources: resources(2),
+        dedicated_cpu: false,
+        launch_mode: LaunchMode::ColdBoot,
+        daemon_token: "d-tok".into(),
+        egress_token: "e-tok".into(),
+        sandbox_api_token: None,
+        image_digest: None,
+        image_ref: None,
+        tenant_vni: None,
+        virtual_ip: None,
+        migration_epoch: None,
+        inline_binding: None,
+        confidential: None,
+        nested_kvm: false,
+        volumes: Vec::new(),
+    };
+
+    mgr_disabled
+        .create_vm(make_req("vm-disabled-tap"))
+        .await
+        .unwrap();
+    assert_eq!(tc_disabled.installed_count(), 0);
+    assert!(
+        !mgr_disabled
+            .net_egress_shaper()
+            .attached_for("vm-disabled-tap")
+            .unwrap()
+            .kernel_attached
+    );
+
+    // 2. Fail-closed kernel TC error aborts launch and tears down reserved resources.
+    let tmp_fc = tempfile::tempdir().unwrap();
+    let tc_fc = Arc::new(InMemoryTcBackend::new());
+    tc_fc.set_fail_install(Some("CAP_NET_ADMIN missing".into()));
+    let shaper_fc = Arc::new(
+        NetworkEgressShaper::new(
+            NetworkEgressConfig {
+                limits: NetworkEgressLimits::default(),
+                fail_closed: true,
+                enabled: true,
+            },
+            Arc::clone(&tc_fc) as Arc<dyn super::TcQdiscBackend>,
+        )
+        .unwrap(),
+    );
+    let vmm_fc = Arc::new(InProcessVmmBackend::new());
+    vmm_fc.set_tap_interface("vm-fc-tap", VmTapInterface::IfIndex(99));
+    let mgr_fc = MetalVmManager::new(
+        WorkerConfig {
+            node_name: "metal-egress-fc".into(),
+            state_root: tmp_fc.path().join("state"),
+            snapshot_root: tmp_fc.path().join("snapshots"),
+            kernel_path: tmp_fc.path().join("vmlinux"),
+            total_vcpus: 16,
+            total_memory_mib: 16_384,
+            max_vms: 16,
+            uid_base: 100_000,
+        },
+        Arc::new(InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        vmm_fc,
+    )
+    .unwrap()
+    .with_net_egress_shaper(shaper_fc);
+
+    let err = mgr_fc.create_vm(make_req("vm-fc-tap")).await.unwrap_err();
+    assert!(err.to_string().contains("CAP_NET_ADMIN"));
+    assert!(mgr_fc.get_vm("vm-fc-tap").is_err());
+    assert!(
+        mgr_fc
+            .net_egress_shaper()
+            .attached_for("vm-fc-tap")
+            .is_none()
+    );
+    assert_eq!(mgr_fc.capacity().active_vms, 0);
 }

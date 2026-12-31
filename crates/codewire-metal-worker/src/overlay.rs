@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use time::OffsetDateTime;
 
+use crate::epoch_watermark::EpochWatermarkMap;
 use crate::error::WorkerError;
 use crate::migration::{EpochCertificate, EpochVerifier};
 
@@ -198,9 +199,10 @@ pub trait OverlayDataplane: Send + Sync {
 struct OverlayTableState {
     routes: BTreeMap<OverlayRouteKey, OverlayRouteEntry>,
     vm_index: HashMap<String, OverlayRouteKey>,
-    /// High-water mark per `vm_id` preserved even after route removal so a
-    /// stale certificate can never resurrect a deleted or migrated VM.
-    epoch_watermarks: HashMap<String, u64>,
+    /// Bounded high-water mark per `vm_id` preserved after route removal (with
+    /// TTL/LRU eviction for inactive VMs) so stale certificates cannot
+    /// resurrect a deleted or migrated VM without leaking unbounded memory.
+    epoch_watermarks: EpochWatermarkMap,
 }
 
 /// Thread-safe, lock-poison-recovering in-memory overlay dataplane that
@@ -220,6 +222,20 @@ impl InMemoryOverlayDataplane {
         }
     }
 
+    pub fn with_watermark_limits(
+        verifier: EpochVerifier,
+        max_watermarks: usize,
+        watermark_ttl_secs: i64,
+    ) -> Self {
+        Self {
+            verifier,
+            state: Mutex::new(OverlayTableState {
+                epoch_watermarks: EpochWatermarkMap::new(max_watermarks, watermark_ttl_secs),
+                ..OverlayTableState::default()
+            }),
+        }
+    }
+
     pub fn verifier(&self) -> &EpochVerifier {
         &self.verifier
     }
@@ -229,6 +245,14 @@ impl InMemoryOverlayDataplane {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .routes
+            .len()
+    }
+
+    pub fn watermark_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .epoch_watermarks
             .len()
     }
 }
@@ -263,7 +287,11 @@ impl OverlayDataplane for InMemoryOverlayDataplane {
 
         // Enforce global monotonic watermark per VM so replay of an older
         // epoch certificate is unconditionally refused even after teardown.
-        if let Some(&watermark) = state.epoch_watermarks.get(&cert.vm_id)
+        let is_active = state.vm_index.contains_key(&cert.vm_id);
+        if let Some(watermark) =
+            state
+                .epoch_watermarks
+                .get_with_protected(&cert.vm_id, now_unix_secs, |_| is_active)
             && cert.epoch <= watermark
         {
             return Err(WorkerError::StaleEpoch {
@@ -327,9 +355,17 @@ impl OverlayDataplane for InMemoryOverlayDataplane {
 
         state.routes.insert(key, entry.clone());
         state.vm_index.insert(cert.vm_id.clone(), key);
-        state
-            .epoch_watermarks
-            .insert(cert.vm_id.clone(), cert.epoch);
+        let OverlayTableState {
+            vm_index,
+            epoch_watermarks,
+            ..
+        } = &mut *state;
+        epoch_watermarks.record_with_protected(
+            cert.vm_id.clone(),
+            cert.epoch,
+            now_unix_secs,
+            |id| vm_index.contains_key(id),
+        );
 
         Ok(OverlayRouteUpdate {
             previous_owner_node,
@@ -410,15 +446,17 @@ impl OverlayDataplane for InMemoryOverlayDataplane {
             }
             state.routes.remove(&key);
             state.vm_index.remove(&cert.vm_id);
-            let new_watermark = state
-                .epoch_watermarks
-                .get(&cert.vm_id)
-                .copied()
-                .unwrap_or(0)
-                .max(cert.epoch);
-            state
-                .epoch_watermarks
-                .insert(cert.vm_id.clone(), new_watermark);
+            let OverlayTableState {
+                vm_index,
+                epoch_watermarks,
+                ..
+            } = &mut *state;
+            epoch_watermarks.record_with_protected(
+                cert.vm_id.clone(),
+                cert.epoch,
+                now_unix_secs,
+                |id| vm_index.contains_key(id),
+            );
         }
         Ok(())
     }

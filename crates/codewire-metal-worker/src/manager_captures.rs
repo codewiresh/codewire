@@ -1629,6 +1629,11 @@ impl MetalVmManager {
             record.direct_udp_endpoint = None;
         }
 
+        if let Err(err) = self.attach_vm_net_egress_kernel_tap(&vm_id) {
+            let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
+            return Err(err);
+        }
+
         let baseline_cpu_quota_us = cgroup.cpu_quota_us;
         let holder_meta = self.vmm.holder_vm_metadata(&vm_id);
         let supervisor_pid = holder_meta

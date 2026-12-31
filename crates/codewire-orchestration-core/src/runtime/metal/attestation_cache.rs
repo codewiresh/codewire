@@ -229,11 +229,73 @@ impl MetalDriver {
             .insert(record.clone(), record_inline, Instant::now())
     }
 
-    fn lookup_verified_claim(&self, vm_id: &str) -> Option<(VmRecord, Option<bool>)> {
-        self.verified_claims
+    pub(super) fn authoritative_epoch_for(&self, vm_id: &str) -> Option<u64> {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let committed = self
+            .committed_epochs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(vm_id, Instant::now())
+            .get(vm_id, now);
+        let overlay_epoch = self
+            .overlay
+            .lookup_by_vm(vm_id)
+            .map(|entry| entry.active_epoch);
+        match (committed, overlay_epoch) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    pub(super) fn record_committed_epoch(&self, vm_id: &str, epoch: u64) {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        self.committed_epochs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(vm_id.to_owned(), epoch, now);
+    }
+
+    fn verify_record_epoch(&self, vm_id: &str, record: &VmRecord) -> anyhow::Result<()> {
+        if matches!(record.phase, VmPhase::Fenced | VmPhase::Terminated) {
+            bail!(
+                "metal VM {vm_id} is in phase {} and cannot be attested",
+                record.phase.as_str()
+            );
+        }
+        if let Some(auth_epoch) = self.authoritative_epoch_for(vm_id)
+            && record.migration_epoch < auth_epoch
+        {
+            bail!(
+                "stale migration_epoch {} for metal VM {vm_id} (authoritative epoch is {auth_epoch})",
+                record.migration_epoch
+            );
+        }
+        if let Some(route) = self.overlay.lookup_by_vm(vm_id)
+            && (record.migration_epoch < route.active_epoch || record.node_name != route.owner_node)
+        {
+            bail!(
+                "metal VM {vm_id} on node {:?} (epoch {}) does not match authoritative overlay owner {:?} (epoch {})",
+                record.node_name,
+                record.migration_epoch,
+                route.owner_node,
+                route.active_epoch
+            );
+        }
+        Ok(())
+    }
+
+    fn lookup_verified_claim(&self, vm_id: &str) -> Option<(VmRecord, Option<bool>)> {
+        let found = self
+            .verified_claims
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id, Instant::now())?;
+        if self.verify_record_epoch(vm_id, &found.0).is_err() {
+            self.invalidate_verified_claim(vm_id);
+            return None;
+        }
+        Some(found)
     }
 
     async fn post_attest_on(
@@ -242,6 +304,7 @@ impl MetalDriver {
         vm_id: &str,
         token: &str,
         token_kind: AttestTokenKind,
+        presented_epoch: Option<u64>,
     ) -> anyhow::Result<Result<AttestResponse, reqwest::StatusCode>> {
         let ep = &self.config.endpoints[idx];
         let url = format!("{}/v1/attest", ep.base_url.trim_end_matches('/'));
@@ -254,6 +317,7 @@ impl MetalDriver {
                 vm_id: vm_id.to_owned(),
                 daemon_token: token.to_owned(),
                 token_kind,
+                presented_epoch,
             })
             .send()
             .await
@@ -271,6 +335,11 @@ impl MetalDriver {
                 attested.record.vm_id
             );
         }
+        if let Err(err) = self.verify_record_epoch(vm_id, &attested.record) {
+            self.invalidate_verified_claim(vm_id);
+            self.forget_vm_endpoint(vm_id);
+            return Err(err);
+        }
         let _ = self.update_verified_claim_from_live(&attested.record);
         Ok(Ok(attested))
     }
@@ -280,17 +349,28 @@ impl MetalDriver {
     ///
     /// Uses `placement_index` to send `POST /v1/attest` directly without a
     /// redundant pre-attest `GET /v1/vms/{vm_id}` round trip. Auth refusals
-    /// (`401`/`403`) fail closed immediately; only `404 Not Found` forgets the
-    /// stale placement and rescans workers.
+    /// (`401`/`403`) and stale-epoch refusals (`409`) fail closed immediately;
+    /// only `404 Not Found` forgets the stale placement and rescans workers.
     pub(super) async fn attest_vm_token_direct(
         &self,
         vm_id: &str,
         token: &str,
         token_kind: AttestTokenKind,
     ) -> anyhow::Result<AttestResponse> {
+        let presented_epoch =
+            super::parse_metal_v2_token_with_epoch(token.trim()).and_then(|(_, _, epoch)| epoch);
+        if let Some(presented) = presented_epoch
+            && let Some(auth_epoch) = self.authoritative_epoch_for(vm_id)
+            && presented < auth_epoch
+        {
+            self.invalidate_verified_claim(vm_id);
+            bail!(
+                "presented migration_epoch {presented} for metal VM {vm_id} is stale (authoritative epoch {auth_epoch})"
+            );
+        }
         if let Some(cached_idx) = self.endpoint_for_vm(vm_id) {
             match self
-                .post_attest_on(cached_idx, vm_id, token, token_kind)
+                .post_attest_on(cached_idx, vm_id, token, token_kind, presented_epoch)
                 .await
             {
                 Ok(Ok(attested)) => return Ok(attested),
@@ -311,7 +391,10 @@ impl MetalDriver {
             .find_vm(vm_id)
             .await?
             .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
-        match self.post_attest_on(idx, vm_id, token, token_kind).await? {
+        match self
+            .post_attest_on(idx, vm_id, token, token_kind, presented_epoch)
+            .await?
+        {
             Ok(attested) => Ok(attested),
             Err(status) => {
                 self.invalidate_verified_claim(vm_id);
@@ -344,7 +427,11 @@ impl MetalDriver {
             self.invalidate_verified_claim(name);
             return Ok(None);
         };
-        if matches!(rec.phase, VmPhase::Stopped | VmPhase::Terminated) {
+        if matches!(
+            rec.phase,
+            VmPhase::Stopped | VmPhase::Fenced | VmPhase::Terminated
+        ) || self.verify_record_epoch(name, &rec).is_err()
+        {
             self.invalidate_verified_claim(name);
             return Ok(None);
         }

@@ -668,6 +668,7 @@ async fn run_worker() -> anyhow::Result<()> {
         burst_bytes = net_egress_config.limits.burst_bytes,
         latency_ms = net_egress_config.limits.latency_ms,
         fail_closed = net_egress_config.fail_closed,
+        enabled = net_egress_config.enabled,
         "configured per-VM TC network egress bandwidth shaping"
     );
 

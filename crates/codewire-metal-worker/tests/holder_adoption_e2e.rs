@@ -583,6 +583,7 @@ async fn worker_restart_adopts_live_vms_preserves_confidential_invariants_and_te
             vm_id: "vm-std-1".to_owned(),
             token_kind: AttestTokenKind::Daemon,
             daemon_token: "daemon-secret-std".to_owned(),
+            presented_epoch: None,
         })
         .expect("attest vm-std-1");
     assert_eq!(attest_ok.record.vm_id, "vm-std-1");
@@ -590,6 +591,7 @@ async fn worker_restart_adopts_live_vms_preserves_confidential_invariants_and_te
         vm_id: "vm-std-1".to_owned(),
         token_kind: AttestTokenKind::Daemon,
         daemon_token: "wrong-token".to_owned(),
+        presented_epoch: None,
     });
     assert!(attest_bad.is_err(), "wrong daemon token must be rejected");
 

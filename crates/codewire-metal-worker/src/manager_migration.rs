@@ -552,14 +552,7 @@ impl MetalVmManager {
             managed.record.resources.vcpus,
             managed.record.resources.memory_mib,
         );
-        {
-            let mut fenced = self
-                .fenced_epochs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let entry = fenced.entry(vm_id.to_owned()).or_insert(0);
-            *entry = (*entry).max(req.expected_epoch);
-        }
+        self.record_fenced_epoch(vm_id, req.expected_epoch);
 
         Ok(SourceFenceReceipt {
             vm_id: vm_id.to_owned(),
@@ -592,6 +585,15 @@ impl MetalVmManager {
         })?;
         verifier
             .verify_certificate(&req.certificate, OffsetDateTime::now_utc().unix_timestamp())?;
+        if let Some(fenced_epoch) = self.fenced_epoch_for(vm_id)
+            && req.certificate.epoch <= fenced_epoch
+        {
+            return Err(WorkerError::StaleEpoch {
+                vm_id: vm_id.to_owned(),
+                active_epoch: fenced_epoch.saturating_add(1),
+                presented_epoch: req.certificate.epoch,
+            });
+        }
 
         let (handle, receive_task, disk_receive_task) = {
             let mut shard = self

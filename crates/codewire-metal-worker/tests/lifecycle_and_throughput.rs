@@ -143,6 +143,7 @@ async fn http_api_full_lifecycle_auth_and_attestation() {
         vm_id: "sandbox-env-1".into(),
         daemon_token: "daemon-secret-1".into(),
         token_kind: Default::default(),
+        presented_epoch: None,
     })
     .unwrap();
     let attest_ok = app
@@ -169,6 +170,7 @@ async fn http_api_full_lifecycle_auth_and_attestation() {
         vm_id: "sandbox-env-1".into(),
         daemon_token: "wrong-token".into(),
         token_kind: Default::default(),
+        presented_epoch: None,
     })
     .unwrap();
     let attest_fail = app
@@ -351,6 +353,7 @@ async fn racing_duplicate_creates_never_clobber_live_vm_state() {
                 vm_id: "sandbox-env-42".into(),
                 daemon_token: "daemon-secret-42".into(),
                 token_kind: Default::default(),
+                presented_epoch: None,
             })
             .is_ok()
     );

@@ -771,6 +771,7 @@ async fn m4_epoch_fencing_rejects_split_brain_and_stale_replayed_rpcs() {
                         vm_id: vm_id.into(),
                         daemon_token: daemon_token.clone(),
                         token_kind: Default::default(),
+                        presented_epoch: None,
                     })
                     .expect("json"),
                 ))
@@ -808,6 +809,7 @@ async fn m4_epoch_fencing_rejects_split_brain_and_stale_replayed_rpcs() {
                         vm_id: vm_id.into(),
                         daemon_token,
                         token_kind: Default::default(),
+                        presented_epoch: None,
                     })
                     .expect("json"),
                 ))
@@ -1575,6 +1577,7 @@ async fn m4_auth_middleware_fails_closed_across_all_protected_routes_and_credent
         vm_id: "sandbox-auth-1".into(),
         daemon_token: "tok".into(),
         token_kind: Default::default(),
+        presented_epoch: None,
     })
     .expect("json");
     let json_transfer = serde_json::to_vec(&TransferMigrationRequest {

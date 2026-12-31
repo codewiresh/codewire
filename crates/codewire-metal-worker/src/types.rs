@@ -591,6 +591,11 @@ pub struct AttestRequest {
     pub daemon_token: String,
     #[serde(default)]
     pub token_kind: AttestTokenKind,
+    /// Optional caller-presented migration epoch. When present, the worker
+    /// rejects the request fail-closed with `StaleEpoch` if it lags the VM's
+    /// active `migration_epoch` or a locally fenced epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presented_epoch: Option<u64>,
 }
 
 impl std::fmt::Debug for AttestRequest {
@@ -598,6 +603,7 @@ impl std::fmt::Debug for AttestRequest {
         f.debug_struct("AttestRequest")
             .field("vm_id", &self.vm_id)
             .field("token_kind", &self.token_kind)
+            .field("presented_epoch", &self.presented_epoch)
             .field("daemon_token", &"[REDACTED]")
             .finish()
     }
@@ -942,6 +948,7 @@ mod tests {
             vm_id: "sandbox-1".into(),
             daemon_token: "super-secret-attest-token".into(),
             token_kind: AttestTokenKind::Daemon,
+            presented_epoch: None,
         };
         let attest_dbg = format!("{attest:?}");
         assert!(!attest_dbg.contains("super-secret-attest-token"));

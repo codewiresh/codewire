@@ -443,6 +443,16 @@ impl MetalVmManager {
                 self.uid_pool.quarantine(uid_slot);
                 format!("re-attach tap_ebpf isolation for adopted VM: {err}")
             })?;
+        self.net_egress
+            .attach_vm(&manifest.vm_id, manifest.resources)
+            .and_then(|_| self.attach_vm_net_egress_kernel_tap(&manifest.vm_id))
+            .map_err(|err| {
+                self.net_egress.detach_vm(&manifest.vm_id);
+                self.tap_ebpf.detach_vm(&manifest.vm_id);
+                self.release_capacity(manifest.resources.vcpus, manifest.resources.memory_mib);
+                self.uid_pool.quarantine(uid_slot);
+                format!("re-attach net_egress shaping for adopted VM: {err}")
+            })?;
         let daemon_addr = format!("{guest_ip}:{GUEST_DAEMON_PORT}");
         let ssh_addr = format!("{guest_ip}:{GUEST_SSH_PORT}");
         let netns = manifest.netns_path.as_ref().map(|path| NetnsHandle {
@@ -541,6 +551,7 @@ impl MetalVmManager {
                 .unwrap_or_else(PoisonError::into_inner);
             if shard.contains_key(&manifest.vm_id) {
                 drop(shard);
+                self.net_egress.detach_vm(&manifest.vm_id);
                 self.tap_ebpf.detach_vm(&manifest.vm_id);
                 self.release_capacity(manifest.resources.vcpus, manifest.resources.memory_mib);
                 self.uid_pool.quarantine(uid_slot);

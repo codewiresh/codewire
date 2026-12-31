@@ -15,6 +15,7 @@ pub mod disk_snapshot_cwds02;
 pub mod disk_snapshot_r2;
 pub mod disk_snapshot_r2_stream;
 pub mod dm_thin;
+pub mod epoch_watermark;
 pub mod erofs_peer;
 pub mod error;
 #[cfg(target_os = "linux")]
