@@ -20,7 +20,8 @@ use codewire_metal_holder::error::HolderError;
 use codewire_metal_holder::protocol::{
     AdoptInventoryResponse, BindVsockApiRequest, BindVsockApiResponse, CgroupLimits, ErrorCode,
     HealthResponse, MemoryTelemetryResponse, ProcessSpec, ReattachFdsResponse, SignalVmResponse,
-    SpawnVmRequest, SpawnVmResponse, TeardownVmResponse, VmRole, VmSignal, VmStatusResponse,
+    SpawnVmRequest, SpawnVmResponse, TeardownVmResponse, UpdateCgroupRequest, UpdateCgroupResponse,
+    VmRole, VmSignal, VmStatusResponse,
 };
 
 use crate::api_proxy::host_api_proxy_socket_path;
@@ -337,6 +338,15 @@ impl HolderBridge {
         req: BindVsockApiRequest,
     ) -> Result<BindVsockApiResponse, WorkerError> {
         self.with_client_retry(|client| client.bind_vsock_api(req.clone()))
+    }
+
+    /// RPC 10: `UpdateCgroup` — update bounded cgroup v2 limits on an
+    /// already-spawned holder-owned VM inside `cw-metal-holder`'s Pod (#8109).
+    pub fn update_cgroup(
+        &self,
+        req: UpdateCgroupRequest,
+    ) -> Result<UpdateCgroupResponse, WorkerError> {
+        self.with_client_retry(|client| client.update_cgroup(req.clone()))
     }
 
     /// Total `GetMemoryTelemetry` RPCs issued over `holder.sock` by this bridge.
@@ -926,8 +936,12 @@ impl VmmBackend for HolderVmmBackend {
             let _ = ch_api::vm_shutdown(&handle.api_socket).await;
             let _ = ch_api::vmm_shutdown(&handle.api_socket).await;
         }
+        let holder_id = self
+            .metadata_for(vm_id)
+            .map(|m| m.effective_holder_vm_id(vm_id).to_owned())
+            .unwrap_or_else(|| vm_id.to_owned());
         self.holder
-            .teardown_vm_async(vm_id.to_owned(), Some(DEFAULT_HOLDER_TEARDOWN_GRACE_MS))
+            .teardown_vm_async(holder_id, Some(DEFAULT_HOLDER_TEARDOWN_GRACE_MS))
             .await?;
         self.spawned
             .lock()
@@ -960,11 +974,16 @@ impl VmmBackend for HolderVmmBackend {
     fn is_vmm_exited(&self, vm_id: &str, _handle: &VmmHandle) -> bool {
         #[cfg(target_os = "linux")]
         {
-            match self.holder.vm_status(vm_id) {
+            let holder_id = self
+                .metadata_for(vm_id)
+                .map(|m| m.effective_holder_vm_id(vm_id).to_owned())
+                .unwrap_or_else(|| vm_id.to_owned());
+            match self.holder.vm_status(&holder_id) {
                 Ok(status) => !status.alive,
                 Err(err) => {
                     tracing::warn!(
                         vm_id,
+                        holder_vm_id = %holder_id,
                         error = %err,
                         "holder VmStatus failed during is_vmm_exited; assuming VM still live"
                     );

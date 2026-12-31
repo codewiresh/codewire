@@ -645,6 +645,10 @@ pub mod linux {
                     Ok(resp) => (HolderResponse::BindVsockApi(resp), Vec::new()),
                     Err(err) => (error_to_response(err), Vec::new()),
                 },
+                HolderRequest::UpdateCgroup(req) => match self.handle_update_cgroup(req) {
+                    Ok(resp) => (HolderResponse::UpdateCgroup(resp), Vec::new()),
+                    Err(err) => (error_to_response(err), Vec::new()),
+                },
             };
             self.send_client_reply(token, stream, &response, outgoing_fds);
         }
@@ -1027,6 +1031,25 @@ pub mod linux {
             Ok(crate::protocol::BindVsockApiResponse {
                 vm_id: req.vm_id,
                 bound: true,
+            })
+        }
+
+        fn handle_update_cgroup(
+            &self,
+            req: crate::protocol::UpdateCgroupRequest,
+        ) -> Result<crate::protocol::UpdateCgroupResponse, HolderError> {
+            req.validate()?;
+            let vm = self
+                .vms
+                .get(&req.vm_id)
+                .ok_or_else(|| HolderError::VmNotFound(req.vm_id.clone()))?;
+            let cpu_max = req.cpu_quota_us.zip(req.cpu_period_us);
+            if let Some(dir) = &vm.cgroup_path {
+                cgroup::update_vm_cgroup(dir, req.cgroup_limits.as_ref(), cpu_max, req.cpu_weight)?;
+            }
+            Ok(crate::protocol::UpdateCgroupResponse {
+                vm_id: req.vm_id,
+                cgroup_path: vm.cgroup_path.clone(),
             })
         }
 

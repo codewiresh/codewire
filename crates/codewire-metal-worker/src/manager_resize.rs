@@ -667,12 +667,27 @@ impl MetalVmManager {
             vcpus: effective_vcpus,
             ..desired
         };
-        let updated_cgroup = self.cgroups.update(&vm.cgroup, effective_resources)?;
         let new_burst = (effective_vcpus > desired.vcpus).then_some(effective_vcpus);
-        if new_burst.is_some() {
-            let weight = desired.vcpus.saturating_mul(100).clamp(1, 10_000);
-            let _ = self.cgroups.set_cpu_weight(&updated_cgroup, weight);
-        }
+        let updated_cgroup = if self.holder.is_some() {
+            // Stopped holder-backed VMs have already had their previous holder
+            // cgroup torn down; `start_vm` will create a fresh holder cgroup
+            // with `effective_resources` via `SpawnVm`.
+            CgroupHandle {
+                path: vm.cgroup.path.clone(),
+                cpu_quota_us: u64::from(effective_resources.vcpus)
+                    .saturating_mul(DEFAULT_CPU_PERIOD_US),
+                cpu_period_us: DEFAULT_CPU_PERIOD_US,
+                memory_max_bytes: cgroup_memory_max_bytes(effective_resources.memory_mib),
+                pids_max: vm.cgroup.pids_max,
+            }
+        } else {
+            let updated = self.cgroups.update(&vm.cgroup, effective_resources)?;
+            if new_burst.is_some() {
+                let weight = desired.vcpus.saturating_mul(100).clamp(1, 10_000);
+                let _ = self.cgroups.set_cpu_weight(&updated, weight);
+            }
+            updated
+        };
         vm.cgroup = updated_cgroup;
         vm.record.resources = desired;
         vm.record.burst_vcpus = new_burst;

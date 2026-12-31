@@ -675,6 +675,21 @@ impl LinuxCgroupV2Manager {
             let _ = write_cgroup_file(dir, "io.max", &line);
         }
     }
+
+    fn holder_vm_id_for_handle(handle: &CgroupHandle) -> Result<&str, WorkerError> {
+        handle
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("vm-"))
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                WorkerError::Cgroup(format!(
+                    "cannot derive holder vm_id from cgroup path {}",
+                    handle.path.display()
+                ))
+            })
+    }
 }
 
 impl CgroupManager for LinuxCgroupV2Manager {
@@ -718,6 +733,31 @@ impl CgroupManager for LinuxCgroupV2Manager {
         let cpu_quota_us = u64::from(resources.vcpus).saturating_mul(cpu_period_us);
         let memory_max_bytes = cgroup_memory_max_bytes(resources.memory_mib);
 
+        if let Some(holder) = &self.holder {
+            let holder_vm_id = Self::holder_vm_id_for_handle(handle)?;
+            holder.update_cgroup(codewire_metal_holder::protocol::UpdateCgroupRequest {
+                vm_id: holder_vm_id.to_owned(),
+                cgroup_limits: Some(codewire_metal_holder::protocol::CgroupLimits {
+                    cpu_quota_us,
+                    cpu_period_us,
+                    memory_max_bytes,
+                    memory_high_bytes: Some(cgroup_memory_high_bytes(resources.memory_mib)),
+                    pids_max: handle.pids_max,
+                    io_weight: None,
+                }),
+                cpu_quota_us: None,
+                cpu_period_us: None,
+                cpu_weight: None,
+            })?;
+            return Ok(CgroupHandle {
+                path: handle.path.clone(),
+                cpu_quota_us,
+                cpu_period_us,
+                memory_max_bytes,
+                pids_max: handle.pids_max,
+            });
+        }
+
         write_cgroup_file(
             &handle.path,
             "cpu.max",
@@ -737,6 +777,17 @@ impl CgroupManager for LinuxCgroupV2Manager {
 
     fn set_cpu_weight(&self, handle: &CgroupHandle, weight: u32) -> Result<(), WorkerError> {
         let clamped = weight.clamp(1, 10_000);
+        if let Some(holder) = &self.holder {
+            let holder_vm_id = Self::holder_vm_id_for_handle(handle)?;
+            holder.update_cgroup(codewire_metal_holder::protocol::UpdateCgroupRequest {
+                vm_id: holder_vm_id.to_owned(),
+                cgroup_limits: None,
+                cpu_quota_us: None,
+                cpu_period_us: None,
+                cpu_weight: Some(clamped),
+            })?;
+            return Ok(());
+        }
         write_cgroup_file(&handle.path, "cpu.weight", &format!("{clamped}\n"))
     }
 
@@ -750,6 +801,17 @@ impl CgroupManager for LinuxCgroupV2Manager {
             return Err(WorkerError::InvalidRequest(format!(
                 "invalid cpu.max quota={cpu_quota_us} period={cpu_period_us}"
             )));
+        }
+        if let Some(holder) = &self.holder {
+            let holder_vm_id = Self::holder_vm_id_for_handle(handle)?;
+            holder.update_cgroup(codewire_metal_holder::protocol::UpdateCgroupRequest {
+                vm_id: holder_vm_id.to_owned(),
+                cgroup_limits: None,
+                cpu_quota_us: Some(cpu_quota_us),
+                cpu_period_us: Some(cpu_period_us),
+                cpu_weight: None,
+            })?;
+            return Ok(());
         }
         write_cgroup_file(
             &handle.path,
@@ -2014,5 +2076,169 @@ mod tests {
             mgr.container_ns_cgroup_root(),
             std::path::PathBuf::from("/var/mnt/cw-metal-worker/cgroup")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn holder_backed_claimed_standby_cgroup_updates_delegate_to_holder_rpc() {
+        use std::sync::Arc;
+        use std::thread;
+
+        use codewire_metal_holder::peer_auth::PeerAuthPolicy;
+        use codewire_metal_holder::protocol::{CgroupLimits, ProcessSpec, SpawnVmRequest, VmRole};
+        use codewire_metal_holder::server::linux::{HolderConfig, HolderServer};
+
+        use super::{CgroupHandle, CgroupManager as _, LinuxCgroupV2Manager};
+        use crate::holder_client::HolderBridge;
+        use crate::types::VmResources;
+
+        let dir = tempfile::tempdir().unwrap();
+        let holder_cgroup_root = dir.path().join("holder-cgroup");
+        let worker_cgroup_root = dir.path().join("worker-cgroup");
+        std::fs::create_dir_all(&holder_cgroup_root).unwrap();
+        std::fs::create_dir_all(&worker_cgroup_root).unwrap();
+
+        let socket_path = dir.path().join("holder.sock");
+        // SAFETY: `geteuid` has no preconditions and cannot fail on Linux.
+        let uid = unsafe { libc::geteuid() };
+        let mut server = HolderServer::bind(HolderConfig {
+            socket_path: socket_path.clone(),
+            cgroup_root: Some(holder_cgroup_root.clone()),
+            peer_auth: PeerAuthPolicy::for_uid(uid),
+        })
+        .expect("bind HolderServer");
+        let shutdown = server.shutdown_handle().expect("shutdown handle");
+        let server_thread = thread::spawn(move || {
+            let _ = server.run();
+        });
+
+        let bridge = Arc::new(HolderBridge::connect(socket_path).expect("connect HolderBridge"));
+        let standby_holder_vm_id = "standby-86ae713642ec4440bc19f4eb808115b4";
+        let initial_res = VmResources {
+            vcpus: 1,
+            memory_mib: 1024,
+            disk_gib: 20,
+        };
+        let spawned = bridge
+            .spawn_vm(SpawnVmRequest {
+                vm_id: standby_holder_vm_id.to_owned(),
+                role: VmRole::Standby,
+                supervisor: ProcessSpec {
+                    program: std::path::PathBuf::from("/bin/sleep"),
+                    args: vec!["30".to_owned()],
+                    env: Vec::new(),
+                    working_dir: dir.path().to_path_buf(),
+                    uid: None,
+                    gid: None,
+                },
+                launcher: None,
+                cgroup_limits: Some(CgroupLimits {
+                    cpu_quota_us: super::DEFAULT_CPU_PERIOD_US,
+                    cpu_period_us: super::DEFAULT_CPU_PERIOD_US,
+                    memory_max_bytes: super::cgroup_memory_max_bytes(initial_res.memory_mib),
+                    memory_high_bytes: Some(super::cgroup_memory_high_bytes(
+                        initial_res.memory_mib,
+                    )),
+                    pids_max: super::DEFAULT_VMM_PIDS_MAX,
+                    io_weight: None,
+                }),
+                direct_udp_port: None,
+                vsock_api_socket_path: None,
+                capture_stdio: false,
+                pipe_stdin: false,
+                launcher_fd_env_var: None,
+                launcher_isolate_netns: false,
+                runtime_artifact_sha256: None,
+                image_disk_build_id: None,
+            })
+            .expect("spawn standby in holder");
+        let real_holder_cg_dir = spawned
+            .cgroup_path
+            .expect("holder must create per-standby cgroup");
+        assert!(real_holder_cg_dir.starts_with(&holder_cgroup_root));
+
+        // Simulate split-Pod worker view where the holder's cgroup path does NOT
+        // exist on the worker Pod's filesystem at all.
+        let unmounted_holder_path = dir
+            .path()
+            .join("not-in-worker-pod")
+            .join("cgroup")
+            .join(format!("vm-{standby_holder_vm_id}"));
+        assert!(
+            !unmounted_holder_path.exists(),
+            "test precondition: holder cgroup path must not exist in worker namespace"
+        );
+        let adopted_handle = CgroupHandle {
+            path: unmounted_holder_path.clone(),
+            cpu_quota_us: super::DEFAULT_CPU_PERIOD_US,
+            cpu_period_us: super::DEFAULT_CPU_PERIOD_US,
+            memory_max_bytes: super::cgroup_memory_max_bytes(initial_res.memory_mib),
+            pids_max: super::DEFAULT_VMM_PIDS_MAX,
+        };
+
+        let mgr = LinuxCgroupV2Manager::new(worker_cgroup_root).with_holder(Arc::clone(&bridge));
+        let resized_res = VmResources {
+            vcpus: 4,
+            memory_mib: 4096,
+            disk_gib: 20,
+        };
+        let updated = mgr
+            .update(&adopted_handle, resized_res)
+            .expect("resize cgroup update must delegate to holder RPC");
+        assert_eq!(updated.path, unmounted_holder_path);
+        assert_eq!(updated.cpu_quota_us, 4 * super::DEFAULT_CPU_PERIOD_US);
+        assert_eq!(
+            updated.memory_max_bytes,
+            super::cgroup_memory_max_bytes(resized_res.memory_mib)
+        );
+        assert!(
+            !unmounted_holder_path.exists(),
+            "worker must never write directly to local cgroupfs in holder mode"
+        );
+
+        let expected_mem_max = super::cgroup_memory_max_bytes(resized_res.memory_mib);
+        let expected_mem_high = super::cgroup_memory_high_bytes(resized_res.memory_mib);
+        assert_eq!(
+            std::fs::read_to_string(real_holder_cg_dir.join("cpu.max")).unwrap(),
+            format!(
+                "{} {}\n",
+                4 * super::DEFAULT_CPU_PERIOD_US,
+                super::DEFAULT_CPU_PERIOD_US
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(real_holder_cg_dir.join("memory.max")).unwrap(),
+            format!("{expected_mem_max}\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(real_holder_cg_dir.join("memory.high")).unwrap(),
+            format!("{expected_mem_high}\n")
+        );
+
+        // set_cpu_weight and update_cpu_max must also delegate to holder RPC
+        // without clobbering memory.high or touching local cgroupfs.
+        mgr.set_cpu_weight(&updated, 200)
+            .expect("set_cpu_weight must delegate to holder RPC");
+        assert_eq!(
+            std::fs::read_to_string(real_holder_cg_dir.join("cpu.weight")).unwrap(),
+            "200\n"
+        );
+        mgr.update_cpu_max(&updated, 50_000, super::DEFAULT_CPU_PERIOD_US)
+            .expect("update_cpu_max must delegate to holder RPC");
+        assert_eq!(
+            std::fs::read_to_string(real_holder_cg_dir.join("cpu.max")).unwrap(),
+            format!("50000 {}\n", super::DEFAULT_CPU_PERIOD_US)
+        );
+        assert_eq!(
+            std::fs::read_to_string(real_holder_cg_dir.join("memory.high")).unwrap(),
+            format!("{expected_mem_high}\n")
+        );
+        assert!(!unmounted_holder_path.exists());
+
+        bridge
+            .teardown_vm(standby_holder_vm_id, Some(1_000))
+            .expect("teardown standby");
+        let _ = shutdown.trigger();
+        let _ = server_thread.join();
     }
 }

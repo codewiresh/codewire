@@ -329,6 +329,7 @@ pub(crate) struct ProvisioningGuard<M: std::borrow::Borrow<MetalVmManager>> {
     pub(crate) dm_thin_vm_id: Option<String>,
     pub(crate) volumes_attached: bool,
     pub(crate) launched_vmm: Option<VmmHandle>,
+    pub(crate) holder_vm_id: Option<String>,
 }
 
 impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
@@ -350,6 +351,7 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
             dm_thin_vm_id: None,
             volumes_attached: false,
             launched_vmm: None,
+            holder_vm_id: None,
         }
     }
 
@@ -372,6 +374,7 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
         self.dm_thin_vm_id = None;
         self.volumes_attached = false;
         self.launched_vmm = None;
+        self.holder_vm_id = None;
     }
 }
 
@@ -379,16 +382,29 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
     fn drop(&mut self) {
         let manager = self.manager.borrow();
         if let Some(vmm_handle) = self.launched_vmm.take() {
+            let holder_teardown_id = self
+                .holder_vm_id
+                .take()
+                .or_else(|| {
+                    manager
+                        .vmm
+                        .holder_vm_metadata(&self.vm_id)
+                        .and_then(|m| m.holder_vm_id)
+                })
+                .unwrap_or_else(|| self.vm_id.clone());
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 let holder = manager.holder.as_ref().map(Arc::clone);
                 let vmm = Arc::clone(&manager.vmm);
                 let vm_id = self.vm_id.clone();
                 rt.spawn(async move {
                     if let Some(holder) = holder
-                        && let Err(err) = holder.teardown_vm_async(vm_id.clone(), Some(0)).await
+                        && let Err(err) = holder
+                            .teardown_vm_async(holder_teardown_id.clone(), Some(0))
+                            .await
                     {
                         tracing::warn!(
                             vm_id = %vm_id,
+                            holder_vm_id = %holder_teardown_id,
                             error = %err,
                             "holder TeardownVm failed during provisioning rollback"
                         );
@@ -396,10 +412,11 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                     let _ = vmm.destroy(&vm_id, &vmm_handle).await;
                 });
             } else if let Some(holder) = manager.holder.as_ref()
-                && let Err(err) = holder.teardown_vm(&self.vm_id, Some(0))
+                && let Err(err) = holder.teardown_vm(&holder_teardown_id, Some(0))
             {
                 tracing::warn!(
                     vm_id = %self.vm_id,
+                    holder_vm_id = %holder_teardown_id,
                     error = %err,
                     "holder TeardownVm failed during provisioning rollback"
                 );
@@ -2408,7 +2425,7 @@ impl MetalVmManager {
         };
         let cgroup = self.cgroups.create(&req.vm_id, effective_resources)?;
         guard.cgroup = Some(cgroup.clone());
-        if burst_vcpus > resources.vcpus {
+        if self.holder.is_none() && burst_vcpus > resources.vcpus {
             let weight = resources.vcpus.saturating_mul(100).clamp(1, 10_000);
             self.cgroups.set_cpu_weight(&cgroup, weight)?;
         }
@@ -3215,6 +3232,7 @@ impl MetalVmManager {
             .as_ref()
             .and_then(|m| m.holder_vm_id.clone())
             .filter(|id| id != vm_id);
+        let refreshed_holder_cgroup_path = holder_meta.as_ref().and_then(|m| m.cgroup_path.clone());
         let refreshed_holder_vm_token = holder_meta.as_ref().map(|m| m.holder_vm_token.clone());
         let refreshed_ch_start_ticks = if let Some(meta) = holder_meta.as_ref() {
             if meta.launcher_pid.is_some() {
@@ -3291,6 +3309,10 @@ impl MetalVmManager {
                         vm.vmm = Some(handle.clone());
                         vm.holder_vm_id = refreshed_holder_vm_id;
                         vm.holder_vm_token = refreshed_holder_vm_token;
+                        if let Some(holder_cgroup_path) = refreshed_holder_cgroup_path {
+                            vm.cgroup.path = holder_cgroup_path;
+                            vm.record.cgroup_path = vm.cgroup.path.display().to_string();
+                        }
                         vm.supervisor_pid = refreshed_supervisor_pid;
                         vm.supervisor_start_ticks = refreshed_supervisor_start_ticks;
                         vm.launcher_pid = refreshed_launcher_pid;
@@ -7398,5 +7420,101 @@ mod tests {
             .await
             .expect("resume after snapshot");
         assert_eq!(resumed.phase, VmPhase::Running);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn provisioning_guard_drop_tears_down_standby_holder_vm_id() {
+        use codewire_metal_holder::peer_auth::PeerAuthPolicy;
+        use codewire_metal_holder::protocol::{ProcessSpec, SpawnVmRequest, VmRole};
+        use codewire_metal_holder::server::linux::{HolderConfig, HolderServer};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("holder.sock");
+        // SAFETY: `geteuid` has no preconditions and cannot fail on Linux.
+        let uid = unsafe { libc::geteuid() };
+        let mut server = HolderServer::bind(HolderConfig {
+            socket_path: socket_path.clone(),
+            cgroup_root: None,
+            peer_auth: PeerAuthPolicy::for_uid(uid),
+        })
+        .expect("bind HolderServer");
+        let shutdown = server.shutdown_handle().expect("shutdown handle");
+        let server_thread = std::thread::spawn(move || {
+            let _ = server.run();
+        });
+
+        let bridge =
+            Arc::new(crate::holder_client::HolderBridge::connect(socket_path).expect("connect"));
+        let standby_holder_vm_id = "standby-rollback-test-1234";
+        let spawned = bridge
+            .spawn_vm(SpawnVmRequest {
+                vm_id: standby_holder_vm_id.to_owned(),
+                role: VmRole::Standby,
+                supervisor: ProcessSpec {
+                    program: PathBuf::from("/bin/sleep"),
+                    args: vec!["30".to_owned()],
+                    env: Vec::new(),
+                    working_dir: dir.path().to_path_buf(),
+                    uid: None,
+                    gid: None,
+                },
+                launcher: None,
+                cgroup_limits: None,
+                direct_udp_port: None,
+                vsock_api_socket_path: None,
+                capture_stdio: false,
+                pipe_stdin: false,
+                launcher_fd_env_var: None,
+                launcher_isolate_netns: false,
+                runtime_artifact_sha256: None,
+                image_disk_build_id: None,
+            })
+            .expect("spawn standby");
+
+        let manager = MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-guard-drop-test".into(),
+                state_root: dir.path().join("state"),
+                kernel_path: dir.path().join("vmlinux"),
+                snapshot_root: dir.path().join("snapshots"),
+                total_vcpus: 16,
+                total_memory_mib: 32_768,
+                max_vms: 16,
+                uid_base: 210_000,
+            },
+            Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+            Arc::new(crate::netns::InMemoryNetnsManager::default()),
+            Arc::new(crate::vmm::InProcessVmmBackend::default()),
+        )
+        .expect("manager")
+        .with_holder(Arc::clone(&bridge));
+        {
+            let mut guard = ProvisioningGuard::new(&manager, "sandbox-workload-99".to_owned());
+            guard.slot_reserved = false;
+            guard.launched_vmm = Some(VmmHandle {
+                pid: spawned.supervisor_pid,
+                api_socket: dir.path().join("ch.sock"),
+            });
+            guard.holder_vm_id = Some(standby_holder_vm_id.to_owned());
+            // Drop guard without defusing: must tear down `standby_holder_vm_id`,
+            // NOT `sandbox-workload-99`.
+        }
+
+        let status = bridge
+            .vm_status(standby_holder_vm_id)
+            .expect("vm_status after rollback");
+        assert!(
+            !status.alive,
+            "ProvisioningGuard::drop must tear down the standby holder_vm_id"
+        );
+        let inventory = bridge.adopt_inventory().expect("adopt_inventory");
+        assert!(
+            inventory.vms.is_empty(),
+            "holder must have no leaked standby VMs after ProvisioningGuard rollback"
+        );
+
+        let _ = shutdown.trigger();
+        let _ = server_thread.join();
     }
 }

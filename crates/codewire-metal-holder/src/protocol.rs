@@ -467,6 +467,72 @@ pub struct BindVsockApiResponse {
     pub bound: bool,
 }
 
+/// Request to update cgroup v2 limits (`cpu.max`, `memory.max`, `memory.high`,
+/// `pids.max`, `io.weight`, `cpu.weight`) on an already-spawned holder-owned VM.
+///
+/// Used by `cw-metal-worker` during live resize, CPU containment throttling,
+/// and burstable `cpu.weight` updates because `/var/lib/cw-metal-holder/cgroup`
+/// lives inside `cw-metal-vmm-holder`'s Pod rather than the worker's Pod (#8109).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCgroupRequest {
+    pub vm_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_limits: Option<CgroupLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_quota_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_period_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_weight: Option<u32>,
+}
+
+impl UpdateCgroupRequest {
+    /// Validate all fields at the RPC boundary before mutating cgroup control files.
+    pub fn validate(&self) -> Result<(), HolderError> {
+        validate_vm_id(&self.vm_id)?;
+        if let Some(limits) = &self.cgroup_limits {
+            limits.validate()?;
+        }
+        match (self.cpu_quota_us, self.cpu_period_us) {
+            (Some(quota), Some(period)) => {
+                if quota == 0 || period == 0 {
+                    return Err(HolderError::InvalidRequest(format!(
+                        "cgroup cpu.max quota={quota} period={period} must both be > 0"
+                    )));
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(HolderError::InvalidRequest(
+                    "cpu_quota_us and cpu_period_us must be set together".to_owned(),
+                ));
+            }
+            (None, None) => {}
+        }
+        if let Some(weight) = self.cpu_weight
+            && !(1..=10_000).contains(&weight)
+        {
+            return Err(HolderError::InvalidRequest(format!(
+                "cgroup cpu_weight {weight} out of valid range 1..=10000"
+            )));
+        }
+        if self.cgroup_limits.is_none() && self.cpu_quota_us.is_none() && self.cpu_weight.is_none()
+        {
+            return Err(HolderError::InvalidRequest(
+                "UpdateCgroupRequest must specify at least one cgroup limit to update".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Reply returned by `UpdateCgroup`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCgroupResponse {
+    pub vm_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_path: Option<PathBuf>,
+}
+
 /// Request envelope spoken over `holder.sock`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "payload", rename_all = "snake_case")]
@@ -480,6 +546,7 @@ pub enum HolderRequest {
     GetMemoryTelemetry,
     VmStatus(VmStatusRequest),
     BindVsockApi(BindVsockApiRequest),
+    UpdateCgroup(UpdateCgroupRequest),
 }
 
 /// Response envelope returned over `holder.sock`.
@@ -495,6 +562,7 @@ pub enum HolderResponse {
     MemoryTelemetry(MemoryTelemetryResponse),
     VmStatus(VmStatusResponse),
     BindVsockApi(BindVsockApiResponse),
+    UpdateCgroup(UpdateCgroupResponse),
     Error { code: ErrorCode, message: String },
 }
 
@@ -587,5 +655,44 @@ mod tests {
         let decoded_resp: HolderResponse =
             serde_json::from_slice(&encoded_resp).expect("decode response");
         assert_eq!(resp, decoded_resp);
+    }
+
+    #[test]
+    fn update_cgroup_request_validation_rejects_empty_and_invalid() {
+        let empty = UpdateCgroupRequest {
+            vm_id: "standby-abc".to_owned(),
+            cgroup_limits: None,
+            cpu_quota_us: None,
+            cpu_period_us: None,
+            cpu_weight: None,
+        };
+        assert!(empty.validate().is_err());
+
+        let half_cpu = UpdateCgroupRequest {
+            vm_id: "standby-abc".to_owned(),
+            cgroup_limits: None,
+            cpu_quota_us: Some(100_000),
+            cpu_period_us: None,
+            cpu_weight: None,
+        };
+        assert!(half_cpu.validate().is_err());
+
+        let bad_weight = UpdateCgroupRequest {
+            vm_id: "standby-abc".to_owned(),
+            cgroup_limits: None,
+            cpu_quota_us: None,
+            cpu_period_us: None,
+            cpu_weight: Some(10_001),
+        };
+        assert!(bad_weight.validate().is_err());
+
+        let valid = UpdateCgroupRequest {
+            vm_id: "standby-abc".to_owned(),
+            cgroup_limits: None,
+            cpu_quota_us: Some(200_000),
+            cpu_period_us: Some(100_000),
+            cpu_weight: Some(200),
+        };
+        assert!(valid.validate().is_ok());
     }
 }

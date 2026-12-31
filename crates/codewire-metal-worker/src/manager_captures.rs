@@ -1466,6 +1466,11 @@ impl MetalVmManager {
         };
         let vmm_launch_ms = u64::try_from(t_vmm_launch.elapsed().as_millis()).unwrap_or(u64::MAX);
         guard.launched_vmm = Some(vmm_handle.clone());
+        let launched_holder_meta = self.vmm.holder_vm_metadata(&vm_id);
+        guard.holder_vm_id = launched_holder_meta
+            .as_ref()
+            .and_then(|m| m.holder_vm_id.clone())
+            .filter(|id| id != &vm_id);
         guard.uffd_session = uffd_session.clone();
         if let Some(selected_uid) = claim_uid_override {
             record.claim_uid = selected_uid;
@@ -1522,7 +1527,7 @@ impl MetalVmManager {
         // Holder-backed VMs run in `cw-metal-holder`'s PID and cgroup
         // namespaces, where the holder already enforced UID/GID privilege drop
         // and bounded per-VM cgroup v2 attachment in `pre_exec`.
-        let is_holder_backed = self.vmm.holder_vm_metadata(&vm_id).is_some();
+        let is_holder_backed = launched_holder_meta.is_some();
 
         let (cgroup, adopted_standby_cgroup) = if let Some(adopted) = adopted_cgroup {
             if !is_holder_backed
@@ -1548,9 +1553,33 @@ impl MetalVmManager {
                 );
             }
             (adopted, true)
+        } else if let Some(holder_cgroup_path) = launched_holder_meta
+            .as_ref()
+            .and_then(|m| m.cgroup_path.clone())
+        {
+            let mut holder_cgroup = cgroup.clone();
+            holder_cgroup.path = holder_cgroup_path;
+            record.cgroup_path = holder_cgroup.path.display().to_string();
+            guard.cgroup = Some(holder_cgroup.clone());
+            if let Err(err) = self.cgroups.remove_empty(&cgroup) {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    cgroup = %cgroup.path.display(),
+                    error = %err,
+                    "failed to remove unused pre-provisioned cgroup after adopting holder cgroup"
+                );
+            }
+            (holder_cgroup, false)
         } else {
             (cgroup, false)
         };
+        if is_holder_backed
+            && let Some(burst_vcpus) = record.burst_vcpus
+            && burst_vcpus > record.resources.vcpus
+        {
+            let weight = record.resources.vcpus.saturating_mul(100).clamp(1, 10_000);
+            let _ = self.cgroups.set_cpu_weight(&cgroup, weight);
+        }
 
         #[cfg(target_os = "linux")]
         if !is_holder_backed

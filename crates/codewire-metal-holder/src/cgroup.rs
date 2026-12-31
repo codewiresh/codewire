@@ -234,6 +234,42 @@ pub fn create_vm_cgroup(
     Ok(dir)
 }
 
+/// Update bounded cgroup v2 control files on an existing per-VM leaf cgroup
+/// directory (`<cgroup_root>/vm-<vm_id>`), validating the applied limits.
+pub fn update_vm_cgroup(
+    dir: &Path,
+    cgroup_limits: Option<&CgroupLimits>,
+    cpu_max: Option<(u64, u64)>,
+    cpu_weight: Option<u32>,
+) -> Result<(), HolderError> {
+    if let Some(limits) = cgroup_limits {
+        limits.validate()?;
+        apply_limits(dir, limits)?;
+    }
+    if let Some((quota_us, period_us)) = cpu_max {
+        if quota_us == 0 || period_us == 0 {
+            return Err(HolderError::InvalidRequest(format!(
+                "cgroup cpu.max quota={quota_us} period={period_us} must both be > 0"
+            )));
+        }
+        let cpu_max_val = format!("{quota_us} {period_us}\n");
+        fs::write(dir.join("cpu.max"), cpu_max_val).map_err(|err| {
+            HolderError::Cgroup(format!("write cpu.max in {}: {err}", dir.display()))
+        })?;
+    }
+    if let Some(weight) = cpu_weight {
+        if !(1..=10_000).contains(&weight) {
+            return Err(HolderError::InvalidRequest(format!(
+                "cgroup cpu_weight {weight} out of valid range 1..=10000"
+            )));
+        }
+        fs::write(dir.join("cpu.weight"), format!("{weight}\n")).map_err(|err| {
+            HolderError::Cgroup(format!("write cpu.weight in {}: {err}", dir.display()))
+        })?;
+    }
+    Ok(())
+}
+
 fn apply_limits(dir: &Path, limits: &CgroupLimits) -> Result<(), HolderError> {
     let cpu_max = format!("{} {}\n", limits.cpu_quota_us, limits.cpu_period_us);
     fs::write(dir.join("cpu.max"), cpu_max)

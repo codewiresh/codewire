@@ -12,7 +12,8 @@ pub mod linux {
         AdoptInventoryResponse, BindVsockApiRequest, BindVsockApiResponse, HealthResponse,
         HolderRequest, HolderResponse, MemoryTelemetryResponse, ReattachFdsRequest,
         ReattachFdsResponse, SignalVmRequest, SignalVmResponse, SpawnVmRequest, SpawnVmResponse,
-        TeardownVmRequest, TeardownVmResponse, VmSignal, VmStatusRequest, VmStatusResponse,
+        TeardownVmRequest, TeardownVmResponse, UpdateCgroupRequest, UpdateCgroupResponse, VmSignal,
+        VmStatusRequest, VmStatusResponse,
     };
     use crate::wire::linux as wire_linux;
 
@@ -151,6 +152,18 @@ pub mod linux {
             match self.call(&HolderRequest::BindVsockApi(req))?.0 {
                 HolderResponse::BindVsockApi(resp) => Ok(resp),
                 other => Err(unexpected_response("BindVsockApi", other)),
+            }
+        }
+
+        /// RPC 10: `UpdateCgroup` — update bounded cgroup v2 limits on an
+        /// already-spawned holder-owned VM.
+        pub fn update_cgroup(
+            &mut self,
+            req: UpdateCgroupRequest,
+        ) -> Result<UpdateCgroupResponse, HolderError> {
+            match self.call(&HolderRequest::UpdateCgroup(req))?.0 {
+                HolderResponse::UpdateCgroup(resp) => Ok(resp),
+                other => Err(unexpected_response("UpdateCgroup", other)),
             }
         }
 
