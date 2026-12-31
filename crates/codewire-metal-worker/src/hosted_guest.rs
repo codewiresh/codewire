@@ -174,6 +174,10 @@ const GOLDEN_UID_OFFSET: u32 = 20_000;
 const OCI_PULL_UID_OFFSET: u32 = 30_000;
 /// Backoff after a failed standby boot before retrying refill.
 const WARM_POOL_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+/// Periodic liveness sweep interval for idle warm-pool standbys so exited
+/// standbys (e.g. after a `cw-metal-vmm-holder` restart) are evicted and
+/// refilled before user creates hit them (#8109).
+const WARM_POOL_LIVENESS_SWEEP_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Canonical env var configuring the in-cluster pull-through OCI mirror
 /// (`IPv4:port`, matching `codewire_daemon_proto::POD_RUNTIME_OCI_MIRROR_ADDR_ENV`).
@@ -1140,7 +1144,7 @@ impl Drop for InFlightStandbyMemGuard {
 }
 
 #[derive(Clone, Debug)]
-struct CachedOciImage {
+pub(crate) struct CachedOciImage {
     cache_dir: PathBuf,
     image_ref: String,
     build_id: String,
@@ -1624,12 +1628,57 @@ fn seal_golden_snapshot_dir_for_publish(
     })
 }
 
-fn stage_cached_oci_image_into_engine_root(
+fn reset_staged_oci_image_disks_dir(
+    engine_root: &Path,
+    expected_uid: u32,
+) -> Result<(), WorkerError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let image_disks_dir = engine_root.join("image-disks");
+    let meta = match fs::symlink_metadata(&image_disks_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(WorkerError::Vmm(format!(
+                "lstat {}: {err}",
+                image_disks_dir.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(WorkerError::Vmm(format!(
+            "refusing to reset non-directory {}",
+            image_disks_dir.display()
+        )));
+    }
+    let euid = crate::fs_guard::current_euid();
+    let owner_uid = meta.uid();
+    if owner_uid != euid && owner_uid != expected_uid {
+        return Err(WorkerError::Vmm(format!(
+            "refusing to reset {}: owned by unexpected uid {owner_uid} (expected {euid} or {expected_uid})",
+            image_disks_dir.display()
+        )));
+    }
+    fs::remove_dir_all(&image_disks_dir).map_err(|err| {
+        WorkerError::Vmm(format!(
+            "remove stale staged OCI directory {}: {err}",
+            image_disks_dir.display()
+        ))
+    })
+}
+
+pub(crate) fn stage_cached_oci_image_into_engine_root(
     cached: &CachedOciImage,
     engine_root: &Path,
     uid: u32,
     gid: u32,
 ) -> Result<(PathBuf, Vec<PathBuf>), WorkerError> {
+    // On restart into an existing `engine_root`, `<engine_root>/image-disks`
+    // is already owned by the VM's unprivileged `uid` from the previous boot,
+    // which causes `ensure_private_dir` (requiring `euid`) to reject it.
+    // Removing the read-only staged directory first also prevents any stale
+    // files or symlinks left by the previous run from surviving a restart.
+    reset_staged_oci_image_disks_dir(engine_root, uid)?;
     let (custom_dir, mut created_paths) =
         stage_custom_oci_image_disk(&cached.cache_dir, engine_root).map_err(|err| {
             WorkerError::Vmm(format!(
@@ -2087,10 +2136,6 @@ pub struct HostedGuestVmmBackend {
     runtime_logs: Arc<RuntimeLogStore>,
     vm_logs: Arc<crate::vm_logs::VmLogStore>,
     warm_pool: Option<Arc<WarmPoolState>>,
-    /// Uncollapsed warm-pool targets parsed from `CW_METAL_WARM_POOL_SHAPES`,
-    /// restored by [`Self::with_holder`] so holder-mode standbys boot with
-    /// exact shape cgroup limits matching each configured shape.
-    raw_warm_pool_targets: Vec<WarmPoolTarget>,
     warm_pool_metrics: Mutex<Option<Arc<crate::warm_pool_metrics::WarmPoolMetrics>>>,
     memory_budget: Mutex<Option<crate::memory_budget::WorkerMemoryBudget>>,
     golden_snapshots: Option<GoldenSnapshotState>,
@@ -2211,11 +2256,9 @@ impl HostedGuestVmmBackend {
         let oci_preseed =
             OciPreseedState::new(OciPreseedConfig::from_lookup(|key| std::env::var(key).ok()));
         let universal_enabled = dm_thin.is_none();
-        let mut raw_warm_pool_targets = Vec::new();
         let warm_pool = match std::env::var(CW_METAL_WARM_POOL_SHAPES_ENV) {
             Ok(raw) if !raw.trim().is_empty() => {
                 let parsed = parse_warm_pool_shapes(raw.trim())?;
-                raw_warm_pool_targets = parsed.clone();
                 let targets = collapse_universal_warm_pool_targets(
                     parsed,
                     universal_enabled,
@@ -2391,7 +2434,6 @@ impl HostedGuestVmmBackend {
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
             warm_pool,
-            raw_warm_pool_targets,
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(None),
             golden_snapshots,
@@ -2408,18 +2450,12 @@ impl HostedGuestVmmBackend {
     /// Attach a [`HolderBridge`](crate::holder_client::HolderBridge) so hosted-guest
     /// workload and warm-standby VMs spawn, adopt, and tear down through
     /// `cw-metal-holder` instead of directly under `cw-metal-worker` (#8109).
+    ///
+    /// Preserves universal `1c/1G/32G` warm-pool collapsing because holder-backed
+    /// claims delegate `UpdateCgroup` RPCs to `cw-metal-holder` strictly before
+    /// `PUT /api/v1/vm.resize` hotplugs guest vCPUs, RAM, and disk (#9191, #9192).
     pub fn with_holder(mut self, holder: Arc<crate::holder_client::HolderBridge>) -> Self {
         self.holder = Some(holder);
-        if let Some(pool) = self.warm_pool.as_mut().and_then(Arc::get_mut) {
-            // Holder-supervised standbys enforce exact per-VM cgroup limits
-            // inside `cw-metal-holder` at spawn time (the worker Pod cannot
-            // mutate holder's cgroupfs on claim), so use exact configured
-            // shapes instead of universal 1c/1G hotplug collapsing.
-            pool.universal_enabled = false;
-            if !self.raw_warm_pool_targets.is_empty() {
-                pool.targets = self.raw_warm_pool_targets.clone();
-            }
-        }
         self
     }
 
@@ -4962,6 +4998,128 @@ impl HostedGuestVmmBackend {
         }
     }
 
+    /// Evict exited standbys from `pool.ready` so holder Pod restarts or
+    /// unexpected VMM exits are replaced proactively before user creates hit
+    /// them (#8109).
+    async fn reap_dead_warm_standbys(&self) -> usize {
+        let Some(pool) = &self.warm_pool else {
+            return 0;
+        };
+        let mut dead: Vec<StandbySupervisor> = Vec::new();
+        let mut holder_candidates: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        {
+            let mut ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut removed_any = false;
+            for queue in ready.values_mut() {
+                let mut idx = 0;
+                while idx < queue.len() {
+                    if let Some(meta) = queue[idx].child.holder_metadata() {
+                        if let Some(holder_vm_id) = meta.holder_vm_id {
+                            holder_candidates.insert((holder_vm_id, meta.holder_vm_token));
+                        }
+                        idx += 1;
+                    } else if matches!(queue[idx].child.try_wait(), Ok(Some(_))) {
+                        if let Some(standby) = queue.remove(idx) {
+                            dead.push(standby);
+                            removed_any = true;
+                        }
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+            if removed_any {
+                self.sync_warm_pool_ready_gauge(&ready);
+            }
+        }
+
+        // Snapshot candidates BEFORE querying `cw-metal-holder` so standbys
+        // spawned concurrently while `adopt_inventory()` is in flight are
+        // never falsely evicted.
+        if !holder_candidates.is_empty()
+            && let Some(holder) = self.holder.as_ref().cloned()
+        {
+            match tokio::task::spawn_blocking(move || holder.adopt_inventory()).await {
+                Ok(Ok(inventory)) => {
+                    let live_holder_vms: std::collections::HashSet<(String, String)> = inventory
+                        .vms
+                        .into_iter()
+                        .map(|vm| (vm.vm_id, vm.holder_vm_token))
+                        .collect();
+                    let dead_holder_vms: std::collections::HashSet<(String, String)> =
+                        holder_candidates
+                            .into_iter()
+                            .filter(|candidate| !live_holder_vms.contains(candidate))
+                            .collect();
+                    if !dead_holder_vms.is_empty() {
+                        let mut ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
+                        let mut removed_any = false;
+                        for queue in ready.values_mut() {
+                            let mut idx = 0;
+                            while idx < queue.len() {
+                                let is_dead_holder =
+                                    queue[idx].child.holder_metadata().is_some_and(|meta| {
+                                        meta.holder_vm_id.as_deref().is_some_and(|id| {
+                                            dead_holder_vms
+                                                .contains(&(id.to_owned(), meta.holder_vm_token))
+                                        })
+                                    });
+                                if is_dead_holder {
+                                    if let Some(standby) = queue.remove(idx) {
+                                        dead.push(standby);
+                                        removed_any = true;
+                                    }
+                                } else {
+                                    idx += 1;
+                                }
+                            }
+                        }
+                        if removed_any {
+                            self.sync_warm_pool_ready_gauge(&ready);
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(
+                        error = %err,
+                        "skipping holder warm-pool liveness sweep while holder is unreachable"
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "holder warm-pool liveness sweep task failed"
+                    );
+                }
+            }
+        }
+
+        let evicted = dead.len();
+        if evicted > 0 {
+            tracing::info!(
+                evicted,
+                "evicted exited warm-pool standby VMs during proactive liveness sweep"
+            );
+            for standby in dead {
+                let uid_pool = Arc::clone(&pool.uid_pool);
+                let cgroups = self.cgroup_manager();
+                crate::vmm_teardown::spawn_background_teardown(async move {
+                    teardown_standby_resources(
+                        Some(standby.child),
+                        standby.engine_root,
+                        standby.standby_cgroup,
+                        standby.uid_slot,
+                        uid_pool,
+                        cgroups,
+                    )
+                    .await;
+                });
+            }
+        }
+        evicted
+    }
+
     async fn warm_pool_refill_loop(self: Arc<Self>) {
         let Some(pool) = &self.warm_pool else {
             return;
@@ -4972,6 +5130,7 @@ impl HostedGuestVmmBackend {
                 continue;
             }
             self.reap_expired_oci_warm_targets().await;
+            self.reap_dead_warm_standbys().await;
             let pressure_action = {
                 let budget = self
                     .memory_budget
@@ -5086,16 +5245,13 @@ impl HostedGuestVmmBackend {
                         .map(|t| pool.oci_lru_ttl.saturating_sub(t.last_used.elapsed()))
                         .min()
                 };
-                match next_ttl_wait {
-                    Some(wait) => {
-                        let _ = tokio::time::timeout(
-                            wait.max(Duration::from_secs(1)),
-                            pool.refill_notify.notified(),
-                        )
-                        .await;
-                    }
-                    None => pool.refill_notify.notified().await,
-                }
+                let sleep_for = match next_ttl_wait {
+                    Some(wait) => wait
+                        .min(WARM_POOL_LIVENESS_SWEEP_INTERVAL)
+                        .max(Duration::from_secs(1)),
+                    None => WARM_POOL_LIVENESS_SWEEP_INTERVAL,
+                };
+                let _ = tokio::time::timeout(sleep_for, pool.refill_notify.notified()).await;
                 continue;
             };
             let key = WarmPoolKey::for_launch(
@@ -5243,7 +5399,6 @@ impl HostedGuestVmmBackend {
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
             warm_pool: None,
-            raw_warm_pool_targets: Vec::new(),
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(None),
             golden_snapshots: None,
@@ -8824,7 +8979,6 @@ mod tests {
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
             warm_pool: None,
-            raw_warm_pool_targets: Vec::new(),
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(None),
             golden_snapshots: Some(GoldenSnapshotState::new(
@@ -9038,7 +9192,6 @@ mod tests {
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
             warm_pool: None,
-            raw_warm_pool_targets: Vec::new(),
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(None),
             golden_snapshots: None,
@@ -10064,7 +10217,6 @@ mod tests {
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
             warm_pool: None,
-            raw_warm_pool_targets: Vec::new(),
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(None),
             golden_snapshots: Some(GoldenSnapshotState::new(
@@ -10650,7 +10802,6 @@ mod tests {
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
             warm_pool: warm_pool.map(Arc::new),
-            raw_warm_pool_targets: Vec::new(),
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(budget),
             golden_snapshots: Some(golden),

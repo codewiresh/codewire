@@ -49,7 +49,6 @@ fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
         runtime_logs: Arc::new(RuntimeLogStore::default()),
         vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
         warm_pool: None,
-        raw_warm_pool_targets: Vec::new(),
         warm_pool_metrics: Mutex::new(None),
         memory_budget: Mutex::new(None),
         golden_snapshots: None,
@@ -854,5 +853,274 @@ async fn take_warm_standby_skips_golden_shared_prebooted_uid_without_inline_bind
     assert_eq!(
         second.claim_uid.as_deref(),
         Some("06f1fb58-d731-4a2d-9b11-a92e5024ef02")
+    );
+}
+
+#[tokio::test]
+async fn with_holder_preserves_universal_warm_pool_for_multi_shape_claims() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+    use std::time::Duration;
+
+    use crate::hosted_guest::{WarmPoolKey, WarmPoolState, WarmPoolTarget};
+    use crate::hosted_guest_warm_pool::{
+        UNIVERSAL_WARM_POOL_BASE_SHAPE, canonical_warm_pool_shape,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut backend = test_hosted_backend(tmp.path());
+    backend.warm_pool = Some(Arc::new(WarmPoolState {
+        targets: vec![WarmPoolTarget {
+            shape: UNIVERSAL_WARM_POOL_BASE_SHAPE,
+            count: 13,
+        }],
+        universal_enabled: true,
+        memory_cap: crate::memory_budget::WarmPoolMemoryCap {
+            max_memory_mib: None,
+            max_memory_percent: None,
+        },
+        cow_working_set_mib: 192,
+        ready: Mutex::new(HashMap::new()),
+        in_flight_memory_mib: AtomicU32::new(0),
+        in_flight_standbys: Mutex::new(HashMap::new()),
+        refill_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+        in_flight_done: tokio::sync::Notify::new(),
+        oci_lru_max: 0,
+        oci_lru_ttl: Duration::from_secs(60),
+        oci_targets: Mutex::new(std::collections::VecDeque::new()),
+        paused: AtomicBool::new(false),
+        refill_notify: tokio::sync::Notify::new(),
+        uid_pool: Arc::new(crate::uid_pool::UidPool::new(220_000, 16).unwrap()),
+        next_seq: AtomicU64::new(0),
+    }));
+
+    let holder = Arc::new(crate::holder_client::HolderBridge::for_test(
+        tmp.path().join("holder.sock"),
+    ));
+    let backend = backend.with_holder(holder);
+    let pool = backend.warm_pool.as_ref().expect("warm pool present");
+    assert!(
+        pool.universal_enabled,
+        "holder mode must preserve universal warm-pool collapsing so all eligible shapes hit the warm pool"
+    );
+    assert_eq!(
+        pool.targets,
+        vec![WarmPoolTarget {
+            shape: UNIVERSAL_WARM_POOL_BASE_SHAPE,
+            count: 13,
+        }]
+    );
+
+    // Every standard Prod shape (2c/4G/120G, 4c/8G/120G, 8c/16G/120G) must
+    // map onto UNIVERSAL_WARM_POOL_BASE_SHAPE and hit the ready queue.
+    for (vcpus, memory_mib, disk_gib) in [(2, 4096, 120), (4, 8192, 120), (8, 16384, 120)] {
+        let req = WarmPoolShape {
+            vcpus,
+            memory_mib,
+            disk_gib,
+        };
+        let canonical = canonical_warm_pool_shape(req, pool.universal_enabled);
+        assert_eq!(canonical, UNIVERSAL_WARM_POOL_BASE_SHAPE);
+
+        let key = WarmPoolKey::for_launch(canonical, None, false);
+        let mut sup_child = tokio::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let vmm_child = tokio::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = sup_child.stdin.take().unwrap();
+        let stdout = tokio::io::BufReader::new(sup_child.stdout.take().unwrap());
+        let uid_slot = pool.uid_pool.allocate().unwrap();
+        pool.ready
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_default()
+            .push_back(StandbySupervisor {
+                child: SupervisorChild::from_test_children(sup_child, vmm_child),
+                stdin,
+                stdout,
+                engine_root: tmp.path().join(format!("standby-{vcpus}-{memory_mib}")),
+                uid_slot,
+                standby_cgroup: None,
+                claim_uid: Some("claim-1".to_owned()),
+                claim_uid_shared: false,
+                custom_image: None,
+                api_socket: None,
+                base_shape: UNIVERSAL_WARM_POOL_BASE_SHAPE,
+            });
+
+        assert!(
+            backend.take_warm_standby(&key, true).is_some(),
+            "shape {vcpus}c/{memory_mib}MiB/{disk_gib}GiB should claim universal standby"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reap_dead_warm_standbys_evicts_exited_and_preserves_live_standbys() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+    use std::time::Duration;
+
+    use crate::hosted_guest::{WarmPoolKey, WarmPoolState, WarmPoolTarget};
+    use crate::hosted_guest_warm_pool::UNIVERSAL_WARM_POOL_BASE_SHAPE;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut backend = test_hosted_backend(tmp.path());
+    backend.warm_pool = Some(Arc::new(WarmPoolState {
+        targets: vec![WarmPoolTarget {
+            shape: UNIVERSAL_WARM_POOL_BASE_SHAPE,
+            count: 2,
+        }],
+        universal_enabled: true,
+        memory_cap: crate::memory_budget::WarmPoolMemoryCap {
+            max_memory_mib: None,
+            max_memory_percent: None,
+        },
+        cow_working_set_mib: 192,
+        ready: Mutex::new(HashMap::new()),
+        in_flight_memory_mib: AtomicU32::new(0),
+        in_flight_standbys: Mutex::new(HashMap::new()),
+        refill_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+        in_flight_done: tokio::sync::Notify::new(),
+        oci_lru_max: 0,
+        oci_lru_ttl: Duration::from_secs(60),
+        oci_targets: Mutex::new(std::collections::VecDeque::new()),
+        paused: AtomicBool::new(false),
+        refill_notify: tokio::sync::Notify::new(),
+        uid_pool: Arc::new(crate::uid_pool::UidPool::new(220_000, 8).unwrap()),
+        next_seq: AtomicU64::new(0),
+    }));
+
+    let key = WarmPoolKey::for_launch(UNIVERSAL_WARM_POOL_BASE_SHAPE, None, false);
+    let spawn_standby = |cmd: &str, name: &str| {
+        let mut sup_child = tokio::process::Command::new(cmd)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let vmm_child = tokio::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = sup_child.stdin.take().unwrap();
+        let stdout = tokio::io::BufReader::new(sup_child.stdout.take().unwrap());
+        let uid_slot = backend
+            .warm_pool
+            .as_ref()
+            .unwrap()
+            .uid_pool
+            .allocate()
+            .unwrap();
+        StandbySupervisor {
+            child: SupervisorChild::from_test_children(sup_child, vmm_child),
+            stdin,
+            stdout,
+            engine_root: tmp.path().join(name),
+            uid_slot,
+            standby_cgroup: None,
+            claim_uid: Some(name.to_owned()),
+            claim_uid_shared: false,
+            custom_image: None,
+            api_socket: None,
+            base_shape: UNIVERSAL_WARM_POOL_BASE_SHAPE,
+        }
+    };
+
+    {
+        let pool = backend.warm_pool.as_ref().unwrap();
+        let mut ready = pool.ready.lock().unwrap();
+        let queue = ready.entry(key.clone()).or_default();
+        queue.push_back(spawn_standby("/bin/true", "exited-standby"));
+        queue.push_back(spawn_standby("/bin/cat", "live-standby"));
+    }
+
+    // Give `/bin/true` a moment to exit before sweeping.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let evicted = backend.reap_dead_warm_standbys().await;
+    assert_eq!(evicted, 1, "exited standby must be evicted proactively");
+
+    let claimed = backend
+        .take_warm_standby(&key, true)
+        .expect("live standby must remain claimable");
+    assert_eq!(claimed.claim_uid.as_deref(), Some("live-standby"));
+}
+
+#[test]
+fn stage_cached_oci_image_into_engine_root_restages_on_restart_and_refuses_symlinks() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use crate::hosted_guest::{CachedOciImage, stage_cached_oci_image_into_engine_root};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_dir = tmp.path().join("oci-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(cache_dir.join("image.raw"), b"fake-oci-image-disk").unwrap();
+    std::fs::write(cache_dir.join("record.json"), b"{}").unwrap();
+    std::fs::set_permissions(
+        cache_dir.join("image.raw"),
+        std::fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        cache_dir.join("record.json"),
+        std::fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+
+    let engine_root = tmp.path().join("engine-root");
+    std::fs::create_dir_all(&engine_root).unwrap();
+    let cached = CachedOciImage {
+        image_ref: "docker.io/library/ubuntu:24.04".to_owned(),
+        build_id: "build-123".to_owned(),
+        cache_dir,
+        erofs_layer_disks: Vec::new(),
+    };
+    let uid = crate::fs_guard::current_euid();
+
+    // First boot stages `<engine_root>/image-disks/custom/{image.raw,record.json}`.
+    let (custom_dir_1, layers_1) =
+        stage_cached_oci_image_into_engine_root(&cached, &engine_root, uid, uid)
+            .expect("first OCI stage should succeed");
+    assert!(layers_1.is_empty());
+    assert!(custom_dir_1.join("image.raw").exists());
+    // Plant a stale marker to prove restart resets `image-disks` cleanly.
+    std::fs::write(custom_dir_1.join("stale.tmp"), b"stale").unwrap();
+
+    // Second boot into the same `engine_root` (restart / stop -> start) must
+    // reset and restage cleanly instead of failing on existing `image-disks`.
+    let (custom_dir_2, layers_2) =
+        stage_cached_oci_image_into_engine_root(&cached, &engine_root, uid, uid)
+            .expect("second OCI stage into existing engine_root should succeed");
+    assert!(layers_2.is_empty());
+    assert!(custom_dir_2.join("image.raw").exists());
+    assert!(
+        !custom_dir_2.join("stale.tmp").exists(),
+        "stale files inside image-disks must be cleared on restage"
+    );
+
+    // Symlink at `<engine_root>/image-disks` must be refused fail-closed.
+    std::fs::remove_dir_all(engine_root.join("image-disks")).unwrap();
+    let outside = tmp.path().join("outside-target");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, engine_root.join("image-disks")).unwrap();
+    let err = stage_cached_oci_image_into_engine_root(&cached, &engine_root, uid, uid)
+        .expect_err("symlink at image-disks must be rejected");
+    assert!(
+        err.to_string().contains("refusing to reset non-directory"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        outside.exists(),
+        "symlink target must never be removed when refusing symlink"
     );
 }
