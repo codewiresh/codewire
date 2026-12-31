@@ -495,6 +495,10 @@ struct CreateOrgAdmissionRow {
     plan_max_concurrent_sandboxes: Option<i32>,
     plan_max_vcpu: Option<i32>,
     plan_max_memory_gib: Option<i32>,
+    default_max_environments: Option<i32>,
+    default_max_sandbox: Option<i32>,
+    default_max_cpu_millicores: Option<i32>,
+    default_max_memory_mb: Option<i32>,
     plan_creates_per_minute: Option<i32>,
     plan_creates_per_hour: Option<i32>,
     plan_starts_per_minute: Option<i32>,
@@ -509,6 +513,7 @@ struct CreateOrgAdmissionRow {
     global_starts_per_minute: Option<i32>,
 }
 
+#[derive(Clone)]
 pub(super) struct CreateOrgAdmissionContext {
     pub(super) org_active: bool,
     pub(super) gvisor_environments_enabled: bool,
@@ -555,13 +560,28 @@ pub(super) async fn load_create_org_admission_context(
     user: &AuthUser,
     org_id: &str,
 ) -> AppResult<CreateOrgAdmissionContext> {
-    load_create_org_admission_context_with_cache(
+    if !user.permits_organization(org_id) {
+        return Err(coded(
+            StatusCode::NOT_FOUND,
+            "org_not_found",
+            "organization not found",
+        ));
+    }
+    let l1 = super::admission_cache::global_org_admission_l1_cache();
+    if let Some(cached) = l1.and_then(|cache| cache.get(org_id, &user.user_id)) {
+        return Ok(cached);
+    }
+    let ctx = load_create_org_admission_context_with_cache(
         pool,
         user,
         org_id,
         codewire_server_core::hot_cache::global_hot_cache().map(std::sync::Arc::as_ref),
     )
-    .await
+    .await?;
+    if let Some(cache) = l1 {
+        cache.insert(org_id, &user.user_id, ctx.clone());
+    }
+    Ok(ctx)
 }
 
 pub(super) async fn load_create_org_admission_context_with_cache(
@@ -634,6 +654,10 @@ pub(super) async fn load_create_org_admission_context_with_cache(
                   d.max_concurrent_sandboxes AS plan_max_concurrent_sandboxes,
                   d.max_vcpu AS plan_max_vcpu,
                   d.max_memory_gib AS plan_max_memory_gib,
+                  qd.max_concurrent_environments AS default_max_environments,
+                  qd.max_concurrent_sandbox AS default_max_sandbox,
+                  qd.max_cpu_millicores AS default_max_cpu_millicores,
+                  qd.max_memory_mb AS default_max_memory_mb,
                   pd.max_creates_per_minute AS plan_creates_per_minute,
                   pd.max_creates_per_hour AS plan_creates_per_hour,
                   pd.max_starts_per_minute AS plan_starts_per_minute,
@@ -667,6 +691,7 @@ pub(super) async fn load_create_org_admission_context_with_cache(
              FROM org_members m
              JOIN organizations o ON o.id = m.org_id
              LEFT JOIN environment_quotas q ON q.org_id = o.id
+             LEFT JOIN environment_quota_defaults qd ON qd.singleton
              LEFT JOIN org_subscriptions os ON os.org_id = o.id
              LEFT JOIN billing_plan_definitions d ON d.plan_key = CASE
                  WHEN os.org_id IS NOT NULL THEN
@@ -714,6 +739,10 @@ pub(super) async fn load_create_org_admission_context_with_cache(
             plan_max_concurrent_sandboxes: row.plan_max_concurrent_sandboxes,
             plan_max_vcpu: row.plan_max_vcpu,
             plan_max_memory_gib: row.plan_max_memory_gib,
+            default_max_environments: row.default_max_environments,
+            default_max_sandbox: row.default_max_sandbox,
+            default_max_cpu_millicores: row.default_max_cpu_millicores,
+            default_max_memory_mb: row.default_max_memory_mb,
         },
         plan_creates_per_minute: row.plan_creates_per_minute,
         plan_creates_per_hour: row.plan_creates_per_hour,
@@ -735,42 +764,38 @@ pub(super) async fn load_create_org_admission_context_with_cache(
         starts_per_minute: row.global_starts_per_minute,
     };
     // Only cache active organizations so deletion-in-progress state always reads
-    // fresh from Postgres.
+    // fresh from Postgres. Run the four Valkey writes concurrently so a cold
+    // cache fill never adds 4 serial Valkey RTTs to CreateEnvironment.
     if entitlements.org_active
         && let Some(cache) = cache
     {
-        cache
-            .set_json(
+        let cached_member = codewire_server_core::hot_cache::CachedOrgMember {
+            org_id: org_id.to_owned(),
+            user_id: user.user_id.clone(),
+            role: row.member_role,
+        };
+        tokio::join!(
+            cache.set_json(
                 &ent_key,
                 &entitlements,
                 codewire_server_core::hot_cache::ORG_ENTITLEMENTS_TTL_SECS,
-            )
-            .await;
-        cache
-            .set_json(
+            ),
+            cache.set_json(
                 &member_key,
-                &codewire_server_core::hot_cache::CachedOrgMember {
-                    org_id: org_id.to_owned(),
-                    user_id: user.user_id.clone(),
-                    role: row.member_role,
-                },
+                &cached_member,
                 codewire_server_core::hot_cache::ORG_MEMBER_TTL_SECS,
-            )
-            .await;
-        cache
-            .set_json(
+            ),
+            cache.set_json(
                 &user_rl_key,
                 &user_overrides,
                 codewire_server_core::hot_cache::RATE_LIMIT_OVERRIDES_TTL_SECS,
-            )
-            .await;
-        cache
-            .set_json(
+            ),
+            cache.set_json(
                 global_rl_key,
                 &global_overrides,
                 codewire_server_core::hot_cache::RATE_LIMIT_OVERRIDES_TTL_SECS,
-            )
-            .await;
+            ),
+        );
     }
     Ok(entitlements.into_admission_context(user_overrides, global_overrides))
 }

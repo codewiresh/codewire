@@ -543,6 +543,9 @@ impl<W: Write> StartProgress<W> {
             self.close_unclosed_stage("create_claim", event, current_dur, received)?;
         }
         let adjusted = if !self.bookkeeping && depth == 0 && event.phase == "create_claim" {
+            if self.saw_request_accepted {
+                return Ok(());
+            }
             self.saw_request_accepted = true;
             match (measured, self.request_elapsed.take()) {
                 (Some((d, _)), Some(rpc_d)) => Some((d.saturating_add(rpc_d), true)),

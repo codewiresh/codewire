@@ -352,6 +352,7 @@ async fn update_preset_db(pool: &PgPool, id: &str, body: &UpdatePresetBody) -> a
     }
 
     transaction.commit().await?;
+    super::create::invalidate_preset_cache(id);
     Ok(())
 }
 
@@ -559,6 +560,7 @@ async fn delete_preset_fenced(pool: &PgPool, org_id: &str, preset_id: &str) -> A
                 "failed to commit preset deletion",
             )
         })?;
+        super::create::invalidate_preset_cache(&preset_id);
         Ok(())
     })
     .await

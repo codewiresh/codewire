@@ -2739,3 +2739,69 @@ fn finalize_wall_clock_is_noop_in_bookkeeping_logs_mode() {
     drop(view);
     assert_eq!(out.text(), "  ✓ SSH access ready  100ms\n");
 }
+
+#[test]
+fn out_of_order_create_claim_completed_after_access_ready_never_prints_below() {
+    let began = Instant::now();
+    let t_claim = began + Duration::from_millis(80);
+    let t_ready = began + Duration::from_millis(400);
+    let t_done = began + Duration::from_millis(420);
+    let out = CapturedOutput::default();
+    let mut view = StartProgress::new(
+        out.clone(),
+        &caps(TerminalFacts::default(), &[]),
+        began,
+        "Starting",
+    )
+    .with_request_elapsed(Some(Duration::from_millis(120)));
+
+    // TX1 emits create_claim started.
+    view.apply(
+        &row(
+            "1",
+            "create_claim",
+            "started",
+            "Requesting sandbox",
+            "2026-09-29T10:00:00.000Z",
+            None,
+        ),
+        t_claim,
+    )
+    .unwrap();
+    // Simulate out-of-order replay where access_ready completed arrives before
+    // create_claim completed.
+    view.apply(
+        &row(
+            "2",
+            "access_ready",
+            "completed",
+            "",
+            "2026-09-29T10:00:00.300Z",
+            Some(json!({ "duration_ms": 280 })),
+        ),
+        t_ready,
+    )
+    .unwrap();
+    view.apply(
+        &row(
+            "3",
+            "create_claim",
+            "completed",
+            "",
+            "2026-09-29T10:00:00.300Z",
+            Some(json!({ "duration_ms": 80 })),
+        ),
+        t_ready,
+    )
+    .unwrap();
+    view.apply(&complete_row("4"), t_done).unwrap();
+    view.finalize_wall_clock(t_done).unwrap();
+    drop(view);
+
+    assert_eq!(
+        out.text(),
+        "  ◐ Request accepted\n\
+         \x20 ✓ Request accepted  120ms\n\
+         \x20 ✓ Starting the sandbox  280ms\n"
+    );
+}

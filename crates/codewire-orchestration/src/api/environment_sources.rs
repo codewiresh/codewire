@@ -125,8 +125,8 @@ pub(crate) async fn update_environment_sources_core(
 }
 
 /// Acquire the global `user -> organization -> org_members` lock order (plus
-/// an optional non-blocking generated-name advisory lock) in one Postgres
-/// round-trip (#7140).
+/// optional sharded-bucket quota lock and non-blocking generated-name advisory
+/// lock) in one Postgres round-trip (#7140).
 pub(crate) async fn lock_create_owners_combined_in(
     tx: &mut Transaction<'_, Postgres>,
     user: &AuthUser,
@@ -134,7 +134,12 @@ pub(crate) async fn lock_create_owners_combined_in(
     lock_mode: crate::quota::OrgLockMode,
     lock_member: bool,
     candidate_generated_name: Option<&str>,
-) -> AppResult<(crate::quota::OrgQuotaState, bool)> {
+    sharded_env_id: Option<&str>,
+) -> AppResult<(
+    crate::quota::OrgQuotaState,
+    bool,
+    Option<crate::quota::ShardedBucketUsage>,
+)> {
     if !user.permits_organization(organization) {
         return Err(AppError::Forbidden);
     }
@@ -145,6 +150,7 @@ pub(crate) async fn lock_create_owners_combined_in(
         lock_mode,
         lock_member,
         candidate_generated_name,
+        sharded_env_id,
     )
     .await
     .map_err(database_error)?;
@@ -155,7 +161,11 @@ pub(crate) async fn lock_create_owners_combined_in(
     if lock_member && !admission.member_locked {
         return Err(not_found());
     }
-    Ok((org_state, admission.candidate_name_locked))
+    Ok((
+        org_state,
+        admission.candidate_name_locked,
+        admission.sharded_bucket,
+    ))
 }
 
 /// Acquire the global user -> organization lock order for environment create,
@@ -331,12 +341,15 @@ pub(crate) struct PreparedProfileBinding {
     pub(crate) confirmed_by_user_token: Option<String>,
 }
 
-/// Source selection, optional profile binding, and withheld-credential notices
-/// admitted before inserting a brand-new environment row.
+/// Source selection, optional profile binding, in-memory profile projection
+/// capture, and withheld-credential notices admitted before inserting a
+/// brand-new environment row.
 #[derive(Debug)]
 pub(crate) struct PreparedCreateSources {
     pub(crate) selection: EnvironmentSourceSelection,
     pub(crate) profile_binding: Option<PreparedProfileBinding>,
+    pub(crate) profile_projection:
+        Option<codewire_orchestration_core::env_data::InlineProfileProjectionInput>,
     pub(crate) withheld_credentials: Vec<WithheldCredentialEntry>,
 }
 
@@ -405,7 +418,8 @@ pub(crate) async fn prepare_create_sources_before_insert_in(
         body.confirm_personal_secrets,
         body.confirm_personal_credentials,
     )?;
-    let (profile_binding, withheld_credentials) = if let Some(profile) = profile {
+    let (profile_binding, profile_projection, withheld_credentials) = if let Some(profile) = profile
+    {
         let ctx = context(user, organization, environment_id, 0, Some(&profile), None)?;
         let env_binding = binding(&ctx.environment_id, &profile);
         let confirmation = PersonalConfirmation::by(body.confirmed_with, ctx.user_id.clone());
@@ -430,6 +444,36 @@ pub(crate) async fn prepare_create_sources_before_insert_in(
             .as_secs();
         let withheld = compute_withheld_credentials(&profile, &admitted.credentials, now_unix);
         let profile_revision = i64::try_from(profile.revision).map_err(|_| invalid())?;
+        let mut all_slots: Vec<String> = profile
+            .entries
+            .keys()
+            .map(|slot| slot.as_str().to_owned())
+            .filter(|slot| !slot.starts_with("bound/"))
+            .collect();
+        if matches!(profile.owner, Owner::User(_)) {
+            all_slots.push("github".to_owned());
+        }
+        all_slots.sort();
+        let profile_slots_overflow = all_slots.len() > 64;
+        all_slots.truncate(64);
+        let anthropic_auth_kind = profile
+            .entries
+            .iter()
+            .find(|(slot, _)| slot.as_str() == "anthropic")
+            .and_then(|(_, cred_id)| admitted.credentials.get(cred_id))
+            .filter(|cred| cred.provider.as_str() == "anthropic")
+            .map(|cred| cred.authentication_kind);
+        let projection = codewire_orchestration_core::env_data::InlineProfileProjectionInput {
+            profile_id: profile.id.as_str().to_owned(),
+            profile_revision,
+            profile_slots: all_slots,
+            profile_slots_overflow,
+            github_connected: admitted.github_connection_id.is_some(),
+            anthropic_subscription_token: anthropic_auth_kind
+                == Some(codewire_access::CredentialAuthKind::OAuth),
+            anthropic_sign_in: anthropic_auth_kind
+                == Some(codewire_access::CredentialAuthKind::ClaudeSignIn),
+        };
         (
             Some(PreparedProfileBinding {
                 profile_id: profile.id.as_str().to_owned(),
@@ -437,17 +481,19 @@ pub(crate) async fn prepare_create_sources_before_insert_in(
                 confirmed_by: admitted.confirmed_by,
                 confirmed_by_user_token: admitted.confirmed_by_user_token,
             }),
+            Some(projection),
             withheld,
         )
     } else {
         require_ssh_key_for_ssh_repositories(&body.project_spec, None, false)?;
-        (None, Vec::new())
+        (None, None, Vec::new())
     };
     body.project_spec.secrets = selection.secrets.clone();
     body.project_spec.credentials = selection.credentials.clone();
     Ok(PreparedCreateSources {
         selection,
         profile_binding,
+        profile_projection,
         withheld_credentials,
     })
 }

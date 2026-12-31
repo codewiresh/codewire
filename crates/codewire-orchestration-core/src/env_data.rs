@@ -86,6 +86,20 @@ pub struct PlainInlineEnvironmentInput {
     pub project_spec: ProjectSpec,
 }
 
+/// Profile projection metadata captured during `prepare_create_sources_before_insert_in`
+/// so credentialed inline creates can build a generation-1 [`EnvironmentRow`] in memory
+/// without re-reading Postgres (`load_environment_in`).
+#[derive(Debug, Clone)]
+pub struct InlineProfileProjectionInput {
+    pub profile_id: String,
+    pub profile_revision: i64,
+    pub profile_slots: Vec<String>,
+    pub profile_slots_overflow: bool,
+    pub github_connected: bool,
+    pub anthropic_subscription_token: bool,
+    pub anthropic_sign_in: bool,
+}
+
 impl EnvironmentRow {
     /// Constructs the generation-1 candidate [`EnvironmentRow`] in memory for
     /// a freshly inserted plain create (no snapshot, no profile binding, no
@@ -103,7 +117,7 @@ impl EnvironmentRow {
         }
         let operation_generation = 1;
         let captured = projection::ProjectionCapture {
-            creator: Some(input.created_by),
+            creator: Some(input.created_by.clone()),
             profile_id: None,
             profile_revision: None,
             profile_revision_exists: false,
@@ -113,6 +127,42 @@ impl EnvironmentRow {
             anthropic_subscription_token: false,
             anthropic_sign_in: false,
         };
+        Self::from_captured_inline_create(input, operation_generation, captured)
+    }
+
+    /// Constructs the generation-1 [`EnvironmentRow`] in memory for a freshly
+    /// inserted credentialed (`--profile`, no secrets) create using the exact
+    /// pinned profile revision and credential metadata already locked in `TX1`.
+    pub fn from_credentialed_inline_create(
+        input: PlainInlineEnvironmentInput,
+        profile: InlineProfileProjectionInput,
+    ) -> Option<Self> {
+        if input.project_spec.credentials.is_none()
+            || !input.project_spec.secrets.project.is_empty()
+            || input.project_spec.validate().is_err()
+        {
+            return None;
+        }
+        let operation_generation = 1;
+        let captured = projection::ProjectionCapture {
+            creator: Some(input.created_by.clone()),
+            profile_id: Some(profile.profile_id),
+            profile_revision: Some(profile.profile_revision),
+            profile_revision_exists: true,
+            profile_slots: profile.profile_slots,
+            profile_slots_overflow: profile.profile_slots_overflow,
+            github_connected: profile.github_connected,
+            anthropic_subscription_token: profile.anthropic_subscription_token,
+            anthropic_sign_in: profile.anthropic_sign_in,
+        };
+        Self::from_captured_inline_create(input, operation_generation, captured)
+    }
+
+    fn from_captured_inline_create(
+        input: PlainInlineEnvironmentInput,
+        operation_generation: i64,
+        captured: projection::ProjectionCapture,
+    ) -> Option<Self> {
         let projection_selection =
             captured.selection(&input.project_spec, &input.org_id, operation_generation);
         let managed_credential_clients = projection_selection
@@ -511,5 +561,86 @@ mod tests {
                 ..Default::default()
             });
         assert!(EnvironmentRow::from_plain_inline_create(base_input(with_github_repo)).is_none());
+    }
+
+    #[test]
+    fn from_credentialed_inline_create_computes_projection_and_managed_clients_in_memory() {
+        let profile_id = "11111111-1111-4111-8111-111111111111";
+        let spec = ProjectSpec {
+            image: "ghcr.io/example/workspace:v1".into(),
+            credentials: Some(codewire_project::CredentialBinding {
+                profile: format!("platform:id:{profile_id}"),
+            }),
+            ..Default::default()
+        };
+        let input = PlainInlineEnvironmentInput {
+            id: "env-cred-1".into(),
+            org_id: "org-1".into(),
+            created_by: "user-1".into(),
+            preset_id: None,
+            env_type: "sandbox".into(),
+            state: "creating".into(),
+            desired_state: "started".into(),
+            cpu_millicores: 2000,
+            memory_mb: 4096,
+            disk_gb: 20,
+            isolation_tier: "standard".into(),
+            dedicated_cpu: false,
+            systemd_workspace: false,
+            runtime_profile: "metal-v2".into(),
+            storage_layout: Default::default(),
+            systemd_environments_enabled: false,
+            nested_kvm_enabled: false,
+            ttl_seconds: Some(1800),
+            project_spec: spec,
+        };
+        let row = EnvironmentRow::from_credentialed_inline_create(
+            input.clone(),
+            InlineProfileProjectionInput {
+                profile_id: profile_id.into(),
+                profile_revision: 3,
+                profile_slots: vec!["anthropic".into(), "github".into()],
+                profile_slots_overflow: false,
+                github_connected: true,
+                anthropic_subscription_token: true,
+                anthropic_sign_in: false,
+            },
+        )
+        .expect("credentialed create builds EnvironmentRow in memory");
+        assert_eq!(row.operation_generation, 1);
+        assert!(row.never_ran);
+        let selection = row
+            .projection_selection
+            .expect("valid selection")
+            .expect("profile produces a projection selection");
+        assert_eq!(selection.profile, Some((profile_id.to_owned(), 3)));
+        let clients = row
+            .managed_credential_clients
+            .expect("valid managed credential clients");
+        let expected_clients =
+            codewire_access::ManagedCredentialClients::from_profile_slots(["anthropic", "github"])
+                .expect("expected slots")
+                .with_anthropic_subscription_token()
+                .expect("anthropic oauth");
+        assert_eq!(clients, expected_clients);
+
+        // Plain spec without credentials returns None.
+        let mut plain_input = input;
+        plain_input.project_spec.credentials = None;
+        assert!(
+            EnvironmentRow::from_credentialed_inline_create(
+                plain_input,
+                InlineProfileProjectionInput {
+                    profile_id: profile_id.into(),
+                    profile_revision: 3,
+                    profile_slots: Vec::new(),
+                    profile_slots_overflow: false,
+                    github_connected: false,
+                    anthropic_subscription_token: false,
+                    anthropic_sign_in: false,
+                },
+            )
+            .is_none()
+        );
     }
 }

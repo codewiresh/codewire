@@ -475,6 +475,7 @@ pub async fn try_metal_v2_inline_snapshot_restore(
                 pod_ip,
                 node_name: claimed_node_name,
             },
+            prefetched_env: None,
             proven_pod_uid,
             create_claim_meta: None,
             gateway_meta,

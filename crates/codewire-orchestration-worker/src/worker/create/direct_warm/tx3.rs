@@ -468,6 +468,12 @@ pub(in super::super) struct SinglePassCreateTarget {
 
 pub(in super::super) struct SinglePassCreateTx3Input {
     pub target: SinglePassCreateTarget,
+    /// When `Some`, executes TX3 as a single atomic SQL statement (combining
+    /// `set_config('synchronous_commit', 'off', true)`, generation-claim and
+    /// environment `FOR UPDATE` fencing, optional deferred binding/host-key
+    /// writes, backend/environment/logs/journal/claim/lease updates, and
+    /// `pg_notify` into 1 Postgres RTT instead of 7).
+    pub prefetched_env: Option<EnvironmentRow>,
     pub proven_pod_uid: String,
     pub create_claim_meta: Option<serde_json::Value>,
     pub gateway_meta: Option<serde_json::Value>,
@@ -514,6 +520,29 @@ struct Tx3CommitRow {
     egress_report_fresh: Option<bool>,
 }
 
+#[derive(sqlx::FromRow)]
+struct Tx3SingleStatementRow {
+    authority_ok: bool,
+    backend_updated: bool,
+    complete_noop_setup: Option<bool>,
+    setup_phase: Option<i32>,
+    setup_complete: Option<bool>,
+    egress_bind_pending: Option<bool>,
+    claim_done: bool,
+    lease_released: bool,
+    state_changed_at: Option<time::PrimitiveDateTime>,
+    started_at: Option<time::PrimitiveDateTime>,
+    shutdown_at: Option<time::PrimitiveDateTime>,
+    environment_operation_generation: Option<i64>,
+    egress_state: Option<String>,
+    egress_revision: Option<i32>,
+    egress_digest: Option<Vec<u8>>,
+    egress_reported_at: Option<time::OffsetDateTime>,
+    egress_detail: Option<String>,
+    egress_lockdown_refused: Option<bool>,
+    egress_report_fresh: Option<bool>,
+}
+
 pub(in super::super) struct DirectCreateTx3Outcome {
     pub handover: CreateHandover,
     pub org_mutation_lease_released: bool,
@@ -538,6 +567,7 @@ pub(in super::super) async fn commit_direct_create_tx3(
         authority,
         SinglePassCreateTx3Input {
             target,
+            prefetched_env: None,
             proven_pod_uid: input.proven_pod_uid,
             create_claim_meta: None,
             gateway_meta: input.gateway_meta,
@@ -674,6 +704,9 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
     authority: &ActivityAuthority,
     input: SinglePassCreateTx3Input,
 ) -> anyhow::Result<DirectCreateTx3Outcome> {
+    if input.prefetched_env.is_some() {
+        return commit_single_pass_create_tx3_single_statement(authority, input).await;
+    }
     let env_id = authority.environment_id();
     let SinglePassCreateTarget {
         namespace,
@@ -853,12 +886,13 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
            ),
            log_ins AS (
                INSERT INTO environment_logs
-                   (id, environment_id, phase, status, message, metadata)
-               SELECT l.id, e.id, l.phase, l.status, l.message, l.metadata
+                   (id, environment_id, phase, status, message, metadata, created_at)
+               SELECT l.id, e.id, l.phase, l.status, l.message, l.metadata,
+                      NOW() + ((l.ord - 1) * INTERVAL '1 microsecond')
                  FROM env_upd e
                  CROSS JOIN UNNEST(
                      $9::text[], $10::text[], $11::text[], $12::text[], $13::jsonb[], $14::bool[]
-                 ) AS l(id, phase, status, message, metadata, noop_only)
+                 ) WITH ORDINALITY AS l(id, phase, status, message, metadata, noop_only, ord)
                 WHERE NOT l.noop_only OR e.complete_noop_setup
            ),
            journal_ins AS (
@@ -1012,6 +1046,491 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
             state: commit_row.egress_state,
             fresh: commit_row.egress_report_fresh,
             bind_pending: commit_row.egress_bind_pending,
+            detail: commit_row.egress_detail,
+            revision: commit_row.egress_revision,
+            digest: commit_row.egress_digest,
+            reported_at: commit_row.egress_reported_at,
+        },
+    };
+
+    final_env.state = "running".to_owned();
+    final_env.never_ran = false;
+    let reconciled = ReconciledRuntime {
+        environment: final_env,
+        namespace,
+        claim_name,
+        claim_uid,
+        pod_name,
+        pod_uid,
+        pod_ip,
+    };
+
+    Ok(DirectCreateTx3Outcome {
+        handover: CreateHandover {
+            runtime: reconciled,
+            proven_pod_uid: Some(input.proven_pod_uid),
+            defaults_generation: input.defaults_generation,
+            daemon_ready: input.daemon_ready,
+            setup_completed: setup_completed_inline,
+            needs_durable_setup: !setup_completed_inline && needs_durable_setup,
+            inline_claim_marked_done: commit_row.claim_done,
+            api_snapshot: Some(api_snapshot),
+            pod_marks: None,
+        },
+        org_mutation_lease_released: commit_row.lease_released,
+        created_audit_recorded,
+    })
+}
+
+/// Single-statement atomic TX3 commit used when the caller already holds the
+/// generation-1 [`EnvironmentRow`] in memory (for example `metal-v2` inline
+/// create). Collapses `BEGIN`, `SET LOCAL synchronous_commit = off`,
+/// `lock_claim`, `environments FOR UPDATE`, optional deferred workspace
+/// binding / inline host-key writes, `sandbox_environment_backend` /
+/// `environments` / `environment_logs` / `environment_lifecycle_journal` /
+/// claim / org-lease updates, `pg_notify`, and `COMMIT` into 1 Postgres RTT.
+async fn commit_single_pass_create_tx3_single_statement(
+    authority: &ActivityAuthority,
+    input: SinglePassCreateTx3Input,
+) -> anyhow::Result<DirectCreateTx3Outcome> {
+    let env_id = authority.environment_id();
+    let mut final_env = input
+        .prefetched_env
+        .expect("single-statement TX3 requires prefetched_env");
+    let SinglePassCreateTarget {
+        namespace,
+        claim_name,
+        claim_uid,
+        pod_name,
+        pod_uid,
+        pod_ip,
+        node_name,
+    } = input.target;
+
+    let eligible_noop_setup = can_fast_path_noop_setup(
+        &final_env,
+        &pod_uid,
+        &input.proven_pod_uid,
+        input.daemon_ready,
+        input.defaults_generation,
+    );
+    let needs_durable_setup = !eligible_noop_setup
+        && final_env.desired_state == "started"
+        && super::super::super::setup::project_spec_has_setup(&final_env.project_spec);
+    let positive_ttl = eligible_noop_setup
+        .then_some(final_env.ttl_seconds)
+        .flatten()
+        .filter(|ttl| *ttl > 0);
+    let mut entries = DirectCreateCommitEntries::build(
+        input.create_claim_meta,
+        input.gateway_meta,
+        input.daemon_msg_meta,
+        input.accepted,
+        eligible_noop_setup,
+        positive_ttl,
+    );
+    if let Some(deferred) = input.deferred_metal_binding.as_ref() {
+        let bind_meta = with_since_accepted(
+            Some(serde_json::json!({
+                "duration_ms": deferred.bind_duration_ms,
+                "namespace": namespace,
+                "pod_uid": pod_uid,
+                "inline_bound": true,
+            })),
+            input.accepted,
+        );
+        entries.push_log(
+            "workspace_bind",
+            "completed",
+            String::new(),
+            bind_meta,
+            false,
+        );
+    }
+
+    let inline_claim_done = if eligible_noop_setup || needs_durable_setup {
+        authority
+            .inline_create_done_transition()
+            .map(|(generation, active, done)| (generation, active.to_owned(), done))
+    } else {
+        None
+    };
+    let fold_org_lease_id = if eligible_noop_setup {
+        input.org_mutation_lease_id.as_deref()
+    } else {
+        None
+    };
+    let has_deferred_binding = input.deferred_metal_binding.is_some();
+    let host_key_to_insert = input
+        .deferred_metal_binding
+        .as_ref()
+        .and_then(|d| d.host_public_key_openssh.as_deref())
+        .or(input.inline_host_key.as_deref());
+
+    let commit_row: Tx3SingleStatementRow = sqlx::query_as(
+        r#"WITH sync_cfg AS MATERIALIZED (
+               SELECT CASE
+                          WHEN $33::bool THEN set_config('synchronous_commit', 'off', true)
+                      END AS _sync
+           ),
+           claim_lock AS MATERIALIZED (
+               SELECT workflow_run_id
+                 FROM environment_operation_generation_claims
+                WHERE environment_id = $3
+                  AND generation = $34
+                  FOR SHARE
+           ),
+           env_lock AS MATERIALIZED (
+               SELECT e.id
+                 FROM environments e
+                WHERE e.id = $3
+                  AND e.state = 'creating'
+                  AND e.desired_state = $36
+                  AND e.environment_operation_generation = $34
+                  AND (
+                      ($35::text IS NULL AND NOT EXISTS (SELECT 1 FROM claim_lock))
+                      OR EXISTS (SELECT 1 FROM claim_lock WHERE workflow_run_id = $35)
+                  )
+                  FOR UPDATE OF e
+           ),
+           trust_ins AS (
+               INSERT INTO sandbox_pod_interception_trust (pod_uid, ca_given)
+               SELECT $6, false
+                 FROM env_lock
+                WHERE $37::bool
+               ON CONFLICT (pod_uid) DO NOTHING
+           ),
+           binding_ins AS (
+               INSERT INTO sandbox_workspace_bindings
+                   (pod_uid, environment_id, namespace, pod_name, claim_uid, sandbox_uid,
+                    workspace_pvc_uid, operation_generation, projection_selection_sha256,
+                    managed_credential_clients, credential_scope,
+                    interception, bound_secrets)
+               SELECT $6, e.id, $4, $2, $5, $5, NULL, $39, $40, $41, 'pod', false, '[]'::jsonb
+                 FROM env_lock e
+                WHERE $37::bool
+               ON CONFLICT (pod_uid) DO NOTHING
+               RETURNING pod_uid, operation_generation, projection_selection_sha256
+           ),
+           egress_ins AS (
+               INSERT INTO sandbox_egress_enforcement (pod_uid, environment_id, node, state)
+               SELECT $6, e.id, '', 'disconnected'
+                 FROM env_lock e
+                WHERE $37::bool
+               ON CONFLICT (pod_uid) DO UPDATE
+                  SET environment_id = EXCLUDED.environment_id,
+                      lockdown_refusal = CASE
+                          WHEN sandbox_egress_enforcement.environment_id IS DISTINCT FROM EXCLUDED.environment_id
+                          THEN NULL ELSE sandbox_egress_enforcement.lockdown_refusal END
+           ),
+           pruned_keys AS (
+               DELETE FROM sandbox_ssh_host_keys k
+                WHERE $42::text IS NOT NULL
+                  AND EXISTS (SELECT 1 FROM env_lock)
+                  AND k.environment_id = $3
+                  AND k.pod_uid <> $6
+                  AND NOT EXISTS (
+                      SELECT 1 FROM sandbox_workspace_bindings w
+                       WHERE w.environment_id = k.environment_id
+                         AND w.pod_uid = k.pod_uid
+                         AND w.released_at IS NULL
+                  )
+           ),
+           host_key_ins AS (
+               INSERT INTO sandbox_ssh_host_keys
+                   (environment_id, operation_generation, pod_uid, public_key)
+               SELECT e.id, $34, $6, $42
+                 FROM env_lock e
+                WHERE $42::text IS NOT NULL
+               ON CONFLICT (pod_uid) DO NOTHING
+           ),
+           eligible AS (
+               SELECT b.environment_id,
+                      (
+                          $7
+                          AND b.setup_phase = 0
+                          AND NOT b.setup_complete
+                          AND b.setup_owner_generation IS NULL
+                          AND b.setup_owner_activity_id IS NULL
+                          AND b.setup_owner_attempt IS NULL
+                          AND b.setup_owner_phase IS NULL
+                          AND b.setup_owner_status IS NULL
+                          AND b.setup_owner_pod_uid IS NULL
+                          AND b.setup_owner_workflow_run_id IS NULL
+                          AND $8::bigint IS NOT NULL
+                          AND (
+                              ($37::bool AND EXISTS(
+                                  SELECT 1
+                                    FROM binding_ins bi
+                                   WHERE bi.operation_generation = $8
+                              ))
+                              OR EXISTS(
+                                  SELECT 1
+                                    FROM sandbox_workspace_bindings sb
+                                   WHERE sb.environment_id = b.environment_id
+                                     AND sb.pod_uid = $6
+                                     AND sb.released_at IS NULL
+                                     AND sb.operation_generation = $8
+                              )
+                          )
+                      ) AS complete_noop_setup
+                 FROM sandbox_environment_backend b
+                 JOIN env_lock el ON el.id = b.environment_id
+                WHERE b.environment_id = $3
+                  AND b.namespace = $4
+                  AND (
+                      $37::bool
+                      OR (b.sandbox_claim_uid = $5 AND b.pod_uid = $6)
+                  )
+                  FOR UPDATE OF b
+           ),
+           backend_upd AS (
+               UPDATE sandbox_environment_backend b
+                  SET sandbox_claim_name = CASE WHEN $37::bool THEN $38 ELSE b.sandbox_claim_name END,
+                      sandbox_claim_uid = CASE WHEN $37::bool THEN $5 ELSE b.sandbox_claim_uid END,
+                      pod_uid = CASE WHEN $37::bool THEN $6 ELSE b.pod_uid END,
+                      bound_at = CASE WHEN $37::bool THEN now() ELSE b.bound_at END,
+                      pod_ip = $1,
+                      pod_name = $2,
+                      node_name = COALESCE(NULLIF($31, ''), b.node_name),
+                      setup_phase = CASE WHEN e.complete_noop_setup THEN 2 ELSE b.setup_phase END,
+                      setup_complete = CASE WHEN e.complete_noop_setup THEN true ELSE b.setup_complete END,
+                      setup_error = CASE WHEN e.complete_noop_setup THEN NULL ELSE b.setup_error END
+                 FROM eligible e
+                WHERE b.environment_id = e.environment_id
+               RETURNING b.environment_id,
+                         e.complete_noop_setup,
+                         b.setup_phase,
+                         b.setup_complete,
+                         COALESCE(b.bound_at > now() - interval '30 seconds', false) AS egress_bind_pending
+           ),
+           env_upd AS (
+               UPDATE environments
+                  SET state = 'running',
+                      state_changed_at = NOW(),
+                      started_at = NOW(),
+                      stopped_at = NULL,
+                      last_activity_at = NOW(),
+                      error_reason = NULL,
+                      error_code = NULL,
+                      restart_pending_cause = NULL,
+                      shutdown_at = CASE
+                          WHEN b.complete_noop_setup AND $26::double precision IS NOT NULL
+                          THEN NOW() + make_interval(secs => $26)
+                          ELSE shutdown_at
+                      END
+                 FROM backend_upd b
+                WHERE environments.id = b.environment_id
+                  AND environments.state = 'creating'
+               RETURNING environments.id,
+                         environments.state_changed_at,
+                         environments.started_at,
+                         environments.shutdown_at,
+                         environments.environment_operation_generation,
+                         b.complete_noop_setup,
+                         b.setup_phase,
+                         b.setup_complete,
+                         b.egress_bind_pending
+           ),
+           log_ins AS (
+               INSERT INTO environment_logs
+                   (id, environment_id, phase, status, message, metadata, created_at)
+               SELECT l.id, e.id, l.phase, l.status, l.message, l.metadata,
+                      NOW() + ((l.ord - 1) * INTERVAL '1 microsecond')
+                 FROM env_upd e
+                 CROSS JOIN UNNEST(
+                     $9::text[], $10::text[], $11::text[], $12::text[], $13::jsonb[], $14::bool[]
+                 ) WITH ORDINALITY AS l(id, phase, status, message, metadata, noop_only, ord)
+                WHERE NOT l.noop_only OR e.complete_noop_setup
+           ),
+           journal_ins AS (
+               INSERT INTO environment_lifecycle_journal
+                   (id, environment_id, kind, actor, phase, status,
+                    from_state, to_state, checkpoint, reason, metadata)
+               SELECT j.id, e.id, j.kind, j.actor, j.phase, j.status,
+                      j.from_state, j.to_state, j.checkpoint, j.reason, j.metadata
+                 FROM env_upd e
+                 CROSS JOIN UNNEST(
+                     $15::text[], $16::text[], $17::text[], $18::text[], $19::text[],
+                     $20::text[], $21::text[], $22::text[], $23::text[], $24::jsonb[], $25::bool[]
+                 ) AS j(
+                     id, kind, actor, phase, status,
+                     from_state, to_state, checkpoint, reason, metadata, noop_only
+                 )
+                WHERE NOT j.noop_only OR e.complete_noop_setup
+           ),
+           claim_done AS (
+               UPDATE environment_operation_generation_claims
+                  SET workflow_run_id = $29
+                WHERE $27::bigint IS NOT NULL
+                  AND environment_id = $3
+                  AND generation = $27
+                  AND workflow_run_id = $28
+                  AND EXISTS(SELECT 1 FROM env_upd WHERE complete_noop_setup OR $32::bool)
+               RETURNING environment_id
+           ),
+           lease_rel AS (
+               UPDATE organization_mutation_leases
+                  SET state = 'released',
+                      released_at = NOW(),
+                      updated_at = NOW()
+                WHERE $30::text IS NOT NULL
+                  AND id = $30
+                  AND state = 'active'
+                  AND EXISTS(SELECT 1 FROM env_upd WHERE complete_noop_setup)
+               RETURNING id
+           ),
+           notified AS (
+               SELECT pg_notify('environment_logs', e.id),
+                      CASE
+                          WHEN EXISTS(
+                              SELECT 1
+                                FROM binding_ins bi
+                               WHERE bi.projection_selection_sha256 IS NOT NULL
+                          )
+                          OR EXISTS(
+                              SELECT 1
+                                FROM sandbox_workspace_bindings sb
+                               WHERE sb.environment_id = e.id
+                                 AND sb.pod_uid = $6
+                                 AND sb.released_at IS NULL
+                                 AND sb.projection_selection_sha256 IS NOT NULL
+                          )
+                          THEN pg_notify('credential_relay_bindings', e.id)
+                      END,
+                      e.id
+                 FROM env_upd e
+           )
+           SELECT EXISTS(SELECT 1 FROM env_lock) AS authority_ok,
+                  (u.id IS NOT NULL) AS backend_updated,
+                  u.complete_noop_setup,
+                  u.setup_phase,
+                  u.setup_complete,
+                  u.egress_bind_pending,
+                  EXISTS(SELECT 1 FROM claim_done) AS claim_done,
+                  EXISTS(SELECT 1 FROM lease_rel) AS lease_released,
+                  u.state_changed_at,
+                  u.started_at,
+                  u.shutdown_at,
+                  u.environment_operation_generation,
+                  se.state AS egress_state,
+                  se.revision AS egress_revision,
+                  se.digest AS egress_digest,
+                  se.reported_at AS egress_reported_at,
+                  se.detail AS egress_detail,
+                  se.lockdown_refusal IS NOT NULL AS egress_lockdown_refused,
+                  se.reported_at > now() - interval '15 minutes' AS egress_report_fresh
+             FROM (SELECT 1) AS _one
+             LEFT JOIN sync_cfg ON true
+             LEFT JOIN notified n ON true
+             LEFT JOIN env_upd u ON u.id = n.id
+             LEFT JOIN sandbox_egress_enforcement se
+                    ON se.pod_uid = $6 AND se.environment_id = u.id"#,
+    )
+    .bind(&pod_ip)
+    .bind(&pod_name)
+    .bind(env_id)
+    .bind(&namespace)
+    .bind(&claim_uid)
+    .bind(&pod_uid)
+    .bind(eligible_noop_setup)
+    .bind(input.defaults_generation)
+    .bind(&entries.log_ids)
+    .bind(&entries.log_phases)
+    .bind(&entries.log_statuses)
+    .bind(&entries.log_messages)
+    .bind(&entries.log_metadatas)
+    .bind(&entries.log_noop_only)
+    .bind(&entries.journal_ids)
+    .bind(&entries.journal_kinds)
+    .bind(&entries.journal_actors)
+    .bind(&entries.journal_phases)
+    .bind(&entries.journal_statuses)
+    .bind(&entries.journal_from_states)
+    .bind(&entries.journal_to_states)
+    .bind(&entries.journal_checkpoints)
+    .bind(&entries.journal_reasons)
+    .bind(&entries.journal_metadatas)
+    .bind(&entries.journal_noop_only)
+    .bind(positive_ttl.map(f64::from))
+    .bind(
+        inline_claim_done
+            .as_ref()
+            .map(|(generation, _, _)| *generation),
+    )
+    .bind(
+        inline_claim_done
+            .as_ref()
+            .map(|(_, active, _)| active.as_str()),
+    )
+    .bind(inline_claim_done.as_ref().map(|(_, _, done)| done.as_str()))
+    .bind(fold_org_lease_id)
+    .bind(node_name.as_deref())
+    .bind(needs_durable_setup)
+    .bind(async_transient_commit_enabled())
+    .bind(authority.operation_generation())
+    .bind(authority.claim_run())
+    .bind(authority.desired_state())
+    .bind(has_deferred_binding)
+    .bind(&claim_name)
+    .bind(
+        input
+            .deferred_metal_binding
+            .as_ref()
+            .map(|d| d.operation_generation),
+    )
+    .bind(
+        input
+            .deferred_metal_binding
+            .as_ref()
+            .and_then(|d| d.projection_selection_sha256.as_deref()),
+    )
+    .bind(
+        input
+            .deferred_metal_binding
+            .as_ref()
+            .map(|d| d.managed_credential_clients.as_str()),
+    )
+    .bind(host_key_to_insert)
+    .fetch_one(authority.pool())
+    .await?;
+
+    if !commit_row.authority_ok {
+        return Err(super::super::super::activity_authority::AuthorityLost.into());
+    }
+    if !commit_row.backend_updated {
+        anyhow::bail!("direct warm backend changed before transition to running");
+    }
+
+    let setup_completed_inline = commit_row.complete_noop_setup.unwrap_or(false);
+    let mut created_audit_recorded = false;
+    if setup_completed_inline && let Some(event) = input.created_audit_event {
+        match crate::audit::enqueue_or_record(authority.pool(), event).await {
+            Ok(()) => created_audit_recorded = true,
+            Err(error) => tracing::warn!(
+                %error,
+                environment_id = env_id,
+                "audit log: inline create recording failed"
+            ),
+        }
+    }
+
+    let api_snapshot = DirectCreateApiSnapshot {
+        state_changed_at: commit_row
+            .state_changed_at
+            .ok_or_else(|| anyhow::anyhow!("missing state_changed_at after TX3 commit"))?,
+        started_at: commit_row.started_at,
+        shutdown_at: commit_row.shutdown_at,
+        operation_generation: commit_row
+            .environment_operation_generation
+            .unwrap_or(final_env.operation_generation),
+        setup_phase: commit_row.setup_phase.unwrap_or(0),
+        setup_complete: commit_row.setup_complete.unwrap_or(false),
+        egress_enforcement: RawEgressEnforcement {
+            lockdown_refused: commit_row.egress_lockdown_refused,
+            state: commit_row.egress_state,
+            fresh: commit_row.egress_report_fresh,
+            bind_pending: commit_row.egress_bind_pending.unwrap_or(false),
             detail: commit_row.egress_detail,
             revision: commit_row.egress_revision,
             digest: commit_row.egress_digest,

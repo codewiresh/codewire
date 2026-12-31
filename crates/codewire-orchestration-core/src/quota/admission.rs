@@ -832,15 +832,25 @@ pub async fn lock_active_org_quota_state_in(
     Ok(state)
 }
 
-/// Combined single-round-trip owner, organization, membership, and optional
-/// generated-name advisory lock state loaded at the start of environment
-/// create (`TX1`, #7140).
+/// Locked single-bucket and org-wide maximum usage returned when
+/// [`lock_create_owners_and_quota_state_combined_in`] folds sharded-bucket
+/// quota locking into the owner-lock query.
+#[derive(Debug, Clone, Copy)]
+pub struct ShardedBucketUsage {
+    pub bucket: OrgEnvironmentUsage,
+    pub max_all: OrgEnvironmentUsage,
+}
+
+/// Combined single-round-trip owner, organization, membership, optional
+/// sharded-bucket quota lock, and optional generated-name advisory lock state
+/// loaded at the start of environment create (`TX1`, #7140).
 #[derive(Debug, Clone)]
 pub struct CreateOwnersAdmission {
     pub user_active: bool,
     pub org_state: Option<OrgQuotaState>,
     pub member_locked: bool,
     pub candidate_name_locked: bool,
+    pub sharded_bucket: Option<ShardedBucketUsage>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -874,15 +884,24 @@ struct CombinedCreateAdmissionRow {
     dedicated_cpu: Option<bool>,
     systemd_environments_enabled: Option<bool>,
     nested_kvm_enabled: Option<bool>,
+    bucket_active_total: Option<i64>,
+    bucket_active_sandbox: Option<i64>,
+    bucket_total_cpu: Option<i64>,
+    bucket_total_memory_mb: Option<i64>,
+    max_bucket_total: Option<i64>,
+    max_bucket_sandbox: Option<i64>,
+    max_bucket_cpu: Option<i64>,
+    max_bucket_memory_mb: Option<i64>,
 }
 
 /// Acquires `users FOR SHARE` (via `codewire_platform_lock_owner`),
-/// `organizations FOR SHARE OF o`, optional `org_members FOR SHARE`, and an
-/// optional non-blocking generated-name advisory lock in one Postgres
-/// round-trip while preserving the global `user -> organization -> org_members`
-/// lock order via `AS MATERIALIZED` CTEs (#7140).
+/// `organizations FOR SHARE OF o`, optional `org_members FOR SHARE`, optional
+/// sharded-bucket quota lock (`org_quota_usage_buckets`), and an optional
+/// non-blocking generated-name advisory lock in one Postgres round-trip while
+/// preserving the global `user -> organization -> org_members -> quota_lock ->
+/// org_quota_usage_buckets` lock order via `AS MATERIALIZED` CTEs (#7140).
 ///
-/// When `lock_mode` is [`OrgLockMode::Update`], follows up with the
+/// When `lock_mode` is [`OrgLockMode::Update`], acquires the exclusive
 /// per-organization quota admission advisory lock so subsequent usage counts
 /// run on a fresh `READ COMMITTED` snapshot after serialization.
 pub async fn lock_create_owners_and_quota_state_combined_in(
@@ -892,7 +911,11 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
     lock_mode: OrgLockMode,
     lock_member: bool,
     candidate_generated_name: Option<&str>,
+    sharded_env_id: Option<&str>,
 ) -> Result<CreateOwnersAdmission, sqlx::Error> {
+    let sharded_env_id = (lock_mode == OrgLockMode::ShardedBucket)
+        .then_some(sharded_env_id)
+        .flatten();
     let row: CombinedCreateAdmissionRow = sqlx::query_as(
         r#"WITH user_lock AS MATERIALIZED (
                SELECT public.codewire_platform_lock_owner('user', $2::text) AS active
@@ -986,6 +1009,28 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
                 WHERE $5::smallint > 0
                   AND EXISTS (SELECT 1 FROM org_row)
                   AND (NOT $3::boolean OR EXISTS (SELECT 1 FROM member_lock))
+           ),
+           locked_bucket AS MATERIALIZED (
+               INSERT INTO public.org_quota_usage_buckets (org_id, bucket_id)
+               SELECT $1, public.codewire_org_quota_bucket($6)
+                WHERE $5::smallint = 1
+                  AND $6::text IS NOT NULL
+                  AND EXISTS (SELECT 1 FROM quota_lock)
+               ON CONFLICT (org_id, bucket_id) DO UPDATE
+                  SET active_total = public.org_quota_usage_buckets.active_total
+               RETURNING active_total::bigint AS active_total,
+                         active_sandbox::bigint AS active_sandbox,
+                         total_cpu_millicores,
+                         total_memory_mb
+           ),
+           all_buckets AS (
+               SELECT COALESCE(MAX(active_total), 0)::bigint AS max_total,
+                      COALESCE(MAX(active_sandbox), 0)::bigint AS max_sandbox,
+                      COALESCE(MAX(total_cpu_millicores), 0)::bigint AS max_cpu,
+                      COALESCE(MAX(total_memory_mb), 0)::bigint AS max_mem
+                 FROM public.org_quota_usage_buckets
+                WHERE org_id = $1
+                  AND EXISTS (SELECT 1 FROM locked_bucket)
            )
            SELECT (SELECT active FROM user_lock) AS user_active,
                   (o.rate_card IS NOT NULL) AS org_found,
@@ -1023,10 +1068,20 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
                   o.allowance_remaining_nano_usd,
                   o.dedicated_cpu,
                   o.systemd_environments_enabled,
-                  o.nested_kvm_enabled
+                  o.nested_kvm_enabled,
+                  lb.active_total AS bucket_active_total,
+                  lb.active_sandbox AS bucket_active_sandbox,
+                  lb.total_cpu_millicores AS bucket_total_cpu,
+                  lb.total_memory_mb AS bucket_total_memory_mb,
+                  ab.max_total AS max_bucket_total,
+                  ab.max_sandbox AS max_bucket_sandbox,
+                  ab.max_cpu AS max_bucket_cpu,
+                  ab.max_mem AS max_bucket_memory_mb
              FROM (SELECT 1) AS _one
              LEFT JOIN org_row o ON true
-             LEFT JOIN quota_lock ON true"#,
+             LEFT JOIN quota_lock ON true
+             LEFT JOIN locked_bucket lb ON true
+             LEFT JOIN all_buckets ab ON true"#,
     )
     .bind(org_id)
     .bind(user_id)
@@ -1037,6 +1092,7 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
         OrgLockMode::ShardedBucket => 1_i16,
         OrgLockMode::Update => 2_i16,
     })
+    .bind(sharded_env_id)
     .fetch_one(&mut **transaction)
     .await?;
 
@@ -1073,11 +1129,37 @@ pub async fn lock_create_owners_and_quota_state_combined_in(
         None
     };
 
+    let sharded_bucket = match (
+        row.bucket_active_total,
+        row.bucket_active_sandbox,
+        row.bucket_total_cpu,
+        row.bucket_total_memory_mb,
+    ) {
+        (Some(active_total), Some(active_sandbox), Some(total_cpu), Some(total_memory_mb)) => {
+            Some(ShardedBucketUsage {
+                bucket: OrgEnvironmentUsage {
+                    active_total,
+                    active_sandbox,
+                    total_cpu,
+                    total_memory_mb,
+                },
+                max_all: OrgEnvironmentUsage {
+                    active_total: row.max_bucket_total.unwrap_or(0),
+                    active_sandbox: row.max_bucket_sandbox.unwrap_or(0),
+                    total_cpu: row.max_bucket_cpu.unwrap_or(0),
+                    total_memory_mb: row.max_bucket_memory_mb.unwrap_or(0),
+                },
+            })
+        }
+        _ => None,
+    };
+
     Ok(CreateOwnersAdmission {
         user_active: row.user_active,
         org_state,
         member_locked: row.member_locked,
         candidate_name_locked: row.candidate_name_locked,
+        sharded_bucket,
     })
 }
 
@@ -1253,6 +1335,29 @@ pub async fn check_sharded_quota_with_org_state_in(
     org_state: &OrgQuotaState,
     request: QuotaRequest<'_>,
 ) -> Result<ShardedQuotaAdmission, AppError> {
+    check_sharded_quota_with_prefetched_bucket_in(
+        transaction,
+        org_id,
+        env_id,
+        org_state,
+        request,
+        None,
+    )
+    .await
+}
+
+/// Like [`check_sharded_quota_with_org_state_in`], reusing a bucket row and
+/// org-wide max already locked and loaded inside
+/// [`lock_create_owners_and_quota_state_combined_in`] so finite-quota creates
+/// avoid a separate `org_quota_usage_buckets` round-trip.
+pub async fn check_sharded_quota_with_prefetched_bucket_in(
+    transaction: &mut Transaction<'_, Postgres>,
+    org_id: &str,
+    env_id: &str,
+    org_state: &OrgQuotaState,
+    request: QuotaRequest<'_>,
+    prefetched_bucket: Option<ShardedBucketUsage>,
+) -> Result<ShardedQuotaAdmission, AppError> {
     if org_state.suspended {
         tracing::warn!(
             org_id,
@@ -1347,62 +1452,69 @@ pub async fn check_sharded_quota_with_org_state_in(
         return Ok(ShardedQuotaAdmission::FallbackToExclusive);
     }
 
-    let (b_total, b_sandbox, b_cpu, b_mem, max_total, max_sandbox, max_cpu, max_mem): (
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-    ) = sqlx::query_as(
-        r#"WITH locked_bucket AS MATERIALIZED (
-               INSERT INTO public.org_quota_usage_buckets (org_id, bucket_id)
-               VALUES ($1, public.codewire_org_quota_bucket($2))
-               ON CONFLICT (org_id, bucket_id) DO UPDATE
-                  SET active_total = public.org_quota_usage_buckets.active_total
-               RETURNING active_total::bigint AS active_total,
-                         active_sandbox::bigint AS active_sandbox,
-                         total_cpu_millicores,
-                         total_memory_mb
-           ),
-           all_buckets AS (
-               SELECT COALESCE(MAX(active_total), 0)::bigint AS max_total,
-                      COALESCE(MAX(active_sandbox), 0)::bigint AS max_sandbox,
-                      COALESCE(MAX(total_cpu_millicores), 0)::bigint AS max_cpu,
-                      COALESCE(MAX(total_memory_mb), 0)::bigint AS max_mem
-                 FROM public.org_quota_usage_buckets
-                WHERE org_id = $1
-           )
-           SELECT l.active_total,
-                  l.active_sandbox,
-                  l.total_cpu_millicores,
-                  l.total_memory_mb,
-                  a.max_total,
-                  a.max_sandbox,
-                  a.max_cpu,
-                  a.max_mem
-             FROM locked_bucket l
-             CROSS JOIN all_buckets a"#,
-    )
-    .bind(org_id)
-    .bind(env_id)
-    .fetch_one(&mut **transaction)
-    .await
-    .map_err(|error| quota_unavailable(org_id, &error))?;
+    let ShardedBucketUsage { bucket, max_all } = match prefetched_bucket {
+        Some(usage) => usage,
+        None => {
+            let (b_total, b_sandbox, b_cpu, b_mem, max_total, max_sandbox, max_cpu, max_mem): (
+                i64,
+                i64,
+                i64,
+                i64,
+                i64,
+                i64,
+                i64,
+                i64,
+            ) = sqlx::query_as(
+                r#"WITH locked_bucket AS MATERIALIZED (
+                       INSERT INTO public.org_quota_usage_buckets (org_id, bucket_id)
+                       VALUES ($1, public.codewire_org_quota_bucket($2))
+                       ON CONFLICT (org_id, bucket_id) DO UPDATE
+                          SET active_total = public.org_quota_usage_buckets.active_total
+                       RETURNING active_total::bigint AS active_total,
+                                 active_sandbox::bigint AS active_sandbox,
+                                 total_cpu_millicores,
+                                 total_memory_mb
+                   ),
+                   all_buckets AS (
+                       SELECT COALESCE(MAX(active_total), 0)::bigint AS max_total,
+                              COALESCE(MAX(active_sandbox), 0)::bigint AS max_sandbox,
+                              COALESCE(MAX(total_cpu_millicores), 0)::bigint AS max_cpu,
+                              COALESCE(MAX(total_memory_mb), 0)::bigint AS max_mem
+                         FROM public.org_quota_usage_buckets
+                        WHERE org_id = $1
+                   )
+                   SELECT l.active_total,
+                          l.active_sandbox,
+                          l.total_cpu_millicores,
+                          l.total_memory_mb,
+                          a.max_total,
+                          a.max_sandbox,
+                          a.max_cpu,
+                          a.max_mem
+                     FROM locked_bucket l
+                     CROSS JOIN all_buckets a"#,
+            )
+            .bind(org_id)
+            .bind(env_id)
+            .fetch_one(&mut **transaction)
+            .await
+            .map_err(|error| quota_unavailable(org_id, &error))?;
 
-    let bucket = OrgEnvironmentUsage {
-        active_total: b_total,
-        active_sandbox: b_sandbox,
-        total_cpu: b_cpu,
-        total_memory_mb: b_mem,
-    };
-    let max_all = OrgEnvironmentUsage {
-        active_total: max_total,
-        active_sandbox: max_sandbox,
-        total_cpu: max_cpu,
-        total_memory_mb: max_mem,
+            ShardedBucketUsage {
+                bucket: OrgEnvironmentUsage {
+                    active_total: b_total,
+                    active_sandbox: b_sandbox,
+                    total_cpu: b_cpu,
+                    total_memory_mb: b_mem,
+                },
+                max_all: OrgEnvironmentUsage {
+                    active_total: max_total,
+                    active_sandbox: max_sandbox,
+                    total_cpu: max_cpu,
+                    total_memory_mb: max_mem,
+                },
+            }
+        }
     };
     if sharded_bucket_admits(
         bucket,

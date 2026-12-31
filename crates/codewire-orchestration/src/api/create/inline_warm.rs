@@ -355,6 +355,56 @@ pub(super) fn build_plain_inline_row_for_insert(
     .map(Box::new)
 }
 
+/// Builds a candidate generation-1 [`EnvironmentRow`] in memory for a
+/// credentialed (`--profile`, no secrets) `metal-v2` create using the exact
+/// profile revision and credential metadata already locked in `TX1`, skipping
+/// a redundant `load_environment_in` round-trip.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_credentialed_inline_row_for_insert(
+    env_id: &str,
+    org_id: &str,
+    created_by: &str,
+    preset_id: Option<&str>,
+    env_type: &str,
+    cpu_millicores: i32,
+    memory_mb: i32,
+    disk_gb: i32,
+    isolation_tier: &str,
+    dedicated_cpu: bool,
+    nested_kvm: bool,
+    ttl_seconds: Option<i32>,
+    org_state: &OrgQuotaState,
+    runtime: &RecordedRuntime,
+    project_spec: &codewire_project::ProjectSpec,
+    profile: codewire_orchestration_core::env_data::InlineProfileProjectionInput,
+) -> Option<Box<EnvironmentRow>> {
+    EnvironmentRow::from_credentialed_inline_create(
+        PlainInlineEnvironmentInput {
+            id: env_id.to_owned(),
+            org_id: org_id.to_owned(),
+            created_by: created_by.to_owned(),
+            preset_id: preset_id.map(str::to_owned),
+            env_type: env_type.to_owned(),
+            state: "creating".to_owned(),
+            desired_state: "started".to_owned(),
+            cpu_millicores,
+            memory_mb,
+            disk_gb,
+            isolation_tier: isolation_tier.to_owned(),
+            dedicated_cpu,
+            systemd_workspace: runtime.systemd_workspace,
+            runtime_profile: runtime.profile.clone(),
+            storage_layout: runtime.storage_layout,
+            systemd_environments_enabled: org_state.systemd_environments_enabled(),
+            nested_kvm_enabled: nested_kvm && org_state.nested_kvm_enabled(),
+            ttl_seconds,
+            project_spec: project_spec.clone(),
+        },
+        profile,
+    )
+    .map(Box::new)
+}
+
 /// Resolves a [`DirectWarmPreleasePlan`] in memory for the combined single-CTE
 /// plain direct-warm `TX1` insert (#7140).
 pub(super) fn prepare_prelease_plan_for_insert(

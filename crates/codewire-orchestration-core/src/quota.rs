@@ -9,8 +9,9 @@ use crate::errors::{coded, coded_owned};
 pub mod admission;
 pub use admission::{
     CreateOwnersAdmission, ORG_QUOTA_BUCKET_COUNT, OrgLockMode, OrgQuotaState, QuotaRequest,
-    ShardedQuotaAdmission, ShardedQuotaCaps, check_quota_in, check_quota_with_org_state_in,
-    check_sharded_quota_with_org_state_in, lock_active_org_quota_state_in,
+    ShardedBucketUsage, ShardedQuotaAdmission, ShardedQuotaCaps, check_quota_in,
+    check_quota_with_org_state_in, check_sharded_quota_with_org_state_in,
+    check_sharded_quota_with_prefetched_bucket_in, lock_active_org_quota_state_in,
     lock_create_owners_and_quota_state_combined_in, lock_org_quota_admission_in,
     lock_org_quota_advisory_in, sharded_bucket_admits,
 };
@@ -140,6 +141,14 @@ pub struct OrgQuotaRow {
     pub plan_max_concurrent_sandboxes: Option<i32>,
     pub plan_max_vcpu: Option<i32>,
     pub plan_max_memory_gib: Option<i32>,
+    #[serde(default)]
+    pub default_max_environments: Option<i32>,
+    #[serde(default)]
+    pub default_max_sandbox: Option<i32>,
+    #[serde(default)]
+    pub default_max_cpu_millicores: Option<i32>,
+    #[serde(default)]
+    pub default_max_memory_mb: Option<i32>,
 }
 
 /// Derives an organization's default aggregate concurrent quota directly from
@@ -222,6 +231,18 @@ where
                 plan_max_memory_gib,
             )),
         },
+        Some(OrgQuotaRow {
+            default_max_environments: Some(envs),
+            default_max_sandbox: Some(sandbox),
+            default_max_cpu_millicores: Some(cpu),
+            default_max_memory_mb: Some(mem),
+            ..
+        }) => Ok(OrgQuota {
+            max_concurrent_environments: envs,
+            max_concurrent_sandbox: sandbox,
+            max_cpu_millicores: cpu,
+            max_memory_mb: mem,
+        }),
         _ => quota_defaults_in(executor).await,
     }
 }
@@ -234,9 +255,14 @@ const ORG_QUOTA_ROW_SQL: &str = r#"SELECT o.rate_card,
                   d.plan_key,
                   d.max_concurrent_sandboxes AS plan_max_concurrent_sandboxes,
                   d.max_vcpu AS plan_max_vcpu,
-                  d.max_memory_gib AS plan_max_memory_gib
+                  d.max_memory_gib AS plan_max_memory_gib,
+                  qd.max_concurrent_environments AS default_max_environments,
+                  qd.max_concurrent_sandbox AS default_max_sandbox,
+                  qd.max_cpu_millicores AS default_max_cpu_millicores,
+                  qd.max_memory_mb AS default_max_memory_mb
            FROM organizations o
            LEFT JOIN environment_quotas q ON q.org_id = o.id
+           LEFT JOIN environment_quota_defaults qd ON qd.singleton
            LEFT JOIN org_subscriptions os ON os.org_id = o.id
            LEFT JOIN billing_plan_definitions d ON d.plan_key = CASE
                WHEN os.org_id IS NOT NULL THEN

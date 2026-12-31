@@ -28,6 +28,7 @@ use crate::repository_mount::validate_repository_mounts;
 use crate::runtime::Isolation;
 use crate::worker::create::SandboxWorkerCfg;
 
+mod admission_cache;
 pub(crate) mod environment_name;
 pub mod mesh_admission;
 mod metal_v2;
@@ -35,6 +36,12 @@ mod rate_limits;
 use rate_limits::load_create_org_admission_context;
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use rate_limits::{take_create_limits, take_start_limit};
+
+pub(crate) fn invalidate_preset_cache(preset_id: &str) {
+    if let Some(cache) = admission_cache::global_preset_l1_cache() {
+        cache.invalidate_preset(preset_id);
+    }
+}
 
 /// Confidential volumes keep their own, smaller limit: the guest-encrypted
 /// raw-block profile is sized at create and never expands. A confidential
@@ -872,6 +879,11 @@ pub(crate) fn generate_short_id() -> String {
 pub(crate) use crate::worker::create::{normalize_image_ref, sanitize_image_name};
 
 async fn get_preset(pool: &PgPool, preset_id: &str) -> anyhow::Result<Preset> {
+    if let Some(cached) =
+        admission_cache::global_preset_l1_cache().and_then(|cache| cache.get_by_id(preset_id))
+    {
+        return Ok(cached);
+    }
     let row = sqlx::query_as::<_, PresetRow>(
         r#"SELECT et.id, et.name, et.org_id, et.official,
                   et.default_ttl_seconds, et.project_spec,
@@ -884,12 +896,21 @@ async fn get_preset(pool: &PgPool, preset_id: &str) -> anyhow::Result<Preset> {
     .bind(preset_id)
     .fetch_one(pool)
     .await?;
-    row.into_preset()
+    let preset = row.into_preset()?;
+    if let Some(cache) = admission_cache::global_preset_l1_cache() {
+        cache.insert_by_id(preset.clone());
+    }
+    Ok(preset)
 }
 
 /// Mirrors `getPresetBySlug` (org presets first, then official), excluding
 /// historical auto-saved rows.
 async fn get_preset_by_slug(pool: &PgPool, org_id: &str, slug: &str) -> anyhow::Result<Preset> {
+    if let Some(cached) =
+        admission_cache::global_preset_l1_cache().and_then(|cache| cache.get_by_slug(org_id, slug))
+    {
+        return Ok(cached);
+    }
     let row = sqlx::query_as::<_, PresetRow>(
         r#"SELECT et.id, et.name, et.org_id, et.official,
                   et.default_ttl_seconds, et.project_spec,
@@ -907,7 +928,11 @@ async fn get_preset_by_slug(pool: &PgPool, org_id: &str, slug: &str) -> anyhow::
     .bind(org_id)
     .fetch_one(pool)
     .await?;
-    row.into_preset()
+    let preset = row.into_preset()?;
+    if let Some(cache) = admission_cache::global_preset_l1_cache() {
+        cache.insert_by_slug(org_id, slug, preset.clone());
+    }
+    Ok(preset)
 }
 
 /// Resolve one saved canonical repository configuration. Invalid stored intent
@@ -1280,7 +1305,7 @@ async fn insert_environment_attempt(
         .begin_transaction()
         .await
         .map_err(crate::access_profiles::profile_error)?;
-    let (org_state, candidate_name_locked) =
+    let (org_state, candidate_name_locked, prefetched_sharded_bucket) =
         super::environment_sources::lock_create_owners_combined_in(
             &mut transaction,
             p.user,
@@ -1288,6 +1313,8 @@ async fn insert_environment_attempt(
             lock_mode,
             true,
             candidate_generated_name.as_deref(),
+            (lock_mode == crate::quota::OrgLockMode::ShardedBucket)
+                .then_some(pregenerated_env_id.as_str()),
         )
         .await?;
     // If an admin/billing update tightened rate_card, plan, or quotas after
@@ -1300,7 +1327,7 @@ async fn insert_environment_attempt(
         return Ok(InsertEnvironmentAttempt::RetryWithExclusiveOrgLock);
     }
     if lock_mode == crate::quota::OrgLockMode::ShardedBucket {
-        match crate::quota::check_sharded_quota_with_org_state_in(
+        match crate::quota::check_sharded_quota_with_prefetched_bucket_in(
             &mut transaction,
             p.org_id,
             &pregenerated_env_id,
@@ -1315,6 +1342,7 @@ async fn insert_environment_attempt(
                 disk_gb: p.disk_gb,
                 user_id: Some(&p.user.user_id),
             },
+            prefetched_sharded_bucket,
         )
         .await?
         {
@@ -1765,14 +1793,6 @@ async fn insert_environment_attempt(
                     "failed to serialize environment project specification",
                 )
             })?;
-        let name = if candidate_name_locked
-            && let Some(candidate_name) = candidate_generated_name
-            && !environment_name::in_use_in(&mut transaction, p.org_id, &candidate_name).await?
-        {
-            candidate_name
-        } else {
-            environment_name::admitted_name(&mut transaction, p.org_id, p.name.as_deref()).await?
-        };
         let can_skip_select_join = source_snapshot_id.is_none()
             && p.body.network.is_none()
             && p.body.network_access.is_none()
@@ -1785,22 +1805,137 @@ async fn insert_environment_attempt(
             && admitted.project_spec.secrets.is_empty()
             && admitted.project_spec.credentials.is_some()
         {
-            fast_insert::try_combined_credentialed_metal_v2_insert(
-                &mut transaction,
-                p,
-                &admitted_project_spec,
-                preset_id,
-                &pregenerated_env_id,
-                name,
-                idle_stop_seconds,
-                idle_suspend_seconds,
-                idle_hibernate_seconds,
-                prepared_sources,
-                metal_plan,
-                org_mutation_lease,
-            )
-            .await?
+            let mut prepared_sources = prepared_sources;
+            let inline_row = prepared_sources.profile_projection.take().and_then(|proj| {
+                inline_warm::build_credentialed_inline_row_for_insert(
+                    &pregenerated_env_id,
+                    p.org_id,
+                    &p.user.user_id,
+                    preset_id,
+                    p.env_type,
+                    p.cpu_millicores,
+                    p.memory_mb,
+                    p.disk_gb,
+                    p.isolation_tier,
+                    p.body.dedicated_cpu,
+                    p.body.nested_kvm,
+                    p.ttl_seconds,
+                    &org_state,
+                    &p.runtime,
+                    &admitted.project_spec,
+                    proj,
+                )
+            });
+            if candidate_name_locked
+                && let Some(candidate_name) = candidate_generated_name.as_deref()
+            {
+                let saved_sources = super::environment_sources::PreparedCreateSources {
+                    selection: prepared_sources.selection.clone(),
+                    profile_binding: prepared_sources.profile_binding.clone(),
+                    profile_projection: None,
+                    withheld_credentials: prepared_sources.withheld_credentials.clone(),
+                };
+                match fast_insert::try_combined_credentialed_metal_v2_insert(
+                    &mut transaction,
+                    p,
+                    &admitted_project_spec,
+                    preset_id,
+                    &pregenerated_env_id,
+                    candidate_name.to_owned(),
+                    true,
+                    idle_stop_seconds,
+                    idle_suspend_seconds,
+                    idle_hibernate_seconds,
+                    prepared_sources,
+                    inline_row.clone(),
+                    metal_plan,
+                    org_mutation_lease,
+                )
+                .await?
+                {
+                    fast_insert::CombinedCredentialedMetalInsert::Inserted {
+                        environment,
+                        prefetch,
+                        withheld_credentials,
+                    } => (*environment, prefetch, withheld_credentials),
+                    fast_insert::CombinedCredentialedMetalInsert::NameTaken => {
+                        let name = environment_name::admitted_name(
+                            &mut transaction,
+                            p.org_id,
+                            p.name.as_deref(),
+                        )
+                        .await?;
+                        match fast_insert::try_combined_credentialed_metal_v2_insert(
+                            &mut transaction,
+                            p,
+                            &admitted_project_spec,
+                            preset_id,
+                            &pregenerated_env_id,
+                            name,
+                            false,
+                            idle_stop_seconds,
+                            idle_suspend_seconds,
+                            idle_hibernate_seconds,
+                            saved_sources,
+                            inline_row,
+                            metal_plan,
+                            org_mutation_lease,
+                        )
+                        .await?
+                        {
+                            fast_insert::CombinedCredentialedMetalInsert::Inserted {
+                                environment,
+                                prefetch,
+                                withheld_credentials,
+                            } => (*environment, prefetch, withheld_credentials),
+                            fast_insert::CombinedCredentialedMetalInsert::NameTaken => {
+                                unreachable!("check_name_free=false never returns NameTaken")
+                            }
+                        }
+                    }
+                }
+            } else {
+                let name =
+                    environment_name::admitted_name(&mut transaction, p.org_id, p.name.as_deref())
+                        .await?;
+                match fast_insert::try_combined_credentialed_metal_v2_insert(
+                    &mut transaction,
+                    p,
+                    &admitted_project_spec,
+                    preset_id,
+                    &pregenerated_env_id,
+                    name,
+                    false,
+                    idle_stop_seconds,
+                    idle_suspend_seconds,
+                    idle_hibernate_seconds,
+                    prepared_sources,
+                    inline_row,
+                    metal_plan,
+                    org_mutation_lease,
+                )
+                .await?
+                {
+                    fast_insert::CombinedCredentialedMetalInsert::Inserted {
+                        environment,
+                        prefetch,
+                        withheld_credentials,
+                    } => (*environment, prefetch, withheld_credentials),
+                    fast_insert::CombinedCredentialedMetalInsert::NameTaken => {
+                        unreachable!("check_name_free=false never returns NameTaken")
+                    }
+                }
+            }
         } else {
+            let name = if candidate_name_locked
+                && let Some(candidate_name) = candidate_generated_name
+                && !environment_name::in_use_in(&mut transaction, p.org_id, &candidate_name).await?
+            {
+                candidate_name
+            } else {
+                environment_name::admitted_name(&mut transaction, p.org_id, p.name.as_deref())
+                    .await?
+            };
             let profile_binding = prepared_sources.profile_binding.as_ref();
             const NON_PLAIN_INSERT_SQL: &str = r#"WITH env_ins AS (
                 INSERT INTO environments

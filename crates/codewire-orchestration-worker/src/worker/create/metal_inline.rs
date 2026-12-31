@@ -709,6 +709,7 @@ pub async fn try_metal_v2_inline_create(
                 pod_ip,
                 node_name: claimed_node_name,
             },
+            prefetched_env: Some(row),
             proven_pod_uid,
             create_claim_meta,
             gateway_meta,
@@ -1087,28 +1088,58 @@ async fn record_inline_host_key(
     Ok(())
 }
 
+#[derive(sqlx::FromRow)]
+struct InlineInterceptionCheckRow {
+    ca_given: Option<bool>,
+    hosts: Option<Vec<String>>,
+    bound_routes: Option<bool>,
+}
+
 /// Fail-closed check before TX3 on credentialed inline-bound `metal-v2` VMs:
 /// verifies `EgressService::Admit` recorded `ca_given = true` and reported
 /// front-door hosts covering every provider, registry, and host-bound
 /// credential selected by the profile (#8109, #6290).
+///
+/// Combines the `sandbox_pod_interception_trust` and
+/// `sandbox_pod_front_door_hosts` reads into one query per poll and only
+/// queries `load_profile_bound_hosts` when `!report.bound_routes`.
 pub(super) async fn verify_inline_interception_and_front_door(
     pool: &sqlx::PgPool,
     env_id: &str,
     pod_uid: &str,
     managed_credential_clients: &str,
 ) -> anyhow::Result<()> {
-    let extra_hosts = load_profile_bound_hosts(pool, env_id).await?;
     let deadline = tokio::time::Instant::now() + INLINE_INTERCEPTION_VERIFY_TIMEOUT;
     loop {
-        let (ca_given_res, report_res) = tokio::join!(
-            crate::egress::interception_trust::read(pool, pod_uid),
-            crate::egress::front_door_hosts::read(pool, pod_uid),
-        );
-        let ca_given = ca_given_res?;
-        let report = report_res?;
+        let check: InlineInterceptionCheckRow = sqlx::query_as(
+            r#"SELECT t.ca_given,
+                      f.hosts,
+                      f.bound_routes
+                 FROM (SELECT $1::text AS pod_uid) q
+                 LEFT JOIN sandbox_pod_interception_trust t ON t.pod_uid = q.pod_uid
+                 LEFT JOIN sandbox_pod_front_door_hosts f ON f.pod_uid = q.pod_uid"#,
+        )
+        .bind(pod_uid)
+        .fetch_one(pool)
+        .await?;
+        let ca_given = check.ca_given;
+        let report = check
+            .hosts
+            .zip(check.bound_routes)
+            .map(
+                |(hosts, bound_routes)| crate::egress::front_door_hosts::FrontDoorReport {
+                    hosts: hosts.into_iter().collect(),
+                    bound_routes,
+                },
+            );
         if ca_given == Some(true)
             && let Some(report) = report
         {
+            let extra_hosts = if report.bound_routes {
+                Vec::new()
+            } else {
+                load_profile_bound_hosts(pool, env_id).await?
+            };
             let missing =
                 missing_inline_front_door_hosts(managed_credential_clients, &report, &extra_hosts)?;
             if !missing.is_empty() {
