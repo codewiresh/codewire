@@ -465,4 +465,45 @@ fi
 grep -Fq 'rpc:codewire.v1.VolumeService/DeleteVolume' "$TMP/fail-vol-400/calls.log" ||
   fail "EXIT cleanup did not DeleteVolume after 400 invalid_argument volume create failure"
 
-echo 'test-core-lifecycle-journey: OK (13 cases)'
+# 14. Volume and custom OCI journeys overlap concurrently with the primary sandbox journey.
+bash -euo pipefail -s "$TMP/concurrent-overlap" "$JOURNEY" <<'EOF' || fail "expected primary, volume, and custom-oci journeys to overlap concurrently"
+case_dir="$1"
+journey="$2"
+mkdir -p "$case_dir/tmp"
+# shellcheck disable=SC2034
+TMPDIR_SMOKE="$case_dir/tmp"
+ENV_ID="00000000-0000-4000-8000-0000000000aa"
+SMOKE_EXISTING_ENV_ID=""
+log() { :; }
+die() { printf '%s\n' "$*" >&2; exit 1; }
+require_cmd() { :; }
+cw_with_timeout() {
+  printf '{"id":"%s","org_id":"org-test-1"}\n' "$ENV_ID"
+}
+# shellcheck disable=SC1090
+source "$journey"
+wait_all_entered() {
+  local name="$1" i
+  printf '%s\n' "$TMPDIR_SMOKE" >"$case_dir/entered.$name"
+  for (( i = 0; i < 100; i++ )); do
+    if [[ -f "$case_dir/entered.primary" && -f "$case_dir/entered.volume" && -f "$case_dir/entered.oci" ]]; then
+      return 0
+    fi
+    sleep 0.02
+  done
+  die "expected primary, volume, and custom-oci journeys to run concurrently"
+}
+run_core_lifecycle_snapshot_fork() { wait_all_entered primary; }
+run_core_lifecycle_pause_and_checkpoint() { :; }
+run_core_lifecycle_file_service() { :; }
+run_core_lifecycle_volume() { wait_all_entered volume; }
+run_core_lifecycle_custom_oci_boot() { wait_all_entered oci; }
+run_core_lifecycle_smoke
+p_dir="$(cat "$case_dir/entered.primary")"
+v_dir="$(cat "$case_dir/entered.volume")"
+o_dir="$(cat "$case_dir/entered.oci")"
+[[ "$p_dir" != "$v_dir" && "$p_dir" != "$o_dir" && "$v_dir" != "$o_dir" ]] ||
+  die "expected isolated TMPDIR_SMOKE per subshell (got $p_dir, $v_dir, $o_dir)"
+EOF
+
+echo 'test-core-lifecycle-journey: OK (14 cases)'

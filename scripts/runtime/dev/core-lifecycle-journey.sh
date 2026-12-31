@@ -694,11 +694,42 @@ run_core_lifecycle_smoke() {
     select(.id == $id) | .org_id | select(type == "string" and length > 0)
   ' "$info_out")" || die "core-lifecycle: source environment info missing org_id"
 
-  run_core_lifecycle_snapshot_fork "$id"
-  run_core_lifecycle_pause_and_checkpoint "$id"
-  run_core_lifecycle_volume "$id"
-  run_core_lifecycle_file_service "$id"
-  run_core_lifecycle_custom_oci_boot "$id"
-  cleanup_core_lifecycle_journey
+  local base_tmpdir="$TMPDIR_SMOKE"
+  local primary_tmpdir="$base_tmpdir/core-lifecycle-primary"
+  local vol_tmpdir="$base_tmpdir/core-lifecycle-volume"
+  local oci_tmpdir="$base_tmpdir/core-lifecycle-oci"
+  mkdir -p "$primary_tmpdir" "$vol_tmpdir" "$oci_tmpdir"
+
+  local primary_pid vol_pid oci_pid primary_rc=0 vol_rc=0 oci_rc=0
+  (
+    TMPDIR_SMOKE="$vol_tmpdir"
+    trap 'cleanup_core_lifecycle_journey || true' EXIT
+    run_core_lifecycle_volume "$id"
+  ) &
+  vol_pid=$!
+  (
+    TMPDIR_SMOKE="$oci_tmpdir"
+    trap 'cleanup_core_lifecycle_journey || true' EXIT
+    run_core_lifecycle_custom_oci_boot "$id"
+  ) &
+  oci_pid=$!
+  (
+    TMPDIR_SMOKE="$primary_tmpdir"
+    trap 'cleanup_core_lifecycle_journey || true' EXIT
+    run_core_lifecycle_snapshot_fork "$id"
+    run_core_lifecycle_pause_and_checkpoint "$id"
+    run_core_lifecycle_file_service "$id"
+  ) &
+  primary_pid=$!
+
+  wait "$primary_pid" || primary_rc=$?
+  wait "$vol_pid" || vol_rc=$?
+  wait "$oci_pid" || oci_rc=$?
+  ENV_ID="$CORE_LIFECYCLE_SOURCE_ENV_ID"
+  CORE_LIFECYCLE_SOURCE_ENV_ID=""
+  CORE_LIFECYCLE_ACTIVE=0
+  if (( primary_rc != 0 || vol_rc != 0 || oci_rc != 0 )); then
+    die "core-lifecycle: one or more lifecycle journeys failed (primary=${primary_rc}, volume=${vol_rc}, custom_oci=${oci_rc})"
+  fi
   log "core-lifecycle: all Tier 1 customer lifecycle checks passed"
 }
