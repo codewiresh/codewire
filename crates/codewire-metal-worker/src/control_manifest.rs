@@ -120,6 +120,7 @@ impl VmControlManifest {
         dm_thin_lv: Option<String>,
         runtime_artifact_sha256: Option<String>,
         vsock_socket: Option<PathBuf>,
+        runtime_dir_name: Option<String>,
     ) -> Self {
         let ch_pid = vm.vmm.as_ref().map(|h| h.pid);
         let ch_start_ticks = vm.ch_start_ticks.or_else(|| {
@@ -177,7 +178,7 @@ impl VmControlManifest {
             dm_thin_lv,
             attached_volumes,
             runtime_artifact_sha256,
-            runtime_dir_name: None,
+            runtime_dir_name: runtime_dir_name.or_else(|| vm.runtime_dir_name.clone()),
             resources: vm.record.resources,
             baseline_cpu_quota_us: vm.baseline_cpu_quota_us,
             throttled_cpu_percent: vm.throttled_cpu_percent,

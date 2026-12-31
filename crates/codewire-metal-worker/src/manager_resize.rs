@@ -261,10 +261,22 @@ impl MetalVmManager {
             return Err(err);
         }
 
-        let growing = new_resources.vcpus > old_resources.vcpus
-            || new_resources.memory_mib > old_resources.memory_mib;
-        let updated_cgroup = if growing {
-            match self.cgroups.update(&old_cgroup, effective_resources) {
+        let old_effective_vcpus = old_burst_vcpus.unwrap_or(old_resources.vcpus);
+        let has_increase = effective_resources.vcpus > old_effective_vcpus
+            || effective_resources.memory_mib > old_resources.memory_mib;
+        let has_decrease = effective_resources.vcpus < old_effective_vcpus
+            || effective_resources.memory_mib < old_resources.memory_mib;
+
+        // Apply only resource *increases* before `vmm.resize` so mixed
+        // grow/shrink resizes (e.g. 2c/4G -> 4c/1G) never lower `memory.max`
+        // while the guest still holds the larger RAM allocation.
+        let pre_resize_cgroup = if has_increase {
+            let pre_resize_resources = VmResources {
+                vcpus: effective_resources.vcpus.max(old_effective_vcpus),
+                memory_mib: effective_resources.memory_mib.max(old_resources.memory_mib),
+                disk_gib: effective_resources.disk_gib,
+            };
+            match self.cgroups.update(&old_cgroup, pre_resize_resources) {
                 Ok(cg) => Some(cg),
                 Err(err) => {
                     self.rollback_positive_compute_delta(old_resources, new_resources);
@@ -275,7 +287,6 @@ impl MetalVmManager {
             None
         };
 
-        let old_effective_vcpus = old_burst_vcpus.unwrap_or(old_resources.vcpus);
         let desired_vcpus =
             (effective_resources.vcpus != old_effective_vcpus).then_some(effective_resources.vcpus);
         let desired_memory_mib = (new_resources.memory_mib != old_resources.memory_mib)
@@ -287,7 +298,7 @@ impl MetalVmManager {
                 .resize(vm_id, &handle, desired_vcpus, desired_memory_mib)
                 .await
         {
-            if updated_cgroup.is_some() {
+            if pre_resize_cgroup.is_some() {
                 let old_effective = VmResources {
                     vcpus: old_effective_vcpus,
                     ..old_resources
@@ -299,9 +310,14 @@ impl MetalVmManager {
             return Err(err);
         }
 
-        let final_cgroup = match updated_cgroup {
-            Some(cg) => cg,
-            None => self.cgroups.update(&old_cgroup, effective_resources)?,
+        // Apply any resource *decreases* only after `vmm.resize` completes.
+        let final_cgroup = if has_decrease {
+            let base_cgroup = pre_resize_cgroup.as_ref().unwrap_or(&old_cgroup);
+            self.cgroups.update(base_cgroup, effective_resources)?
+        } else if let Some(cg) = pre_resize_cgroup {
+            cg
+        } else {
+            self.cgroups.update(&old_cgroup, effective_resources)?
         };
         if new_burst_vcpus.is_some() {
             let weight = new_resources.vcpus.saturating_mul(100).clamp(1, 10_000);
@@ -846,5 +862,297 @@ impl MetalVmManager {
         if sub_vcpus > 0 || sub_mem > 0 {
             self.vmm.notify_capacity_available();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use async_trait::async_trait;
+    use tempfile::TempDir;
+
+    use crate::cgroup::{
+        CgroupHandle, CgroupManager, CgroupVmStats, DEFAULT_CPU_PERIOD_US, DEFAULT_VMM_PIDS_MAX,
+        cgroup_memory_max_bytes,
+    };
+    use crate::ch_api::MigrationTransportUrl;
+    use crate::error::WorkerError;
+    use crate::manager::{MetalVmManager, WorkerConfig};
+    use crate::netns::InMemoryNetnsManager;
+    use crate::types::{CreateVmRequest, LaunchMode, ResizeVmRequest, VmResources};
+    use crate::vmm::{MigrationTransferStats, VmmBackend, VmmHandle, VmmLaunchSpec};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum ResizeEvent {
+        CgroupUpdate {
+            vcpus: u32,
+            memory_mib: u32,
+        },
+        VmmResize {
+            vcpus: Option<u32>,
+            memory_mib: Option<u32>,
+        },
+    }
+
+    struct RecordingCgroupManager {
+        events: Arc<Mutex<Vec<ResizeEvent>>>,
+    }
+
+    impl CgroupManager for RecordingCgroupManager {
+        fn create(&self, vm_id: &str, resources: VmResources) -> Result<CgroupHandle, WorkerError> {
+            Ok(CgroupHandle {
+                path: PathBuf::from(format!("/sys/fs/cgroup/test/vm-{vm_id}")),
+                cpu_quota_us: u64::from(resources.vcpus).saturating_mul(DEFAULT_CPU_PERIOD_US),
+                cpu_period_us: DEFAULT_CPU_PERIOD_US,
+                memory_max_bytes: cgroup_memory_max_bytes(resources.memory_mib),
+                pids_max: DEFAULT_VMM_PIDS_MAX,
+            })
+        }
+
+        fn update(
+            &self,
+            handle: &CgroupHandle,
+            resources: VmResources,
+        ) -> Result<CgroupHandle, WorkerError> {
+            self.events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(ResizeEvent::CgroupUpdate {
+                    vcpus: resources.vcpus,
+                    memory_mib: resources.memory_mib,
+                });
+            Ok(CgroupHandle {
+                path: handle.path.clone(),
+                cpu_quota_us: u64::from(resources.vcpus).saturating_mul(DEFAULT_CPU_PERIOD_US),
+                cpu_period_us: DEFAULT_CPU_PERIOD_US,
+                memory_max_bytes: cgroup_memory_max_bytes(resources.memory_mib),
+                pids_max: handle.pids_max,
+            })
+        }
+
+        fn read_stats(&self, _handle: &CgroupHandle) -> Result<CgroupVmStats, WorkerError> {
+            Ok(CgroupVmStats::default())
+        }
+
+        fn attach_pid(&self, _handle: &CgroupHandle, _pid: u32) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        fn destroy(&self, _handle: &CgroupHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+    }
+
+    struct RecordingVmmBackend {
+        events: Arc<Mutex<Vec<ResizeEvent>>>,
+    }
+
+    #[async_trait]
+    impl VmmBackend for RecordingVmmBackend {
+        async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+            Ok(VmmHandle {
+                pid: 4242,
+                api_socket: spec.vm_state_dir.join("ch.sock"),
+            })
+        }
+
+        async fn pause(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        async fn resume(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        async fn snapshot(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _destination_dir: &std::path::Path,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        async fn receive_migration(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _receiver_url: &MigrationTransportUrl,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        async fn resize(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            desired_vcpus: Option<u32>,
+            desired_memory_mib: Option<u32>,
+        ) -> Result<(), WorkerError> {
+            self.events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(ResizeEvent::VmmResize {
+                    vcpus: desired_vcpus,
+                    memory_mib: desired_memory_mib,
+                });
+            Ok(())
+        }
+
+        async fn send_migration(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _destination_url: &MigrationTransportUrl,
+        ) -> Result<MigrationTransferStats, WorkerError> {
+            Ok(MigrationTransferStats {
+                bytes_transferred: 0,
+                transfer_duration_ms: 0,
+                sparse_pagemap_enabled: false,
+            })
+        }
+
+        async fn stop(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        async fn destroy(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+            Ok(true)
+        }
+
+        fn requires_existing_artifact_paths(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn resize_vm_mixed_grow_shrink_applies_increases_before_vmm_resize_and_decreases_after() {
+        let dir = TempDir::new().expect("tempdir");
+        let state_root = dir.path().join("state");
+        let snapshot_root = dir.path().join("snapshots");
+        std::fs::create_dir_all(&state_root).expect("state_root");
+        std::fs::create_dir_all(&snapshot_root).expect("snapshot_root");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let cfg = WorkerConfig {
+            node_name: "metal-test-node".to_owned(),
+            state_root,
+            kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+            snapshot_root,
+            total_vcpus: 16,
+            total_memory_mib: 16_384,
+            max_vms: 32,
+            uid_base: 200_000,
+        };
+        let mgr = MetalVmManager::new(
+            cfg,
+            Arc::new(RecordingCgroupManager {
+                events: Arc::clone(&events),
+            }),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(RecordingVmmBackend {
+                events: Arc::clone(&events),
+            }),
+        )
+        .expect("manager");
+
+        let vm_id = "vm-mixed-resize";
+        mgr.create_vm(CreateVmRequest {
+            vm_id: vm_id.to_owned(),
+            environment_id: "env-mixed".to_owned(),
+            organization_id: "org-mixed".to_owned(),
+            claim_uid: "claim-mixed".to_owned(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 4096,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            image_digest: None,
+            image_ref: None,
+            daemon_token: "daemon-tok".to_owned(),
+            egress_token: "egress-tok".to_owned(),
+            sandbox_api_token: None,
+            virtual_ip: Some(std::net::Ipv4Addr::new(10, 200, 0, 10)),
+            tenant_vni: Some(10),
+            migration_epoch: None,
+            dedicated_cpu: true,
+            inline_binding: None,
+            confidential: None,
+            nested_kvm: false,
+            volumes: Vec::new(),
+        })
+        .await
+        .expect("create_vm");
+
+        // 1. Mixed grow CPU / shrink RAM: 2c/4096M -> 4c/1024M.
+        //    Must raise CPU to 4c while keeping memory at 4096M BEFORE vmm.resize,
+        //    and lower memory to 1024M only AFTER vmm.resize completes.
+        events.lock().unwrap().clear();
+        mgr.resize_vm(
+            vm_id,
+            ResizeVmRequest {
+                vcpus: 4,
+                memory_mib: 1024,
+                expected_incarnation_uid: None,
+            },
+        )
+        .await
+        .expect("mixed grow-cpu/shrink-mem resize");
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                ResizeEvent::CgroupUpdate {
+                    vcpus: 4,
+                    memory_mib: 4096,
+                },
+                ResizeEvent::VmmResize {
+                    vcpus: Some(4),
+                    memory_mib: Some(1024),
+                },
+                ResizeEvent::CgroupUpdate {
+                    vcpus: 4,
+                    memory_mib: 1024,
+                },
+            ]
+        );
+
+        // 2. Mixed shrink CPU / grow RAM: 4c/1024M -> 2c/4096M.
+        //    Must raise memory to 4096M while keeping CPU at 4c BEFORE vmm.resize,
+        //    and lower CPU to 2c only AFTER vmm.resize completes.
+        events.lock().unwrap().clear();
+        mgr.resize_vm(
+            vm_id,
+            ResizeVmRequest {
+                vcpus: 2,
+                memory_mib: 4096,
+                expected_incarnation_uid: None,
+            },
+        )
+        .await
+        .expect("mixed shrink-cpu/grow-mem resize");
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                ResizeEvent::CgroupUpdate {
+                    vcpus: 4,
+                    memory_mib: 4096,
+                },
+                ResizeEvent::VmmResize {
+                    vcpus: Some(2),
+                    memory_mib: Some(4096),
+                },
+                ResizeEvent::CgroupUpdate {
+                    vcpus: 2,
+                    memory_mib: 4096,
+                },
+            ]
+        );
     }
 }

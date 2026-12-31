@@ -660,6 +660,7 @@ impl MetalVmManager {
             launcher_pid: entry.launcher_pid,
             launcher_start_ticks: entry.launcher_start_ticks,
             ch_start_ticks: live_start_ticks,
+            runtime_dir_name: manifest.runtime_dir_name.clone(),
             #[cfg(target_os = "linux")]
             adopted_log_fds,
         };

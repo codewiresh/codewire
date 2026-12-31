@@ -735,20 +735,26 @@ impl CgroupManager for LinuxCgroupV2Manager {
 
         if let Some(holder) = &self.holder {
             let holder_vm_id = Self::holder_vm_id_for_handle(handle)?;
-            holder.update_cgroup(codewire_metal_holder::protocol::UpdateCgroupRequest {
-                vm_id: holder_vm_id.to_owned(),
-                cgroup_limits: Some(codewire_metal_holder::protocol::CgroupLimits {
-                    cpu_quota_us,
-                    cpu_period_us,
-                    memory_max_bytes,
-                    memory_high_bytes: Some(cgroup_memory_high_bytes(resources.memory_mib)),
-                    pids_max: handle.pids_max,
-                    io_weight: None,
-                }),
-                cpu_quota_us: None,
-                cpu_period_us: None,
-                cpu_weight: None,
-            })?;
+            let resp =
+                holder.update_cgroup(codewire_metal_holder::protocol::UpdateCgroupRequest {
+                    vm_id: holder_vm_id.to_owned(),
+                    cgroup_limits: Some(codewire_metal_holder::protocol::CgroupLimits {
+                        cpu_quota_us,
+                        cpu_period_us,
+                        memory_max_bytes,
+                        memory_high_bytes: Some(cgroup_memory_high_bytes(resources.memory_mib)),
+                        pids_max: handle.pids_max,
+                        io_weight: None,
+                    }),
+                    cpu_quota_us: None,
+                    cpu_period_us: None,
+                    cpu_weight: None,
+                })?;
+            if resp.cgroup_path.is_none() {
+                return Err(WorkerError::Cgroup(format!(
+                    "holder UpdateCgroup for {holder_vm_id} returned no cgroup_path"
+                )));
+            }
             return Ok(CgroupHandle {
                 path: handle.path.clone(),
                 cpu_quota_us,
@@ -779,13 +785,19 @@ impl CgroupManager for LinuxCgroupV2Manager {
         let clamped = weight.clamp(1, 10_000);
         if let Some(holder) = &self.holder {
             let holder_vm_id = Self::holder_vm_id_for_handle(handle)?;
-            holder.update_cgroup(codewire_metal_holder::protocol::UpdateCgroupRequest {
-                vm_id: holder_vm_id.to_owned(),
-                cgroup_limits: None,
-                cpu_quota_us: None,
-                cpu_period_us: None,
-                cpu_weight: Some(clamped),
-            })?;
+            let resp =
+                holder.update_cgroup(codewire_metal_holder::protocol::UpdateCgroupRequest {
+                    vm_id: holder_vm_id.to_owned(),
+                    cgroup_limits: None,
+                    cpu_quota_us: None,
+                    cpu_period_us: None,
+                    cpu_weight: Some(clamped),
+                })?;
+            if resp.cgroup_path.is_none() {
+                return Err(WorkerError::Cgroup(format!(
+                    "holder UpdateCgroup (cpu.weight) for {holder_vm_id} returned no cgroup_path"
+                )));
+            }
             return Ok(());
         }
         write_cgroup_file(&handle.path, "cpu.weight", &format!("{clamped}\n"))
@@ -804,13 +816,19 @@ impl CgroupManager for LinuxCgroupV2Manager {
         }
         if let Some(holder) = &self.holder {
             let holder_vm_id = Self::holder_vm_id_for_handle(handle)?;
-            holder.update_cgroup(codewire_metal_holder::protocol::UpdateCgroupRequest {
-                vm_id: holder_vm_id.to_owned(),
-                cgroup_limits: None,
-                cpu_quota_us: Some(cpu_quota_us),
-                cpu_period_us: Some(cpu_period_us),
-                cpu_weight: None,
-            })?;
+            let resp =
+                holder.update_cgroup(codewire_metal_holder::protocol::UpdateCgroupRequest {
+                    vm_id: holder_vm_id.to_owned(),
+                    cgroup_limits: None,
+                    cpu_quota_us: Some(cpu_quota_us),
+                    cpu_period_us: Some(cpu_period_us),
+                    cpu_weight: None,
+                })?;
+            if resp.cgroup_path.is_none() {
+                return Err(WorkerError::Cgroup(format!(
+                    "holder UpdateCgroup (cpu.max) for {holder_vm_id} returned no cgroup_path"
+                )));
+            }
             return Ok(());
         }
         write_cgroup_file(

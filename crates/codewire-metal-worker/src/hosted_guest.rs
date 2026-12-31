@@ -960,6 +960,15 @@ struct WarmPoolState {
 }
 
 impl WarmPoolState {
+    pub(crate) fn allocate_standby_engine_root_name(&self) -> String {
+        // 13-char random directory name (`w<12-hex>`) keeps
+        // `<state_root>/r/<dir>/vms/<uuid>/vsock.sock` well below Linux's
+        // 108-byte `sun_path` limit while preventing deterministic `w0`/`w1`
+        // collisions with adopted VMs across `cw-metal-worker` restarts.
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        format!("w{}", &token[..12])
+    }
+
     async fn wait_for_in_flight_standby(
         &self,
         vcpus: u32,
@@ -3021,7 +3030,11 @@ impl HostedGuestVmmBackend {
             },
         )?;
 
-        let engine_root = self.state_root.join("r").join(format!("g{seq}"));
+        let golden_dir_token = uuid::Uuid::new_v4().simple().to_string();
+        let engine_root = self
+            .state_root
+            .join("r")
+            .join(format!("g{}", &golden_dir_token[..12]));
         let dm_thin_capture = if let Some(pool) = &self.dm_thin {
             self.prepare_engine_root_dir(&engine_root, uid, gid)?;
             let unified_disk_gib = crate::dm_thin::unified_vm_disk_gib(shape.disk_gib);
@@ -3450,7 +3463,11 @@ impl HostedGuestVmmBackend {
             .oci_image_cache
             .next_seq
             .fetch_add(1, Ordering::Relaxed);
-        let engine_root = self.state_root.join("r").join(format!("pg{seq}"));
+        let pull_dir_token = uuid::Uuid::new_v4().simple().to_string();
+        let engine_root = self
+            .state_root
+            .join("r")
+            .join(format!("pg{}", &pull_dir_token[..12]));
         let uid = self
             .oci_image_cache
             .uid_base
@@ -4016,7 +4033,11 @@ impl HostedGuestVmmBackend {
                 .oci_image_cache
                 .next_seq
                 .fetch_add(1, Ordering::Relaxed);
-            let engine_root = self.state_root.join("r").join(format!("p{seq}"));
+            let pull_dir_token = uuid::Uuid::new_v4().simple().to_string();
+            let engine_root = self
+                .state_root
+                .join("r")
+                .join(format!("p{}", &pull_dir_token[..12]));
             // Dedicated non-tenant pull UID (disjoint from VM uid_slots) so no
             // tenant VM ever shares a UID with the Phase 1 OCI pull supervisor.
             let uid = self
@@ -5007,12 +5028,7 @@ impl HostedGuestVmmBackend {
         }
     }
 
-    fn prepare_engine_root_dir(
-        &self,
-        engine_root: &Path,
-        uid: u32,
-        gid: u32,
-    ) -> Result<(), WorkerError> {
+    fn prepare_engine_root_parent(&self, engine_root: &Path) -> Result<(), WorkerError> {
         if let Some(parent) = engine_root.parent() {
             fs::create_dir_all(parent).map_err(|err| {
                 WorkerError::Vmm(format!(
@@ -5029,6 +5045,36 @@ impl HostedGuestVmmBackend {
                 ))
             })?;
         }
+        Ok(())
+    }
+
+    fn prepare_engine_root_dir(
+        &self,
+        engine_root: &Path,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), WorkerError> {
+        self.prepare_engine_root_parent(engine_root)?;
+        // Fail closed on `AlreadyExists` so a fresh standby or cold-boot
+        // launch can never silently inherit or rechown another tenant's live
+        // engine-root directory.
+        fs::create_dir(engine_root).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "create hosted engine root {}: {err}",
+                engine_root.display()
+            ))
+        })?;
+        ensure_engine_root_dir_permissions(engine_root, uid, gid)?;
+        Ok(())
+    }
+
+    fn prepare_existing_engine_root_dir(
+        &self,
+        engine_root: &Path,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), WorkerError> {
+        self.prepare_engine_root_parent(engine_root)?;
         fs::create_dir_all(engine_root).map_err(|err| {
             WorkerError::Vmm(format!(
                 "create hosted engine root {}: {err}",
@@ -5047,7 +5093,23 @@ impl HostedGuestVmmBackend {
         disk_gib: u32,
     ) -> Result<(), WorkerError> {
         self.prepare_engine_root_dir(engine_root, uid, gid)?;
+        self.seed_engine_root_state_disk(engine_root, uid, gid, disk_gib);
+        Ok(())
+    }
 
+    fn prepare_existing_engine_root(
+        &self,
+        engine_root: &Path,
+        uid: u32,
+        gid: u32,
+        disk_gib: u32,
+    ) -> Result<(), WorkerError> {
+        self.prepare_existing_engine_root_dir(engine_root, uid, gid)?;
+        self.seed_engine_root_state_disk(engine_root, uid, gid, disk_gib);
+        Ok(())
+    }
+
+    fn seed_engine_root_state_disk(&self, engine_root: &Path, uid: u32, gid: u32, disk_gib: u32) {
         // Best-effort pre-seed of `state.raw` from the per-size sparse ext4
         // template (reflink/sparse clone in ~1-20 ms instead of ~350 ms
         // mkfs.ext4 per VM). On any failure, fall back to in-supervisor mkfs.
@@ -5091,7 +5153,6 @@ impl HostedGuestVmmBackend {
                 );
             }
         }
-        Ok(())
     }
 
     fn spawn_unprivileged_supervisor(
@@ -5299,14 +5360,14 @@ impl HostedGuestVmmBackend {
         let uid_slot = pool.uid_pool.allocate().map_err(|err| (err, None))?;
         let uid = uid_slot.uid;
         let gid = uid_slot.gid;
-        let seq = pool.next_seq.fetch_add(1, Ordering::Relaxed);
-        let engine_root = self.state_root.join("r").join(format!("w{seq}"));
+        let standby_dir_name = pool.allocate_standby_engine_root_name();
+        let engine_root = self.state_root.join("r").join(&standby_dir_name);
         let cgroups = self.cgroup_manager();
 
         let standby_cgroup = if self.holder.is_none()
             && let Some(ref mgr) = cgroups
         {
-            let standby_cg_id = format!("warm-standby-{seq}");
+            let standby_cg_id = format!("warm-standby-{standby_dir_name}");
             let standby_resources = crate::types::VmResources {
                 vcpus: shape.vcpus,
                 memory_mib: shape.memory_mib,
@@ -6864,7 +6925,11 @@ impl VmmBackend for HostedGuestVmmBackend {
             None => false,
         };
         let workspace_block_device = if use_dm_thin_for_launch && let Some(pool) = &self.dm_thin {
-            self.prepare_engine_root_dir(&engine_root, cold_boot_uid, cold_boot_gid)?;
+            if allow_fresh_fast_paths {
+                self.prepare_engine_root_dir(&engine_root, cold_boot_uid, cold_boot_gid)?;
+            } else {
+                self.prepare_existing_engine_root_dir(&engine_root, cold_boot_uid, cold_boot_gid)?;
+            }
             // Unified disk size includes workspace + docker + root headroom (matches
             // `PodSettings::unified_disk_bytes()`), rounded up to whole GiB.
             let unified_disk_gib = crate::dm_thin::unified_vm_disk_gib(spec.resources.disk_gib);
@@ -6881,12 +6946,21 @@ impl VmmBackend for HostedGuestVmmBackend {
             );
             Some(vol.device_path)
         } else {
-            self.prepare_engine_root(
-                &engine_root,
-                cold_boot_uid,
-                cold_boot_gid,
-                spec.resources.disk_gib,
-            )?;
+            if allow_fresh_fast_paths {
+                self.prepare_engine_root(
+                    &engine_root,
+                    cold_boot_uid,
+                    cold_boot_gid,
+                    spec.resources.disk_gib,
+                )?;
+            } else {
+                self.prepare_existing_engine_root(
+                    &engine_root,
+                    cold_boot_uid,
+                    cold_boot_gid,
+                    spec.resources.disk_gib,
+                )?;
+            }
             None
         };
         let custom_image = match &cached_oci {
@@ -11466,6 +11540,85 @@ mod tests {
         assert_eq!(
             after_evict,
             vec![img_a.to_owned(), img_b.to_owned(), img_d.to_owned()]
+        );
+    }
+
+    #[test]
+    fn warm_pool_engine_root_names_never_collide_across_restarts_and_prepare_refuses_existing_dir()
+    {
+        let make_pool = || {
+            let uid_pool = Arc::new(crate::uid_pool::UidPool::new(210_000, 4).unwrap());
+            WarmPoolState {
+                targets: Vec::new(),
+                memory_cap: crate::memory_budget::WarmPoolMemoryCap::default(),
+                cow_working_set_mib: crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
+                ready: Mutex::new(HashMap::new()),
+                in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
+                in_flight_standbys: Mutex::new(HashMap::new()),
+                refill_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+                universal_enabled: true,
+                in_flight_done: Notify::new(),
+                oci_lru_max: 1,
+                oci_lru_ttl: Duration::from_secs(60),
+                oci_targets: Mutex::new(VecDeque::new()),
+                paused: std::sync::atomic::AtomicBool::new(false),
+                refill_notify: Notify::new(),
+                uid_pool,
+                next_seq: AtomicU64::new(0),
+            }
+        };
+
+        // Two fresh `WarmPoolState` instances (simulating a worker restart where
+        // `next_seq` resets to 0) must never collide on standby engine-root dir
+        // names, and every generated name must stay short (`w<12-hex>`).
+        let pool_before_restart = make_pool();
+        let pool_after_restart = make_pool();
+        let mut seen = HashSet::new();
+        for _ in 0..32 {
+            let name_a = pool_before_restart.allocate_standby_engine_root_name();
+            let name_b = pool_after_restart.allocate_standby_engine_root_name();
+            assert_eq!(name_a.len(), 13);
+            assert!(name_a.starts_with('w'));
+            assert!(name_a[1..].chars().all(|c| c.is_ascii_hexdigit()));
+            assert_eq!(name_b.len(), 13);
+            assert!(name_b.starts_with('w'));
+            assert!(name_b[1..].chars().all(|c| c.is_ascii_hexdigit()));
+            assert!(
+                seen.insert(name_a),
+                "standby engine-root dir name collided across pool instances"
+            );
+            assert!(
+                seen.insert(name_b),
+                "standby engine-root dir name collided across pool instances"
+            );
+        }
+
+        // `prepare_engine_root_dir` must create a fresh directory cleanly and
+        // fail closed (`AlreadyExists`) if the directory already exists, never
+        // touching an existing tenant's live files.
+        let dir = tempfile::tempdir().unwrap();
+        let preseed_cfg = crate::hosted_guest_oci_preseed::OciPreseedConfig::from_lookup(|_| None);
+        let backend = make_preseed_test_backend(dir.path(), preseed_cfg, None, None);
+        let existing_root = dir.path().join("r").join("w0123456789ab");
+        let uid = crate::fs_guard::current_euid();
+        backend
+            .prepare_engine_root_dir(&existing_root, uid, uid)
+            .expect("first prepare_engine_root_dir on fresh path must succeed");
+        let sentinel = existing_root.join("state.raw");
+        fs::write(&sentinel, b"tenant-a-live-disk").unwrap();
+
+        let err = backend
+            .prepare_engine_root_dir(&existing_root, uid, uid)
+            .expect_err("second prepare_engine_root_dir on existing dir must fail closed");
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("file exists") || msg.contains("already exists"),
+            "expected AlreadyExists error, got: {err}"
+        );
+        assert_eq!(
+            fs::read(&sentinel).unwrap(),
+            b"tenant-a-live-disk",
+            "existing tenant file must remain untouched on AlreadyExists failure"
         );
     }
 }

@@ -264,6 +264,11 @@ pub(crate) struct ManagedVm {
     /// `/proc/<pid>/stat` field 22 start ticks for Cloud Hypervisor recorded at
     /// launch/adoption to defeat PID reuse across `cw-metal-worker` restarts.
     pub(crate) ch_start_ticks: Option<u64>,
+    /// Per-VM runtime directory basename under `<state_root>/r/` (e.g.
+    /// `w<12-hex>` or `<slot>-<8-hex>`), preserved across worker restarts so
+    /// adoption re-registers `engine_root` for clean teardown and scrub
+    /// exclusion.
+    pub(crate) runtime_dir_name: Option<String>,
     /// Active background tasks draining live supervisor log pipe FDs
     /// re-attached via `ReattachFds` (`SCM_RIGHTS`) so >64 KiB output never
     /// blocks the VMM on a full kernel pipe buffer.
@@ -907,12 +912,22 @@ impl MetalVmManager {
             .vmm
             .vsock_socket(&vm.record.vm_id)
             .map(|(_, sock, _)| sock);
+        let runtime_dir_name = self
+            .vmm
+            .vm_volume_root(&vm.record.vm_id)
+            .and_then(|root| {
+                root.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .or_else(|| vm.runtime_dir_name.clone());
         crate::control_manifest::VmControlManifest::from_managed_vm(
             vm,
             attached_volumes,
             dm_thin_lv,
             self.runtime_artifact_sha256.clone(),
             vsock_socket,
+            runtime_dir_name,
         )
     }
 

@@ -498,3 +498,155 @@ fn parses_proc_stat_start_ticks_with_spaces_and_parens_in_comm() {
     #[cfg(target_os = "linux")]
     assert!(read_proc_start_ticks(std::process::id()).is_some());
 }
+
+#[tokio::test]
+async fn control_manifest_persists_runtime_dir_name_from_vmm_volume_root() {
+    use async_trait::async_trait;
+
+    struct VolumeRootVmm {
+        inner: InProcessVmmBackend,
+        volume_root: PathBuf,
+    }
+
+    #[async_trait]
+    impl crate::vmm::VmmBackend for VolumeRootVmm {
+        async fn launch(
+            &self,
+            spec: &crate::vmm::VmmLaunchSpec,
+        ) -> Result<crate::vmm::VmmHandle, crate::error::WorkerError> {
+            self.inner.launch(spec).await
+        }
+        async fn pause(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.pause(vm_id, handle).await
+        }
+        async fn resume(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.resume(vm_id, handle).await
+        }
+        async fn snapshot(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+            destination_dir: &Path,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.snapshot(vm_id, handle, destination_dir).await
+        }
+        async fn receive_migration(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+            receiver_url: &crate::ch_api::MigrationTransportUrl,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner
+                .receive_migration(vm_id, handle, receiver_url)
+                .await
+        }
+        async fn send_migration(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+            destination_url: &crate::ch_api::MigrationTransportUrl,
+        ) -> Result<crate::vmm::MigrationTransferStats, crate::error::WorkerError> {
+            self.inner
+                .send_migration(vm_id, handle, destination_url)
+                .await
+        }
+        async fn stop(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.stop(vm_id, handle).await
+        }
+        async fn destroy(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.destroy(vm_id, handle).await
+        }
+        fn verify_pagemap(&self) -> Result<bool, crate::error::WorkerError> {
+            self.inner.verify_pagemap()
+        }
+        fn requires_existing_artifact_paths(&self) -> bool {
+            self.inner.requires_existing_artifact_paths()
+        }
+        fn vm_volume_root(&self, _vm_id: &str) -> Option<PathBuf> {
+            Some(self.volume_root.clone())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_root = tmp.path().join("state");
+    let snapshot_root = tmp.path().join("snapshots");
+    fs::create_dir_all(&state_root).unwrap();
+    fs::create_dir_all(&snapshot_root).unwrap();
+    let cfg = WorkerConfig {
+        node_name: "metal-test-node".to_owned(),
+        state_root: state_root.clone(),
+        kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+        snapshot_root,
+        total_vcpus: 16,
+        total_memory_mib: 32_768,
+        max_vms: 32,
+        uid_base: 200_000,
+    };
+    let manager = MetalVmManager::new(
+        cfg,
+        Arc::new(InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        Arc::new(VolumeRootVmm {
+            inner: InProcessVmmBackend::default(),
+            volume_root: state_root.join("r").join("wdeadbeef1234"),
+        }),
+    )
+    .unwrap();
+
+    manager
+        .create_vm(CreateVmRequest {
+            vm_id: "sbx-rdir-1".to_owned(),
+            environment_id: "env-rdir".to_owned(),
+            organization_id: "org-rdir".to_owned(),
+            claim_uid: "claim-rdir".to_owned(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 1024,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            image_digest: None,
+            image_ref: None,
+            daemon_token: "daemon-tok".to_owned(),
+            egress_token: "egress-tok".to_owned(),
+            sandbox_api_token: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: None,
+            nested_kvm: false,
+            volumes: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let persisted = manager
+        .control_manifests()
+        .read("sbx-rdir-1")
+        .unwrap()
+        .expect("manifest must exist");
+    assert_eq!(
+        persisted.runtime_dir_name.as_deref(),
+        Some("wdeadbeef1234"),
+        "control manifest must persist the VM's actual runtime_dir_name"
+    );
+}

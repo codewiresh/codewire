@@ -1044,12 +1044,16 @@ pub mod linux {
                 .get(&req.vm_id)
                 .ok_or_else(|| HolderError::VmNotFound(req.vm_id.clone()))?;
             let cpu_max = req.cpu_quota_us.zip(req.cpu_period_us);
-            if let Some(dir) = &vm.cgroup_path {
-                cgroup::update_vm_cgroup(dir, req.cgroup_limits.as_ref(), cpu_max, req.cpu_weight)?;
-            }
+            let dir = vm.cgroup_path.as_ref().ok_or_else(|| {
+                HolderError::Cgroup(format!(
+                    "VM {} has no cgroup_path configured; refusing fail-open cgroup update",
+                    req.vm_id
+                ))
+            })?;
+            cgroup::update_vm_cgroup(dir, req.cgroup_limits.as_ref(), cpu_max, req.cpu_weight)?;
             Ok(crate::protocol::UpdateCgroupResponse {
                 vm_id: req.vm_id,
-                cgroup_path: vm.cgroup_path.clone(),
+                cgroup_path: Some(dir.clone()),
             })
         }
 
@@ -1720,6 +1724,74 @@ pub mod linux {
                 .is_err(),
                 "symlink at shared socket base dir must fail closed"
             );
+        }
+
+        #[test]
+        fn handle_update_cgroup_fails_closed_when_cgroup_path_is_none() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sock_path = dir.path().join("holder.sock");
+            let mut server = HolderServer::bind(HolderConfig {
+                socket_path: sock_path,
+                cgroup_root: None,
+                peer_auth: PeerAuthPolicy {
+                    required_uid: None,
+                    required_selinux_context: None,
+                },
+            })
+            .expect("bind holder server");
+
+            let child = Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn /bin/sleep");
+            let pid = child.id();
+            let pidfd = open_pidfd(pid).expect("open_pidfd");
+            server.vms.insert(
+                "vm-no-cgroup".to_owned(),
+                HeldVm {
+                    vm_id: "vm-no-cgroup".to_owned(),
+                    holder_vm_token: "tok-no-cgroup".to_owned(),
+                    role: VmRole::Workload,
+                    uid: None,
+                    gid: None,
+                    supervisor: TrackedProcess {
+                        child,
+                        pid,
+                        start_ticks: 1,
+                        pidfd,
+                        epoll_token: 100,
+                    },
+                    launcher: None,
+                    cgroup_path: None,
+                    direct_udp_port: None,
+                    vsock_api_socket_path: None,
+                    vsock_api_listener: None,
+                    stdin_write: None,
+                    stdout_read: None,
+                    stderr_read: None,
+                    runtime_artifact_sha256: None,
+                    image_disk_build_id: None,
+                },
+            );
+
+            let err = server
+                .handle_update_cgroup(crate::protocol::UpdateCgroupRequest {
+                    vm_id: "vm-no-cgroup".to_owned(),
+                    cgroup_limits: None,
+                    cpu_quota_us: Some(200_000),
+                    cpu_period_us: Some(100_000),
+                    cpu_weight: None,
+                })
+                .expect_err("UpdateCgroup must fail closed when vm.cgroup_path is None");
+            assert!(
+                matches!(err, HolderError::Cgroup(_)),
+                "expected HolderError::Cgroup, got: {err:?}"
+            );
+
+            if let Some(mut held) = server.vms.remove("vm-no-cgroup") {
+                let _ = held.supervisor.child.kill();
+                let _ = held.supervisor.child.wait();
+            }
         }
     }
 }

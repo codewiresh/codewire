@@ -1734,6 +1734,11 @@ impl MetalVmManager {
             launcher_pid,
             launcher_start_ticks,
             ch_start_ticks,
+            runtime_dir_name: self.vmm.vm_volume_root(&vm_id).and_then(|root| {
+                root.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(ToOwned::to_owned)
+            }),
             #[cfg(target_os = "linux")]
             adopted_log_fds: None,
         };
