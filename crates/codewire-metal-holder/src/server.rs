@@ -23,9 +23,9 @@ pub mod linux {
     use crate::procfs;
     use crate::protocol::{
         AdoptInventoryResponse, AdoptedVmEntry, DEFAULT_TEARDOWN_GRACE_MS, ErrorCode, FdDescriptor,
-        HealthResponse, HolderRequest, HolderResponse, MAX_TEARDOWN_GRACE_MS, PROTOCOL_VERSION,
-        ProcessSpec, ReattachFdsResponse, SignalVmResponse, SpawnVmRequest, SpawnVmResponse,
-        TeardownVmResponse, VmRole, VmSignal,
+        HealthResponse, HolderRequest, HolderResponse, MAX_TEARDOWN_GRACE_MS,
+        MemoryTelemetryResponse, PROTOCOL_VERSION, ProcessSpec, ReattachFdsResponse,
+        SignalVmResponse, SpawnVmRequest, SpawnVmResponse, TeardownVmResponse, VmRole, VmSignal,
     };
     use crate::wire::linux as wire_linux;
 
@@ -132,6 +132,13 @@ pub mod linux {
     impl HolderServer {
         /// Bind `holder.sock` with mode `0600` and initialize the `epoll` loop.
         pub fn bind(config: HolderConfig) -> Result<Self, HolderError> {
+            // Best-effort: protect the holder supervisor from host/pod OOM so
+            // individual guest VMs (oom_score_adj=+500) are killed first.
+            if let Err(err) = cgroup::set_self_oom_score_adj(cgroup::HOLDER_OOM_SCORE_ADJ)
+                && err.kind() != io::ErrorKind::PermissionDenied
+            {
+                eprintln!("cw-metal-holder: best-effort oom_score_adj=-500 failed: {err}");
+            }
             if let Some(parent) = config.socket_path.parent() {
                 fs::create_dir_all(parent)?;
                 ensure_shared_socket_base_dir(parent)?;
@@ -404,6 +411,10 @@ pub mod linux {
                     self.handle_teardown_vm(&req.vm_id, req.grace_timeout_ms, token, stream);
                     return;
                 }
+                HolderRequest::GetMemoryTelemetry => {
+                    let resp = self.handle_get_memory_telemetry();
+                    (HolderResponse::MemoryTelemetry(resp), Vec::new())
+                }
             };
             self.send_client_reply(token, stream, &response, outgoing_fds);
         }
@@ -626,6 +637,17 @@ pub mod linux {
             let _ = epoll::delete(self.epoll_fd.as_fd(), proc.pidfd.as_fd());
             send_pidfd_signal(&proc.pidfd, proc.pid, libc::SIGKILL);
             let _ = proc.child.wait();
+        }
+
+        fn handle_get_memory_telemetry(&self) -> MemoryTelemetryResponse {
+            if let Some(root) = &self.effective_cgroup_root {
+                return cgroup::read_holder_memory_telemetry(root);
+            }
+            let default_root = Path::new(cgroup::DEFAULT_CONTAINER_NS_CGROUP_ROOT);
+            if default_root.join("memory.current").exists() {
+                return cgroup::read_holder_memory_telemetry(default_root);
+            }
+            MemoryTelemetryResponse::default()
         }
 
         fn handle_adopt_inventory(&self) -> AdoptInventoryResponse {
@@ -971,6 +993,19 @@ pub mod linux {
                     {
                         return Err(io::Error::last_os_error());
                     }
+                }
+                // Best-effort: mark per-VM child processes with oom_score_adj=+500
+                // before dropping privileges so host/pod OOM kills individual VMs
+                // instead of the holder supervisor (oom_score_adj=-500).
+                let oom_fd = libc::open(
+                    c"/proc/self/oom_score_adj".as_ptr(),
+                    libc::O_WRONLY | libc::O_CLOEXEC,
+                );
+                if oom_fd >= 0 {
+                    let score = b"500\n";
+                    // Best-effort write: restricted sandboxes may disallow oom_score_adj.
+                    let _ = libc::write(oom_fd, score.as_ptr().cast::<libc::c_void>(), score.len());
+                    let _ = libc::close(oom_fd);
                 }
                 if isolate_netns && libc::geteuid() == 0 && libc::unshare(libc::CLONE_NEWNET) != 0 {
                     return Err(io::Error::last_os_error());

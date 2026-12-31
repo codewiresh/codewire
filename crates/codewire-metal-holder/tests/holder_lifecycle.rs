@@ -73,6 +73,7 @@ fn spawn_survives_client_disconnect_and_reattaches_fds_via_scm_rights() {
         cpu_quota_us: 200_000,
         cpu_period_us: DEFAULT_CPU_PERIOD_US,
         memory_max_bytes: 512 * 1024 * 1024,
+        memory_high_bytes: None,
         pids_max: 256,
         io_weight: Some(150),
     };
@@ -852,6 +853,147 @@ fn bind_vsock_api_listener_refuses_symlink_and_sets_no_new_privs() {
     );
     let _ = client.teardown_vm("vm-nnp", Some(200));
 
+    drop(client);
+    shutdown.trigger().expect("shutdown");
+    server_thread.join().expect("join").expect("clean exit");
+}
+
+#[test]
+fn holder_memory_telemetry_rpc_and_vm_oom_isolation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("holder.sock");
+    let cgroup_root = dir.path().join("cgroup");
+    let workdir = dir.path().join("work");
+    fs::create_dir_all(&cgroup_root).expect("mkdir cgroup");
+    fs::create_dir_all(&workdir).expect("mkdir work");
+
+    let root_current = 12 * 1024 * 1024 * 1024_u64;
+    let root_max = 16 * 1024 * 1024 * 1024_u64;
+    fs::write(
+        cgroup_root.join("memory.current"),
+        format!("{root_current}\n"),
+    )
+    .expect("write root memory.current");
+    fs::write(cgroup_root.join("memory.max"), format!("{root_max}\n"))
+        .expect("write root memory.max");
+    fs::write(
+        cgroup_root.join("memory.pressure"),
+        "some avg10=7.50 avg60=2.00 avg300=0.50 total=123\nfull avg10=1.25 avg60=0.50 avg300=0.00 total=45\n",
+    )
+    .expect("write root memory.pressure");
+
+    let euid = rustix::process::geteuid().as_raw();
+    let mut server = HolderServer::bind(HolderConfig {
+        socket_path: sock_path.clone(),
+        cgroup_root: Some(cgroup_root.clone()),
+        peer_auth: PeerAuthPolicy {
+            required_uid: Some(euid),
+            required_selinux_context: None,
+        },
+    })
+    .expect("bind holder");
+    let shutdown = server.shutdown_handle().expect("shutdown handle");
+    let server_thread = thread::spawn(move || server.run());
+
+    let mut client = HolderClient::connect(&sock_path).expect("connect holder");
+
+    let limits = CgroupLimits {
+        cpu_quota_us: 200_000,
+        cpu_period_us: DEFAULT_CPU_PERIOD_US,
+        memory_max_bytes: 512 * 1024 * 1024,
+        memory_high_bytes: None,
+        pids_max: 256,
+        io_weight: None,
+    };
+    let spawned = client
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-oom-1".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    "cat /proc/self/oom_score_adj; sleep 30".to_owned(),
+                ],
+                env: vec![],
+                working_dir: workdir,
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: Some(limits),
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: true,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn vm-oom-1");
+
+    // Verify per-VM cgroup has memory.oom.group=1 and page-aligned memory.high < memory.max.
+    let vm_cg = spawned.cgroup_path.expect("cgroup_path");
+    assert_eq!(
+        fs::read_to_string(vm_cg.join("memory.oom.group")).expect("read memory.oom.group"),
+        "1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(vm_cg.join("memory.high")).expect("read memory.high"),
+        format!("{}\n", limits.effective_memory_high_bytes())
+    );
+
+    // Verify the spawned VM process received oom_score_adj=+500 (strictly above holder's score).
+    let (_, mut fds) = client.reattach_fds("vm-oom-1").expect("reattach vm-oom-1");
+    let mut stdout_file = File::from(fds.remove(0));
+    let mut buf = [0_u8; 32];
+    let n = stdout_file.read(&mut buf).expect("read oom_score_adj");
+    let child_oom_score: i32 = String::from_utf8_lossy(&buf[..n])
+        .trim()
+        .parse()
+        .expect("parse child oom_score_adj");
+    let holder_oom_score: i32 = fs::read_to_string("/proc/self/oom_score_adj")
+        .expect("read holder oom_score_adj")
+        .trim()
+        .parse()
+        .expect("parse holder oom_score_adj");
+    assert_eq!(child_oom_score, 500);
+    assert!(
+        holder_oom_score < child_oom_score,
+        "holder oom_score_adj ({holder_oom_score}) must be strictly below VM ({child_oom_score})"
+    );
+
+    // Populate per-VM memory.current + memory.pressure and verify GetMemoryTelemetry RPC.
+    let vm_current = 256 * 1024 * 1024_u64;
+    fs::write(vm_cg.join("memory.current"), format!("{vm_current}\n"))
+        .expect("write vm memory.current");
+    fs::write(
+        vm_cg.join("memory.pressure"),
+        "some avg10=2.50 avg60=1.00 avg300=0.00 total=50\nfull avg10=0.50 avg60=0.00 avg300=0.00 total=10\n",
+    )
+    .expect("write vm memory.pressure");
+
+    let telemetry = client.get_memory_telemetry().expect("get_memory_telemetry");
+    assert_eq!(telemetry.memory_current_bytes, Some(root_current));
+    assert_eq!(telemetry.memory_max_bytes, Some(root_max));
+    assert_eq!(telemetry.memory_psi_some_avg10_bps, Some(750));
+    assert_eq!(telemetry.memory_psi_full_avg10_bps, Some(125));
+    assert_eq!(telemetry.vms.len(), 1);
+    assert_eq!(telemetry.vms[0].vm_id, "vm-oom-1");
+    assert_eq!(telemetry.vms[0].memory_current_bytes, vm_current);
+    assert_eq!(
+        telemetry.vms[0].memory_max_bytes,
+        Some(limits.memory_max_bytes)
+    );
+    assert_eq!(
+        telemetry.vms[0].memory_high_bytes,
+        Some(limits.effective_memory_high_bytes())
+    );
+    assert_eq!(telemetry.vms[0].memory_psi_some_avg10_bps, Some(250));
+    assert_eq!(telemetry.vms[0].memory_psi_full_avg10_bps, Some(50));
+
+    let _ = client.teardown_vm("vm-oom-1", Some(200));
     drop(client);
     shutdown.trigger().expect("shutdown");
     server_thread.join().expect("join").expect("clean exit");

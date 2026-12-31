@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -491,6 +491,10 @@ pub trait CgroupManager: Send + Sync {
     fn worker_memory_pressure(&self) -> crate::memory_budget::WorkerMemoryPressure {
         crate::memory_budget::WorkerMemoryPressure::default()
     }
+    /// Returns `true` when external holder telemetry is required (fail-closed).
+    fn require_live_telemetry(&self) -> bool {
+        false
+    }
 }
 
 /// Real Linux cgroup v2 filesystem manager (`<root>/vm-<vm_id>`).
@@ -501,6 +505,7 @@ pub struct LinuxCgroupV2Manager {
     init_lock: Mutex<()>,
     cached_root: OnceLock<PathBuf>,
     io_device_maj_min: Option<String>,
+    holder: Option<Arc<crate::holder_client::HolderBridge>>,
 }
 
 impl LinuxCgroupV2Manager {
@@ -514,7 +519,14 @@ impl LinuxCgroupV2Manager {
                 .ok()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
+            holder: None,
         }
+    }
+
+    /// Delegate cgroup memory/PSI telemetry to `cw-metal-holder` (#8109).
+    pub fn with_holder(mut self, holder: Arc<crate::holder_client::HolderBridge>) -> Self {
+        self.holder = Some(holder);
+        self
     }
 
     /// Derive the container-cgroup-namespace mount point from `state_root`
@@ -733,6 +745,9 @@ impl CgroupManager for LinuxCgroupV2Manager {
     }
 
     fn read_stats(&self, handle: &CgroupHandle) -> Result<CgroupVmStats, WorkerError> {
+        if let Some(holder) = &self.holder {
+            return holder.read_cgroup_vm_stats(&handle.path);
+        }
         read_cgroup_v2_stats(&handle.path)
     }
 
@@ -789,7 +804,9 @@ impl CgroupManager for LinuxCgroupV2Manager {
     }
 
     fn memory_limit_mib(&self) -> Option<u32> {
-        let cgroup_limit = if let Ok(effective_root) = self.resolve_and_prepare_root()
+        let cgroup_limit = if let Some(holder) = &self.holder {
+            holder.holder_memory_limit_mib()
+        } else if let Ok(effective_root) = self.resolve_and_prepare_root()
             && let Some(limit) =
                 crate::memory_budget::read_cgroup_dir_memory_limit_mib(&effective_root)
         {
@@ -810,6 +827,9 @@ impl CgroupManager for LinuxCgroupV2Manager {
     }
 
     fn worker_memory_pressure(&self) -> crate::memory_budget::WorkerMemoryPressure {
+        if let Some(holder) = &self.holder {
+            return holder.holder_memory_pressure();
+        }
         let mut candidates = Vec::with_capacity(3);
         if let Ok(effective_root) = self.resolve_and_prepare_root() {
             candidates.push(effective_root);
@@ -832,6 +852,10 @@ impl CgroupManager for LinuxCgroupV2Manager {
             }
         }
         pressure
+    }
+
+    fn require_live_telemetry(&self) -> bool {
+        self.holder.is_some()
     }
 }
 

@@ -723,8 +723,12 @@ async fn run_worker() -> anyhow::Result<()> {
         None => None,
     };
 
-    let cgroups =
-        Arc::new(LinuxCgroupV2Manager::new(cgroup_root).with_state_root(config.state_root.clone()));
+    let mut linux_cgroups =
+        LinuxCgroupV2Manager::new(cgroup_root).with_state_root(config.state_root.clone());
+    if let Some(holder) = holder_bridge.as_ref() {
+        linux_cgroups = linux_cgroups.with_holder(Arc::clone(holder));
+    }
+    let cgroups = Arc::new(linux_cgroups);
     #[cfg(feature = "hosted-guest")]
     let cgroups_for_hosted: Arc<dyn codewire_metal_worker::cgroup::CgroupManager> =
         Arc::clone(&cgroups) as Arc<dyn codewire_metal_worker::cgroup::CgroupManager>;

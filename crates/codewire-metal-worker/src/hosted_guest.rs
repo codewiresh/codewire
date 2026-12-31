@@ -5064,6 +5064,7 @@ impl HostedGuestVmmBackend {
                     .saturating_mul(crate::cgroup::DEFAULT_CPU_PERIOD_US),
                 cpu_period_us: crate::cgroup::DEFAULT_CPU_PERIOD_US,
                 memory_max_bytes: crate::cgroup::cgroup_memory_max_bytes(spec.resources.memory_mib),
+                memory_high_bytes: None,
                 pids_max: crate::cgroup::DEFAULT_VMM_PIDS_MAX,
                 io_weight: None,
             };

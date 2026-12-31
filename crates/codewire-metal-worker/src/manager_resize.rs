@@ -720,6 +720,12 @@ impl MetalVmManager {
                         effective_total_mib,
                     )));
                 }
+                if pressure.memory_current_mib.is_none() {
+                    return Err(WorkerError::CapacityExhausted(format!(
+                        "holder memory telemetry unavailable on {} (failing closed)",
+                        self.config.node_name,
+                    )));
+                }
                 return Err(WorkerError::CapacityExhausted(format!(
                     "real cgroup RSS ({} MiB) within {} MiB headroom of memory ceiling ({} MiB) on {}",
                     pressure.memory_current_mib.unwrap_or(0),

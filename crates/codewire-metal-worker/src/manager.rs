@@ -676,6 +676,7 @@ impl MetalVmManager {
             )
             .with_limit_reader(Arc::new(move || cgroups_for_limit.memory_limit_mib()))
             .with_cow_working_set_mib(vmm.warm_pool_cow_working_set_mib())
+            .with_require_live_telemetry(cgroups.require_live_telemetry())
             .with_pressure_reader(Arc::new(move || {
                 cgroups_for_pressure.worker_memory_pressure()
             })),
@@ -1333,6 +1334,7 @@ impl MetalVmManager {
         .with_limit_reader(Arc::new(move || cgroups_limit.memory_limit_mib()))
         .with_cow_working_set_mib(self.vmm.warm_pool_cow_working_set_mib())
         .with_overcommit_ratio(self.overcommit_ratio)
+        .with_require_live_telemetry(self.cgroups.require_live_telemetry() || self.holder.is_some())
         .with_pressure_reader(Arc::new(move || cgroups_pressure.worker_memory_pressure()))
     }
 
@@ -1752,6 +1754,12 @@ impl MetalVmManager {
                     pressure.memory_current_mib.unwrap_or(0),
                     crate::memory_budget::MEMORY_SPILLOVER_ADMISSION_RSS_PERCENT,
                     effective_total_mib,
+                )));
+            }
+            if pressure.memory_current_mib.is_none() {
+                return Err(WorkerError::CapacityExhausted(format!(
+                    "holder memory telemetry unavailable on {} (failing closed)",
+                    self.config.node_name,
                 )));
             }
             return Err(WorkerError::CapacityExhausted(format!(

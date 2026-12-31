@@ -16,9 +16,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use async_trait::async_trait;
 use codewire_metal_holder::error::HolderError;
 use codewire_metal_holder::protocol::{
-    AdoptInventoryResponse, CgroupLimits, ErrorCode, HealthResponse, ProcessSpec,
-    ReattachFdsResponse, SignalVmResponse, SpawnVmRequest, SpawnVmResponse, TeardownVmResponse,
-    VmRole, VmSignal,
+    AdoptInventoryResponse, CgroupLimits, ErrorCode, HealthResponse, MemoryTelemetryResponse,
+    ProcessSpec, ReattachFdsResponse, SignalVmResponse, SpawnVmRequest, SpawnVmResponse,
+    TeardownVmResponse, VmRole, VmSignal,
 };
 
 use crate::api_proxy::host_api_proxy_socket_path;
@@ -268,6 +268,104 @@ impl HolderBridge {
         }
     }
 
+    /// RPC 7: `GetMemoryTelemetry` — aggregate holder cgroup memory/PSI and
+    /// per-VM memory usage from `cw-metal-holder`'s cgroup root.
+    pub fn get_memory_telemetry(&self) -> Result<MemoryTelemetryResponse, WorkerError> {
+        self.with_client_retry(|client| client.get_memory_telemetry())
+    }
+
+    /// Query the holder's finite cgroup v2 `memory.max` ceiling in MiB,
+    /// returning `None` when unbounded or when holder telemetry is unavailable.
+    pub fn holder_memory_limit_mib(&self) -> Option<u32> {
+        match self.get_memory_telemetry() {
+            Ok(resp) => resp
+                .memory_max_bytes
+                .map(|bytes| u32::try_from(bytes / (1024 * 1024)).unwrap_or(u32::MAX)),
+            Err(err) => {
+                tracing::warn!(
+                    holder_socket = %self.socket_path.display(),
+                    error = %err,
+                    "failed to query cw-metal-holder memory.max telemetry"
+                );
+                None
+            }
+        }
+    }
+
+    /// Query the holder's aggregate cgroup v2 `memory.current` and
+    /// `memory.pressure` (`some avg10`), failing closed to empty telemetry
+    /// (`None`, `None`) when the holder is unreachable.
+    pub fn holder_memory_pressure(&self) -> crate::memory_budget::WorkerMemoryPressure {
+        match self.get_memory_telemetry() {
+            Ok(resp) => crate::memory_budget::WorkerMemoryPressure {
+                memory_current_mib: resp.memory_current_bytes.map(|bytes| {
+                    let mib = bytes.div_ceil(1024 * 1024);
+                    u32::try_from(mib).unwrap_or(u32::MAX)
+                }),
+                memory_psi_some_avg10_bps: resp.memory_psi_some_avg10_bps,
+            },
+            Err(err) => {
+                tracing::warn!(
+                    holder_socket = %self.socket_path.display(),
+                    error = %err,
+                    "failed to query cw-metal-holder memory pressure telemetry; failing closed"
+                );
+                crate::memory_budget::WorkerMemoryPressure::default()
+            }
+        }
+    }
+
+    /// Query per-VM cgroup memory and PSI stats for `cgroup_path` (`.../vm-<id>`)
+    /// from `cw-metal-holder`, merging non-memory local stats when readable.
+    pub fn read_cgroup_vm_stats(
+        &self,
+        cgroup_path: &Path,
+    ) -> Result<crate::cgroup::CgroupVmStats, WorkerError> {
+        let Some(vm_id) = cgroup_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("vm-"))
+        else {
+            return crate::cgroup::read_cgroup_v2_stats(cgroup_path);
+        };
+        let holder_stats = self.holder_vm_memory_stats(vm_id)?;
+        if let Ok(mut local) = crate::cgroup::read_cgroup_v2_stats(cgroup_path) {
+            local.memory_current_bytes = holder_stats.memory_current_bytes;
+            local.memory_pressure = holder_stats.memory_pressure;
+            return Ok(local);
+        }
+        Ok(holder_stats)
+    }
+
+    /// Query per-VM cgroup memory and PSI stats for `vm_id` from
+    /// `cw-metal-holder`.
+    pub fn holder_vm_memory_stats(
+        &self,
+        vm_id: &str,
+    ) -> Result<crate::cgroup::CgroupVmStats, WorkerError> {
+        let resp = self.get_memory_telemetry()?;
+        let vm = resp
+            .vms
+            .into_iter()
+            .find(|entry| entry.vm_id == vm_id)
+            .ok_or_else(|| {
+                WorkerError::Cgroup(format!(
+                    "holder memory telemetry has no vm-{vm_id} cgroup entry"
+                ))
+            })?;
+        let mut stats = crate::cgroup::CgroupVmStats {
+            memory_current_bytes: vm.memory_current_bytes,
+            ..crate::cgroup::CgroupVmStats::default()
+        };
+        if let Some(some_bps) = vm.memory_psi_some_avg10_bps {
+            stats.memory_pressure.some.avg10 = f64::from(some_bps) / 100.0;
+        }
+        if let Some(full_bps) = vm.memory_psi_full_avg10_bps {
+            stats.memory_pressure.full.avg10 = f64::from(full_bps) / 100.0;
+        }
+        Ok(stats)
+    }
+
     /// Async wrapper for [`Self::spawn_vm`] running off the Tokio reactor.
     pub async fn spawn_vm_async(
         self: &Arc<Self>,
@@ -506,6 +604,7 @@ impl VmmBackend for HolderVmmBackend {
             cpu_quota_us: u64::from(spec.resources.vcpus).saturating_mul(DEFAULT_CPU_PERIOD_US),
             cpu_period_us: DEFAULT_CPU_PERIOD_US,
             memory_max_bytes: cgroup_memory_max_bytes(spec.resources.memory_mib),
+            memory_high_bytes: None,
             pids_max: DEFAULT_VMM_PIDS_MAX,
             io_weight: None,
         };

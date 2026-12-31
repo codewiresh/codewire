@@ -4,11 +4,61 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::error::HolderError;
-use crate::protocol::{CgroupLimits, validate_vm_id};
+use crate::protocol::{CgroupLimits, MemoryTelemetryResponse, VmCgroupMemoryStats, validate_vm_id};
 
 const CGROUP_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const CGROUP_DRAIN_POLL: Duration = Duration::from_millis(10);
-const DEFAULT_CONTAINER_NS_CGROUP_ROOT: &str = "/var/lib/cw-metal-holder/cgroup";
+pub(crate) const DEFAULT_CONTAINER_NS_CGROUP_ROOT: &str = "/var/lib/cw-metal-holder/cgroup";
+
+/// Preferred Linux `oom_score_adj` for the `cw-metal-holder` supervisor process
+/// so host/pod OOM kills individual guest VMs rather than the holder itself.
+pub const HOLDER_OOM_SCORE_ADJ: i32 = -500;
+
+/// Linux `oom_score_adj` applied to every per-VM child process spawned by the
+/// holder so guest VMs are selected first under host/pod memory pressure.
+pub const VM_OOM_SCORE_ADJ: i32 = 500;
+
+/// Default `memory.min` protection (64 MiB) applied to the holder `supervisor`
+/// cgroup so host memory reclaim does not starve the holder process.
+pub const DEFAULT_SUPERVISOR_MEMORY_MIN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Write `score` to `/proc/self/oom_score_adj`.
+pub fn set_self_oom_score_adj(score: i32) -> std::io::Result<()> {
+    set_oom_score_adj_at(Path::new("/proc/self/oom_score_adj"), score)
+}
+
+/// Write `score` (clamped to `-1000..=1000`) to `path`.
+pub fn set_oom_score_adj_at(path: &Path, score: i32) -> std::io::Result<()> {
+    let clamped = score.clamp(-1_000, 1_000);
+    fs::write(path, format!("{clamped}\n"))
+}
+
+/// Compute and apply `memory.min` on `supervisor_dir` to shield the holder
+/// process from memory reclaim. Clamps below `root_dir/memory.max / 4` when a
+/// small finite root limit is present.
+pub fn configure_supervisor_cgroup(
+    supervisor_dir: &Path,
+    root_dir: &Path,
+) -> Result<u64, HolderError> {
+    let root_max = read_cgroup_u64_max(&root_dir.join("memory.max"));
+    let target = match root_max {
+        Some(max_bytes) => {
+            let quarter = (max_bytes / 4) & !4095_u64;
+            DEFAULT_SUPERVISOR_MEMORY_MIN_BYTES.min(quarter)
+        }
+        None => DEFAULT_SUPERVISOR_MEMORY_MIN_BYTES,
+    };
+    if target == 0 {
+        return Ok(0);
+    }
+    fs::write(supervisor_dir.join("memory.min"), format!("{target}\n")).map_err(|err| {
+        HolderError::Cgroup(format!(
+            "write memory.min in {}: {err}",
+            supervisor_dir.display()
+        ))
+    })?;
+    Ok(target)
+}
 
 /// Returns `true` when `/proc/self/cgroup` indicates `cw-metal-holder` runs
 /// inside a private container cgroup namespace — either at the namespace root
@@ -40,7 +90,7 @@ pub fn resolve_and_prepare_cgroup_root(
             .map(|s| is_container_cgroup_ns_entry(&s))
             .unwrap_or(false);
 
-    let effective_root = if in_container_cgroup_ns {
+    let (effective_root, supervisor_dir) = if in_container_cgroup_ns {
         let ns_root = holder_state_dir
             .filter(|dir| !dir.as_os_str().is_empty())
             .map(|dir| dir.join("cgroup"))
@@ -67,7 +117,7 @@ pub fn resolve_and_prepare_cgroup_root(
                 let _ = fs::write(supervisor.join("cgroup.procs"), format!("{pid}\n"));
             }
         }
-        ns_root
+        (ns_root, Some(supervisor))
     } else {
         fs::create_dir_all(configured_root).map_err(|err| {
             HolderError::Cgroup(format!(
@@ -75,10 +125,15 @@ pub fn resolve_and_prepare_cgroup_root(
                 configured_root.display()
             ))
         })?;
-        configured_root.to_path_buf()
+        (configured_root.to_path_buf(), None)
     };
 
     enable_subtree_controllers(&effective_root)?;
+    if let Some(supervisor) = &supervisor_dir
+        && let Err(err) = configure_supervisor_cgroup(supervisor, &effective_root)
+    {
+        eprintln!("cw-metal-holder: best-effort supervisor memory.min failed: {err}");
+    }
     Ok(effective_root)
 }
 
@@ -189,6 +244,18 @@ fn apply_limits(dir: &Path, limits: &CgroupLimits) -> Result<(), HolderError> {
         HolderError::Cgroup(format!("write memory.max in {}: {err}", dir.display()))
     })?;
 
+    let mem_high = format!("{}\n", limits.effective_memory_high_bytes());
+    fs::write(dir.join("memory.high"), mem_high).map_err(|err| {
+        HolderError::Cgroup(format!("write memory.high in {}: {err}", dir.display()))
+    })?;
+
+    fs::write(dir.join("memory.oom.group"), "1\n").map_err(|err| {
+        HolderError::Cgroup(format!(
+            "write memory.oom.group in {}: {err}",
+            dir.display()
+        ))
+    })?;
+
     let pids_max = format!("{}\n", limits.pids_max);
     fs::write(dir.join("pids.max"), pids_max).map_err(|err| {
         HolderError::Cgroup(format!("write pids.max in {}: {err}", dir.display()))
@@ -271,7 +338,142 @@ pub fn validate_vm_cgroup_limits(dir: &Path, limits: &CgroupLimits) -> Result<()
         )));
     }
 
+    let oom_group_raw = fs::read_to_string(dir.join("memory.oom.group")).map_err(|err| {
+        HolderError::Cgroup(format!("read memory.oom.group in {}: {err}", dir.display()))
+    })?;
+    if oom_group_raw.trim() != "1" {
+        return Err(HolderError::Cgroup(format!(
+            "memory.oom.group mismatch: got {:?}, expected \"1\"",
+            oom_group_raw.trim()
+        )));
+    }
+
+    let mem_high_raw = fs::read_to_string(dir.join("memory.high")).map_err(|err| {
+        HolderError::Cgroup(format!("read memory.high in {}: {err}", dir.display()))
+    })?;
+    let mem_high_trimmed = mem_high_raw.trim();
+    if mem_high_trimmed == "max" {
+        return Err(HolderError::Cgroup(
+            "unbounded memory.high ('max') is forbidden".to_owned(),
+        ));
+    }
+    let mem_high: u64 = mem_high_trimmed
+        .parse()
+        .map_err(|_| HolderError::Cgroup(format!("invalid memory.high {mem_high_trimmed:?}")))?;
+    let expected_high = limits.effective_memory_high_bytes();
+    if mem_high != expected_high {
+        return Err(HolderError::Cgroup(format!(
+            "memory.high mismatch: got {mem_high}, expected {expected_high}"
+        )));
+    }
+
     Ok(())
+}
+
+/// Read aggregate cgroup v2 memory telemetry (`memory.current`, `memory.max`,
+/// `memory.pressure` `some`/`full` `avg10`) and per-VM `vm-*` leaf memory
+/// stats from `cgroup_root`.
+pub fn read_holder_memory_telemetry(cgroup_root: &Path) -> MemoryTelemetryResponse {
+    let memory_current_bytes = read_cgroup_u64(&cgroup_root.join("memory.current"));
+    let memory_max_bytes = read_cgroup_u64_max(&cgroup_root.join("memory.max"));
+    let (memory_psi_some_avg10_bps, memory_psi_full_avg10_bps) =
+        read_cgroup_psi_avg10_bps(&cgroup_root.join("memory.pressure"));
+
+    let mut vms = Vec::new();
+    if let Ok(entries) = fs::read_dir(cgroup_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(vm_id) = name.strip_prefix("vm-") else {
+                continue;
+            };
+            if vm_id.is_empty() {
+                continue;
+            }
+            let Some(vm_current) = read_cgroup_u64(&path.join("memory.current")) else {
+                continue;
+            };
+            let (some_bps, full_bps) = read_cgroup_psi_avg10_bps(&path.join("memory.pressure"));
+            vms.push(VmCgroupMemoryStats {
+                vm_id: vm_id.to_owned(),
+                memory_current_bytes: vm_current,
+                memory_max_bytes: read_cgroup_u64_max(&path.join("memory.max")),
+                memory_high_bytes: read_cgroup_u64_max(&path.join("memory.high")),
+                memory_psi_some_avg10_bps: some_bps,
+                memory_psi_full_avg10_bps: full_bps,
+            });
+        }
+    }
+    vms.sort_by(|a, b| a.vm_id.cmp(&b.vm_id));
+
+    MemoryTelemetryResponse {
+        memory_current_bytes,
+        memory_max_bytes,
+        memory_psi_some_avg10_bps,
+        memory_psi_full_avg10_bps,
+        vms,
+    }
+}
+
+fn read_cgroup_u64(path: &Path) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
+}
+
+fn read_cgroup_u64_max(path: &Path) -> Option<u64> {
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "max" {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
+}
+
+/// Parse `some avg10=<pct>` and `full avg10=<pct>` from Linux `memory.pressure`
+/// into integer basis points (`0..=10_000`, where `10.00% = 1_000 bps`).
+pub fn parse_psi_avg10_bps(raw: &str) -> (Option<u32>, Option<u32>) {
+    let mut some_bps = None;
+    let mut full_bps = None;
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let kind = parts.next();
+        if kind != Some("some") && kind != Some("full") {
+            continue;
+        }
+        for token in parts {
+            let Some(("avg10", value)) = token.split_once('=') else {
+                continue;
+            };
+            let Ok(pct) = value.parse::<f64>() else {
+                continue;
+            };
+            if !pct.is_finite() || pct < 0.0 {
+                continue;
+            }
+            let bps = (pct * 100.0).round().clamp(0.0, 10_000.0);
+            // SAFETY-INVARIANT: `bps` is clamped to `0.0..=10_000.0`, which fits
+            // losslessly in `u32`.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let parsed = bps as u32;
+            match kind {
+                Some("some") => some_bps = Some(parsed),
+                Some("full") => full_bps = Some(parsed),
+                _ => {}
+            }
+        }
+    }
+    (some_bps, full_bps)
+}
+
+fn read_cgroup_psi_avg10_bps(path: &Path) -> (Option<u32>, Option<u32>) {
+    fs::read_to_string(path)
+        .ok()
+        .map(|raw| parse_psi_avg10_bps(&raw))
+        .unwrap_or((None, None))
 }
 
 /// Open `<dir>/cgroup.procs` for writing so `pre_exec` can move a freshly
@@ -341,6 +543,7 @@ mod tests {
             cpu_quota_us: 200_000,
             cpu_period_us: DEFAULT_CPU_PERIOD_US,
             memory_max_bytes: 512 * 1024 * 1024,
+            memory_high_bytes: None,
             pids_max: 256,
             io_weight: Some(250),
         };
@@ -355,6 +558,16 @@ mod tests {
             "536870912\n"
         );
         assert_eq!(
+            fs::read_to_string(cg_dir.join("memory.high")).expect("memory.high"),
+            format!("{}\n", limits.effective_memory_high_bytes())
+        );
+        assert!(limits.effective_memory_high_bytes() < limits.memory_max_bytes);
+        assert_eq!(limits.effective_memory_high_bytes() % 4096, 0);
+        assert_eq!(
+            fs::read_to_string(cg_dir.join("memory.oom.group")).expect("memory.oom.group"),
+            "1\n"
+        );
+        assert_eq!(
             fs::read_to_string(cg_dir.join("pids.max")).expect("pids.max"),
             "256\n"
         );
@@ -363,9 +576,123 @@ mod tests {
             "default 250\n"
         );
 
+        // Tampering with memory.oom.group or memory.high must fail validation.
+        fs::write(cg_dir.join("memory.oom.group"), "0\n").expect("write oom.group=0");
+        assert!(validate_vm_cgroup_limits(&cg_dir, &limits).is_err());
+        fs::write(cg_dir.join("memory.oom.group"), "1\n").expect("restore oom.group=1");
+
+        fs::write(cg_dir.join("memory.high"), "max\n").expect("write memory.high=max");
+        assert!(validate_vm_cgroup_limits(&cg_dir, &limits).is_err());
+        fs::write(
+            cg_dir.join("memory.high"),
+            format!("{}\n", limits.effective_memory_high_bytes()),
+        )
+        .expect("restore memory.high");
+
         // Tampering with cpu.max to unbounded "max" must fail validation.
         fs::write(cg_dir.join("cpu.max"), "max 100000\n").expect("write max");
         assert!(validate_vm_cgroup_limits(&cg_dir, &limits).is_err());
+    }
+
+    #[test]
+    fn configure_supervisor_cgroup_writes_memory_min_and_clamps_to_quarter_root() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let supervisor = root.path().join("supervisor");
+        fs::create_dir_all(&supervisor).expect("create supervisor");
+        fs::write(root.path().join("memory.max"), "max\n").expect("write max");
+
+        let written =
+            configure_supervisor_cgroup(&supervisor, root.path()).expect("configure supervisor");
+        assert_eq!(written, DEFAULT_SUPERVISOR_MEMORY_MIN_BYTES);
+        assert_eq!(
+            fs::read_to_string(supervisor.join("memory.min")).expect("read memory.min"),
+            format!("{DEFAULT_SUPERVISOR_MEMORY_MIN_BYTES}\n")
+        );
+
+        // When root memory.max is small (128 MiB), memory.min clamps to 1/4 (32 MiB).
+        let small_root_max = 128 * 1024 * 1024_u64;
+        fs::write(
+            root.path().join("memory.max"),
+            format!("{small_root_max}\n"),
+        )
+        .expect("write small max");
+        let clamped =
+            configure_supervisor_cgroup(&supervisor, root.path()).expect("configure clamped");
+        assert_eq!(clamped, 32 * 1024 * 1024);
+        assert_eq!(
+            fs::read_to_string(supervisor.join("memory.min")).expect("read clamped memory.min"),
+            format!("{}\n", 32 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn set_oom_score_adj_at_writes_holder_and_vm_separation() {
+        const { assert!(HOLDER_OOM_SCORE_ADJ == -500) };
+        const { assert!(VM_OOM_SCORE_ADJ == 500) };
+        const { assert!(HOLDER_OOM_SCORE_ADJ < VM_OOM_SCORE_ADJ) };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let holder_file = dir.path().join("holder_oom_score_adj");
+        let vm_file = dir.path().join("vm_oom_score_adj");
+
+        set_oom_score_adj_at(&holder_file, HOLDER_OOM_SCORE_ADJ).expect("write holder score");
+        set_oom_score_adj_at(&vm_file, VM_OOM_SCORE_ADJ).expect("write vm score");
+
+        assert_eq!(fs::read_to_string(&holder_file).expect("read"), "-500\n");
+        assert_eq!(fs::read_to_string(&vm_file).expect("read"), "500\n");
+    }
+
+    #[test]
+    fn read_holder_memory_telemetry_reads_aggregate_and_per_vm_stats() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let root_current = 10 * 1024 * 1024 * 1024_u64;
+        let root_max = 16 * 1024 * 1024 * 1024_u64;
+        fs::write(
+            root.path().join("memory.current"),
+            format!("{root_current}\n"),
+        )
+        .expect("write root current");
+        fs::write(root.path().join("memory.max"), format!("{root_max}\n")).expect("write root max");
+        fs::write(
+            root.path().join("memory.pressure"),
+            "some avg10=12.50 avg60=6.00 avg300=1.25 total=100\nfull avg10=3.25 avg60=1.00 avg300=0.00 total=20\n",
+        )
+        .expect("write root pressure");
+
+        // Non-VM supervisor dir must not appear in per-VM stats.
+        let supervisor = root.path().join("supervisor");
+        fs::create_dir_all(&supervisor).expect("mkdir supervisor");
+        fs::write(supervisor.join("memory.current"), "16777216\n").expect("write sup current");
+
+        let vm_b = root.path().join("vm-beta");
+        fs::create_dir_all(&vm_b).expect("mkdir vm-beta");
+        fs::write(vm_b.join("memory.current"), "2147483648\n").expect("write beta current");
+        fs::write(vm_b.join("memory.max"), "4294967296\n").expect("write beta max");
+        fs::write(vm_b.join("memory.high"), "4080218112\n").expect("write beta high");
+        fs::write(
+            vm_b.join("memory.pressure"),
+            "some avg10=1.75 avg60=0.50 avg300=0.00 total=5\nfull avg10=0.25 avg60=0.00 avg300=0.00 total=1\n",
+        )
+        .expect("write beta pressure");
+
+        let vm_a = root.path().join("vm-alpha");
+        fs::create_dir_all(&vm_a).expect("mkdir vm-alpha");
+        fs::write(vm_a.join("memory.current"), "536870912\n").expect("write alpha current");
+
+        let telemetry = read_holder_memory_telemetry(root.path());
+        assert_eq!(telemetry.memory_current_bytes, Some(root_current));
+        assert_eq!(telemetry.memory_max_bytes, Some(root_max));
+        assert_eq!(telemetry.memory_psi_some_avg10_bps, Some(1_250));
+        assert_eq!(telemetry.memory_psi_full_avg10_bps, Some(325));
+        assert_eq!(telemetry.vms.len(), 2);
+        assert_eq!(telemetry.vms[0].vm_id, "alpha");
+        assert_eq!(telemetry.vms[0].memory_current_bytes, 536_870_912);
+        assert_eq!(telemetry.vms[1].vm_id, "beta");
+        assert_eq!(telemetry.vms[1].memory_current_bytes, 2_147_483_648);
+        assert_eq!(telemetry.vms[1].memory_max_bytes, Some(4_294_967_296));
+        assert_eq!(telemetry.vms[1].memory_high_bytes, Some(4_080_218_112));
+        assert_eq!(telemetry.vms[1].memory_psi_some_avg10_bps, Some(175));
+        assert_eq!(telemetry.vms[1].memory_psi_full_avg10_bps, Some(25));
     }
 
     #[test]

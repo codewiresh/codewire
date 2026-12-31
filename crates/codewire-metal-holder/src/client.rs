@@ -9,9 +9,10 @@ pub mod linux {
 
     use crate::error::HolderError;
     use crate::protocol::{
-        AdoptInventoryResponse, HealthResponse, HolderRequest, HolderResponse, ReattachFdsRequest,
-        ReattachFdsResponse, SignalVmRequest, SignalVmResponse, SpawnVmRequest, SpawnVmResponse,
-        TeardownVmRequest, TeardownVmResponse, VmSignal,
+        AdoptInventoryResponse, HealthResponse, HolderRequest, HolderResponse,
+        MemoryTelemetryResponse, ReattachFdsRequest, ReattachFdsResponse, SignalVmRequest,
+        SignalVmResponse, SpawnVmRequest, SpawnVmResponse, TeardownVmRequest, TeardownVmResponse,
+        VmSignal,
     };
     use crate::wire::linux as wire_linux;
 
@@ -112,6 +113,15 @@ pub mod linux {
             {
                 HolderResponse::TeardownVm(resp) => Ok(resp),
                 other => Err(unexpected_response("TeardownVm", other)),
+            }
+        }
+
+        /// RPC 7: `GetMemoryTelemetry` — aggregate holder cgroup memory/PSI
+        /// and per-VM cgroup memory stats.
+        pub fn get_memory_telemetry(&mut self) -> Result<MemoryTelemetryResponse, HolderError> {
+            match self.call(&HolderRequest::GetMemoryTelemetry)?.0 {
+                HolderResponse::MemoryTelemetry(resp) => Ok(resp),
+                other => Err(unexpected_response("MemoryTelemetry", other)),
             }
         }
 

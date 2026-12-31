@@ -578,6 +578,7 @@ pub struct WorkerMemoryBudget {
     active_vm_memory_mib: Arc<AtomicU32>,
     limit_reader: Option<LimitReader>,
     pressure_reader: Option<PressureReader>,
+    require_live_telemetry: bool,
 }
 
 impl fmt::Debug for WorkerMemoryBudget {
@@ -607,6 +608,7 @@ impl fmt::Debug for WorkerMemoryBudget {
             )
             .field("has_limit_reader", &self.limit_reader.is_some())
             .field("has_pressure_reader", &self.pressure_reader.is_some())
+            .field("require_live_telemetry", &self.require_live_telemetry)
             .finish()
     }
 }
@@ -628,6 +630,7 @@ impl WorkerMemoryBudget {
             active_vm_memory_mib,
             limit_reader: None,
             pressure_reader: None,
+            require_live_telemetry: false,
         }
     }
 
@@ -663,6 +666,14 @@ impl WorkerMemoryBudget {
 
     pub fn with_pressure_reader(mut self, reader: PressureReader) -> Self {
         self.pressure_reader = Some(reader);
+        self
+    }
+
+    /// Require live cgroup memory telemetry for VM admission and warm-pool
+    /// refills (enabled in split-pod holder mode so unreachable holder
+    /// telemetry fails closed).
+    pub fn with_require_live_telemetry(mut self, require: bool) -> Self {
+        self.require_live_telemetry = require;
         self
     }
 
@@ -770,6 +781,9 @@ impl WorkerMemoryBudget {
         &self,
         pressure: WorkerMemoryPressure,
     ) -> WarmPoolPressureAction {
+        if self.require_live_telemetry && pressure.memory_current_mib.is_none() {
+            return WarmPoolPressureAction::PauseRefill;
+        }
         let total = u64::from(self.effective_total_memory_mib());
         let evict_rss = pressure.memory_current_mib.is_some_and(|current| {
             total == 0
@@ -823,7 +837,7 @@ impl WorkerMemoryBudget {
             Some(current_mib) => {
                 current_mib.saturating_add(self.worker_memory_headroom_mib) <= effective_total
             }
-            None => true,
+            None => !self.require_live_telemetry,
         }
     }
 

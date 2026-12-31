@@ -68,6 +68,10 @@ impl VmSignal {
     }
 }
 
+/// Default `memory.high` percentage of `memory.max` applied to per-VM cgroups
+/// so runaway guests enter kernel memory throttling before hitting hard OOM.
+pub const DEFAULT_VM_MEMORY_HIGH_PERCENT: u64 = 95;
+
 /// Bounded per-VM cgroup v2 resource limits applied by the holder at spawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CgroupLimits {
@@ -75,6 +79,8 @@ pub struct CgroupLimits {
     #[serde(default = "default_cpu_period_us")]
     pub cpu_period_us: u64,
     pub memory_max_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_high_bytes: Option<u64>,
     pub pids_max: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_weight: Option<u16>,
@@ -85,6 +91,28 @@ const fn default_cpu_period_us() -> u64 {
 }
 
 impl CgroupLimits {
+    /// Effective `memory.high` threshold in bytes (page-aligned to 4 KiB).
+    ///
+    /// Uses `memory_high_bytes` when explicitly provided, otherwise defaults to
+    /// [`DEFAULT_VM_MEMORY_HIGH_PERCENT`] (95%) of `memory_max_bytes` rounded
+    /// down to a 4 KiB page boundary so Linux cgroup v2 does not round it.
+    pub const fn effective_memory_high_bytes(&self) -> u64 {
+        let raw = match self.memory_high_bytes {
+            Some(explicit) => explicit,
+            None => {
+                self.memory_max_bytes
+                    .saturating_mul(DEFAULT_VM_MEMORY_HIGH_PERCENT)
+                    / 100
+            }
+        };
+        let aligned = raw & !4095_u64;
+        if aligned == 0 || aligned > self.memory_max_bytes {
+            self.memory_max_bytes
+        } else {
+            aligned
+        }
+    }
+
     /// Reject zero or out-of-range cgroup v2 limits before writing control files.
     pub fn validate(&self) -> Result<(), HolderError> {
         if self.cpu_quota_us == 0 {
@@ -101,6 +129,14 @@ impl CgroupLimits {
             return Err(HolderError::InvalidRequest(
                 "cgroup memory_max_bytes must be > 0".to_owned(),
             ));
+        }
+        if let Some(high) = self.memory_high_bytes
+            && (high == 0 || high > self.memory_max_bytes)
+        {
+            return Err(HolderError::InvalidRequest(format!(
+                "cgroup memory_high_bytes {high} must be in 1..={}",
+                self.memory_max_bytes
+            )));
         }
         if self.pids_max == 0 {
             return Err(HolderError::InvalidRequest(
@@ -342,6 +378,37 @@ pub struct HealthResponse {
     pub ready: bool,
 }
 
+/// Per-VM cgroup v2 memory telemetry sampled from `<cgroup_root>/vm-<vm_id>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmCgroupMemoryStats {
+    pub vm_id: String,
+    pub memory_current_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_high_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_psi_some_avg10_bps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_psi_full_avg10_bps: Option<u32>,
+}
+
+/// Aggregate holder cgroup v2 memory ceiling, usage, PSI pressure, and per-VM
+/// memory stats returned by `GetMemoryTelemetry`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryTelemetryResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_current_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_psi_some_avg10_bps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_psi_full_avg10_bps: Option<u32>,
+    #[serde(default)]
+    pub vms: Vec<VmCgroupMemoryStats>,
+}
+
 /// Structured error codes returned over `holder.sock`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -355,7 +422,7 @@ pub enum ErrorCode {
     Internal,
 }
 
-/// The 6-RPC request envelope spoken over `holder.sock`.
+/// Request envelope spoken over `holder.sock`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "payload", rename_all = "snake_case")]
 pub enum HolderRequest {
@@ -365,9 +432,10 @@ pub enum HolderRequest {
     ReattachFds(ReattachFdsRequest),
     SignalVm(SignalVmRequest),
     TeardownVm(TeardownVmRequest),
+    GetMemoryTelemetry,
 }
 
-/// The response envelope returned over `holder.sock`.
+/// Response envelope returned over `holder.sock`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "payload", rename_all = "snake_case")]
 pub enum HolderResponse {
@@ -377,6 +445,7 @@ pub enum HolderResponse {
     ReattachFds(ReattachFdsResponse),
     SignalVm(SignalVmResponse),
     TeardownVm(TeardownVmResponse),
+    MemoryTelemetry(MemoryTelemetryResponse),
     Error { code: ErrorCode, message: String },
 }
 
@@ -399,6 +468,7 @@ mod tests {
             cpu_quota_us: 200_000,
             cpu_period_us: DEFAULT_CPU_PERIOD_US,
             memory_max_bytes: 512 * 1024 * 1024,
+            memory_high_bytes: None,
             pids_max: 256,
             io_weight: Some(100),
         };
