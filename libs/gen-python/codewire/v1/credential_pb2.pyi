@@ -17,6 +17,7 @@ class CredentialAuthenticationKind(int, metaclass=_enum_type_wrapper.EnumTypeWra
     CREDENTIAL_AUTHENTICATION_KIND_SSH_KEY: _ClassVar[CredentialAuthenticationKind]
     CREDENTIAL_AUTHENTICATION_KIND_CLAUDE_SIGN_IN: _ClassVar[CredentialAuthenticationKind]
     CREDENTIAL_AUTHENTICATION_KIND_AWS_ACCESS_KEY: _ClassVar[CredentialAuthenticationKind]
+    CREDENTIAL_AUTHENTICATION_KIND_AWS_WEB_IDENTITY: _ClassVar[CredentialAuthenticationKind]
 
 class CredentialStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
@@ -56,6 +57,7 @@ CREDENTIAL_AUTHENTICATION_KIND_GITHUB_APP: CredentialAuthenticationKind
 CREDENTIAL_AUTHENTICATION_KIND_SSH_KEY: CredentialAuthenticationKind
 CREDENTIAL_AUTHENTICATION_KIND_CLAUDE_SIGN_IN: CredentialAuthenticationKind
 CREDENTIAL_AUTHENTICATION_KIND_AWS_ACCESS_KEY: CredentialAuthenticationKind
+CREDENTIAL_AUTHENTICATION_KIND_AWS_WEB_IDENTITY: CredentialAuthenticationKind
 CREDENTIAL_STATUS_UNSPECIFIED: CredentialStatus
 CREDENTIAL_STATUS_ACTIVE: CredentialStatus
 CREDENTIAL_STATUS_REVOKED: CredentialStatus
@@ -325,6 +327,26 @@ class AddBedrockCredentialRequest(_message.Message):
     def __init__(self, name: _Optional[str] = ..., region: _Optional[str] = ..., access_key_id: _Optional[str] = ..., secret_access_key: _Optional[bytes] = ..., expires_at_unix: _Optional[int] = ...) -> None: ...
 
 class AddBedrockCredentialResponse(_message.Message):
+    __slots__ = ("credential",)
+    CREDENTIAL_FIELD_NUMBER: _ClassVar[int]
+    credential: Credential
+    def __init__(self, credential: _Optional[_Union[Credential, _Mapping]] = ...) -> None: ...
+
+class AddBedrockOidcCredentialRequest(_message.Message):
+    __slots__ = ("name", "region", "role_arn", "session_duration_seconds", "expires_at_unix")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    REGION_FIELD_NUMBER: _ClassVar[int]
+    ROLE_ARN_FIELD_NUMBER: _ClassVar[int]
+    SESSION_DURATION_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    EXPIRES_AT_UNIX_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    region: str
+    role_arn: str
+    session_duration_seconds: int
+    expires_at_unix: int
+    def __init__(self, name: _Optional[str] = ..., region: _Optional[str] = ..., role_arn: _Optional[str] = ..., session_duration_seconds: _Optional[int] = ..., expires_at_unix: _Optional[int] = ...) -> None: ...
+
+class AddBedrockOidcCredentialResponse(_message.Message):
     __slots__ = ("credential",)
     CREDENTIAL_FIELD_NUMBER: _ClassVar[int]
     credential: Credential

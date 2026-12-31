@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .sandbox_audit_pb2 import ReportCoordinatorAccessClosedRequest, ReportCoordinatorAccessClosedResponse, ReportCoordinatorAccessOpenedRequest, ReportCoordinatorAccessOpenedResponse, ReportCredentialUsesRequest, ReportCredentialUsesResponse
+from .sandbox_audit_pb2 import MintCredentialIdentityTokenRequest, MintCredentialIdentityTokenResponse, ReportCoordinatorAccessClosedRequest, ReportCoordinatorAccessClosedResponse, ReportCoordinatorAccessOpenedRequest, ReportCoordinatorAccessOpenedResponse, ReportCredentialUsesRequest, ReportCredentialUsesResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -42,6 +42,9 @@ class SandboxAuditService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def report_coordinator_access_closed(self, request: ReportCoordinatorAccessClosedRequest, ctx: RequestContext[ReportCoordinatorAccessClosedRequest, ReportCoordinatorAccessClosedResponse]) -> ReportCoordinatorAccessClosedResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def mint_credential_identity_token(self, request: MintCredentialIdentityTokenRequest, ctx: RequestContext[MintCredentialIdentityTokenRequest, MintCredentialIdentityTokenResponse]) -> MintCredentialIdentityTokenResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -87,6 +90,16 @@ class SandboxAuditServiceASGIApplication(ConnectASGIApplication[SandboxAuditServ
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.report_coordinator_access_closed,
+                ),
+                "/codewire.internal.v1.SandboxAuditService/MintCredentialIdentityToken": Endpoint.unary(
+                    method=MethodInfo(
+                        name="MintCredentialIdentityToken",
+                        service_name="codewire.internal.v1.SandboxAuditService",
+                        input=MintCredentialIdentityTokenRequest,
+                        output=MintCredentialIdentityTokenResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.mint_credential_identity_token,
                 ),
             },
             interceptors=interceptors,
@@ -186,6 +199,26 @@ class SandboxAuditServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def mint_credential_identity_token(
+        self,
+        request: MintCredentialIdentityTokenRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> MintCredentialIdentityTokenResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="MintCredentialIdentityToken",
+                service_name="codewire.internal.v1.SandboxAuditService",
+                input=MintCredentialIdentityTokenRequest,
+                output=MintCredentialIdentityTokenResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class SandboxAuditServiceSync(Protocol):
     def report_credential_uses(self, request: ReportCredentialUsesRequest, ctx: RequestContext[ReportCredentialUsesRequest, ReportCredentialUsesResponse]) -> ReportCredentialUsesResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
@@ -194,6 +227,9 @@ class SandboxAuditServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def report_coordinator_access_closed(self, request: ReportCoordinatorAccessClosedRequest, ctx: RequestContext[ReportCoordinatorAccessClosedRequest, ReportCoordinatorAccessClosedResponse]) -> ReportCoordinatorAccessClosedResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def mint_credential_identity_token(self, request: MintCredentialIdentityTokenRequest, ctx: RequestContext[MintCredentialIdentityTokenRequest, MintCredentialIdentityTokenResponse]) -> MintCredentialIdentityTokenResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -237,6 +273,16 @@ class SandboxAuditServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.report_coordinator_access_closed,
+                ),
+                "/codewire.internal.v1.SandboxAuditService/MintCredentialIdentityToken": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="MintCredentialIdentityToken",
+                        service_name="codewire.internal.v1.SandboxAuditService",
+                        input=MintCredentialIdentityTokenRequest,
+                        output=MintCredentialIdentityTokenResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.mint_credential_identity_token,
                 ),
             },
             interceptors=interceptors,
@@ -328,6 +374,25 @@ class SandboxAuditServiceClientSync(ConnectClientSync):
                 service_name="codewire.internal.v1.SandboxAuditService",
                 input=ReportCoordinatorAccessClosedRequest,
                 output=ReportCoordinatorAccessClosedResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def mint_credential_identity_token(
+        self,
+        request: MintCredentialIdentityTokenRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> MintCredentialIdentityTokenResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="MintCredentialIdentityToken",
+                service_name="codewire.internal.v1.SandboxAuditService",
+                input=MintCredentialIdentityTokenRequest,
+                output=MintCredentialIdentityTokenResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

@@ -26,6 +26,7 @@ use codewire_egress_policy::record::Destination;
 use codewire_proto::codewire::internal::v1::__buffa::oneof::report_coordinator_access_opened_request;
 use codewire_proto::codewire::internal::v1::{
     CoordinatorAccessRole, CoordinatorAccessSurface, CredentialUse,
+    MintCredentialIdentityTokenRequest, MintCredentialIdentityTokenResponse,
     ReportCoordinatorAccessClosedRequest, ReportCoordinatorAccessClosedResponse,
     ReportCoordinatorAccessOpenedRequest, ReportCoordinatorAccessOpenedResponse,
     ReportCredentialUsesRequest, ReportCredentialUsesResponse, SandboxAuditService,
@@ -66,6 +67,9 @@ pub struct AuditReportState {
     /// Coordinator access reports dropped because the environment does not
     /// exist or the reported actor does not belong to its organization.
     pub unmatched_access: AtomicU64,
+    /// Optional proxy-only OIDC credential token minter (when sandbox identity
+    /// is enabled on orchestration).
+    pub identity: Option<Arc<crate::identity::mint::IdentityMinting>>,
 }
 
 /// The internal app with `SandboxAuditService` mounted when the runtime can
@@ -73,6 +77,7 @@ pub struct AuditReportState {
 pub fn mount(
     app: codewire_server_core::http::AppBuilder,
     api: &crate::api::ApiState,
+    identity: Option<Arc<crate::identity::mint::IdentityMinting>>,
 ) -> codewire_server_core::http::AppBuilder {
     match api.runtime.clone() {
         Some(runtime) => app.with_connect_routes(router(Arc::new(AuditReportState {
@@ -83,6 +88,7 @@ pub fn mount(
             unbound: AtomicU64::new(0),
             foreign: AtomicU64::new(0),
             unmatched_access: AtomicU64::new(0),
+            identity,
         }))),
         None => app,
     }
@@ -244,6 +250,33 @@ impl SandboxAuditService for AuditReportService {
             .await
             .map_err(access_store_unavailable)?;
         connectrpc::Response::ok(ReportCoordinatorAccessClosedResponse::default())
+    }
+
+    async fn mint_credential_identity_token(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, MintCredentialIdentityTokenRequest>,
+    ) -> ServiceResult<MintCredentialIdentityTokenResponse> {
+        self.state.credential_service(&ctx).await?;
+        let minting = self
+            .state
+            .identity
+            .as_deref()
+            .ok_or_else(|| ConnectError::unavailable("identity_unavailable"))?;
+        let request = request.to_owned_message();
+        let issued = minting
+            .mint_credential_token(
+                &request.org_id,
+                &request.credential_id,
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            .map_err(|refusal| refusal.connect())?;
+        connectrpc::Response::ok(MintCredentialIdentityTokenResponse {
+            token: (*issued.token).clone(),
+            expires_at_unix: issued.expires_at,
+            ..Default::default()
+        })
     }
 }
 

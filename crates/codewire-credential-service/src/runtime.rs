@@ -534,12 +534,17 @@ async fn run_connected(
         Arc::new(upstream.clone()),
         github_app_authorization.clone(),
     ));
+    let authenticator = authorities.kubernetes_authenticator(
+        client.clone(),
+        pool.clone(),
+        config.relay_namespace.clone(),
+    );
+    let authenticator = match &config.credential_uses {
+        Some(audit) => authenticator.with_identity_minter(Arc::new(audit.clone())),
+        None => authenticator,
+    };
     let bridge = PlatformCredentialBridgeService::new(
-        Arc::new(authorities.kubernetes_authenticator(
-            client.clone(),
-            pool.clone(),
-            config.relay_namespace.clone(),
-        )),
+        Arc::new(authenticator),
         store.clone(),
         PlatformAccessProfileStore::new(pool.clone(), builtin_provider_catalog()),
         upstream,

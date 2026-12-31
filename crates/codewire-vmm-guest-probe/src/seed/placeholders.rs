@@ -190,7 +190,14 @@ mod registry_tests {
         // `ProjectedPlaceholders` rather than the `seed=17` local VM seed
         // region (#6875).
         let hosted_only = [
-            "bedrock", "gmail", "slack", "linq", "blooio", "sendblue", "notion",
+            "bedrock",
+            "bedrock-oidc",
+            "gmail",
+            "slack",
+            "linq",
+            "blooio",
+            "sendblue",
+            "notion",
         ];
         assert_eq!(PlaceholderSlot::ALL, slots.map(|(slot, ..)| slot));
         for (slot, code, _) in slots {

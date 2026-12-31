@@ -154,6 +154,17 @@ pub trait PlatformRuntimeAuthority: Send + Sync {
         Ok(codewire_access::AvailableBoundCredentialGrants::default())
     }
 
+    /// Mint a short-lived (60s) proxy-only SPIFFE/OIDC JWT for AWS STS
+    /// `AssumeRoleWithWebIdentity` (`sub = spiffe://<trust_domain>/org/<org_id>/credential/<credential_id>`,
+    /// `aud = "sts.amazonaws.com"`).
+    async fn mint_bedrock_web_identity_token(
+        &self,
+        _org_id: &str,
+        _credential_id: &CredentialId,
+    ) -> Result<Zeroizing<String>, PlatformRuntimeError> {
+        Err(PlatformRuntimeError::Denied)
+    }
+
     /// Only recipient ciphertext for the sources already bound by the trusted
     /// authority. An identity-only test adapter remains explicitly deny-only.
     /// `application_key` is the environment's application-secret key, never
@@ -972,6 +983,26 @@ impl<A: PlatformRuntimeAuthority + 'static> BrokerLeaseProvider for PlatformBrok
             return Err(BrokerLeaseError::Denied);
         }
         self.lease(request_id, slot, permission, None).await
+    }
+
+    async fn mint_bedrock_web_identity_token(
+        &self,
+        credential_id: &CredentialId,
+        environment_id: &codewire_access::EnvironmentId,
+    ) -> Result<Zeroizing<String>, BrokerLeaseError> {
+        let session = self.session().await?;
+        if session.context.environment_id != *environment_id {
+            return Err(BrokerLeaseError::Denied);
+        }
+        let org_id = session
+            .context
+            .organization_id
+            .as_ref()
+            .ok_or(BrokerLeaseError::Denied)?;
+        self.authority
+            .mint_bedrock_web_identity_token(org_id.as_str(), credential_id)
+            .await
+            .map_err(runtime_error)
     }
 
     fn bound_secrets(&self) -> Result<&[EpochBoundSecret], BoundSecretLeaseError> {

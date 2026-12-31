@@ -3362,6 +3362,7 @@ fn auth_kind_to_str(kind: CredentialAuthKind) -> &'static str {
         CredentialAuthKind::SshKey => "ssh_key",
         CredentialAuthKind::ClaudeSignIn => "claude_sign_in",
         CredentialAuthKind::AwsAccessKey => "aws_access_key",
+        CredentialAuthKind::AwsWebIdentity => "aws_web_identity",
     }
 }
 
@@ -3374,6 +3375,7 @@ fn parse_auth_kind(value: &str) -> Result<CredentialAuthKind, LocalCredentialErr
         "ssh_key" => Ok(CredentialAuthKind::SshKey),
         "claude_sign_in" => Ok(CredentialAuthKind::ClaudeSignIn),
         "aws_access_key" => Ok(CredentialAuthKind::AwsAccessKey),
+        "aws_web_identity" => Ok(CredentialAuthKind::AwsWebIdentity),
         _ => Err(LocalCredentialError::CorruptMetadata),
     }
 }

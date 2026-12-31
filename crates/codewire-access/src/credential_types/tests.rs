@@ -266,6 +266,7 @@ fn each_type_runs_one_subcommands_flow() {
         [
             "anthropic",
             "bedrock",
+            "bedrock-oidc",
             "openai",
             "gemini",
             "amp",

@@ -147,6 +147,60 @@ async fn handle_with_receipt(
             if args.provider.as_deref().and_then(add_kind) == Some(AddKind::Bound) {
                 return bound::add_bound(client, &args, execution).await;
             }
+            if args.provider.as_deref().and_then(add_kind) == Some(AddKind::BedrockOidc) {
+                let name = args
+                    .name
+                    .as_deref()
+                    .context("credential name is required")?
+                    .trim()
+                    .to_owned();
+                anyhow::ensure!(!name.is_empty(), "credential name is required");
+                admit_cloud_name(client, "anthropic", &name, None).await?;
+                let input = super::credential_input::read_bedrock_oidc_input(
+                    args.registry.region.as_deref(),
+                    args.registry.role_arn.as_deref(),
+                    args.registry.session_duration,
+                )?;
+                let added = client
+                    .add_bedrock_oidc_credential(rpc::AddBedrockOidcCredentialRequest {
+                        name: name.clone(),
+                        region: input.region.to_owned(),
+                        role_arn: input.role_arn.clone(),
+                        session_duration_seconds: Some(input.session_duration_seconds),
+                        expires_at_unix: args.expires_at,
+                        ..Default::default()
+                    })
+                    .await;
+                let response = cloud_written(
+                    client,
+                    added,
+                    "anthropic",
+                    &name,
+                    None,
+                    "add the cloud AWS Bedrock (OIDC) credential; inspect by name before retrying an uncertain acknowledgement",
+                )
+                .await?;
+                let record = response
+                    .credential
+                    .into_option()
+                    .inspect(|record| remember_platform(record, execution))
+                    .context("Codewire omitted the credential's details")?;
+                let cred_id = record.id.clone();
+                print(&[record], OutputFormat::Text)?;
+                let account_id = codewire_access::aws_role_arn_account_id(&input.role_arn);
+                let policy_json = codewire_access::bedrock_iam_trust_policy_json(
+                    "https://identity.codewire.sh/orgs/<ORG_ID>",
+                    account_id,
+                    "sandboxes.codewire.sh",
+                    "<ORG_ID>",
+                    &cred_id,
+                    input.region,
+                );
+                eprintln!(
+                    "\nConfigure your AWS IAM role trust policy (replace <ORG_ID> with your organization ID):\n{policy_json}"
+                );
+                return Ok(());
+            }
             if args.provider.as_deref().and_then(add_kind) == Some(AddKind::Bedrock) {
                 let name = args
                     .name

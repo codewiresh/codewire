@@ -457,7 +457,9 @@ impl ManagedCredentialClients {
             CredentialAuthKind::ApiKey => Ok(self),
             CredentialAuthKind::OAuth => self.with_anthropic_subscription_token(),
             CredentialAuthKind::ClaudeSignIn => self.with_anthropic_sign_in(),
-            CredentialAuthKind::AwsAccessKey => self.with_anthropic_bedrock(),
+            CredentialAuthKind::AwsAccessKey | CredentialAuthKind::AwsWebIdentity => {
+                self.with_anthropic_bedrock()
+            }
             CredentialAuthKind::AccessToken
             | CredentialAuthKind::GitHubApp
             | CredentialAuthKind::SshKey => Err(ProjectionError::InvalidManagedClientSelection),

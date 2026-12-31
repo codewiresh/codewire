@@ -7,7 +7,7 @@
 
 use crate::{
     AMP_API_HOST, ANTHROPIC_API_HOST, ANTIGRAVITY_HOSTS, ANTIGRAVITY_OAUTH_HOST,
-    BEDROCK_RUNTIME_HOSTS, BLOOIO_API_HOST, CHATGPT_HOST, CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST,
+    BEDROCK_PROVIDER_HOSTS, BLOOIO_API_HOST, CHATGPT_HOST, CLAUDE_TOKEN_HOST, CODEX_TOKEN_HOST,
     CredentialAuthKind, GEMINI_API_HOST, GITHUB_HOSTS, GMAIL_API_HOST, GMAIL_CALENDAR_HOST,
     GOOGLE_DOCS_API_HOST, GOOGLE_SHEETS_API_HOST, HttpProvider, KIMI_HOSTS, LINQ_API_HOST,
     NOTION_API_HOST, OPENAI_API_HOST, SENDBLUE_API_HOST, SLACK_API_HOST, ZAI_HOSTS,
@@ -32,6 +32,9 @@ pub enum CredentialFlow {
     /// AWS Bedrock IAM access keys (`region`, `access_key_id`,
     /// `secret_access_key`) signed with SigV4 at the TLS front door.
     Bedrock,
+    /// Keyless AWS Bedrock SPIFFE/OIDC IAM role federation (`region`,
+    /// `role_arn`, optional STS session duration) with zero stored secrets.
+    BedrockOidc,
 }
 
 /// The `cw credentials` subcommand whose flow runs a type. `add` and
@@ -90,7 +93,7 @@ pub struct CredentialType {
 }
 
 /// Every type, in picker order.
-pub const CREDENTIAL_TYPES: [CredentialType; 21] = [
+pub const CREDENTIAL_TYPES: [CredentialType; 22] = [
     CredentialType {
         word: "codex",
         label: "Codex",
@@ -177,9 +180,24 @@ pub const CREDENTIAL_TYPES: [CredentialType; 21] = [
         flow: CredentialFlow::Bedrock,
         http: Some(HttpProvider::AnthropicBedrock),
         agent: AgentHolds::Placeholder("ANTHROPIC_CUSTOM_HEADERS"),
-        hosts: &BEDROCK_RUNTIME_HOSTS,
+        hosts: &BEDROCK_PROVIDER_HOSTS,
         detail: "AWS IAM access keys + region for Claude on Amazon Bedrock",
         how: "AWS Bedrock: commercial region and IAM access key pair from stdin",
+    },
+    CredentialType {
+        word: "bedrock-oidc",
+        label: "AWS Bedrock (OIDC)",
+        short: "Bedrock OIDC",
+        provider: "anthropic",
+        form: CredentialAuthKind::AwsWebIdentity,
+        slots: &["anthropic"],
+        verb: CredentialVerb::Add,
+        flow: CredentialFlow::BedrockOidc,
+        http: Some(HttpProvider::AnthropicBedrock),
+        agent: AgentHolds::Placeholder("ANTHROPIC_CUSTOM_HEADERS"),
+        hosts: &BEDROCK_PROVIDER_HOSTS,
+        detail: "keyless SPIFFE/OIDC IAM role + region for Claude on Amazon Bedrock",
+        how: "AWS Bedrock OIDC: commercial region and IAM role ARN (no static keys)",
     },
     CredentialType {
         word: "openai",

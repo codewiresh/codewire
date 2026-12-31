@@ -42,6 +42,9 @@ const (
 	// SandboxAuditServiceReportCoordinatorAccessClosedProcedure is the fully-qualified name of the
 	// SandboxAuditService's ReportCoordinatorAccessClosed RPC.
 	SandboxAuditServiceReportCoordinatorAccessClosedProcedure = "/codewire.internal.v1.SandboxAuditService/ReportCoordinatorAccessClosed"
+	// SandboxAuditServiceMintCredentialIdentityTokenProcedure is the fully-qualified name of the
+	// SandboxAuditService's MintCredentialIdentityToken RPC.
+	SandboxAuditServiceMintCredentialIdentityTokenProcedure = "/codewire.internal.v1.SandboxAuditService/MintCredentialIdentityToken"
 )
 
 // SandboxAuditServiceClient is a client for the codewire.internal.v1.SandboxAuditService service.
@@ -67,6 +70,11 @@ type SandboxAuditServiceClient interface {
 	// ReportCoordinatorAccessOpened. Only the coordinator may call it, with a
 	// token for the codewire.internal.coordinator.v1 audience.
 	ReportCoordinatorAccessClosed(context.Context, *connect.Request[v1.ReportCoordinatorAccessClosedRequest]) (*connect.Response[v1.ReportCoordinatorAccessClosedResponse], error)
+	// Mints a short-lived (60s) proxy-only SPIFFE/OIDC JWT for AWS STS
+	// AssumeRoleWithWebIdentity (sub spiffe://<trust_domain>/org/<org_id>/credential/<credential_id>,
+	// aud sts.amazonaws.com). Only the credential service may call it, with a
+	// token for the codewire.internal.credential-service.v1 audience.
+	MintCredentialIdentityToken(context.Context, *connect.Request[v1.MintCredentialIdentityTokenRequest]) (*connect.Response[v1.MintCredentialIdentityTokenResponse], error)
 }
 
 // NewSandboxAuditServiceClient constructs a client for the codewire.internal.v1.SandboxAuditService
@@ -98,6 +106,12 @@ func NewSandboxAuditServiceClient(httpClient connect.HTTPClient, baseURL string,
 			connect.WithSchema(sandboxAuditServiceMethods.ByName("ReportCoordinatorAccessClosed")),
 			connect.WithClientOptions(opts...),
 		),
+		mintCredentialIdentityToken: connect.NewClient[v1.MintCredentialIdentityTokenRequest, v1.MintCredentialIdentityTokenResponse](
+			httpClient,
+			baseURL+SandboxAuditServiceMintCredentialIdentityTokenProcedure,
+			connect.WithSchema(sandboxAuditServiceMethods.ByName("MintCredentialIdentityToken")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -106,6 +120,7 @@ type sandboxAuditServiceClient struct {
 	reportCredentialUses          *connect.Client[v1.ReportCredentialUsesRequest, v1.ReportCredentialUsesResponse]
 	reportCoordinatorAccessOpened *connect.Client[v1.ReportCoordinatorAccessOpenedRequest, v1.ReportCoordinatorAccessOpenedResponse]
 	reportCoordinatorAccessClosed *connect.Client[v1.ReportCoordinatorAccessClosedRequest, v1.ReportCoordinatorAccessClosedResponse]
+	mintCredentialIdentityToken   *connect.Client[v1.MintCredentialIdentityTokenRequest, v1.MintCredentialIdentityTokenResponse]
 }
 
 // ReportCredentialUses calls codewire.internal.v1.SandboxAuditService.ReportCredentialUses.
@@ -123,6 +138,12 @@ func (c *sandboxAuditServiceClient) ReportCoordinatorAccessOpened(ctx context.Co
 // codewire.internal.v1.SandboxAuditService.ReportCoordinatorAccessClosed.
 func (c *sandboxAuditServiceClient) ReportCoordinatorAccessClosed(ctx context.Context, req *connect.Request[v1.ReportCoordinatorAccessClosedRequest]) (*connect.Response[v1.ReportCoordinatorAccessClosedResponse], error) {
 	return c.reportCoordinatorAccessClosed.CallUnary(ctx, req)
+}
+
+// MintCredentialIdentityToken calls
+// codewire.internal.v1.SandboxAuditService.MintCredentialIdentityToken.
+func (c *sandboxAuditServiceClient) MintCredentialIdentityToken(ctx context.Context, req *connect.Request[v1.MintCredentialIdentityTokenRequest]) (*connect.Response[v1.MintCredentialIdentityTokenResponse], error) {
+	return c.mintCredentialIdentityToken.CallUnary(ctx, req)
 }
 
 // SandboxAuditServiceHandler is an implementation of the codewire.internal.v1.SandboxAuditService
@@ -149,6 +170,11 @@ type SandboxAuditServiceHandler interface {
 	// ReportCoordinatorAccessOpened. Only the coordinator may call it, with a
 	// token for the codewire.internal.coordinator.v1 audience.
 	ReportCoordinatorAccessClosed(context.Context, *connect.Request[v1.ReportCoordinatorAccessClosedRequest]) (*connect.Response[v1.ReportCoordinatorAccessClosedResponse], error)
+	// Mints a short-lived (60s) proxy-only SPIFFE/OIDC JWT for AWS STS
+	// AssumeRoleWithWebIdentity (sub spiffe://<trust_domain>/org/<org_id>/credential/<credential_id>,
+	// aud sts.amazonaws.com). Only the credential service may call it, with a
+	// token for the codewire.internal.credential-service.v1 audience.
+	MintCredentialIdentityToken(context.Context, *connect.Request[v1.MintCredentialIdentityTokenRequest]) (*connect.Response[v1.MintCredentialIdentityTokenResponse], error)
 }
 
 // NewSandboxAuditServiceHandler builds an HTTP handler from the service implementation. It returns
@@ -176,6 +202,12 @@ func NewSandboxAuditServiceHandler(svc SandboxAuditServiceHandler, opts ...conne
 		connect.WithSchema(sandboxAuditServiceMethods.ByName("ReportCoordinatorAccessClosed")),
 		connect.WithHandlerOptions(opts...),
 	)
+	sandboxAuditServiceMintCredentialIdentityTokenHandler := connect.NewUnaryHandler(
+		SandboxAuditServiceMintCredentialIdentityTokenProcedure,
+		svc.MintCredentialIdentityToken,
+		connect.WithSchema(sandboxAuditServiceMethods.ByName("MintCredentialIdentityToken")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.internal.v1.SandboxAuditService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case SandboxAuditServiceReportCredentialUsesProcedure:
@@ -184,6 +216,8 @@ func NewSandboxAuditServiceHandler(svc SandboxAuditServiceHandler, opts ...conne
 			sandboxAuditServiceReportCoordinatorAccessOpenedHandler.ServeHTTP(w, r)
 		case SandboxAuditServiceReportCoordinatorAccessClosedProcedure:
 			sandboxAuditServiceReportCoordinatorAccessClosedHandler.ServeHTTP(w, r)
+		case SandboxAuditServiceMintCredentialIdentityTokenProcedure:
+			sandboxAuditServiceMintCredentialIdentityTokenHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -203,4 +237,8 @@ func (UnimplementedSandboxAuditServiceHandler) ReportCoordinatorAccessOpened(con
 
 func (UnimplementedSandboxAuditServiceHandler) ReportCoordinatorAccessClosed(context.Context, *connect.Request[v1.ReportCoordinatorAccessClosedRequest]) (*connect.Response[v1.ReportCoordinatorAccessClosedResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.internal.v1.SandboxAuditService.ReportCoordinatorAccessClosed is not implemented"))
+}
+
+func (UnimplementedSandboxAuditServiceHandler) MintCredentialIdentityToken(context.Context, *connect.Request[v1.MintCredentialIdentityTokenRequest]) (*connect.Response[v1.MintCredentialIdentityTokenResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.internal.v1.SandboxAuditService.MintCredentialIdentityToken is not implemented"))
 }

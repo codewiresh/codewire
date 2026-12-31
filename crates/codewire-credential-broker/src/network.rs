@@ -22,7 +22,10 @@ use codewire_access::{
     KIMI_CN_API_HOST, KIMI_CODING_HOST, LINQ_API_HOST, NOTION_API_HOST, SENDBLUE_API_HOST,
     SLACK_API_HOST, ZAI_API_HOST,
 };
-use codewire_access::{BEDROCK_RUNTIME_HOSTS, bedrock_region_from_host, bedrock_runtime_host};
+use codewire_access::{
+    BEDROCK_PROVIDER_HOSTS, BEDROCK_RUNTIME_HOSTS, bedrock_region_from_host,
+    bedrock_region_from_sts_host, bedrock_runtime_host,
+};
 use codewire_egress_policy::intercept::InterceptBinding;
 use futures::StreamExt as _;
 use http::{HeaderMap, Method};
@@ -1004,7 +1007,9 @@ fn selected_hosts(
             }
             // The route, and the token endpoint for the broker's refresh.
             HttpProvider::AnthropicClaudeSignIn => &[ANTHROPIC_HOST, CLAUDE_TOKEN_HOST][..],
-            HttpProvider::AnthropicBedrock => &BEDROCK_RUNTIME_HOSTS[..],
+            // Both runtime inference hosts and regional AWS STS hosts for
+            // proxy-side AssumeRoleWithWebIdentity exchanges.
+            HttpProvider::AnthropicBedrock => &BEDROCK_PROVIDER_HOSTS[..],
             // The code exchange and the one OAuth profile read.
             HttpProvider::ClaudeSignInEnrollment => &[ANTHROPIC_HOST, CLAUDE_TOKEN_HOST][..],
             HttpProvider::GeminiApiKey => &[GEMINI_API_HOST][..],
@@ -1115,6 +1120,12 @@ fn validate_target(
         }
         Some(host) if bedrock_region_from_host(host).is_some() => {
             selected.contains(&HttpProvider::AnthropicBedrock) && transparent_method(method)
+        }
+        Some(host) if bedrock_region_from_sts_host(host).is_some() => {
+            selected.contains(&HttpProvider::AnthropicBedrock)
+                && *method == Method::POST
+                && target.path() == "/"
+                && target.query().is_none()
         }
         Some(ANTIGRAVITY_DAILY_HOST | ANTIGRAVITY_PROD_HOST) => {
             selected.contains(&HttpProvider::AntigravityOAuth) && transparent_method(method)

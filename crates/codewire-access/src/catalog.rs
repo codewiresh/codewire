@@ -131,6 +131,7 @@ pub fn builtin_provider_catalog() -> ProviderCatalog {
                 CredentialAuthKind::ApiKey,
                 CredentialAuthKind::ClaudeSignIn,
                 CredentialAuthKind::AwsAccessKey,
+                CredentialAuthKind::AwsWebIdentity,
             ]),
             capabilities: BTreeMap::from([(
                 CapabilitySlot::anthropic(),
@@ -140,6 +141,7 @@ pub fn builtin_provider_catalog() -> ProviderCatalog {
                         CredentialAuthKind::ApiKey,
                         CredentialAuthKind::ClaudeSignIn,
                         CredentialAuthKind::AwsAccessKey,
+                        CredentialAuthKind::AwsWebIdentity,
                     ]),
                     permissions: BTreeSet::from([
                         GrantPermission {
@@ -558,6 +560,7 @@ mod tests {
                 CredentialAuthKind::ApiKey,
                 CredentialAuthKind::ClaudeSignIn,
                 CredentialAuthKind::AwsAccessKey,
+                CredentialAuthKind::AwsWebIdentity,
             ])
         );
         assert_eq!(
@@ -568,6 +571,7 @@ mod tests {
                     CredentialAuthKind::ApiKey,
                     CredentialAuthKind::ClaudeSignIn,
                     CredentialAuthKind::AwsAccessKey,
+                    CredentialAuthKind::AwsWebIdentity,
                 ],
                 &[
                     ("messages", "anthropic-api"),

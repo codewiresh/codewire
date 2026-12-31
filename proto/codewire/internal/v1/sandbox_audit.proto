@@ -32,6 +32,12 @@ service SandboxAuditService {
   // ReportCoordinatorAccessOpened. Only the coordinator may call it, with a
   // token for the codewire.internal.coordinator.v1 audience.
   rpc ReportCoordinatorAccessClosed(ReportCoordinatorAccessClosedRequest) returns (ReportCoordinatorAccessClosedResponse);
+
+  // Mints a short-lived (60s) proxy-only SPIFFE/OIDC JWT for AWS STS
+  // AssumeRoleWithWebIdentity (sub spiffe://<trust_domain>/org/<org_id>/credential/<credential_id>,
+  // aud sts.amazonaws.com). Only the credential service may call it, with a
+  // token for the codewire.internal.credential-service.v1 audience.
+  rpc MintCredentialIdentityToken(MintCredentialIdentityTokenRequest) returns (MintCredentialIdentityTokenResponse);
 }
 
 message ReportCredentialUsesRequest {
@@ -114,3 +120,13 @@ message ReportCoordinatorAccessClosedRequest {
 }
 
 message ReportCoordinatorAccessClosedResponse {}
+
+message MintCredentialIdentityTokenRequest {
+  string org_id = 1;
+  string credential_id = 2;
+}
+
+message MintCredentialIdentityTokenResponse {
+  string token = 1 [debug_redact = true];
+  int64 expires_at_unix = 2;
+}

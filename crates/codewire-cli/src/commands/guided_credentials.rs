@@ -950,6 +950,7 @@ mod tests {
             [
                 ("anthropic", "Anthropic API key"),
                 ("bedrock", "AWS Bedrock"),
+                ("bedrock-oidc", "AWS Bedrock (OIDC)"),
                 ("openai", "OpenAI API key"),
                 ("gemini", "Gemini API key"),
                 ("amp", "Amp API key"),
@@ -1103,11 +1104,15 @@ mod tests {
                     "AWS Bedrock",
                     "AWS IAM access keys + region for Claude on Amazon Bedrock"
                 ),
+                (
+                    "AWS Bedrock (OIDC)",
+                    "keyless SPIFFE/OIDC IAM role + region for Claude on Amazon Bedrock"
+                ),
             ]
         );
         assert_eq!(
             set_slot_detail("anthropic"),
-            "Claude (token) or Anthropic API key or AWS Bedrock"
+            "Claude (token) or Anthropic API key or AWS Bedrock or AWS Bedrock (OIDC)"
         );
     }
 

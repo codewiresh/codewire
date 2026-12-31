@@ -24,7 +24,7 @@ use crate::commands::{CredentialGenerateArgs, CredentialsCommand, OutputFormat};
 
 /// The type positional's help, the same for both verbs: every picker type's
 /// word, in picker order.
-pub(in crate::commands) const TYPE_HELP: &str = "codex, github, claude-token, anthropic, bedrock, openai, gemini, amp, kimi, zai, antigravity, ssh, registry or bound";
+pub(in crate::commands) const TYPE_HELP: &str = "codex, github, claude-token, anthropic, bedrock, bedrock-oidc, openai, gemini, amp, kimi, zai, antigravity, ssh, registry or bound";
 pub(in crate::commands) const KEY_FILE_HELP: &str = "OpenSSH private-key file to import, for ssh";
 pub(in crate::commands) const YES_HELP: &str = "Confirm reconnecting an existing named credential";
 /// `add`'s and `connect`'s one help line: what each of the registry's flows
@@ -91,9 +91,21 @@ pub(crate) struct RegistryAddArgs {
     #[arg(
         long,
         value_name = "REGION",
-        help = "Commercial AWS Bedrock region (for example us-east-1), for bedrock"
+        help = "Commercial AWS Bedrock region (for example us-east-1), for bedrock or bedrock-oidc"
     )]
     pub(crate) region: Option<String>,
+    #[arg(
+        long = "role-arn",
+        value_name = "ARN",
+        help = "AWS IAM role ARN for keyless SPIFFE/OIDC federation, for bedrock-oidc"
+    )]
+    pub(crate) role_arn: Option<String>,
+    #[arg(
+        long = "session-duration",
+        value_name = "SECONDS",
+        help = "AWS STS session duration in seconds (900..=3600, default 900), for bedrock-oidc"
+    )]
+    pub(crate) session_duration: Option<u32>,
 }
 
 impl RegistryAddArgs {
@@ -109,6 +121,14 @@ impl RegistryAddArgs {
             "--token-endpoint doesn't apply to {label}"
         );
         anyhow::ensure!(self.region.is_none(), "--region doesn't apply to {label}");
+        anyhow::ensure!(
+            self.role_arn.is_none(),
+            "--role-arn doesn't apply to {label}"
+        );
+        anyhow::ensure!(
+            self.session_duration.is_none(),
+            "--session-duration doesn't apply to {label}"
+        );
         self.ensure_registry_only(label)
     }
 
@@ -119,6 +139,14 @@ impl RegistryAddArgs {
         anyhow::ensure!(self.env_var.is_none(), "--env-var doesn't apply to {label}");
         anyhow::ensure!(self.prefix.is_none(), "--prefix doesn't apply to {label}");
         anyhow::ensure!(self.region.is_none(), "--region doesn't apply to {label}");
+        anyhow::ensure!(
+            self.role_arn.is_none(),
+            "--role-arn doesn't apply to {label}"
+        );
+        anyhow::ensure!(
+            self.session_duration.is_none(),
+            "--session-duration doesn't apply to {label}"
+        );
         Ok(())
     }
 
@@ -129,10 +157,45 @@ impl RegistryAddArgs {
             "--token-endpoint doesn't apply to {label}"
         );
         anyhow::ensure!(self.region.is_none(), "--region doesn't apply to {label}");
+        anyhow::ensure!(
+            self.role_arn.is_none(),
+            "--role-arn doesn't apply to {label}"
+        );
+        anyhow::ensure!(
+            self.session_duration.is_none(),
+            "--session-duration doesn't apply to {label}"
+        );
         Ok(())
     }
 
     pub(crate) fn ensure_bedrock_only(&self, label: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(self.preset.is_none(), "--preset doesn't apply to {label}");
+        anyhow::ensure!(self.hosts.is_empty(), "--host doesn't apply to {label}");
+        anyhow::ensure!(
+            self.username.is_none(),
+            "--username doesn't apply to {label}"
+        );
+        anyhow::ensure!(
+            self.token_endpoint.is_none(),
+            "--token-endpoint doesn't apply to {label}"
+        );
+        anyhow::ensure!(!self.basic, "--basic doesn't apply to {label}");
+        anyhow::ensure!(self.headers.is_empty(), "--header doesn't apply to {label}");
+        anyhow::ensure!(self.scheme.is_none(), "--scheme doesn't apply to {label}");
+        anyhow::ensure!(self.env_var.is_none(), "--env-var doesn't apply to {label}");
+        anyhow::ensure!(self.prefix.is_none(), "--prefix doesn't apply to {label}");
+        anyhow::ensure!(
+            self.role_arn.is_none(),
+            "--role-arn doesn't apply to {label}"
+        );
+        anyhow::ensure!(
+            self.session_duration.is_none(),
+            "--session-duration doesn't apply to {label}"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn ensure_bedrock_oidc_only(&self, label: &str) -> anyhow::Result<()> {
         anyhow::ensure!(self.preset.is_none(), "--preset doesn't apply to {label}");
         anyhow::ensure!(self.hosts.is_empty(), "--host doesn't apply to {label}");
         anyhow::ensure!(
@@ -335,6 +398,14 @@ pub(in crate::commands) fn route(command: &mut CredentialsCommand) -> anyhow::Re
                 }
                 CredentialFlow::Bedrock => {
                     typed.registry.ensure_bedrock_only(row.label)?;
+                    anyhow::ensure!(
+                        typed.account_hint.is_none(),
+                        "--account-hint doesn't apply to {}",
+                        row.label
+                    );
+                }
+                CredentialFlow::BedrockOidc => {
+                    typed.registry.ensure_bedrock_oidc_only(row.label)?;
                     anyhow::ensure!(
                         typed.account_hint.is_none(),
                         "--account-hint doesn't apply to {}",

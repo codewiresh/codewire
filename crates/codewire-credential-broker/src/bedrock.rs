@@ -21,9 +21,8 @@ use aws_sigv4::http_request::{
 use aws_sigv4::sign::v4;
 use aws_smithy_runtime_api::client::identity::Identity;
 use codewire_access::{
-    BEDROCK_AUTH_HEADER, CredentialAuthKind, CredentialStatus, bedrock_region_from_host,
-    bedrock_runtime_host, validate_aws_access_key_id, validate_aws_secret_access_key,
-    validate_bedrock_region,
+    BEDROCK_AUTH_HEADER, CredentialStatus, bedrock_region_from_host, bedrock_runtime_host,
+    validate_aws_access_key_id, validate_aws_secret_access_key, validate_bedrock_region,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use serde::{Deserialize, Serialize};
@@ -91,6 +90,14 @@ impl BedrockMaterial {
         self.validate()?;
         serde_json::to_vec(self).map_err(|_| CredentialBrokerError::InvalidCredentialMaterial)
     }
+
+    pub(crate) fn clone_for_signing(&self) -> Self {
+        Self {
+            access_key_id: self.access_key_id.clone(),
+            secret_access_key: self.secret_access_key.clone(),
+            session_token: self.session_token.clone(),
+        }
+    }
 }
 
 /// Immutable AWS Bedrock SigV4 adapter.
@@ -154,43 +161,116 @@ impl BedrockAdapter {
             .ok_or(CredentialBrokerError::InvalidProviderPolicy)?;
         let base_url = format!("https://{pinned_host}");
         let target = validated.request.target(&base_url)?;
-        let mut headers = strip_bedrock_request_headers(&validated.request);
+        let headers = strip_bedrock_request_headers(&validated.request);
         let body = validated.request.body;
 
         lease.with_material(|raw| {
             let material = BedrockMaterial::from_json_bytes(raw)?;
-            let credentials = Credentials::new(
-                material.access_key_id.clone(),
-                material.secret_access_key.clone(),
-                material.session_token.clone(),
-                None,
-                "codewire-bedrock-broker",
-            );
-            sign_bedrock_request(
-                &validated.request.method,
-                &target,
-                &mut headers,
-                &body,
-                &credentials,
-                credential_region,
-                signing_time,
-            )?;
-
-            let header_redaction = build_header_redaction(&material);
-            let body_redaction = build_streaming_redaction(&material);
-            Ok(PreparedBedrockRequest {
-                method: validated.request.method,
+            prepare_with_material(
+                validated.request.method,
                 target,
                 headers,
                 body,
-                response: PreparedBedrockResponse {
-                    header_redaction,
-                    body_redaction,
-                    max_body_bytes: MAX_RESPONSE_BYTES,
-                },
-            })
+                &material,
+                credential_region,
+                signing_time,
+            )
         })
     }
+
+    /// Sign a validated Bedrock request using already-exchanged short-lived
+    /// AWS STS credentials (`CredentialAuthKind::AwsWebIdentity`), after the
+    /// caller has already validated and consumed the lease.
+    pub fn prepare_validated_web_identity(
+        &self,
+        credential_region: &'static str,
+        validated: ValidatedBedrockRequest,
+        material: &BedrockMaterial,
+    ) -> Result<PreparedBedrockRequest, CredentialBrokerError> {
+        self.prepare_validated_web_identity_at(
+            credential_region,
+            validated,
+            material,
+            SystemTime::now(),
+        )
+    }
+
+    /// [`Self::prepare_validated_web_identity`] with an explicit signing
+    /// timestamp for deterministic SigV4 golden tests.
+    pub fn prepare_validated_web_identity_at(
+        &self,
+        credential_region: &'static str,
+        validated: ValidatedBedrockRequest,
+        material: &BedrockMaterial,
+        signing_time: SystemTime,
+    ) -> Result<PreparedBedrockRequest, CredentialBrokerError> {
+        if credential_region != validated.region {
+            return Err(CredentialBrokerError::RequestDenied);
+        }
+        if validated.request.method != Method::POST || validated.request.query.is_some() {
+            return Err(CredentialBrokerError::RequestDenied);
+        }
+        validate_bedrock_inference_path(&validated.request.path)?;
+        material.validate()?;
+
+        let pinned_host = bedrock_runtime_host(credential_region)
+            .ok_or(CredentialBrokerError::InvalidProviderPolicy)?;
+        let base_url = format!("https://{pinned_host}");
+        let target = validated.request.target(&base_url)?;
+        let headers = strip_bedrock_request_headers(&validated.request);
+        let body = validated.request.body;
+
+        prepare_with_material(
+            validated.request.method,
+            target,
+            headers,
+            body,
+            material,
+            credential_region,
+            signing_time,
+        )
+    }
+}
+
+fn prepare_with_material(
+    method: Method,
+    target: Url,
+    mut headers: HeaderMap,
+    body: Vec<u8>,
+    material: &BedrockMaterial,
+    credential_region: &'static str,
+    signing_time: SystemTime,
+) -> Result<PreparedBedrockRequest, CredentialBrokerError> {
+    let credentials = Credentials::new(
+        material.access_key_id.clone(),
+        material.secret_access_key.clone(),
+        material.session_token.clone(),
+        None,
+        "codewire-bedrock-broker",
+    );
+    sign_bedrock_request(
+        &method,
+        &target,
+        &mut headers,
+        &body,
+        &credentials,
+        credential_region,
+        signing_time,
+    )?;
+
+    let header_redaction = build_header_redaction(material);
+    let body_redaction = build_streaming_redaction(material);
+    Ok(PreparedBedrockRequest {
+        method,
+        target,
+        headers,
+        body,
+        response: PreparedBedrockResponse {
+            header_redaction,
+            body_redaction,
+            max_body_bytes: MAX_RESPONSE_BYTES,
+        },
+    })
 }
 
 /// Credential-free validated Bedrock request bound to its intercepted region.
@@ -458,7 +538,7 @@ fn decode_model_id_segment(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-fn validate_lease(
+pub(crate) fn validate_lease(
     lease: &impl BrokerCredentialLease,
 ) -> Result<&'static str, CredentialBrokerError> {
     let metadata = lease.credential_metadata();
@@ -469,7 +549,7 @@ fn validate_lease(
         .map_err(|_| CredentialBrokerError::UnsupportedLease)?
         .as_secs();
     if metadata.provider.as_str() != PROVIDER
-        || metadata.authentication_kind != CredentialAuthKind::AwsAccessKey
+        || !metadata.authentication_kind.is_aws_bedrock()
         || metadata.status != CredentialStatus::Active
         || metadata.revocation_generation == 0
         || metadata.revocation_generation != grant.credential_revocation_generation
@@ -503,9 +583,9 @@ mod tests {
     use std::time::Duration;
 
     use codewire_access::{
-        BrokerOperationId, BrokerRouteId, CapabilitySlot, CredentialId, CredentialMetadata,
-        DerivedGrant, EnvironmentId, GrantPermission, GrantProfile, Owner, OwnerId, Placement,
-        ProviderId,
+        BrokerOperationId, BrokerRouteId, CapabilitySlot, CredentialAuthKind, CredentialId,
+        CredentialMetadata, DerivedGrant, EnvironmentId, GrantPermission, GrantProfile, Owner,
+        OwnerId, Placement, ProviderId,
     };
     use sha2::{Digest, Sha256};
 

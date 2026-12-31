@@ -31,8 +31,8 @@ use super::audience::CanonicalAudience;
 use super::config::{IdentitySettings, IssuerBase, MintingSwitch, SignerConfig};
 use super::keys::{KeySet, SigningKey, SigningRefusal};
 use super::token::{
-    LOCAL_MAX_LIFETIME_SECONDS, SubjectFacts, TokenPlacement, TokenSubject, TrustDomain,
-    UnsignedToken, new_jti,
+    CredentialTokenSubject, LOCAL_MAX_LIFETIME_SECONDS, SubjectFacts, TokenPlacement, TokenSubject,
+    TrustDomain, UnsignedToken, new_jti,
 };
 use super::transit::{JwsSignature, TransitError, TransitKeyClient};
 use breaker::CircuitBreaker;
@@ -523,6 +523,102 @@ impl IdentityMinting {
             kid,
             placement = "local",
             "local sandbox identity token minted"
+        );
+        Ok(IssuedToken { token, expires_at })
+    }
+
+    /// Mint a short-lived (60s) proxy-only SPIFFE/OIDC JWT for AWS STS
+    /// `AssumeRoleWithWebIdentity` (`sub = spiffe://<trust_domain>/org/<org_id>/credential/<credential_id>`,
+    /// `aud = "sts.amazonaws.com"`).
+    ///
+    /// Structurally disjoint from guest sandbox tokens (`/sandbox/<env_id>`):
+    /// never cached in the guest token cache and never handed to a guest VM.
+    pub async fn mint_credential_token(
+        &self,
+        org_id: &str,
+        credential_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<IssuedToken, MintRefusal> {
+        if !self.breaker.allows(std::time::Instant::now()) {
+            return Err(MintRefusal::IdentityUnavailable);
+        }
+        let valid_id = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        };
+        if !valid_id(org_id) || !valid_id(credential_id) {
+            return Err(MintRefusal::InvalidTarget);
+        }
+        if !self.limits.admit_org(org_id) {
+            return Err(MintRefusal::ResourceExhausted);
+        }
+        let Some((standing, org_stopped)) = self
+            .store
+            .org_credential_standing(org_id)
+            .await
+            .map_err(|_| MintRefusal::IdentityUnavailable)?
+        else {
+            return Err(MintRefusal::IdentityStopped);
+        };
+        if standing != OrgStanding::Active || org_stopped {
+            return Err(MintRefusal::IdentityStopped);
+        }
+
+        let subject = CredentialTokenSubject::new(
+            &self.issuer_base,
+            &self.trust_domain,
+            org_id,
+            credential_id,
+        );
+        let issued_at = now.unix_timestamp();
+        let signing_key = self.signing_key(now).await?;
+        let jti = new_jti().map_err(|_| MintRefusal::IdentityUnavailable)?;
+        let unsigned = UnsignedToken::new_credential(&subject, signing_key, issued_at, &jti);
+        let signature = match self
+            .signer
+            .sign(signing_key, unsigned.signing_input())
+            .await
+        {
+            Ok(signature) => {
+                self.breaker.signed();
+                signature
+            }
+            Err(error) => {
+                self.breaker.failed(std::time::Instant::now());
+                tracing::warn!(
+                    error = %error,
+                    org_id,
+                    credential_id,
+                    "credential identity signing failed"
+                );
+                return Err(MintRefusal::IdentityUnavailable);
+            }
+        };
+        let expires_at = unsigned.expires_at();
+        let kid = signing_key.kid();
+        self.store
+            .record(&MintRecord {
+                jti,
+                environment_id: format!("credential:{credential_id}"),
+                org_id: org_id.to_owned(),
+                audience: subject.aud().to_owned(),
+                kid: kid.clone(),
+                groups_version: 0,
+                audience_version: 0,
+                minted_at: now,
+            })
+            .await
+            .map_err(|_| MintRefusal::IdentityUnavailable)?;
+        let token = unsigned.signed(&signature);
+        tracing::info!(
+            org_id,
+            credential_id,
+            audience = subject.aud(),
+            kid,
+            "proxy-only credential identity token minted"
         );
         Ok(IssuedToken { token, expires_at })
     }

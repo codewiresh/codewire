@@ -568,6 +568,7 @@ where
         &self,
         intercepted_host: &'static str,
         request: ValidatedGuestRequest,
+        session: &FrontDoorSession,
     ) -> Result<BrokerHttpResponse, BrokerRequestError> {
         if query_carries_placeholder_tag(request.query.as_deref()) {
             return Err(BrokerRequestError::InvalidRequest);
@@ -597,7 +598,7 @@ where
         }
         let operation = BrokerOperationId::parse(crate::bedrock::OPERATION)
             .map_err(|_| BrokerRequestError::InvalidRequest)?;
-        let lease = self
+        let lease = match self
             .leases
             .lease_operation(
                 request.request_id,
@@ -606,9 +607,21 @@ where
                 request.route.clone(),
             )
             .await
-            .map_err(map_lease_error)?;
-        validate_http_lease_coordinates(&lease, &request.slot, &operation, &request.route)?;
+        {
+            Ok(lease) => lease,
+            Err(error) => {
+                session.aws_sts.clear();
+                return Err(map_lease_error(error));
+            }
+        };
+        if let Err(error) =
+            validate_http_lease_coordinates(&lease, &request.slot, &operation, &request.route)
+        {
+            session.aws_sts.clear();
+            return Err(error);
+        }
         if lease.placeholder_failed() {
+            session.aws_sts.clear();
             drop(lease);
             return Err(BrokerRequestError::AuthorityUnavailable);
         }
@@ -621,18 +634,93 @@ where
             drop(lease);
             return self.forward_bedrock(validated).await;
         }
-        self.serve_bedrock(lease, validated).await
+        self.serve_bedrock(lease, validated, session).await
     }
 
     async fn serve_bedrock(
         &self,
         lease: P::Lease,
         validated: ValidatedBedrockRequest,
+        session: &FrontDoorSession,
     ) -> Result<BrokerHttpResponse, BrokerRequestError> {
-        let prepared = self
-            .bedrock_adapter
-            .prepare_validated(lease, validated)
-            .map_err(map_adapter_error)?;
+        let prepared = if lease.credential_metadata().authentication_kind
+            == CredentialAuthKind::AwsWebIdentity
+        {
+            let credential_id = lease.credential_metadata().id.clone();
+            let region = match crate::bedrock::validate_lease(&lease) {
+                Ok(region) => region,
+                Err(error) => {
+                    session.aws_sts.evict_credential(&credential_id);
+                    return Err(map_adapter_error(error));
+                }
+            };
+            if region != validated.region() {
+                session.aws_sts.evict_credential(&credential_id);
+                return Err(BrokerRequestError::Denied);
+            }
+            let revocation_generation = lease.credential_metadata().revocation_generation;
+            let environment_id = lease.grant().environment_id.clone();
+            // Consume and drop the lease before awaiting STS exchange.
+            let config = lease
+                .with_material(|raw| {
+                    crate::bedrock_sts::BedrockWebIdentityMaterial::from_json_bytes(raw)
+                })
+                .map_err(|error| {
+                    session.aws_sts.evict_credential(&credential_id);
+                    map_adapter_error(error)
+                })?;
+            let role_session_name =
+                codewire_access::bedrock_role_session_name(environment_id.as_str());
+            let sts_material = session
+                .aws_sts
+                .get_or_refresh(
+                    &credential_id,
+                    revocation_generation,
+                    region,
+                    &config.role_arn,
+                    Instant::now(),
+                    || async {
+                        let jwt = self
+                            .leases
+                            .mint_bedrock_web_identity_token(&credential_id, &environment_id)
+                            .await
+                            .map_err(map_lease_error)?;
+                        crate::bedrock_sts::exchange_assume_role_with_web_identity(
+                            self.upstream.as_ref(),
+                            region,
+                            &config.role_arn,
+                            &role_session_name,
+                            jwt.as_str(),
+                            config.session_duration_seconds,
+                            std::time::SystemTime::now(),
+                            Instant::now(),
+                        )
+                        .await
+                        .map_err(|error| match error {
+                            crate::bedrock_sts::StsExchangeError::InvalidInput => {
+                                BrokerRequestError::InvalidRequest
+                            }
+                            crate::bedrock_sts::StsExchangeError::Upstream(upstream) => {
+                                map_upstream_error(upstream)
+                            }
+                            crate::bedrock_sts::StsExchangeError::Rejected => {
+                                BrokerRequestError::Denied
+                            }
+                            crate::bedrock_sts::StsExchangeError::InvalidResponse => {
+                                BrokerRequestError::UpstreamFailed
+                            }
+                        })
+                    },
+                )
+                .await?;
+            self.bedrock_adapter
+                .prepare_validated_web_identity(region, validated, &sts_material)
+                .map_err(map_adapter_error)?
+        } else {
+            self.bedrock_adapter
+                .prepare_validated(lease, validated)
+                .map_err(map_adapter_error)?
+        };
         let (method, target, headers, body, policy) = prepared.into_parts();
         let response = timing::timed(
             Phase::Provider,

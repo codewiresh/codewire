@@ -2202,6 +2202,7 @@ fn auth_kind_from_proto(value: i32) -> Result<CredentialAuthKind, Status> {
         Ok(CredentialAuthenticationKind::SshKey) => Ok(CredentialAuthKind::SshKey),
         Ok(CredentialAuthenticationKind::ClaudeSignIn) => Ok(CredentialAuthKind::ClaudeSignIn),
         Ok(CredentialAuthenticationKind::AwsAccessKey) => Ok(CredentialAuthKind::AwsAccessKey),
+        Ok(CredentialAuthenticationKind::AwsWebIdentity) => Ok(CredentialAuthKind::AwsWebIdentity),
         Ok(CredentialAuthenticationKind::Unspecified) | Err(_) => Err(Status::invalid_argument(
             "invalid credential authentication kind",
         )),
@@ -2217,6 +2218,7 @@ pub(crate) fn auth_kind_to_proto(value: CredentialAuthKind) -> CredentialAuthent
         CredentialAuthKind::SshKey => CredentialAuthenticationKind::SshKey,
         CredentialAuthKind::ClaudeSignIn => CredentialAuthenticationKind::ClaudeSignIn,
         CredentialAuthKind::AwsAccessKey => CredentialAuthenticationKind::AwsAccessKey,
+        CredentialAuthKind::AwsWebIdentity => CredentialAuthenticationKind::AwsWebIdentity,
     }
 }
 

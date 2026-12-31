@@ -472,6 +472,70 @@ impl CredentialMutationOwner {
         }
     }
 
+    /// Store a keyless AWS Bedrock SPIFFE/OIDC IAM role configuration
+    /// (`role_arn`, validated commercial region, optional STS session duration)
+    /// as the `anthropic` provider's `AwsWebIdentity` kind. Zero static AWS
+    /// secrets are stored.
+    async fn add_bedrock_oidc(
+        &self,
+        authority: CredentialMutationAuthority,
+        name: String,
+        region: String,
+        role_arn: String,
+        session_duration_seconds: Option<u32>,
+        expires_at_unix: Option<u64>,
+    ) -> Result<CredentialMetadata, Error> {
+        validate_name(&name)?;
+        validate_new_name(&name)?;
+        if expires_at_unix.is_some_and(|expiry| expiry > i64::MAX as u64) {
+            return Err(Error::InvalidInput);
+        }
+        let region =
+            codewire_access::validate_bedrock_region(&region).map_err(|_| Error::InvalidInput)?;
+        let duration = session_duration_seconds
+            .unwrap_or(codewire_access::BEDROCK_OIDC_DEFAULT_SESSION_DURATION_SECONDS);
+        let encoded = codewire_credential_broker::bedrock_sts::BedrockWebIdentityMaterial {
+            role_arn,
+            session_duration_seconds: duration,
+        }
+        .to_json_bytes()
+        .map_err(|_| Error::InvalidInput)?;
+        let material = ProtectedValue::new(encoded).map_err(|_| Error::InvalidInput)?;
+        let registration = CredentialRegistration {
+            provider: ProviderId::parse("anthropic").map_err(|_| Error::InvalidInput)?,
+            authentication_kind: CredentialAuthKind::AwsWebIdentity,
+            display_name: name,
+            account_hint: Some(region.to_owned()),
+            expires_at_unix,
+        };
+        let scope = Scope::new(
+            authority,
+            self.stop.child_token(),
+            self.shared.mutation_timeout,
+        )?;
+        let deadline = scope.deadline;
+        let cancelled = scope.cancel.clone();
+        let _guard = cancelled.clone().drop_guard();
+        let (sender, receiver) = oneshot::channel();
+        {
+            let accepting = self.accepting.lock().map_err(|_| Error::Unavailable)?;
+            let permit = self.admit(*accepting)?;
+            let shared = self.shared.clone();
+            self.workers.spawn(async move {
+                let _permit = permit;
+                let result =
+                    publication::add_api_key(&shared, &scope, registration, material).await;
+                let _ = sender.send(result);
+            });
+        }
+        tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => Err(Error::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(Error::PublicationUnknown),
+            result = receiver => result.map_err(|_| Error::PublicationUnknown)?,
+        }
+    }
+
     /// Store a pasted Claude subscription token as the anthropic provider's
     /// OAuth kind, or replace the exact named existing one. The owner ran
     /// `claude setup-token`; no provider call is made here.

@@ -18,7 +18,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use codewire_credential_broker::credential_uses::{BindingUses, CredentialUses};
 use codewire_proto::codewire::internal::v1::{
-    CredentialUse, ReportCredentialUsesRequest, SandboxAuditServiceClient,
+    CredentialUse, MintCredentialIdentityTokenRequest, ReportCredentialUsesRequest,
+    SandboxAuditServiceClient,
 };
 use codewire_tls::ConnectOriginTransport;
 use connectrpc::ErrorCode;
@@ -154,6 +155,55 @@ impl UseReports for OrchestrationAudit {
             .await
             .map(drop)
             .map_err(|error| failure(error.code))
+    }
+}
+
+#[async_trait]
+impl crate::authority::CredentialIdentityMinter for OrchestrationAudit {
+    async fn mint_credential_identity_token(
+        &self,
+        org_id: &str,
+        credential_id: &str,
+    ) -> Result<Zeroizing<String>, codewire_credential_broker::platform::PlatformRuntimeError> {
+        use codewire_credential_broker::platform::PlatformRuntimeError;
+        let uri: http::Uri = self
+            .url
+            .parse()
+            .map_err(|_| PlatformRuntimeError::Unavailable)?;
+        let config = ClientConfig::new(uri).with_default_timeout(CALL_TIMEOUT);
+        let transport = ConnectOriginTransport::for_origin(&self.url, &self.roots)
+            .map_err(|_| PlatformRuntimeError::Unavailable)?;
+        let token = Zeroizing::new(
+            std::fs::read_to_string(&self.token_path)
+                .map_err(|_| PlatformRuntimeError::Unavailable)?,
+        );
+        let mut bearer = HeaderValue::from_str(&format!("Bearer {}", token.trim()))
+            .map_err(|_| PlatformRuntimeError::Unavailable)?;
+        bearer.set_sensitive(true);
+        let options = CallOptions::default()
+            .try_with_header(AUTHORIZATION, bearer)
+            .map_err(|_| PlatformRuntimeError::Unavailable)?;
+        let response = SandboxAuditServiceClient::new(transport, config)
+            .mint_credential_identity_token_with_options(
+                MintCredentialIdentityTokenRequest {
+                    org_id: org_id.to_owned(),
+                    credential_id: credential_id.to_owned(),
+                    ..Default::default()
+                },
+                options,
+            )
+            .await
+            .map_err(|error| match error.code {
+                ErrorCode::PermissionDenied | ErrorCode::InvalidArgument => {
+                    PlatformRuntimeError::Denied
+                }
+                _ => PlatformRuntimeError::Unavailable,
+            })?;
+        let jwt = Zeroizing::new(response.into_owned().token);
+        if jwt.is_empty() {
+            return Err(PlatformRuntimeError::Unavailable);
+        }
+        Ok(jwt)
     }
 }
 

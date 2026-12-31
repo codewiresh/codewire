@@ -467,3 +467,318 @@ fn bedrock_swap_carrier_admits_placeholder_forwards_user_sigv4_and_refuses_confl
         );
     }
 }
+
+#[tokio::test]
+async fn swap_bedrock_oidc_exchanges_minted_jwt_caches_and_clears_on_lease_failure() {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use codewire_access::{
+        BEDROCK_AUTH_HEADER, BrokerOperationId, BrokerRouteId, CapabilitySlot, CredentialAuthKind,
+        CredentialId, CredentialMetadata, CredentialPlaceholder, CredentialStatus, DerivedGrant,
+        EnvironmentId, GrantPermission, GrantProfile, Owner, OwnerId, Placement, ProviderId,
+    };
+    use futures::stream;
+    use http::{HeaderMap, HeaderValue, Method, StatusCode};
+    use zeroize::Zeroizing;
+
+    use crate::bedrock_sts::BedrockWebIdentityMaterial;
+    use crate::commit_failure::CommitFailure;
+    use crate::runtime::{
+        BrokerCredentialRefreshRequest, BrokerLeaseError, BrokerLeaseProvider,
+        BrokerRefreshAdmission, BrokerRefreshError, BrokerRequestError, BrokerUpstreamError,
+        BrokerUpstreamRequest, BrokerUpstreamResponse, BrokerUpstreamTransport, FrontDoorSession,
+        OpenAiBroker,
+    };
+    use crate::{BrokerCredentialLease, CanonicalCodexOAuthBundle};
+
+    struct OidcLease {
+        metadata: CredentialMetadata,
+        grant: DerivedGrant,
+        permission: GrantPermission,
+        material: Vec<u8>,
+        placeholder: CredentialPlaceholder,
+    }
+
+    impl BrokerCredentialLease for OidcLease {
+        fn credential_metadata(&self) -> &CredentialMetadata {
+            &self.metadata
+        }
+        fn grant(&self) -> &DerivedGrant {
+            &self.grant
+        }
+        fn permission(&self) -> &GrantPermission {
+            &self.permission
+        }
+        fn material_generation(&self) -> u64 {
+            1
+        }
+        fn with_material<T>(self, operation: impl FnOnce(&[u8]) -> T) -> T {
+            operation(&self.material)
+        }
+        fn placeholder(&self) -> Option<&CredentialPlaceholder> {
+            Some(&self.placeholder)
+        }
+    }
+
+    struct MockOidcLeases {
+        revoked: Arc<AtomicBool>,
+        mint_calls: Arc<AtomicUsize>,
+        placeholder: CredentialPlaceholder,
+    }
+
+    #[async_trait]
+    impl BrokerLeaseProvider for MockOidcLeases {
+        type Lease = OidcLease;
+        type RefreshReservation = ();
+        type StartedRefresh = ();
+
+        async fn lease_operation(
+            &self,
+            _request_id: uuid::Uuid,
+            _slot: CapabilitySlot,
+            operation: BrokerOperationId,
+            route: BrokerRouteId,
+        ) -> Result<Self::Lease, BrokerLeaseError> {
+            if self.revoked.load(Ordering::SeqCst) {
+                return Err(BrokerLeaseError::Denied);
+            }
+            let cred_id = CredentialId::parse("cred-bedrock-oidc-swap").unwrap();
+            let permission = GrantPermission { operation, route };
+            let config = BedrockWebIdentityMaterial {
+                role_arn: "arn:aws:iam::123456789012:role/codewire-bedrock".into(),
+                session_duration_seconds: 900,
+            };
+            Ok(OidcLease {
+                metadata: CredentialMetadata {
+                    id: cred_id.clone(),
+                    placement: Placement::Platform,
+                    owner: Owner::User(OwnerId::parse("user-1").unwrap()),
+                    provider: ProviderId::parse("anthropic").unwrap(),
+                    authentication_kind: CredentialAuthKind::AwsWebIdentity,
+                    display_name: "work-bedrock-oidc".into(),
+                    account_hint: Some("us-east-1".into()),
+                    ssh_public_key: None,
+                    registry_binding: None,
+                    bound_binding: None,
+                    status: CredentialStatus::Active,
+                    expires_at_unix: None,
+                    revocation_generation: 1,
+                },
+                grant: DerivedGrant {
+                    environment_id: EnvironmentId::parse("env-bedrock-1").unwrap(),
+                    environment_generation: 1,
+                    profile: Some(GrantProfile {
+                        id: codewire_access::AccessProfileId::parse("prof-1").unwrap(),
+                        revision: 1,
+                    }),
+                    capability_slot: CapabilitySlot::anthropic(),
+                    credential_id: cred_id,
+                    credential_revocation_generation: 1,
+                    expires_at_unix: None,
+                    permissions: BTreeSet::from([permission.clone()]),
+                },
+                permission,
+                material: config.to_json_bytes().unwrap(),
+                placeholder: self.placeholder.clone(),
+            })
+        }
+
+        async fn mint_bedrock_web_identity_token(
+            &self,
+            _credential_id: &CredentialId,
+            _environment_id: &EnvironmentId,
+        ) -> Result<Zeroizing<String>, BrokerLeaseError> {
+            self.mint_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Zeroizing::new(
+                "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJzcGlmZmU6Ly9zYW5kYm94ZXMuY29kZXdpcmUuc2gvb3JnL29yZy0xL2NyZWRlbnRpYWwvY3JlZC0xIn0.sig"
+                    .to_owned(),
+            ))
+        }
+
+        async fn begin_credential_refresh(
+            &self,
+            _request: BrokerCredentialRefreshRequest,
+        ) -> Result<BrokerRefreshAdmission<Self::RefreshReservation>, BrokerRefreshError> {
+            Err(BrokerRefreshError::Denied)
+        }
+
+        async fn start_credential_refresh(
+            &self,
+            _reservation: Self::RefreshReservation,
+        ) -> Result<Self::StartedRefresh, BrokerRefreshError> {
+            Err(BrokerRefreshError::Denied)
+        }
+
+        async fn commit_credential_refresh(
+            &self,
+            _permit: Self::StartedRefresh,
+            _material: CanonicalCodexOAuthBundle,
+        ) -> Result<(), CommitFailure<Self::StartedRefresh>> {
+            Ok(())
+        }
+
+        async fn abort_credential_refresh(
+            &self,
+            _reservation: Self::RefreshReservation,
+        ) -> Result<(), BrokerRefreshError> {
+            Ok(())
+        }
+
+        async fn fail_credential_refresh(
+            &self,
+            _permit: Self::StartedRefresh,
+        ) -> Result<(), BrokerRefreshError> {
+            Ok(())
+        }
+
+        async fn wait_for_active_operations(&self) -> Result<(), BrokerRefreshError> {
+            Ok(())
+        }
+    }
+
+    struct DualTransport {
+        sts_calls: Arc<AtomicUsize>,
+        bedrock_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl BrokerUpstreamTransport for DualTransport {
+        async fn execute(
+            &self,
+            request: BrokerUpstreamRequest,
+        ) -> Result<BrokerUpstreamResponse, BrokerUpstreamError> {
+            let (_method, target, headers, _body) = request.into_parts();
+            if target.host_str() == Some("sts.us-east-1.amazonaws.com") {
+                self.sts_calls.fetch_add(1, Ordering::SeqCst);
+                let xml = br#"<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <AssumeRoleWithWebIdentityResult>
+    <Credentials>
+      <AccessKeyId>ASIAIOSFODNN7EXAMPLE</AccessKeyId>
+      <SecretAccessKey>wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY</SecretAccessKey>
+      <SessionToken>FwoGZXIvYXdzEBYaDExampleSessionToken1234567890==</SessionToken>
+      <Expiration>2099-01-01T00:00:00Z</Expiration>
+    </Credentials>
+  </AssumeRoleWithWebIdentityResult>
+</AssumeRoleWithWebIdentityResponse>"#;
+                let payload = Bytes::from_static(xml);
+                return Ok(BrokerUpstreamResponse::new(
+                    StatusCode::OK,
+                    HeaderMap::new(),
+                    Box::pin(stream::once(async move { Ok(payload) })),
+                ));
+            }
+            assert_eq!(
+                target.host_str(),
+                Some("bedrock-runtime.us-east-1.amazonaws.com")
+            );
+            assert!(!headers.contains_key(BEDROCK_AUTH_HEADER));
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .expect("SigV4 authorization header");
+            assert!(auth.contains("/us-east-1/bedrock/aws4_request,"));
+            assert_eq!(
+                headers
+                    .get("x-amz-security-token")
+                    .and_then(|v| v.to_str().ok()),
+                Some("FwoGZXIvYXdzEBYaDExampleSessionToken1234567890==")
+            );
+            self.bedrock_calls.fetch_add(1, Ordering::SeqCst);
+            let payload = Bytes::from_static(br#"{"ok":true}"#);
+            Ok(BrokerUpstreamResponse::new(
+                StatusCode::OK,
+                HeaderMap::new(),
+                Box::pin(stream::once(async move { Ok(payload) })),
+            ))
+        }
+    }
+
+    let placeholder = CredentialPlaceholder::parse(OURS).unwrap();
+    let revoked = Arc::new(AtomicBool::new(false));
+    let mint_calls = Arc::new(AtomicUsize::new(0));
+    let sts_calls = Arc::new(AtomicUsize::new(0));
+    let bedrock_calls = Arc::new(AtomicUsize::new(0));
+
+    let broker = OpenAiBroker::new(
+        MockOidcLeases {
+            revoked: Arc::clone(&revoked),
+            mint_calls: Arc::clone(&mint_calls),
+            placeholder: placeholder.clone(),
+        },
+        DualTransport {
+            sts_calls: Arc::clone(&sts_calls),
+            bedrock_calls: Arc::clone(&bedrock_calls),
+        },
+    )
+    .unwrap();
+    let session = FrontDoorSession::default();
+
+    let make_req = || {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            BEDROCK_AUTH_HEADER,
+            HeaderValue::from_str(placeholder.as_str()).unwrap(),
+        );
+        crate::runtime::guest_request::ValidatedGuestRequest {
+            request_id: uuid::Uuid::new_v4(),
+            slot: CapabilitySlot::anthropic(),
+            route: BrokerRouteId::parse(crate::bedrock::ROUTE).unwrap(),
+            method: Method::POST,
+            path: "/model/us.anthropic.claude-sonnet-4-20250514-v1:0/invoke".into(),
+            query: None,
+            headers,
+            body: br#"{"max_tokens":16}"#.to_vec(),
+            intercepted_host: None,
+            routed: None,
+            bound: None,
+        }
+    };
+
+    // 1. Cold request mints OIDC JWT, exchanges via STS, caches, and signs Bedrock.
+    let resp1 = broker
+        .execute_bedrock_swap(
+            "bedrock-runtime.us-east-1.amazonaws.com",
+            make_req(),
+            &session,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert_eq!(mint_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(sts_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bedrock_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(session.aws_sts.len(), 1);
+
+    // 2. Second request reuses cached STS creds without another mint or STS call.
+    let resp2 = broker
+        .execute_bedrock_swap(
+            "bedrock-runtime.us-east-1.amazonaws.com",
+            make_req(),
+            &session,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert_eq!(mint_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(sts_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bedrock_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(session.aws_sts.len(), 1);
+
+    // 3. Revocation (lease_operation returns Denied) immediately evicts and
+    //    zeroizes session.aws_sts.
+    revoked.store(true, Ordering::SeqCst);
+    let err = broker
+        .execute_bedrock_swap(
+            "bedrock-runtime.us-east-1.amazonaws.com",
+            make_req(),
+            &session,
+        )
+        .await
+        .err();
+    assert_eq!(err, Some(BrokerRequestError::Denied));
+    assert_eq!(session.aws_sts.len(), 0);
+}

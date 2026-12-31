@@ -16,6 +16,9 @@ use super::transit::JwsSignature;
 pub(crate) const MAX_LIFETIME_SECONDS: i64 = 600;
 /// No local VM token lives longer than this (#6755).
 pub(crate) const LOCAL_MAX_LIFETIME_SECONDS: i64 = 300;
+/// Lifetime of a proxy-only credential token exchanged with AWS STS
+/// `AssumeRoleWithWebIdentity`. Never handed to a guest VM.
+pub(crate) const CREDENTIAL_TOKEN_LIFETIME_SECONDS: i64 = 60;
 
 /// Where the Sandbox runs: `"cloud"` for hosted Sandboxes, `"local"` for local
 /// VMs (#6755). Verifiers can match this claim to accept both or restrict a
@@ -156,6 +159,68 @@ impl TokenSubject {
     }
 }
 
+/// Subject for a proxy-only credential OIDC token exchanged with AWS STS
+/// `AssumeRoleWithWebIdentity`. Uses a disjoint SPIFFE subject
+/// (`/org/<org_id>/credential/<credential_id>`) so guest-minted `/sandbox/*`
+/// tokens can never assume a Bedrock IAM role.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CredentialTokenSubject {
+    iss: String,
+    sub: String,
+    aud: &'static str,
+    codewire: CredentialCodewireClaims,
+    lifetime_seconds: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct CredentialCodewireClaims {
+    org_id: String,
+    credential_id: String,
+    kind: &'static str,
+}
+
+impl CredentialTokenSubject {
+    pub(crate) fn new(
+        issuer_base: &IssuerBase,
+        trust_domain: &TrustDomain,
+        org_id: &str,
+        credential_id: &str,
+    ) -> Self {
+        Self {
+            iss: format!("{}/orgs/{org_id}", issuer_base.as_str()),
+            sub: codewire_access::bedrock_oidc_subject(
+                trust_domain.as_str(),
+                org_id,
+                credential_id,
+            ),
+            aud: codewire_access::BEDROCK_OIDC_AUDIENCE,
+            codewire: CredentialCodewireClaims {
+                org_id: org_id.to_owned(),
+                credential_id: credential_id.to_owned(),
+                kind: "credential",
+            },
+            lifetime_seconds: CREDENTIAL_TOKEN_LIFETIME_SECONDS,
+        }
+    }
+
+    pub(crate) fn aud(&self) -> &'static str {
+        self.aud
+    }
+}
+
+#[derive(Serialize)]
+struct CredentialClaims<'a> {
+    iss: &'a str,
+    sub: &'a str,
+    aud: &'a str,
+    iat: i64,
+    nbf: i64,
+    exp: i64,
+    jti: &'a str,
+    #[serde(rename = "codewire.sh")]
+    codewire: &'a CredentialCodewireClaims,
+}
+
 /// The header, in the order it is serialized. Nothing else is ever in it:
 /// verifiers take keys only from the issuer's JWKS.
 #[derive(Serialize)]
@@ -220,6 +285,36 @@ impl UnsignedToken {
             exp: expires_at,
             jti,
             groups: &subject.groups,
+            codewire: &subject.codewire,
+        };
+        Self {
+            signing_input: format!("{}.{}", encode(&header), encode(&claims)),
+            expires_at,
+        }
+    }
+
+    /// Build a proxy-only credential JWT (`exp - iat == 60s`, `aud = "sts.amazonaws.com"`,
+    /// `sub = spiffe://<trust_domain>/org/<org_id>/credential/<credential_id>`).
+    pub(crate) fn new_credential(
+        subject: &CredentialTokenSubject,
+        key: SigningKey,
+        issued_at: i64,
+        jti: &str,
+    ) -> Self {
+        let expires_at = issued_at.saturating_add(subject.lifetime_seconds);
+        let header = Header {
+            alg: "ES256",
+            kid: key.kid(),
+            typ: "JWT",
+        };
+        let claims = CredentialClaims {
+            iss: &subject.iss,
+            sub: &subject.sub,
+            aud: subject.aud,
+            iat: issued_at,
+            nbf: issued_at,
+            exp: expires_at,
+            jti,
             codewire: &subject.codewire,
         };
         Self {

@@ -322,6 +322,31 @@ impl CredentialMutationService for Service {
         })
     }
 
+    async fn add_bedrock_oidc_credential(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::AddBedrockOidcCredentialRequest>,
+    ) -> ServiceResult<proto::AddBedrockOidcCredentialResponse> {
+        let authority = authority(&ctx)?;
+        let request = request.to_owned_message();
+        let metadata = self
+            .owner
+            .add_bedrock_oidc(
+                authority,
+                request.name,
+                request.region,
+                request.role_arn,
+                request.session_duration_seconds,
+                request.expires_at_unix,
+            )
+            .await
+            .map_err(error)?;
+        connectrpc::Response::ok(proto::AddBedrockOidcCredentialResponse {
+            credential: Some(credential(metadata)).into(),
+            ..Default::default()
+        })
+    }
+
     async fn add_claude_subscription_token_credential(
         &self,
         ctx: RequestContext,
@@ -840,6 +865,9 @@ pub(super) fn credential(metadata: CredentialMetadata) -> proto::Credential {
             CredentialAuthKind::SshKey => proto::CredentialAuthenticationKind::SshKey,
             CredentialAuthKind::ClaudeSignIn => proto::CredentialAuthenticationKind::ClaudeSignIn,
             CredentialAuthKind::AwsAccessKey => proto::CredentialAuthenticationKind::AwsAccessKey,
+            CredentialAuthKind::AwsWebIdentity => {
+                proto::CredentialAuthenticationKind::AwsWebIdentity
+            }
         }
         .into(),
         account_hint: metadata.account_hint,

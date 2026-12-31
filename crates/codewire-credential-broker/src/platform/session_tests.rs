@@ -293,6 +293,17 @@ impl PlatformRuntimeAuthority for DescriptionsAuthority {
         Ok(self.session.lock().unwrap().clone())
     }
 
+    async fn mint_bedrock_web_identity_token(
+        &self,
+        org_id: &str,
+        credential_id: &CredentialId,
+    ) -> Result<Zeroizing<String>, PlatformRuntimeError> {
+        Ok(Zeroizing::new(format!(
+            "eyJhbGciOiJFUzI1NiJ9.{org_id}.{}",
+            credential_id.as_str()
+        )))
+    }
+
     async fn owner_local_grants(
         &self,
         expected: &PlatformRuntimeSession,
@@ -1072,4 +1083,59 @@ fn host_session_validates_relay_and_host_id_and_follows_authorized_credentials()
             .unwrap();
     assert!(session.same_authority(&reauthorized));
     assert!(!session.same_except_expiry(&reauthorized));
+}
+
+#[tokio::test]
+async fn platform_broker_lease_provider_wires_bedrock_web_identity_mint_to_authority() {
+    let session = owner_local(true);
+    let env_id = session.context.environment_id.clone();
+    let org_id = session
+        .context
+        .organization_id
+        .clone()
+        .expect("synthetic session has org_id");
+    let cred_id = CredentialId::parse("cred-bedrock-oidc-hosted").unwrap();
+    let fixture = ClosedDatabaseFixture::new(session, Vec::new()).await;
+
+    let jwt = fixture
+        .adapter
+        .mint_bedrock_web_identity_token(&cred_id, &env_id)
+        .await
+        .expect("hosted provider delegates bedrock OIDC minting to runtime authority");
+    assert_eq!(
+        jwt.as_str(),
+        format!(
+            "eyJhbGciOiJFUzI1NiJ9.{}.{}",
+            org_id.as_str(),
+            cred_id.as_str()
+        )
+    );
+
+    // Cross-environment mismatch fails closed without minting.
+    let other_env = EnvironmentId::parse(Uuid::new_v4().to_string()).unwrap();
+    assert_eq!(
+        fixture
+            .adapter
+            .mint_bedrock_web_identity_token(&cred_id, &other_env)
+            .await
+            .err(),
+        Some(BrokerLeaseError::Denied)
+    );
+
+    // Clearing organization_id on the live session fails closed.
+    fixture
+        .authority
+        .session
+        .lock()
+        .unwrap()
+        .context
+        .organization_id = None;
+    assert_eq!(
+        fixture
+            .adapter
+            .mint_bedrock_web_identity_token(&cred_id, &env_id)
+            .await
+            .err(),
+        Some(BrokerLeaseError::Denied)
+    );
 }

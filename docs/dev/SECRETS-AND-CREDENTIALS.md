@@ -439,6 +439,7 @@ One test fails when:
 | `claude-token` | Claude (token) | anthropic | OAuth | anthropic | paste | the `CLAUDE_CODE_OAUTH_TOKEN` placeholder |
 | `anthropic` | Anthropic API key | anthropic | API key | anthropic | paste | the `ANTHROPIC_AUTH_TOKEN` placeholder |
 | `bedrock` | AWS Bedrock | anthropic | AWS access key | anthropic | region + key pair | `CLAUDE_CODE_USE_BEDROCK=1`, `AWS_REGION`, `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1`, and `ANTHROPIC_CUSTOM_HEADERS` (`x-codewire-bedrock-auth: <placeholder>`) |
+| `bedrock-oidc` | AWS Bedrock (OIDC) | anthropic | AWS web identity | anthropic | region + IAM role ARN (cloud only) | `CLAUDE_CODE_USE_BEDROCK=1`, `AWS_REGION`, `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1`, and `ANTHROPIC_CUSTOM_HEADERS` (`x-codewire-bedrock-auth: <placeholder>`) |
 | `openai` | OpenAI API key | openai | API key | codex, openai | paste | the `OPENAI_API_KEY` placeholder |
 | `gemini` | Gemini API key | google | API key | gemini | paste | the `GEMINI_API_KEY` placeholder |
 | `amp` | Amp API key | amp | API key | amp | paste | the `AMP_API_KEY` placeholder |
@@ -447,14 +448,28 @@ One test fails when:
 | `antigravity` | Antigravity | google | OAuth | antigravity | sign-in | a placeholder in the delivered login |
 | `ssh` | SSH key | ssh | SSH key | ssh | generate or import | the SSH agent socket |
 
-#### AWS Bedrock (Phase 1)
+#### AWS Bedrock (Phase 1 & Phase 2)
 
-An AWS Bedrock credential (`word: bedrock`, `provider: anthropic`,
-`authentication_kind: aws_access_key`) fills the `anthropic` profile slot
-(mutually exclusive with an Anthropic API key, Claude subscription token, or
-Claude sign-in) so Claude Code and stock Bedrock clients inside hosted
-Sandboxes and local VMs can invoke Amazon Bedrock without ever holding real AWS
-access keys or session tokens inside the guest:
+An AWS Bedrock credential (`word: bedrock`, `authentication_kind: aws_access_key`
+for static IAM keys; or `word: bedrock-oidc`, `authentication_kind: aws_web_identity`
+for keyless SPIFFE/OIDC federation; both `provider: anthropic`) fills the
+`anthropic` profile slot (mutually exclusive with an Anthropic API key, Claude
+subscription token, or Claude sign-in) so Claude Code and stock Bedrock clients
+inside hosted Sandboxes and local VMs can invoke Amazon Bedrock without ever
+holding real AWS access keys, STS session tokens, or OIDC JWTs inside the guest:
+
+- **Keyless SPIFFE/OIDC federation (`bedrock-oidc`, Phase 2):** stores only a
+  validated commercial AWS region, commercial IAM role ARN
+  (`arn:aws:iam::<12-digits>:role/<path>`), and optional STS session duration
+  (`900..=3600` seconds, default `900`) — zero static AWS secrets. On a front-door
+  Bedrock request, the credential broker verifies the lease and exchanges a
+  60-second proxy-only ES256 OIDC JWT (`sub: spiffe://<trust_domain>/org/<org_id>/credential/<credential_id>`,
+  `aud: sts.amazonaws.com`, structurally disjoint from guest `/sandbox/*` tokens)
+  with the pinned regional STS endpoint (`https://sts.<region>.amazonaws.com/`)
+  using `RoleSessionName=cw-<env_id>`. Exchanged temporary STS credentials are
+  held strictly in `FrontDoorSession`'s `EpochAwsStsStore` (zeroized on drop,
+  single-flight refresh when `< 120s` remains, invalidated immediately on
+  revocation or lease failure).
 
 - **Enrollment:** `cw credentials --cloud|--local add bedrock --name NAME --region REGION`
   validates `REGION` against the static commercial Bedrock region allowlist

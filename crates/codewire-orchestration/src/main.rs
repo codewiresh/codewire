@@ -1357,7 +1357,11 @@ async fn serve_orchestration() -> anyhow::Result<()> {
             api_state.clone(),
         ));
     let internal_app = egress::mount(
-        codewire_orchestration::audit_reports::mount(internal_app, &api_state),
+        codewire_orchestration::audit_reports::mount(
+            internal_app,
+            &api_state,
+            identity_minting.clone(),
+        ),
         egress::EgressMountContext {
             broker_enabled: api_state.sandbox_cfg.hosted_egress.broker.is_some(),
             runtime: api_state.runtime.clone(),

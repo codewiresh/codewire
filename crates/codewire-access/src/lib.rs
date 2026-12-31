@@ -28,9 +28,14 @@ mod registry;
 mod secret_slot;
 
 pub use bedrock::{
-    BEDROCK_AUTH_HEADER, BEDROCK_REGIONS, BEDROCK_RUNTIME_HOSTS, bedrock_region_from_host,
-    bedrock_runtime_host, is_bedrock_runtime_host, validate_aws_access_key_id,
-    validate_aws_secret_access_key, validate_bedrock_region,
+    BEDROCK_AUTH_HEADER, BEDROCK_OIDC_AUDIENCE, BEDROCK_OIDC_DEFAULT_SESSION_DURATION_SECONDS,
+    BEDROCK_OIDC_MAX_SESSION_DURATION_SECONDS, BEDROCK_OIDC_MIN_SESSION_DURATION_SECONDS,
+    BEDROCK_PROVIDER_HOSTS, BEDROCK_REGIONS, BEDROCK_RUNTIME_HOSTS, BEDROCK_STS_HOSTS,
+    aws_role_arn_account_id, bedrock_iam_trust_policy_json, bedrock_oidc_subject,
+    bedrock_region_from_host, bedrock_region_from_sts_host, bedrock_role_session_name,
+    bedrock_runtime_host, bedrock_sts_host, is_bedrock_runtime_host, is_bedrock_sts_host,
+    validate_aws_access_key_id, validate_aws_role_arn, validate_aws_secret_access_key,
+    validate_bedrock_region, validate_bedrock_session_duration,
 };
 pub use binding::{
     BindingError, BindingWrite, BoundHeader, BoundHost, DEFAULT_BASIC_USERNAME,

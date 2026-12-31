@@ -102,6 +102,13 @@ pub(crate) trait MintStore: Send + Sync {
         user_id: &str,
     ) -> Result<Option<LocalSubject>, MintStoreUnavailable>;
 
+    /// Check whether `org_id` is active and not stopped by an org-level
+    /// identity kill switch (for proxy-only credential token minting).
+    async fn org_credential_standing(
+        &self,
+        org_id: &str,
+    ) -> Result<Option<(OrgStanding, bool)>, MintStoreUnavailable>;
+
     async fn registration(
         &self,
         org_id: &str,
@@ -158,6 +165,13 @@ struct LocalSubjectRow {
     org_active: bool,
     org_suspended: bool,
     user_suspended: bool,
+    org_stopped: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct OrgStandingRow {
+    org_active: bool,
+    org_suspended: bool,
     org_stopped: bool,
 }
 
@@ -264,6 +278,34 @@ impl MintStore for PgMintStore {
             },
             user_suspended: row.user_suspended,
             org_stopped: row.org_stopped,
+        }))
+    }
+
+    async fn org_credential_standing(
+        &self,
+        org_id: &str,
+    ) -> Result<Option<(OrgStanding, bool)>, MintStoreUnavailable> {
+        let row: Option<OrgStandingRow> = sqlx::query_as(
+            r#"SELECT o.deletion_state = 'active' AS org_active,
+                      o.suspended_at IS NOT NULL AS org_suspended,
+                      EXISTS (SELECT 1 FROM identity_minting_stops s
+                               WHERE s.org_id = o.id
+                                 AND s.environment_id IS NULL)
+                          AS org_stopped
+                 FROM organizations o
+                WHERE o.id = $1"#,
+        )
+        .bind(org_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable("org credential standing lookup"))?;
+        Ok(row.map(|row| {
+            let standing = match (row.org_active, row.org_suspended) {
+                (false, _) => OrgStanding::Deleting,
+                (true, true) => OrgStanding::Suspended,
+                (true, false) => OrgStanding::Active,
+            };
+            (standing, row.org_stopped)
         }))
     }
 

@@ -177,7 +177,8 @@ pub use codewire_proto::codewire::v1::{
 };
 pub use codewire_proto::codewire::v1::{
     AddApiKeyCredentialRequest, AddApiKeyCredentialResponse, AddBedrockCredentialRequest,
-    AddBedrockCredentialResponse, AddBoundCredentialRequest, AddBoundCredentialResponse,
+    AddBedrockCredentialResponse, AddBedrockOidcCredentialRequest,
+    AddBedrockOidcCredentialResponse, AddBoundCredentialRequest, AddBoundCredentialResponse,
     AddClaudeSubscriptionTokenCredentialRequest, AddClaudeSubscriptionTokenCredentialResponse,
     AddRegistryCredentialRequest, AddRegistryCredentialResponse, AddSshCredentialRequest,
     AddSshCredentialResponse, BoundCredentialBinding, CodexDeviceChallenge,

@@ -72,12 +72,22 @@ pub enum CredentialAuthKind {
     /// with a validated commercial AWS Bedrock region, signed with SigV4 at
     /// the credential broker.
     AwsAccessKey,
+    /// Keyless federated AWS Bedrock role (`role_arn`, validated commercial
+    /// region, optional STS session duration) exchanged via proxy-only
+    /// SPIFFE/OIDC JWTs and AWS STS `AssumeRoleWithWebIdentity`.
+    AwsWebIdentity,
 }
 
 impl CredentialAuthKind {
     /// A person's own provider login, which only that person may hold.
     pub fn is_personal_login(self) -> bool {
         matches!(self, Self::OAuth | Self::ClaudeSignIn)
+    }
+
+    /// Whether this authentication kind is an AWS Bedrock credential
+    /// (static IAM access keys or keyless SPIFFE/OIDC web identity).
+    pub fn is_aws_bedrock(self) -> bool {
+        matches!(self, Self::AwsAccessKey | Self::AwsWebIdentity)
     }
 }
 
@@ -234,7 +244,7 @@ impl CredentialMetadata {
                     field: "bound credential metadata",
                 })?;
         }
-        if self.authentication_kind == CredentialAuthKind::AwsAccessKey {
+        if self.authentication_kind.is_aws_bedrock() {
             if self.provider.as_str() != "anthropic"
                 || self.ssh_public_key.is_some()
                 || self.registry_binding.is_some()
@@ -268,10 +278,10 @@ impl CredentialMetadata {
     }
 
     /// The canonical AWS region when this credential is an AWS Bedrock
-    /// credential (`anthropic` provider with [`CredentialAuthKind::AwsAccessKey`]).
+    /// credential (`anthropic` provider with [`CredentialAuthKind::AwsAccessKey`]
+    /// or [`CredentialAuthKind::AwsWebIdentity`]).
     pub fn bedrock_region(&self) -> Option<&'static str> {
-        (self.provider.as_str() == "anthropic"
-            && self.authentication_kind == CredentialAuthKind::AwsAccessKey)
+        (self.provider.as_str() == "anthropic" && self.authentication_kind.is_aws_bedrock())
             .then(|| {
                 self.account_hint
                     .as_deref()
@@ -652,9 +662,11 @@ impl HttpProvider {
             ("anthropic", "anthropic", CredentialAuthKind::ClaudeSignIn) => {
                 Some(Self::AnthropicClaudeSignIn)
             }
-            ("anthropic", "anthropic", CredentialAuthKind::AwsAccessKey) => {
-                Some(Self::AnthropicBedrock)
-            }
+            (
+                "anthropic",
+                "anthropic",
+                CredentialAuthKind::AwsAccessKey | CredentialAuthKind::AwsWebIdentity,
+            ) => Some(Self::AnthropicBedrock),
             ("gemini", "google", CredentialAuthKind::ApiKey) => Some(Self::GeminiApiKey),
             ("antigravity", "google", CredentialAuthKind::OAuth) => Some(Self::AntigravityOAuth),
             ("gmail", "gmail", CredentialAuthKind::OAuth) => Some(Self::GmailOAuth),

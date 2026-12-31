@@ -104,3 +104,19 @@ class ReportCoordinatorAccessClosedRequest(_message.Message):
 class ReportCoordinatorAccessClosedResponse(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...
+
+class MintCredentialIdentityTokenRequest(_message.Message):
+    __slots__ = ("org_id", "credential_id")
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    CREDENTIAL_ID_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    credential_id: str
+    def __init__(self, org_id: _Optional[str] = ..., credential_id: _Optional[str] = ...) -> None: ...
+
+class MintCredentialIdentityTokenResponse(_message.Message):
+    __slots__ = ("token", "expires_at_unix")
+    TOKEN_FIELD_NUMBER: _ClassVar[int]
+    EXPIRES_AT_UNIX_FIELD_NUMBER: _ClassVar[int]
+    token: str
+    expires_at_unix: int
+    def __init__(self, token: _Optional[str] = ..., expires_at_unix: _Optional[int] = ...) -> None: ...

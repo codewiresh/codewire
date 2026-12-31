@@ -780,6 +780,7 @@ pub(super) enum AddKind {
     Registry,
     Bound,
     Bedrock,
+    BedrockOidc,
 }
 
 /// The types `add`'s own flow runs, the same in both placements, each with
@@ -800,6 +801,7 @@ pub(super) fn add_providers() -> Vec<(&'static str, AddKind, &'static str)> {
                 CredentialFlow::Registry => AddKind::Registry,
                 CredentialFlow::Bound => AddKind::Bound,
                 CredentialFlow::Bedrock => AddKind::Bedrock,
+                CredentialFlow::BedrockOidc => AddKind::BedrockOidc,
                 CredentialFlow::Paste | CredentialFlow::SignIn => AddKind::ApiKey,
             };
             (row.word, kind, row.label)
@@ -819,12 +821,13 @@ pub(super) fn add_kind(provider: &str) -> Option<AddKind> {
 /// every word some command takes, the hidden alias, and words none takes.
 /// The picker tests check each placement's acceptance over these (#5446).
 #[cfg(test)]
-pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 19] = [
+pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 20] = [
     "codex",
     "openai",
     "github",
     "anthropic",
     "bedrock",
+    "bedrock-oidc",
     "ssh",
     "registry",
     "bound",
@@ -848,6 +851,64 @@ pub(super) struct BedrockCredentialsInput {
     pub(super) region: &'static str,
     pub(super) access_key_id: String,
     pub(super) secret_access_key: Zeroizing<String>,
+}
+
+pub(super) struct BedrockOidcInput {
+    pub(super) region: &'static str,
+    pub(super) role_arn: String,
+    pub(super) session_duration_seconds: u32,
+}
+
+/// Validate `--region`, `--role-arn`, and optional `--session-duration` for
+/// keyless AWS Bedrock SPIFFE/OIDC federation (`bedrock-oidc`).
+pub(super) fn read_bedrock_oidc_input(
+    region_arg: Option<&str>,
+    role_arn_arg: Option<&str>,
+    session_duration_arg: Option<u32>,
+) -> anyhow::Result<BedrockOidcInput> {
+    let raw_region = region_arg
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "--region is required for AWS Bedrock OIDC (supported regions: {})",
+                codewire_access::BEDROCK_REGIONS.join(", ")
+            )
+        })?;
+    let region = codewire_access::validate_bedrock_region(raw_region).map_err(|_| {
+        anyhow::anyhow!(
+            "unsupported AWS Bedrock region {raw_region:?}; supported commercial regions: {}",
+            codewire_access::BEDROCK_REGIONS.join(", ")
+        )
+    })?;
+    let role_arn = role_arn_arg
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "--role-arn is required for AWS Bedrock OIDC (for example arn:aws:iam::123456789012:role/codewire-bedrock)"
+            )
+        })?
+        .to_owned();
+    codewire_access::validate_aws_role_arn(&role_arn).map_err(|_| {
+        anyhow::anyhow!(
+            "invalid AWS IAM role ARN {role_arn:?}; expected arn:aws:iam::<12-digit-account-id>:role/<role-name>"
+        )
+    })?;
+    let session_duration_seconds = session_duration_arg
+        .unwrap_or(codewire_access::BEDROCK_OIDC_DEFAULT_SESSION_DURATION_SECONDS);
+    codewire_access::validate_bedrock_session_duration(session_duration_seconds).map_err(|_| {
+        anyhow::anyhow!(
+            "--session-duration must be between {} and {} seconds",
+            codewire_access::BEDROCK_OIDC_MIN_SESSION_DURATION_SECONDS,
+            codewire_access::BEDROCK_OIDC_MAX_SESSION_DURATION_SECONDS
+        )
+    })?;
+    Ok(BedrockOidcInput {
+        region,
+        role_arn,
+        session_duration_seconds,
+    })
 }
 
 /// Read the AWS Bedrock region and IAM key pair from flags / TTY prompts or

@@ -68,6 +68,9 @@ const (
 	// CredentialMutationServiceAddBedrockCredentialProcedure is the fully-qualified name of the
 	// CredentialMutationService's AddBedrockCredential RPC.
 	CredentialMutationServiceAddBedrockCredentialProcedure = "/codewire.v1.CredentialMutationService/AddBedrockCredential"
+	// CredentialMutationServiceAddBedrockOidcCredentialProcedure is the fully-qualified name of the
+	// CredentialMutationService's AddBedrockOidcCredential RPC.
+	CredentialMutationServiceAddBedrockOidcCredentialProcedure = "/codewire.v1.CredentialMutationService/AddBedrockOidcCredential"
 	// CredentialMutationServiceAddClaudeSubscriptionTokenCredentialProcedure is the fully-qualified
 	// name of the CredentialMutationService's AddClaudeSubscriptionTokenCredential RPC.
 	CredentialMutationServiceAddClaudeSubscriptionTokenCredentialProcedure = "/codewire.v1.CredentialMutationService/AddClaudeSubscriptionTokenCredential"
@@ -405,6 +408,11 @@ type CredentialMutationServiceClient interface {
 	// the credential broker behind the TLS front door; real AWS keys never enter
 	// a Sandbox or local VM.
 	AddBedrockCredential(context.Context, *connect.Request[v1.AddBedrockCredentialRequest]) (*connect.Response[v1.AddBedrockCredentialResponse], error)
+	// Keyless AWS Bedrock SPIFFE/OIDC IAM role enrollment bound to a validated
+	// commercial AWS region and IAM role ARN. Stores no static AWS secrets;
+	// proxy-only OIDC JWTs are exchanged via AWS STS AssumeRoleWithWebIdentity
+	// behind the TLS front door.
+	AddBedrockOidcCredential(context.Context, *connect.Request[v1.AddBedrockOidcCredentialRequest]) (*connect.Response[v1.AddBedrockOidcCredentialResponse], error)
 	// Write-only Claude subscription token import by paste. The owner runs
 	// `claude setup-token` (Claude Pro, Max, Team or Enterprise) and supplies
 	// the printed token; Codewire never runs Claude Code's OAuth client. The
@@ -514,6 +522,12 @@ func NewCredentialMutationServiceClient(httpClient connect.HTTPClient, baseURL s
 			httpClient,
 			baseURL+CredentialMutationServiceAddBedrockCredentialProcedure,
 			connect.WithSchema(credentialMutationServiceMethods.ByName("AddBedrockCredential")),
+			connect.WithClientOptions(opts...),
+		),
+		addBedrockOidcCredential: connect.NewClient[v1.AddBedrockOidcCredentialRequest, v1.AddBedrockOidcCredentialResponse](
+			httpClient,
+			baseURL+CredentialMutationServiceAddBedrockOidcCredentialProcedure,
+			connect.WithSchema(credentialMutationServiceMethods.ByName("AddBedrockOidcCredential")),
 			connect.WithClientOptions(opts...),
 		),
 		addClaudeSubscriptionTokenCredential: connect.NewClient[v1.AddClaudeSubscriptionTokenCredentialRequest, v1.AddClaudeSubscriptionTokenCredentialResponse](
@@ -658,6 +672,7 @@ type credentialMutationServiceClient struct {
 	completeGithubAppAuthorization       *connect.Client[v1.CompleteGithubAppAuthorizationRequest, v1.CompleteGithubAppAuthorizationResponse]
 	addApiKeyCredential                  *connect.Client[v1.AddApiKeyCredentialRequest, v1.AddApiKeyCredentialResponse]
 	addBedrockCredential                 *connect.Client[v1.AddBedrockCredentialRequest, v1.AddBedrockCredentialResponse]
+	addBedrockOidcCredential             *connect.Client[v1.AddBedrockOidcCredentialRequest, v1.AddBedrockOidcCredentialResponse]
 	addClaudeSubscriptionTokenCredential *connect.Client[v1.AddClaudeSubscriptionTokenCredentialRequest, v1.AddClaudeSubscriptionTokenCredentialResponse]
 	startClaudeSignIn                    *connect.Client[v1.StartClaudeSignInRequest, v1.StartClaudeSignInResponse]
 	completeClaudeSignIn                 *connect.Client[v1.CompleteClaudeSignInRequest, v1.CompleteClaudeSignInResponse]
@@ -706,6 +721,11 @@ func (c *credentialMutationServiceClient) AddApiKeyCredential(ctx context.Contex
 // AddBedrockCredential calls codewire.v1.CredentialMutationService.AddBedrockCredential.
 func (c *credentialMutationServiceClient) AddBedrockCredential(ctx context.Context, req *connect.Request[v1.AddBedrockCredentialRequest]) (*connect.Response[v1.AddBedrockCredentialResponse], error) {
 	return c.addBedrockCredential.CallUnary(ctx, req)
+}
+
+// AddBedrockOidcCredential calls codewire.v1.CredentialMutationService.AddBedrockOidcCredential.
+func (c *credentialMutationServiceClient) AddBedrockOidcCredential(ctx context.Context, req *connect.Request[v1.AddBedrockOidcCredentialRequest]) (*connect.Response[v1.AddBedrockOidcCredentialResponse], error) {
+	return c.addBedrockOidcCredential.CallUnary(ctx, req)
 }
 
 // AddClaudeSubscriptionTokenCredential calls
@@ -843,6 +863,11 @@ type CredentialMutationServiceHandler interface {
 	// the credential broker behind the TLS front door; real AWS keys never enter
 	// a Sandbox or local VM.
 	AddBedrockCredential(context.Context, *connect.Request[v1.AddBedrockCredentialRequest]) (*connect.Response[v1.AddBedrockCredentialResponse], error)
+	// Keyless AWS Bedrock SPIFFE/OIDC IAM role enrollment bound to a validated
+	// commercial AWS region and IAM role ARN. Stores no static AWS secrets;
+	// proxy-only OIDC JWTs are exchanged via AWS STS AssumeRoleWithWebIdentity
+	// behind the TLS front door.
+	AddBedrockOidcCredential(context.Context, *connect.Request[v1.AddBedrockOidcCredentialRequest]) (*connect.Response[v1.AddBedrockOidcCredentialResponse], error)
 	// Write-only Claude subscription token import by paste. The owner runs
 	// `claude setup-token` (Claude Pro, Max, Team or Enterprise) and supplies
 	// the printed token; Codewire never runs Claude Code's OAuth client. The
@@ -948,6 +973,12 @@ func NewCredentialMutationServiceHandler(svc CredentialMutationServiceHandler, o
 		CredentialMutationServiceAddBedrockCredentialProcedure,
 		svc.AddBedrockCredential,
 		connect.WithSchema(credentialMutationServiceMethods.ByName("AddBedrockCredential")),
+		connect.WithHandlerOptions(opts...),
+	)
+	credentialMutationServiceAddBedrockOidcCredentialHandler := connect.NewUnaryHandler(
+		CredentialMutationServiceAddBedrockOidcCredentialProcedure,
+		svc.AddBedrockOidcCredential,
+		connect.WithSchema(credentialMutationServiceMethods.ByName("AddBedrockOidcCredential")),
 		connect.WithHandlerOptions(opts...),
 	)
 	credentialMutationServiceAddClaudeSubscriptionTokenCredentialHandler := connect.NewUnaryHandler(
@@ -1094,6 +1125,8 @@ func NewCredentialMutationServiceHandler(svc CredentialMutationServiceHandler, o
 			credentialMutationServiceAddApiKeyCredentialHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceAddBedrockCredentialProcedure:
 			credentialMutationServiceAddBedrockCredentialHandler.ServeHTTP(w, r)
+		case CredentialMutationServiceAddBedrockOidcCredentialProcedure:
+			credentialMutationServiceAddBedrockOidcCredentialHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceAddClaudeSubscriptionTokenCredentialProcedure:
 			credentialMutationServiceAddClaudeSubscriptionTokenCredentialHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceStartClaudeSignInProcedure:
@@ -1165,6 +1198,10 @@ func (UnimplementedCredentialMutationServiceHandler) AddApiKeyCredential(context
 
 func (UnimplementedCredentialMutationServiceHandler) AddBedrockCredential(context.Context, *connect.Request[v1.AddBedrockCredentialRequest]) (*connect.Response[v1.AddBedrockCredentialResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CredentialMutationService.AddBedrockCredential is not implemented"))
+}
+
+func (UnimplementedCredentialMutationServiceHandler) AddBedrockOidcCredential(context.Context, *connect.Request[v1.AddBedrockOidcCredentialRequest]) (*connect.Response[v1.AddBedrockOidcCredentialResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CredentialMutationService.AddBedrockOidcCredential is not implemented"))
 }
 
 func (UnimplementedCredentialMutationServiceHandler) AddClaudeSubscriptionTokenCredential(context.Context, *connect.Request[v1.AddClaudeSubscriptionTokenCredentialRequest]) (*connect.Response[v1.AddClaudeSubscriptionTokenCredentialResponse], error) {

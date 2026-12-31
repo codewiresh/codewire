@@ -3,7 +3,8 @@
 
 use async_trait::async_trait;
 use codewire_access::{
-    BrokerOperationId, BrokerRouteId, CapabilitySlot, CredentialId, DerivedGrant, FirstBindSecret,
+    BrokerOperationId, BrokerRouteId, CapabilitySlot, CredentialId, DerivedGrant, EnvironmentId,
+    FirstBindSecret,
 };
 use codewire_daemon_proto::codewire::bridge::v1;
 use uuid::Uuid;
@@ -98,6 +99,17 @@ pub trait BrokerLeaseProvider: Send + Sync {
         operation: BrokerOperationId,
         route: BrokerRouteId,
     ) -> Result<Self::Lease, BrokerLeaseError>;
+
+    /// Mint a short-lived (60s) proxy-only SPIFFE/OIDC JWT for AWS STS
+    /// `AssumeRoleWithWebIdentity` (`sub = spiffe://.../org/<org>/credential/<id>`,
+    /// `aud = "sts.amazonaws.com"`). Never exposed to the guest VM.
+    async fn mint_bedrock_web_identity_token(
+        &self,
+        _credential_id: &CredentialId,
+        _environment_id: &EnvironmentId,
+    ) -> Result<Zeroizing<String>, BrokerLeaseError> {
+        Err(BrokerLeaseError::Denied)
+    }
 
     /// This epoch's host-bound secret grants (#4003): each secret its Pod's
     /// first bind recorded and its selected sources hold, under the

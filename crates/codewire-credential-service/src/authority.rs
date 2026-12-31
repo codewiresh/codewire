@@ -177,6 +177,19 @@ mod timed_kek {
 /// purpose) and to `relay_namespace`, the server namespace this service and
 /// orchestration share. A pod-bound relay token stops reviewing once its Pod
 /// is gone, so no Pod read is needed for it.
+/// Internal client used by the hosted credential service to request a
+/// short-lived (60s) proxy-only SPIFFE/OIDC JWT from orchestration's
+/// `IdentityMinting::mint_credential_token` for AWS STS
+/// `AssumeRoleWithWebIdentity`.
+#[async_trait]
+pub(crate) trait CredentialIdentityMinter: Send + Sync {
+    async fn mint_credential_identity_token(
+        &self,
+        org_id: &str,
+        credential_id: &str,
+    ) -> Result<Zeroizing<String>, Error>;
+}
+
 pub struct KubernetesPlatformBridgeAuthenticator {
     client: Client,
     pool: PgPool,
@@ -184,6 +197,7 @@ pub struct KubernetesPlatformBridgeAuthenticator {
     workspace_verifier: KubernetesPodIdentityVerifier,
     relay_namespace: String,
     provider: Arc<dyn KekProvider>,
+    identity_minter: Option<Arc<dyn CredentialIdentityMinter>>,
 }
 
 impl KubernetesPlatformBridgeAuthenticator {
@@ -206,8 +220,21 @@ impl KubernetesPlatformBridgeAuthenticator {
             pool,
             relay_namespace,
             provider,
+            identity_minter: None,
         }
     }
+
+    /// Attach the internal orchestration identity minter so hosted
+    /// `bedrock-oidc` credentials can obtain proxy-only SPIFFE/OIDC JWTs.
+    #[cfg(feature = "enrollment")]
+    pub(crate) fn with_identity_minter(
+        mut self,
+        minter: Arc<dyn CredentialIdentityMinter>,
+    ) -> Self {
+        self.identity_minter = Some(minter);
+        self
+    }
+
     fn authority_source(&self) -> AuthoritySource {
         AuthoritySource {
             client: self.client.clone(),
@@ -217,6 +244,7 @@ impl KubernetesPlatformBridgeAuthenticator {
                 self.pool.clone(),
                 builtin_provider_catalog(),
             ),
+            identity_minter: self.identity_minter.clone(),
         }
     }
 }
@@ -430,6 +458,21 @@ impl KubernetesPlatformRuntimeAuthority {
 
 #[async_trait]
 impl PlatformRuntimeAuthority for KubernetesPlatformRuntimeAuthority {
+    async fn mint_bedrock_web_identity_token(
+        &self,
+        org_id: &str,
+        credential_id: &codewire_access::CredentialId,
+    ) -> Result<Zeroizing<String>, Error> {
+        let minter = self
+            .authority
+            .identity_minter
+            .as_ref()
+            .ok_or(Error::Unavailable)?;
+        minter
+            .mint_credential_identity_token(org_id, credential_id.as_str())
+            .await
+    }
+
     async fn project_environment(
         &self,
         request: codewire_daemon_proto::codewire::bridge::v1::EnvironmentProjectionRequest,
@@ -655,6 +698,7 @@ pub(crate) struct AuthoritySource {
     pub(crate) pool: PgPool,
     pub(crate) provider: Arc<dyn KekProvider>,
     profiles: PlatformAccessProfileStore,
+    identity_minter: Option<Arc<dyn CredentialIdentityMinter>>,
 }
 
 #[derive(Clone, PartialEq, Eq, sqlx::FromRow)]

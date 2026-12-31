@@ -176,7 +176,7 @@ where
                 if body.is_some() {
                     return Err(BrokerRequestError::InvalidRequest);
                 }
-                self.execute_bedrock_swap(host, request).await
+                self.execute_bedrock_swap(host, request, session).await
             }
             ("anthropic", _) if request.route.as_str() == CLAUDE_TOKEN_ROUTE => {
                 if body.is_some() {

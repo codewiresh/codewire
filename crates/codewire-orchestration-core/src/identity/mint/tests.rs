@@ -129,6 +129,22 @@ impl MintStore for FakeStore {
         Ok(self.local_subject.lock().unwrap().clone())
     }
 
+    async fn org_credential_standing(
+        &self,
+        org_id: &str,
+    ) -> Result<Option<(OrgStanding, bool)>, MintStoreUnavailable> {
+        if org_id != ORG {
+            return Ok(None);
+        }
+        self.subject_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self
+            .local_subject
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|local| (local.org, local.org_stopped)))
+    }
+
     async fn registration(
         &self,
         org_id: &str,
@@ -1082,4 +1098,73 @@ async fn cloud_mint_propagates_opt_in_cache_scope_claim_and_omits_when_unset() {
     let (_, _, ws, rs) = minting.build_cache_attachment(SANDBOX).await.unwrap();
     assert_eq!(ws, "user/user_2b8f");
     assert_eq!(rs, vec!["user/user_2b8f".to_owned(), "main".to_owned()]);
+}
+
+#[tokio::test]
+async fn credential_token_uses_disjoint_spiffe_subject_and_60s_ttl() {
+    let (signer, store) = (FakeSigner::new(), FakeStore::new());
+    let minting = minting(signer.clone(), store.clone(), MintingSwitch::On);
+
+    let issued = minting
+        .mint_credential_token(ORG, "cred_bedrock_1", at(NOW))
+        .await
+        .ok()
+        .unwrap();
+    let payload = claims(&issued.token);
+    assert_eq!(
+        payload["iss"],
+        json!(format!("https://identity.codewire.example/orgs/{ORG}"))
+    );
+    assert_eq!(
+        payload["sub"],
+        json!(format!(
+            "spiffe://sandboxes.codewire.example/org/{ORG}/credential/cred_bedrock_1"
+        ))
+    );
+    let now_ts = at(NOW).unix_timestamp();
+    assert_eq!(payload["aud"], json!("sts.amazonaws.com"));
+    assert_eq!(payload["iat"], json!(now_ts));
+    assert_eq!(payload["nbf"], json!(now_ts));
+    assert_eq!(payload["exp"], json!(now_ts + 60));
+    assert_eq!(issued.expires_at, now_ts + 60);
+    assert!(payload.get("groups").is_none());
+    assert_eq!(
+        payload["codewire.sh"],
+        json!({
+            "org_id": ORG,
+            "credential_id": "cred_bedrock_1",
+            "kind": "credential",
+        })
+    );
+
+    // Guest sandbox mint is structurally disjoint: always /sandbox/<id>, never /credential/*.
+    let guest = minting.mint(SANDBOX, AUDIENCE, at(NOW)).await.ok().unwrap();
+    let guest_sub = claims(&guest.token)["sub"].as_str().unwrap().to_owned();
+    assert!(guest_sub.contains("/sandbox/"));
+    assert!(!guest_sub.contains("/credential/"));
+
+    // Invalid credential IDs (slashes, spaces, traversal) are refused.
+    for bad in ["", "../cred", "cred/1", "cred 1"] {
+        assert_eq!(
+            minting.mint_credential_token(ORG, bad, at(NOW)).await.err(),
+            Some(MintRefusal::InvalidTarget),
+            "expected refusal for {bad:?}"
+        );
+    }
+
+    // Stopped or suspended org refuses credential token minting.
+    store
+        .local_subject
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .org_stopped = true;
+    assert_eq!(
+        minting
+            .mint_credential_token(ORG, "cred_bedrock_1", at(NOW))
+            .await
+            .err(),
+        Some(MintRefusal::IdentityStopped)
+    );
 }

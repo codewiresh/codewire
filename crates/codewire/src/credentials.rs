@@ -115,6 +115,20 @@ impl CodewireClient {
             .map_err(ClientError::from)
     }
 
+    /// Register a keyless AWS Bedrock SPIFFE/OIDC IAM role bound to a
+    /// validated commercial AWS region (no static AWS secrets stored).
+    pub async fn add_bedrock_oidc_credential(
+        &self,
+        request: AddBedrockOidcCredentialRequest,
+    ) -> Result<AddBedrockOidcCredentialResponse, ClientError> {
+        self.inner
+            .credential_mutations
+            .add_bedrock_oidc_credential_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
     /// Submit a Docker/OCI registry credential for protected storage. There is
     /// deliberately no read-back method; the reply contains only committed
     /// metadata and non-secret registry binding details.

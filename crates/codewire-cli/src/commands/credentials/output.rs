@@ -222,6 +222,8 @@ fn cloud_kind(credential: &rpc::Credential) -> &'static str {
         "claude_sign_in"
     } else if kind == Kind::AwsAccessKey {
         "aws_access_key"
+    } else if kind == Kind::AwsWebIdentity {
+        "aws_web_identity"
     } else {
         // A kind a newer service added still lists.
         "unknown"
@@ -262,6 +264,7 @@ pub(in crate::commands) fn authentication_kind_label(value: CredentialAuthKind) 
         CredentialAuthKind::SshKey => "ssh_key",
         CredentialAuthKind::ClaudeSignIn => "claude_sign_in",
         CredentialAuthKind::AwsAccessKey => "aws_access_key",
+        CredentialAuthKind::AwsWebIdentity => "aws_web_identity",
     }
 }
 

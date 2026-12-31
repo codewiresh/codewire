@@ -982,6 +982,11 @@ async fn add_credential(
     if args.provider.as_deref().and_then(add_kind) == Some(AddKind::Bound) {
         return bound::add_bound(client, &args, execution).await;
     }
+    if args.provider.as_deref().and_then(add_kind) == Some(AddKind::BedrockOidc) {
+        anyhow::bail!(
+            "AWS Bedrock (OIDC) uses your organization's cloud SPIFFE/OIDC issuer; run `cw credentials --cloud add bedrock-oidc` instead, or use `cw credentials --local add bedrock` for offline IAM keys"
+        );
+    }
     if args.provider.as_deref().and_then(add_kind) == Some(AddKind::Bedrock) {
         let name = trimmed_required(
             args.name

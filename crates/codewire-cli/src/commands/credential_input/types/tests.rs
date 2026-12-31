@@ -81,6 +81,10 @@ fn the_picker_shows_every_type_as_approved() {
                 "AWS Bedrock",
                 "AWS IAM access keys + region for Claude on Amazon Bedrock"
             ),
+            (
+                "AWS Bedrock (OIDC)",
+                "keyless SPIFFE/OIDC IAM role + region for Claude on Amazon Bedrock"
+            ),
             ("OpenAI API key", "paste a key from platform.openai.com"),
             ("Gemini API key", "paste a key from aistudio.google.com"),
             ("Amp API key", "paste a key from ampcode.com"),
@@ -301,7 +305,7 @@ fn the_verbs_help_names_every_flow() {
             CredentialFlow::SshKey => "set up an SSH key",
             CredentialFlow::Registry => "add a container registry",
             CredentialFlow::Bound => "host-bound token",
-            CredentialFlow::Bedrock => "AWS Bedrock",
+            CredentialFlow::Bedrock | CredentialFlow::BedrockOidc => "AWS Bedrock",
         };
         assert!(ADD_AND_CONNECT_ABOUT.contains(named), "{}", row.word);
     }

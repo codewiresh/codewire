@@ -86,6 +86,9 @@ pub(crate) struct FrontDoorSession {
     /// Per-epoch held OCI registry bearer tokens (#5967); zeroized and dropped
     /// when this front-door session ends.
     pub(crate) registry_tokens: super::registry::token_store::EpochRegistryTokenStore,
+    /// Per-epoch short-lived AWS STS credentials exchanged via
+    /// `AssumeRoleWithWebIdentity`; zeroized and dropped when this session ends.
+    pub(crate) aws_sts: crate::bedrock_sts::EpochAwsStsStore,
 }
 
 impl Drop for FrontDoorSession {
