@@ -1640,12 +1640,33 @@ impl MetalVmManager {
             .as_ref()
             .map(|m| m.supervisor_pid)
             .or_else(|| self.vmm.supervisor_pid(&vm_id));
+        let supervisor_start_ticks = holder_meta.as_ref().map(|m| m.supervisor_start_ticks);
         let launcher_pid = holder_meta.as_ref().and_then(|m| m.launcher_pid);
+        let launcher_start_ticks = holder_meta.as_ref().and_then(|m| m.launcher_start_ticks);
         let holder_vm_token = holder_meta.as_ref().map(|m| m.holder_vm_token.clone());
-        let ch_start_ticks = holder_meta
-            .as_ref()
-            .map(|m| m.supervisor_start_ticks)
-            .or_else(|| crate::control_manifest::read_proc_start_ticks(vmm_handle.pid));
+        let ch_start_ticks = if let Some(meta) = holder_meta.as_ref() {
+            if meta.launcher_pid.is_some() {
+                // Hosted-guest VMs run Cloud Hypervisor as a child of the
+                // launcher in `cw-metal-holder`'s PID namespace; query the
+                // holder for CH's actual `starttime` rather than storing
+                // `supervisor_start_ticks` (which belongs to the supervisor).
+                if let Some(holder) = self.holder.as_ref() {
+                    match holder.vm_status_async(vm_id.clone()).await {
+                        Ok(status) if status.ch_pid == Some(vmm_handle.pid) => {
+                            status.ch_start_ticks
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                // Direct `HolderVmmBackend`: Cloud Hypervisor is the supervisor.
+                Some(meta.supervisor_start_ticks)
+            }
+        } else {
+            crate::control_manifest::read_proc_start_ticks(vmm_handle.pid)
+        };
         let managed = ManagedVm {
             record: record.clone(),
             uid_slot,
@@ -1673,7 +1694,9 @@ impl MetalVmManager {
             last_fstrim_io_sample: None,
             holder_vm_token,
             supervisor_pid,
+            supervisor_start_ticks,
             launcher_pid,
+            launcher_start_ticks,
             ch_start_ticks,
             #[cfg(target_os = "linux")]
             adopted_log_fds: None,

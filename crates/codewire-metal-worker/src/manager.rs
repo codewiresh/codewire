@@ -252,10 +252,14 @@ pub(crate) struct ManagedVm {
     pub(crate) holder_vm_token: Option<String>,
     /// Supervisor PID reported by `cw-metal-holder` or `VmmBackend`.
     pub(crate) supervisor_pid: Option<u32>,
+    /// Supervisor `/proc/<pid>/stat` start ticks reported by `cw-metal-holder`.
+    pub(crate) supervisor_start_ticks: Option<u64>,
     /// Launcher PID reported by `cw-metal-holder` when present.
     pub(crate) launcher_pid: Option<u32>,
-    /// `/proc/<pid>/stat` field 22 start ticks recorded at launch/adoption to
-    /// defeat PID reuse across `cw-metal-worker` restarts.
+    /// Launcher `/proc/<pid>/stat` start ticks reported by `cw-metal-holder`.
+    pub(crate) launcher_start_ticks: Option<u64>,
+    /// `/proc/<pid>/stat` field 22 start ticks for Cloud Hypervisor recorded at
+    /// launch/adoption to defeat PID reuse across `cw-metal-worker` restarts.
     pub(crate) ch_start_ticks: Option<u64>,
     /// Active background tasks draining live supervisor log pipe FDs
     /// re-attached via `ReattachFds` (`SCM_RIGHTS`) so >64 KiB output never
@@ -366,7 +370,23 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
     fn drop(&mut self) {
         let manager = self.manager.borrow();
         if let Some(vmm_handle) = self.launched_vmm.take() {
-            if let Some(holder) = manager.holder.as_ref()
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let holder = manager.holder.as_ref().map(Arc::clone);
+                let vmm = Arc::clone(&manager.vmm);
+                let vm_id = self.vm_id.clone();
+                rt.spawn(async move {
+                    if let Some(holder) = holder
+                        && let Err(err) = holder.teardown_vm_async(vm_id.clone(), Some(0)).await
+                    {
+                        tracing::warn!(
+                            vm_id = %vm_id,
+                            error = %err,
+                            "holder TeardownVm failed during provisioning rollback"
+                        );
+                    }
+                    let _ = vmm.destroy(&vm_id, &vmm_handle).await;
+                });
+            } else if let Some(holder) = manager.holder.as_ref()
                 && let Err(err) = holder.teardown_vm(&self.vm_id, Some(0))
             {
                 tracing::warn!(
@@ -374,13 +394,6 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                     error = %err,
                     "holder TeardownVm failed during provisioning rollback"
                 );
-            }
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                let vmm = Arc::clone(&manager.vmm);
-                let vm_id = self.vm_id.clone();
-                rt.spawn(async move {
-                    let _ = vmm.destroy(&vm_id, &vmm_handle).await;
-                });
             }
         }
         if let Some((key, credit_mib)) = self.warm_standby_credit.take() {
@@ -818,11 +831,16 @@ impl MetalVmManager {
             .dm_thin
             .as_ref()
             .and_then(|_| crate::dm_thin::vm_lv_name(&vm.record.vm_id).ok());
+        let vsock_socket = self
+            .vmm
+            .vsock_socket(&vm.record.vm_id)
+            .map(|(_, sock, _)| sock);
         crate::control_manifest::VmControlManifest::from_managed_vm(
             vm,
             attached_volumes,
             dm_thin_lv,
             self.runtime_artifact_sha256.clone(),
+            vsock_socket,
         )
     }
 
@@ -1142,59 +1160,87 @@ impl MetalVmManager {
             .map(|(_, sock, uid)| (sock, uid))
             .unwrap_or_else(|| (vm_state_dir.join("vsock.sock"), uid_slot.uid));
 
-        // When `cw-metal-holder` already bound `vsock.sock_7785` for this VM,
-        // attach to its `SCM_RIGHTS` listening FD instead of unlinking and
-        // rebinding (which would orphan the holder's FD and break zero-drop
-        // reattach across worker restarts).
+        // When `cw-metal-holder` owns this VM, attach to its `SCM_RIGHTS`
+        // listening FD for `<vsock_socket>_7785` (binding it on the holder
+        // first for hosted-guest VMs whose per-UID socket dir is created by the
+        // supervisor after `SpawnVm`) so worker restarts keep zero-drop
+        // reattach without unlinking the live socket.
         #[cfg(target_os = "linux")]
         if let Some(holder) = self.holder.as_ref()
             && self.vmm.holder_vm_metadata(vm_id).is_some()
-            && let Ok(reattached) = holder.reattach_fds(vm_id)
-            && let Some(listener_fd) = reattached.vsock_api_listener
         {
-            let std_listener = std::os::unix::net::UnixListener::from(listener_fd);
-            if let Err(err) = std_listener.set_nonblocking(true) {
-                tracing::warn!(
-                    vm_id = %vm_id,
-                    error = %err,
-                    "failed setting holder-owned vsock:7785 listener nonblocking"
-                );
-                return None;
+            let socket_path = crate::api_proxy::host_api_proxy_socket_path(&vsock_socket);
+            let mut listener_fd = holder
+                .reattach_fds(vm_id)
+                .ok()
+                .and_then(|r| r.vsock_api_listener);
+            if listener_fd.is_none() {
+                match holder.bind_vsock_api(codewire_metal_holder::protocol::BindVsockApiRequest {
+                    vm_id: vm_id.to_owned(),
+                    vsock_api_socket_path: socket_path.clone(),
+                    uid: Some(owner_uid),
+                    gid: Some(uid_slot.gid),
+                }) {
+                    Ok(_) => {
+                        listener_fd = holder
+                            .reattach_fds(vm_id)
+                            .ok()
+                            .and_then(|r| r.vsock_api_listener);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            vm_id = %vm_id,
+                            vsock_api_socket = %socket_path.display(),
+                            error = %err,
+                            "holder BindVsockApi failed; falling back to worker-owned vsock:7785 listener"
+                        );
+                    }
+                }
             }
-            let tokio_listener = match tokio::net::UnixListener::from_std(std_listener) {
-                Ok(l) => l,
-                Err(err) => {
+            if let Some(listener_fd) = listener_fd {
+                let std_listener = std::os::unix::net::UnixListener::from(listener_fd);
+                if let Err(err) = std_listener.set_nonblocking(true) {
                     tracing::warn!(
                         vm_id = %vm_id,
                         error = %err,
-                        "failed converting holder-owned vsock:7785 listener to Tokio"
+                        "failed setting holder-owned vsock:7785 listener nonblocking"
                     );
                     return None;
                 }
-            };
-            let socket_path = crate::api_proxy::host_api_proxy_socket_path(&vsock_socket);
-            return match crate::api_proxy::spawn_vm_api_proxy_from_listener(
-                config,
-                vm_id,
-                tokio_listener,
-                socket_path,
-                host_token,
-                false,
-                Some(crate::api_proxy::ApiProxyPeerPolicy::OwnerOrRoot(
-                    crate::api_proxy::effective_api_proxy_peer_uid(owner_uid),
-                )),
-            ) {
-                Ok(handle) => Some(handle),
-                Err(err) => {
-                    tracing::warn!(
-                        vm_id = %vm_id,
-                        vsock_socket = %vsock_socket.display(),
-                        error = %format!("{err:#}"),
-                        "failed attaching host-side vsock:7785 sandbox API proxy to holder listener"
-                    );
-                    None
-                }
-            };
+                let tokio_listener = match tokio::net::UnixListener::from_std(std_listener) {
+                    Ok(l) => l,
+                    Err(err) => {
+                        tracing::warn!(
+                            vm_id = %vm_id,
+                            error = %err,
+                            "failed converting holder-owned vsock:7785 listener to Tokio"
+                        );
+                        return None;
+                    }
+                };
+                return match crate::api_proxy::spawn_vm_api_proxy_from_listener(
+                    config,
+                    vm_id,
+                    tokio_listener,
+                    socket_path,
+                    host_token,
+                    false,
+                    Some(crate::api_proxy::ApiProxyPeerPolicy::OwnerOrRoot(
+                        crate::api_proxy::effective_api_proxy_peer_uid(owner_uid),
+                    )),
+                ) {
+                    Ok(handle) => Some(handle),
+                    Err(err) => {
+                        tracing::warn!(
+                            vm_id = %vm_id,
+                            vsock_socket = %vsock_socket.display(),
+                            error = %format!("{err:#}"),
+                            "failed attaching host-side vsock:7785 sandbox API proxy to holder listener"
+                        );
+                        None
+                    }
+                };
+            }
         }
 
         match crate::api_proxy::spawn_vm_api_proxy(
@@ -3125,6 +3171,35 @@ impl MetalVmManager {
             credentials: ScopedVmCredentials,
             is_confidential: bool,
         }
+        let holder_meta = self.vmm.holder_vm_metadata(vm_id);
+        let is_holder_backed = holder_meta.is_some();
+        let refreshed_supervisor_pid = holder_meta
+            .as_ref()
+            .map(|m| m.supervisor_pid)
+            .or_else(|| self.vmm.supervisor_pid(vm_id));
+        let refreshed_supervisor_start_ticks =
+            holder_meta.as_ref().map(|m| m.supervisor_start_ticks);
+        let refreshed_launcher_pid = holder_meta.as_ref().and_then(|m| m.launcher_pid);
+        let refreshed_launcher_start_ticks =
+            holder_meta.as_ref().and_then(|m| m.launcher_start_ticks);
+        let refreshed_holder_vm_token = holder_meta.as_ref().map(|m| m.holder_vm_token.clone());
+        let refreshed_ch_start_ticks = if let Some(meta) = holder_meta.as_ref() {
+            if meta.launcher_pid.is_some() {
+                if let Some(holder) = self.holder.as_ref() {
+                    match holder.vm_status_async(vm_id.to_owned()).await {
+                        Ok(status) if status.ch_pid == Some(handle.pid) => status.ch_start_ticks,
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                Some(meta.supervisor_start_ticks)
+            }
+        } else {
+            crate::control_manifest::read_proc_start_ticks(handle.pid)
+        };
+
         let commit_result: Result<
             (
                 VmRecord,
@@ -3139,7 +3214,6 @@ impl MetalVmManager {
                 .unwrap_or_else(PoisonError::into_inner);
             match shard.get_mut(vm_id) {
                 Some(ShardSlot::Ready(vm)) => {
-                    let is_holder_backed = self.vmm.holder_vm_metadata(vm_id).is_some();
                     #[cfg(target_os = "linux")]
                     let uid_check = if !is_holder_backed
                         && crate::fs_guard::is_effective_root()
@@ -3181,6 +3255,12 @@ impl MetalVmManager {
                     } else {
                         vm.uffd_session = uffd_session.take();
                         vm.vmm = Some(handle.clone());
+                        vm.holder_vm_token = refreshed_holder_vm_token;
+                        vm.supervisor_pid = refreshed_supervisor_pid;
+                        vm.supervisor_start_ticks = refreshed_supervisor_start_ticks;
+                        vm.launcher_pid = refreshed_launcher_pid;
+                        vm.launcher_start_ticks = refreshed_launcher_start_ticks;
+                        vm.ch_start_ticks = refreshed_ch_start_ticks;
                         vm.balloon_target_mib = 0;
                         vm.api_proxy = self.spawn_vm_api_proxy(
                             vm_id,

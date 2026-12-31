@@ -85,6 +85,8 @@ pub mod linux {
         vm_id: String,
         holder_vm_token: String,
         role: VmRole,
+        uid: Option<u32>,
+        gid: Option<u32>,
         supervisor: TrackedProcess,
         launcher: Option<TrackedProcess>,
         cgroup_path: Option<PathBuf>,
@@ -635,6 +637,14 @@ pub mod linux {
                     let resp = self.handle_get_memory_telemetry();
                     (HolderResponse::MemoryTelemetry(resp), Vec::new())
                 }
+                HolderRequest::VmStatus(req) => {
+                    let resp = self.handle_vm_status(&req.vm_id);
+                    (HolderResponse::VmStatus(resp), Vec::new())
+                }
+                HolderRequest::BindVsockApi(req) => match self.handle_bind_vsock_api(req) {
+                    Ok(resp) => (HolderResponse::BindVsockApi(resp), Vec::new()),
+                    Err(err) => (error_to_response(err), Vec::new()),
+                },
             };
             self.send_client_reply(token, stream, &response, outgoing_fds);
         }
@@ -797,6 +807,8 @@ pub mod linux {
                 vm_id: req.vm_id.clone(),
                 holder_vm_token,
                 role: req.role,
+                uid: supervisor_spec.uid,
+                gid: supervisor_spec.gid,
                 supervisor,
                 launcher,
                 cgroup_path,
@@ -932,6 +944,7 @@ pub mod linux {
                     launcher_start_ticks: live_launcher.map(|p| p.start_ticks),
                     ch_pid,
                     ch_start_ticks,
+                    uid: vm.uid.or_else(|| procfs::read_proc_uid(vm.supervisor.pid)),
                     cgroup_path: vm.cgroup_path.clone(),
                     direct_udp_port: vm.direct_udp_port,
                     has_vsock_api_fd: vm.vsock_api_listener.is_some(),
@@ -942,6 +955,79 @@ pub mod linux {
             }
             vms.sort_by(|a, b| a.vm_id.cmp(&b.vm_id));
             AdoptInventoryResponse { vms }
+        }
+
+        fn handle_vm_status(&self, vm_id: &str) -> crate::protocol::VmStatusResponse {
+            let Some(vm) = self.vms.get(vm_id) else {
+                return crate::protocol::VmStatusResponse {
+                    vm_id: vm_id.to_owned(),
+                    alive: false,
+                    supervisor_alive: false,
+                    launcher_alive: None,
+                    ch_pid: None,
+                    ch_start_ticks: None,
+                    uid: None,
+                };
+            };
+            let supervisor_alive = procfs::is_proc_alive_with_start_ticks(
+                vm.supervisor.pid,
+                vm.supervisor.start_ticks,
+            );
+            let live_launcher = vm
+                .launcher
+                .as_ref()
+                .filter(|l| procfs::is_proc_alive_with_start_ticks(l.pid, l.start_ticks));
+            let launcher_alive = vm.launcher.as_ref().map(|_| live_launcher.is_some());
+            let (ch_pid, ch_start_ticks) =
+                match live_launcher.and_then(|l| procfs::find_first_child(l.pid)) {
+                    Some((pid, ticks)) => (Some(pid), Some(ticks)),
+                    None => (None, None),
+                };
+            let alive = supervisor_alive && launcher_alive.unwrap_or(true);
+            crate::protocol::VmStatusResponse {
+                vm_id: vm.vm_id.clone(),
+                alive,
+                supervisor_alive,
+                launcher_alive,
+                ch_pid,
+                ch_start_ticks,
+                uid: vm.uid.or_else(|| procfs::read_proc_uid(vm.supervisor.pid)),
+            }
+        }
+
+        fn handle_bind_vsock_api(
+            &mut self,
+            req: crate::protocol::BindVsockApiRequest,
+        ) -> Result<crate::protocol::BindVsockApiResponse, HolderError> {
+            if !req.vsock_api_socket_path.is_absolute() {
+                return Err(HolderError::InvalidRequest(format!(
+                    "vsock_api_socket_path must be absolute: {}",
+                    req.vsock_api_socket_path.display()
+                )));
+            }
+            let vm = self
+                .vms
+                .get_mut(&req.vm_id)
+                .ok_or_else(|| HolderError::VmNotFound(req.vm_id.clone()))?;
+            if vm.vsock_api_listener.is_some()
+                && vm.vsock_api_socket_path.as_ref() == Some(&req.vsock_api_socket_path)
+            {
+                return Ok(crate::protocol::BindVsockApiResponse {
+                    vm_id: req.vm_id,
+                    bound: true,
+                });
+            }
+            let listener = bind_vsock_api_listener(
+                &req.vsock_api_socket_path,
+                req.uid.or(vm.uid),
+                req.gid.or(vm.gid),
+            )?;
+            vm.vsock_api_listener = Some(listener);
+            vm.vsock_api_socket_path = Some(req.vsock_api_socket_path);
+            Ok(crate::protocol::BindVsockApiResponse {
+                vm_id: req.vm_id,
+                bound: true,
+            })
         }
 
         fn handle_reattach_fds(

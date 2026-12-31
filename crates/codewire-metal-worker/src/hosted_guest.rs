@@ -5079,6 +5079,9 @@ impl HostedGuestVmmBackend {
                     gid,
                     working_dir,
                     cgroup_limits: Some(cgroup_limits),
+                    // Hosted-guest supervisors create `<socket_base>/cw-<uid>/<hash>/vms/<uuid>/vsock/`
+                    // as `uid:gid 0700` after spawn; `spawn_vm_api_proxy` binds the holder-owned
+                    // `<vsock_socket>_7785` listener via `BindVsockApi` once `vsock.sock` is reported.
                     vsock_api_socket_path: None,
                     runtime_artifact_sha256: None,
                     image_disk_build_id: Some(self.config.image_disk_build_id.clone()),
@@ -7265,6 +7268,24 @@ impl VmmBackend for HostedGuestVmmBackend {
             if let Some(entry) = adopted.get(vm_id) {
                 if entry.vmm_pid != handle.pid {
                     return false;
+                }
+                let has_launcher = entry.metadata.launcher_pid.is_some();
+                drop(adopted);
+                #[cfg(target_os = "linux")]
+                if let Some(holder) = self.holder.as_ref() {
+                    return match holder.vm_status(vm_id) {
+                        Ok(status) => {
+                            !status.alive || (has_launcher && status.ch_pid != Some(handle.pid))
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                vm_id,
+                                error = %err,
+                                "holder VmStatus failed for adopted VM during is_vmm_exited"
+                            );
+                            false
+                        }
+                    };
                 }
                 return crate::vmm_teardown::is_pid_exited_or_zombie(handle.pid);
             }

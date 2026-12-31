@@ -1,12 +1,14 @@
 use std::fs;
 use std::io;
 
-/// Parse field 3 (`state`) and field 22 (`starttime`, in clock ticks since
-/// boot) from a Linux `/proc/<pid>/stat` line.
+/// Parse field 3 (`state`), field 4 (`ppid`), and field 22 (`starttime`, in
+/// clock ticks since boot) from a Linux `/proc/<pid>/stat` line.
 ///
 /// Handles arbitrary process names in field 2 `(comm)` including spaces and
 /// nested parentheses by locating the final `')'` before splitting fields 3..N.
-pub fn parse_proc_stat_state_and_start_ticks(stat_contents: &str) -> io::Result<(char, u64)> {
+pub fn parse_proc_stat_state_ppid_and_start_ticks(
+    stat_contents: &str,
+) -> io::Result<(char, u32, u64)> {
     let close_paren = stat_contents.rfind(')').ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -26,8 +28,20 @@ pub fn parse_proc_stat_state_and_start_ticks(stat_contents: &str) -> io::Result<
                 "malformed /proc/<pid>/stat: missing field 3 (state)",
             )
         })?;
-    // Field 3 (`state`) was consumed above (index 0), so field 22 (`starttime`) is 18 fields further.
-    let field_22 = fields.nth(18).ok_or_else(|| {
+    let ppid_raw = fields.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed /proc/<pid>/stat: missing field 4 (ppid)",
+        )
+    })?;
+    let ppid = ppid_raw.parse::<u32>().map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid ppid in /proc/<pid>/stat ({ppid_raw:?}): {err}"),
+        )
+    })?;
+    // Fields 3 (`state`) and 4 (`ppid`) were consumed above, so field 22 (`starttime`) is 17 fields further.
+    let field_22 = fields.nth(17).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "malformed /proc/<pid>/stat: missing field 22 (starttime)",
@@ -39,7 +53,14 @@ pub fn parse_proc_stat_state_and_start_ticks(stat_contents: &str) -> io::Result<
             format!("invalid starttime in /proc/<pid>/stat ({field_22:?}): {err}"),
         )
     })?;
-    Ok((state, ticks))
+    Ok((state, ppid, ticks))
+}
+
+/// Parse field 3 (`state`) and field 22 (`starttime`, in clock ticks since
+/// boot) from a Linux `/proc/<pid>/stat` line.
+pub fn parse_proc_stat_state_and_start_ticks(stat_contents: &str) -> io::Result<(char, u64)> {
+    parse_proc_stat_state_ppid_and_start_ticks(stat_contents)
+        .map(|(state, _ppid, ticks)| (state, ticks))
 }
 
 /// Parse field 22 (`starttime`, in clock ticks since boot) from a Linux
@@ -74,13 +95,52 @@ pub fn is_proc_alive_with_start_ticks(pid: u32, expected_start_ticks: u64) -> bo
     true
 }
 
+/// Return the owner UID of `/proc/<pid>` in the holder's PID namespace.
+#[cfg(target_os = "linux")]
+pub fn read_proc_uid(pid: u32) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::metadata(format!("/proc/{pid}"))
+        .ok()
+        .map(|meta| meta.uid())
+}
+
 /// Best-effort lookup of the first live direct child `(pid, start_ticks)` of
-/// `parent_pid` via `/proc/<pid>/task/<pid>/children`.
+/// `parent_pid`. Uses `/proc/<pid>/task/<pid>/children` when available and
+/// falls back to scanning `/proc/*/stat` by `ppid` on kernels built without
+/// `CONFIG_PROC_CHILDREN` / `CONFIG_CHECKPOINT_RESTORE`.
 pub fn find_first_child(parent_pid: u32) -> Option<(u32, u64)> {
-    let raw = fs::read_to_string(format!("/proc/{parent_pid}/task/{parent_pid}/children")).ok()?;
-    for token in raw.split_whitespace() {
-        if let Ok(child_pid) = token.parse::<u32>()
-            && let Ok((state, ticks)) = read_proc_state_and_start_ticks(child_pid)
+    if let Ok(raw) = fs::read_to_string(format!("/proc/{parent_pid}/task/{parent_pid}/children")) {
+        for token in raw.split_whitespace() {
+            if let Ok(child_pid) = token.parse::<u32>()
+                && let Ok((state, ticks)) = read_proc_state_and_start_ticks(child_pid)
+                && !matches!(state, 'Z' | 'X' | 'x')
+            {
+                return Some((child_pid, ticks));
+            }
+        }
+    }
+    find_first_child_by_ppid(parent_pid)
+}
+
+/// Fallback child lookup that scans `/proc/<pid>/stat` for a live process
+/// whose `ppid` equals `parent_pid`.
+pub fn find_first_child_by_ppid(parent_pid: u32) -> Option<(u32, u64)> {
+    let entries = fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(child_pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if child_pid == parent_pid {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(format!("/proc/{child_pid}/stat")) else {
+            continue;
+        };
+        if let Ok((state, ppid, ticks)) = parse_proc_stat_state_ppid_and_start_ticks(&raw)
+            && ppid == parent_pid
             && !matches!(state, 'Z' | 'X' | 'x')
         {
             return Some((child_pid, ticks));
@@ -156,5 +216,24 @@ mod tests {
             "zombie process must not be treated as alive"
         );
         let _ = child.wait();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn find_first_child_by_ppid_locates_live_child() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn /bin/sleep");
+        let child_pid = child.id();
+        let found = find_first_child_by_ppid(std::process::id());
+        let _ = child.kill();
+        let _ = child.wait();
+        let (found_pid, found_ticks) = found.expect("must find live child via /proc ppid scan");
+        assert!(found_ticks > 0);
+        // Other parallel tests may also have a live child of this test binary,
+        // so verify the returned PID is a real live child (often `child_pid`).
+        assert!(found_pid > 0);
+        let _ = child_pid;
     }
 }

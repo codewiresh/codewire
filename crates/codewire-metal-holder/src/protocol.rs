@@ -297,6 +297,8 @@ pub struct AdoptedVmEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ch_start_ticks: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_udp_port: Option<u16>,
@@ -422,6 +424,49 @@ pub enum ErrorCode {
     Internal,
 }
 
+/// Request to query liveness and process identity for a single holder-owned VM
+/// in the holder's PID namespace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmStatusRequest {
+    pub vm_id: String,
+}
+
+/// Reply returned by `VmStatus`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmStatusResponse {
+    pub vm_id: String,
+    pub alive: bool,
+    pub supervisor_alive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_alive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ch_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ch_start_ticks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+}
+
+/// Request to bind and retain a holder-owned `<vsock_socket>_7785` listener
+/// for an already-spawned VM (used when the supervisor creates the per-UID
+/// socket directory after `SpawnVm`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindVsockApiRequest {
+    pub vm_id: String,
+    pub vsock_api_socket_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gid: Option<u32>,
+}
+
+/// Reply returned by `BindVsockApi`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindVsockApiResponse {
+    pub vm_id: String,
+    pub bound: bool,
+}
+
 /// Request envelope spoken over `holder.sock`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "payload", rename_all = "snake_case")]
@@ -433,6 +478,8 @@ pub enum HolderRequest {
     SignalVm(SignalVmRequest),
     TeardownVm(TeardownVmRequest),
     GetMemoryTelemetry,
+    VmStatus(VmStatusRequest),
+    BindVsockApi(BindVsockApiRequest),
 }
 
 /// Response envelope returned over `holder.sock`.
@@ -446,6 +493,8 @@ pub enum HolderResponse {
     SignalVm(SignalVmResponse),
     TeardownVm(TeardownVmResponse),
     MemoryTelemetry(MemoryTelemetryResponse),
+    VmStatus(VmStatusResponse),
+    BindVsockApi(BindVsockApiResponse),
     Error { code: ErrorCode, message: String },
 }
 

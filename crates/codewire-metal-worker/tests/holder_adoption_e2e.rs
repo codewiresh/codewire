@@ -339,7 +339,9 @@ async fn worker_restart_adopts_live_vms_preserves_confidential_invariants_and_te
             created_at: OffsetDateTime::now_utc(),
             holder_vm_token: Some(std_spawn.holder_vm_token.clone()),
             supervisor_pid: Some(std_spawn.supervisor_pid),
+            supervisor_start_ticks: None,
             launcher_pid: None,
+            launcher_start_ticks: None,
             ch_pid: Some(std_spawn.supervisor_pid),
             ch_start_ticks: Some(std_spawn.supervisor_start_ticks),
             uid_slot: 0,
@@ -387,7 +389,9 @@ async fn worker_restart_adopts_live_vms_preserves_confidential_invariants_and_te
             created_at: OffsetDateTime::now_utc(),
             holder_vm_token: Some(conf_spawn.holder_vm_token.clone()),
             supervisor_pid: Some(conf_spawn.supervisor_pid),
+            supervisor_start_ticks: None,
             launcher_pid: None,
+            launcher_start_ticks: None,
             ch_pid: Some(conf_spawn.supervisor_pid),
             ch_start_ticks: Some(conf_spawn.supervisor_start_ticks),
             uid_slot: 1,
@@ -703,7 +707,9 @@ async fn adopted_vm_drains_over_64kib_stdio_without_pipe_deadlock() {
             created_at: OffsetDateTime::now_utc(),
             holder_vm_token: Some(spawned.holder_vm_token),
             supervisor_pid: Some(spawned.supervisor_pid),
+            supervisor_start_ticks: None,
             launcher_pid: None,
+            launcher_start_ticks: None,
             ch_pid: Some(spawned.supervisor_pid),
             ch_start_ticks: Some(spawned.supervisor_start_ticks),
             uid_slot: 10,
@@ -856,7 +862,9 @@ async fn adopt_reconciles_dead_manifests_orphan_holder_vms_and_drains_adopted_st
             created_at: OffsetDateTime::now_utc(),
             holder_vm_token: None,
             supervisor_pid: None,
+            supervisor_start_ticks: None,
             launcher_pid: None,
+            launcher_start_ticks: None,
             ch_pid: None,
             ch_start_ticks: None,
             uid_slot: 20,
@@ -908,7 +916,9 @@ async fn adopt_reconciles_dead_manifests_orphan_holder_vms_and_drains_adopted_st
             created_at: OffsetDateTime::now_utc(),
             holder_vm_token: Some("hvm-gone".to_owned()),
             supervisor_pid: Some(999_999),
+            supervisor_start_ticks: None,
             launcher_pid: None,
+            launcher_start_ticks: None,
             ch_pid: Some(999_999),
             ch_start_ticks: Some(12345),
             uid_slot: 21,
@@ -1069,7 +1079,9 @@ async fn holder_vsock_api_socket_keeps_single_inode_without_double_bind() {
             created_at: OffsetDateTime::now_utc(),
             holder_vm_token: Some(spawned.holder_vm_token),
             supervisor_pid: Some(spawned.supervisor_pid),
+            supervisor_start_ticks: None,
             launcher_pid: None,
+            launcher_start_ticks: None,
             ch_pid: Some(spawned.supervisor_pid),
             ch_start_ticks: Some(spawned.supervisor_start_ticks),
             uid_slot: 30,
@@ -1237,7 +1249,9 @@ async fn hosted_guest_vmm_backend_wires_holder_bridge_for_adopt_and_teardown() {
             created_at: OffsetDateTime::now_utc(),
             holder_vm_token: Some(spawned.holder_vm_token.clone()),
             supervisor_pid: Some(spawned.supervisor_pid),
+            supervisor_start_ticks: None,
             launcher_pid: spawned.launcher_pid,
+            launcher_start_ticks: None,
             ch_pid: Some(spawned.supervisor_pid),
             ch_start_ticks: Some(spawned.supervisor_start_ticks),
             uid_slot: 40,
@@ -1521,7 +1535,9 @@ async fn parallel_adoption_completes_healthy_vms_quickly_despite_wedged_vm() {
                 created_at: OffsetDateTime::now_utc(),
                 holder_vm_token: Some(spawned.holder_vm_token),
                 supervisor_pid: Some(spawned.supervisor_pid),
+                supervisor_start_ticks: None,
                 launcher_pid: None,
+                launcher_start_ticks: None,
                 ch_pid: Some(spawned.supervisor_pid),
                 ch_start_ticks: Some(spawned.supervisor_start_ticks),
                 uid_slot: idx,
@@ -1608,7 +1624,9 @@ async fn parallel_adoption_completes_healthy_vms_quickly_despite_wedged_vm() {
             created_at: OffsetDateTime::now_utc(),
             holder_vm_token: Some(wedged_spawn.holder_vm_token),
             supervisor_pid: Some(wedged_spawn.supervisor_pid),
+            supervisor_start_ticks: None,
             launcher_pid: None,
+            launcher_start_ticks: None,
             ch_pid: Some(wedged_spawn.supervisor_pid),
             ch_start_ticks: Some(wedged_spawn.supervisor_start_ticks),
             uid_slot: 20,
@@ -1733,6 +1751,7 @@ async fn holder_adoption_succeeds_across_separate_pid_namespaces_and_fails_close
                 launcher_start_ticks: None,
                 ch_pid: Some(remote_live_pid),
                 ch_start_ticks: Some(987_654),
+                uid: None,
                 cgroup_path: Some(state_root.join("cg/vm-remote-pidns")),
                 direct_udp_port: None,
                 has_vsock_api_fd: false,
@@ -1750,6 +1769,7 @@ async fn holder_adoption_succeeds_across_separate_pid_namespaces_and_fails_close
                 launcher_start_ticks: None,
                 ch_pid: Some(remote_mismatch_pid),
                 ch_start_ticks: Some(111_111),
+                uid: None,
                 cgroup_path: Some(state_root.join("cg/vm-remote-ticks-mismatch")),
                 direct_udp_port: None,
                 has_vsock_api_fd: false,
@@ -1835,7 +1855,9 @@ async fn holder_adoption_succeeds_across_separate_pid_namespaces_and_fails_close
                 created_at: OffsetDateTime::now_utc(),
                 holder_vm_token: Some(token.to_owned()),
                 supervisor_pid: Some(pid),
+                supervisor_start_ticks: None,
                 launcher_pid: None,
+                launcher_start_ticks: None,
                 ch_pid: Some(pid),
                 ch_start_ticks: Some(ticks),
                 uid_slot,
@@ -1959,4 +1981,720 @@ async fn holder_adoption_succeeds_across_separate_pid_namespaces_and_fails_close
         store.read("vm-remote-dead").expect("read dead").is_none(),
         "dead manifest must be removed"
     );
+}
+
+#[tokio::test]
+async fn hosted_guest_adoption_preserves_ch_start_ticks_vsock_path_and_api_proxy() {
+    use codewire_metal_holder::protocol::BindVsockApiRequest;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let state_root = tmp.path().join("state");
+    std::fs::create_dir_all(state_root.join("vms")).expect("create vms dir");
+
+    let running_holder = RunningHolder::start(tmp.path());
+    let holder = Arc::new(
+        HolderBridge::connect(running_holder.socket_path.clone()).expect("connect holder"),
+    );
+
+    // Spawn a hosted-guest-shaped VM in cw-metal-holder: supervisor + launcher,
+    // where launcher forks a child process (simulating Cloud Hypervisor) so
+    // `ch_pid != supervisor_pid` and `ch_start_ticks != supervisor_start_ticks`.
+    let vm_id = "vm-hosted-adopt-1";
+    let vm_dir = state_root.join("vms").join(vm_id);
+    std::fs::create_dir_all(&vm_dir).expect("create vm dir");
+    let ch_sock = vm_dir.join("ch.sock");
+    let _ch_server = spawn_mock_ch_api(ch_sock.clone(), "Running", 512 * 1024 * 1024);
+
+    // Real hosted-guest vsock.sock lives under `<holder_socket_dir>/s/cw-<uid>/<inc>/vsock/vsock.sock`,
+    // NOT under `<vm_state_dir>/vsock.sock`.
+    let uid = 200_007_u32;
+    let hosted_vsock_dir = tmp
+        .path()
+        .join("s")
+        .join(format!("cw-{uid}"))
+        .join("abcdef0123456789/vms/v1/vsock");
+    std::fs::create_dir_all(&hosted_vsock_dir).expect("create hosted vsock dir");
+    let hosted_vsock_sock = hosted_vsock_dir.join("vsock.sock");
+    let hosted_api_proxy_sock = host_api_proxy_socket_path(&hosted_vsock_sock);
+
+    let spawn_resp = holder
+        .spawn_vm(SpawnVmRequest {
+            vm_id: vm_id.to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["60".to_owned()],
+                env: Vec::new(),
+                working_dir: vm_dir.clone(),
+                uid: None,
+                gid: None,
+            },
+            launcher: Some(ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                // Use absolute `/bin/sleep` (holder clears env/PATH) and `& wait`
+                // so every POSIX shell forks a real child instead of tail-execing.
+                args: vec!["-c".to_owned(), "/bin/sleep 60 & wait".to_owned()],
+                env: Vec::new(),
+                working_dir: vm_dir.clone(),
+                uid: None,
+                gid: None,
+            }),
+            cgroup_limits: None,
+            direct_udp_port: None,
+            // Matches hosted_guest.rs: vsock_api_socket_path is None at SpawnVm time
+            // and bound post-boot via BindVsockApi once vsock.sock exists.
+            vsock_api_socket_path: None,
+            capture_stdio: true,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+            image_disk_build_id: None,
+        })
+        .expect("spawn hosted-guest VM in holder");
+
+    // Wait for launcher `/bin/sh -c "/bin/sleep 60 & wait"` to fork its child
+    // so holder reports ch_pid/ch_start_ticks.
+    let mut status = None;
+    let mut last_status = None;
+    for _ in 0..250 {
+        let s = holder.vm_status(vm_id).expect("vm_status");
+        if s.ch_pid.is_some() && s.ch_start_ticks.is_some() {
+            status = Some(s);
+            break;
+        }
+        last_status = Some(s);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = status.unwrap_or_else(|| {
+        panic!("launcher child (CH) must be visible in holder VmStatus (last={last_status:?})")
+    });
+    let ch_pid = status.ch_pid.expect("ch_pid");
+    let ch_start_ticks = status.ch_start_ticks.expect("ch_start_ticks");
+    assert_ne!(ch_pid, spawn_resp.supervisor_pid);
+
+    // Bind holder-owned `<vsock.sock>_7785` post-boot via BindVsockApi.
+    let bind_resp = holder
+        .bind_vsock_api(BindVsockApiRequest {
+            vm_id: vm_id.to_owned(),
+            vsock_api_socket_path: hosted_api_proxy_sock.clone(),
+            uid: None,
+            gid: None,
+        })
+        .expect("bind_vsock_api");
+    assert!(bind_resp.bound);
+
+    let creds = ScopedVmCredentials::materialize_with_sandbox_api_token(
+        &vm_dir,
+        "d-tok",
+        "e-tok",
+        Some("host-api-tok-hosted"),
+        uid,
+        uid,
+    )
+    .expect("materialize creds");
+
+    let store = ControlManifestStore::new(&state_root).expect("manifest store");
+    store
+        .write_atomic(&VmControlManifest {
+            schema_version: CONTROL_MANIFEST_SCHEMA_VERSION,
+            vm_id: vm_id.to_owned(),
+            environment_id: "env-hosted-1".to_owned(),
+            organization_id: "org-hosted-1".to_owned(),
+            claim_uid: "claim-hosted-1".to_owned(),
+            pod_uid: "pod-hosted-1".to_owned(),
+            incarnation_uid: None,
+            phase: VmPhase::Running,
+            launch_mode: LaunchMode::ColdBoot,
+            confidential: false,
+            nested_kvm: false,
+            migration_epoch: 1,
+            created_at: OffsetDateTime::now_utc(),
+            holder_vm_token: Some(spawn_resp.holder_vm_token.clone()),
+            supervisor_pid: Some(spawn_resp.supervisor_pid),
+            supervisor_start_ticks: Some(spawn_resp.supervisor_start_ticks),
+            launcher_pid: spawn_resp.launcher_pid,
+            launcher_start_ticks: spawn_resp.launcher_start_ticks,
+            ch_pid: Some(ch_pid),
+            ch_start_ticks: Some(ch_start_ticks),
+            uid_slot: 7,
+            uid,
+            gid: uid,
+            cgroup_path: state_root.join("cg").join(vm_id),
+            netns_path: None,
+            ch_api_socket: Some(ch_sock),
+            vsock_socket: Some(hosted_vsock_sock.clone()),
+            disk_path: Some(vm_dir.join("workspace.raw")),
+            dm_thin_lv: None,
+            attached_volumes: Vec::new(),
+            runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+            runtime_dir_name: None,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 512,
+                disk_gib: 10,
+            },
+            baseline_cpu_quota_us: 200_000,
+            throttled_cpu_percent: None,
+            quarantined: false,
+            balloon_target_mib: 0,
+            direct_udp_port: None,
+            tenant_vni: 42,
+            virtual_ip: Ipv4Addr::new(10, 200, 0, 7),
+            credentials: creds.persisted_hashes(),
+        })
+        .expect("write hosted-guest manifest");
+
+    // Simulate worker restart with a fresh HolderBridge and MetalVmManager.
+    let holder_2 = Arc::new(
+        HolderBridge::connect(running_holder.socket_path.clone()).expect("reconnect holder"),
+    );
+    let udp_cfg = DirectUdpConfig {
+        advertise_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 16)),
+        bind_ip: Ipv4Addr::LOCALHOST,
+        port_start: 45_600,
+        port_end: 45_699,
+    };
+    let proxy_cfg = Arc::new(MetalApiProxyConfig::with_source_factory(
+        None,
+        None,
+        Arc::new(|vm_id, _tok| {
+            Ok(Arc::new(MockTokenSource {
+                env_id: format!("env-{vm_id}"),
+                org_id: "org-hosted-1".to_owned(),
+            }))
+        }),
+    ));
+    let pool = DirectUdpPortPool::new(udp_cfg).expect("udp pool");
+    let worker = build_manager(&state_root, Arc::clone(&holder_2), pool, proxy_cfg);
+
+    let report = worker
+        .adopt_from_holder()
+        .await
+        .expect("adopt hosted-guest VM");
+    assert_eq!(report.adopted_vms, vec![vm_id]);
+    assert!(report.skipped_manifests.is_empty());
+
+    // Refreshed manifest must preserve ch_start_ticks, supervisor_start_ticks,
+    // and the real hosted-guest vsock.sock path (NOT vm_state_dir/vsock.sock).
+    let refreshed = store
+        .read(vm_id)
+        .expect("read refreshed manifest")
+        .expect("refreshed manifest must exist");
+    assert_eq!(refreshed.ch_pid, Some(ch_pid));
+    assert_eq!(refreshed.ch_start_ticks, Some(ch_start_ticks));
+    assert_eq!(
+        refreshed.supervisor_start_ticks,
+        Some(spawn_resp.supervisor_start_ticks)
+    );
+    assert_eq!(
+        refreshed.vsock_socket.as_deref(),
+        Some(hosted_vsock_sock.as_path()),
+        "adoption must preserve real per-UID vsock.sock path, not vm_state_dir/vsock.sock"
+    );
+
+    // vsock:7785 api_proxy must be alive on the real hosted-guest socket path.
+    let mut stream = UnixStream::connect(&hosted_api_proxy_sock)
+        .await
+        .expect("connect adopted hosted-guest vsock:7785 api_proxy");
+    let req = format!(
+        "GET {SANDBOX_API_SELF_PATH} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer host-api-tok-hosted\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .expect("write api_proxy request");
+    let mut resp_buf = Vec::new();
+    stream
+        .read_to_end(&mut resp_buf)
+        .await
+        .expect("read api_proxy response");
+    let resp_str = String::from_utf8_lossy(&resp_buf);
+    assert!(
+        resp_str.starts_with("HTTP/1.1 200"),
+        "expected 200 OK from adopted hosted-guest api_proxy, got: {resp_str}"
+    );
+
+    holder_2
+        .teardown_vm(vm_id, Some(0))
+        .expect("cleanup hosted-guest vm");
+}
+
+#[tokio::test]
+async fn split_pid_namespace_delegates_uid_quarantine_and_vmm_liveness_to_holder() {
+    use std::os::fd::AsFd as _;
+    use std::os::unix::net::UnixListener as StdUnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use codewire_metal_holder::protocol::{
+        AdoptInventoryResponse, AdoptedVmEntry, ErrorCode, HealthResponse, HolderRequest,
+        HolderResponse, PROTOCOL_VERSION, TeardownVmResponse, VmStatusResponse,
+    };
+    use codewire_metal_holder::wire::linux::{recv_frame_with_fds, send_frame_with_fds};
+    use codewire_metal_worker::vmm::{VmmBackend as _, VmmHandle};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let state_root = tmp.path().join("state");
+    std::fs::create_dir_all(state_root.join("vms")).expect("create vms dir");
+    let socket_path = tmp.path().join("mock-holder-split.sock");
+
+    // PIDs that cannot exist in cw-metal-worker's /proc (separate PID namespace).
+    let remote_vm_pid = u32::MAX - 200;
+    let remote_orphan_pid = u32::MAX - 201;
+    let orphan_uid = 200_042_u32;
+    let vm_alive = Arc::new(AtomicBool::new(true));
+    let vm_alive_srv = Arc::clone(&vm_alive);
+
+    let inventory = AdoptInventoryResponse {
+        vms: vec![AdoptedVmEntry {
+            vm_id: "vm-orphan-remote-uid".to_owned(),
+            holder_vm_token: "hvm-orphan-1".to_owned(),
+            role: VmRole::Workload,
+            supervisor_pid: remote_orphan_pid,
+            supervisor_start_ticks: 777_777,
+            launcher_pid: None,
+            launcher_start_ticks: None,
+            ch_pid: None,
+            ch_start_ticks: None,
+            uid: Some(orphan_uid),
+            cgroup_path: None,
+            direct_udp_port: None,
+            has_vsock_api_fd: false,
+            has_log_fds: false,
+            runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+            image_disk_build_id: None,
+        }],
+    };
+
+    let listener = StdUnixListener::bind(&socket_path).expect("bind mock holder");
+    let _srv = thread::spawn(move || {
+        while let Ok((stream, _)) = listener.accept() {
+            let inv = inventory.clone();
+            let alive = Arc::clone(&vm_alive_srv);
+            thread::spawn(move || {
+                while let Ok(Some((payload, _fds))) = recv_frame_with_fds(stream.as_fd()) {
+                    let req: HolderRequest =
+                        serde_json::from_slice(&payload).expect("decode HolderRequest");
+                    let resp = match req {
+                        HolderRequest::Ping => HolderResponse::Pong(HealthResponse {
+                            protocol_version: PROTOCOL_VERSION,
+                            holder_pid: 1,
+                            uptime_secs: 5,
+                            live_vms: inv.vms.len(),
+                            ready: true,
+                        }),
+                        HolderRequest::AdoptInventory => {
+                            HolderResponse::AdoptInventory(inv.clone())
+                        }
+                        HolderRequest::VmStatus(r) => {
+                            let is_live =
+                                r.vm_id == "vm-remote-live" && alive.load(Ordering::Acquire);
+                            HolderResponse::VmStatus(VmStatusResponse {
+                                vm_id: r.vm_id,
+                                alive: is_live,
+                                supervisor_alive: is_live,
+                                launcher_alive: None,
+                                ch_pid: None,
+                                ch_start_ticks: None,
+                                uid: Some(orphan_uid),
+                            })
+                        }
+                        HolderRequest::TeardownVm(r) => {
+                            HolderResponse::TeardownVm(TeardownVmResponse {
+                                vm_id: r.vm_id,
+                                exited_cleanly: true,
+                                cgroup_killed: true,
+                            })
+                        }
+                        _ => HolderResponse::Error {
+                            code: ErrorCode::InvalidRequest,
+                            message: "unexpected request".to_owned(),
+                        },
+                    };
+                    let bytes = serde_json::to_vec(&resp).expect("encode HolderResponse");
+                    if send_frame_with_fds(stream.as_fd(), &bytes, &[]).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let holder = Arc::new(HolderBridge::connect(socket_path).expect("connect mock holder"));
+    let vmm = HolderVmmBackend::new(Arc::clone(&holder), PathBuf::from("/bin/sleep"))
+        .with_require_existing_artifacts(false);
+    let remote_handle = VmmHandle {
+        pid: remote_vm_pid,
+        api_socket: state_root.join("vms/vm-remote-live/ch.sock"),
+    };
+
+    // HolderVmmBackend::is_vmm_exited must delegate to holder VmStatus instead
+    // of reading /proc/<remote_vm_pid>/stat in worker's PID namespace.
+    assert!(
+        !vmm.is_vmm_exited("vm-remote-live", &remote_handle),
+        "live VM in holder PID ns must NOT be reported exited even though PID is absent in worker /proc"
+    );
+    vm_alive.store(false, Ordering::Release);
+    assert!(
+        vmm.is_vmm_exited("vm-remote-live", &remote_handle),
+        "exited VM reported by holder VmStatus must be reported exited"
+    );
+
+    // Adoption must quarantine orphan UID from AdoptedVmEntry.uid even though
+    // remote_orphan_pid does not exist in worker's /proc.
+    let udp_cfg = DirectUdpConfig {
+        advertise_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 17)),
+        bind_ip: Ipv4Addr::LOCALHOST,
+        port_start: 45_700,
+        port_end: 45_799,
+    };
+    let proxy_cfg = Arc::new(MetalApiProxyConfig::with_source_factory(
+        None,
+        None,
+        Arc::new(|vm_id, _tok| {
+            Ok(Arc::new(MockTokenSource {
+                env_id: format!("env-{vm_id}"),
+                org_id: "org-1".to_owned(),
+            }))
+        }),
+    ));
+    let pool = DirectUdpPortPool::new(udp_cfg).expect("udp pool");
+    let worker = build_manager(&state_root, holder, pool, proxy_cfg);
+    let report = worker.adopt_from_holder().await.expect("adopt");
+    assert_eq!(report.orphan_holder_vms, vec!["vm-orphan-remote-uid"]);
+}
+
+#[tokio::test]
+async fn stop_start_refreshes_holder_identity_for_worker_restart_adoption() {
+    use std::sync::Mutex;
+
+    use codewire_metal_worker::holder_client::HolderVmMetadata;
+    use codewire_metal_worker::types::CreateVmRequest;
+    use codewire_metal_worker::vmm::{
+        AdoptedVmmRegistration, VmmBackend, VmmHandle, VmmLaunchSpec,
+    };
+
+    /// Minimal `VmmBackend` backed by a real `HolderBridge` that spawns
+    /// `/bin/sleep 60` (without `setuid`, so non-root tests run cleanly under
+    /// `noexec /tmp`) and exposes real `holder_vm_metadata` on every `launch`.
+    struct TestHolderSleepVmm {
+        holder: Arc<HolderBridge>,
+        spawned: Mutex<std::collections::HashMap<String, HolderVmMetadata>>,
+    }
+
+    #[async_trait]
+    impl VmmBackend for TestHolderSleepVmm {
+        async fn launch(
+            &self,
+            spec: &VmmLaunchSpec,
+        ) -> Result<VmmHandle, codewire_metal_worker::error::WorkerError> {
+            let resp = self
+                .holder
+                .spawn_vm_async(SpawnVmRequest {
+                    vm_id: spec.vm_id.clone(),
+                    role: VmRole::Workload,
+                    supervisor: ProcessSpec {
+                        program: PathBuf::from("/bin/sleep"),
+                        args: vec!["60".to_owned()],
+                        env: Vec::new(),
+                        working_dir: spec.vm_state_dir.clone(),
+                        uid: None,
+                        gid: None,
+                    },
+                    launcher: None,
+                    cgroup_limits: None,
+                    direct_udp_port: None,
+                    vsock_api_socket_path: None,
+                    capture_stdio: false,
+                    pipe_stdin: false,
+                    launcher_fd_env_var: None,
+                    launcher_isolate_netns: false,
+                    runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
+                    image_disk_build_id: None,
+                })
+                .await?;
+            self.spawned.lock().unwrap().insert(
+                spec.vm_id.clone(),
+                HolderVmMetadata {
+                    holder_vm_token: resp.holder_vm_token,
+                    supervisor_pid: resp.supervisor_pid,
+                    supervisor_start_ticks: resp.supervisor_start_ticks,
+                    launcher_pid: resp.launcher_pid,
+                    launcher_start_ticks: resp.launcher_start_ticks,
+                    cgroup_path: resp.cgroup_path,
+                },
+            );
+            Ok(VmmHandle {
+                pid: resp.supervisor_pid,
+                api_socket: spec.vm_state_dir.join("ch.sock"),
+            })
+        }
+
+        async fn stop(
+            &self,
+            vm_id: &str,
+            _handle: &VmmHandle,
+        ) -> Result<(), codewire_metal_worker::error::WorkerError> {
+            self.holder
+                .teardown_vm_async(vm_id.to_owned(), Some(0))
+                .await?;
+            self.spawned.lock().unwrap().remove(vm_id);
+            Ok(())
+        }
+
+        async fn destroy(
+            &self,
+            vm_id: &str,
+            handle: &VmmHandle,
+        ) -> Result<(), codewire_metal_worker::error::WorkerError> {
+            self.stop(vm_id, handle).await
+        }
+
+        async fn pause(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+        ) -> Result<(), codewire_metal_worker::error::WorkerError> {
+            Ok(())
+        }
+
+        async fn resume(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+        ) -> Result<(), codewire_metal_worker::error::WorkerError> {
+            Ok(())
+        }
+
+        async fn snapshot(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _destination: &Path,
+        ) -> Result<(), codewire_metal_worker::error::WorkerError> {
+            Ok(())
+        }
+
+        async fn receive_migration(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _destination_url: &codewire_metal_worker::ch_api::MigrationTransportUrl,
+        ) -> Result<(), codewire_metal_worker::error::WorkerError> {
+            Ok(())
+        }
+
+        async fn send_migration(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _destination_url: &codewire_metal_worker::ch_api::MigrationTransportUrl,
+        ) -> Result<
+            codewire_metal_worker::vmm::MigrationTransferStats,
+            codewire_metal_worker::error::WorkerError,
+        > {
+            Ok(codewire_metal_worker::vmm::MigrationTransferStats {
+                bytes_transferred: 0,
+                transfer_duration_ms: 0,
+                sparse_pagemap_enabled: false,
+            })
+        }
+
+        async fn counters(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+        ) -> Result<
+            codewire_metal_worker::ch_api::VmCounters,
+            codewire_metal_worker::error::WorkerError,
+        > {
+            Ok(codewire_metal_worker::ch_api::VmCounters::default())
+        }
+
+        fn verify_pagemap(&self) -> Result<bool, codewire_metal_worker::error::WorkerError> {
+            Ok(true)
+        }
+
+        fn requires_existing_artifact_paths(&self) -> bool {
+            false
+        }
+
+        fn holder_vm_metadata(&self, vm_id: &str) -> Option<HolderVmMetadata> {
+            self.spawned.lock().unwrap().get(vm_id).cloned()
+        }
+
+        fn register_adopted_vm(&self, vm_id: &str, adopted: AdoptedVmmRegistration) {
+            self.spawned
+                .lock()
+                .unwrap()
+                .insert(vm_id.to_owned(), adopted.metadata);
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let state_root = tmp.path().join("state");
+    std::fs::create_dir_all(state_root.join("vms")).expect("create vms dir");
+
+    let holder_cg_dir = tmp.path().join("holder-cgroup");
+    std::fs::create_dir_all(&holder_cg_dir).expect("mkdir holder-cgroup");
+    std::fs::write(
+        holder_cg_dir.join("memory.current"),
+        format!("{}\n", 512 * 1024 * 1024_u64),
+    )
+    .expect("write memory.current");
+    std::fs::write(
+        holder_cg_dir.join("memory.max"),
+        format!("{}\n", 16_384 * 1024 * 1024_u64),
+    )
+    .expect("write memory.max");
+    std::fs::write(
+        holder_cg_dir.join("memory.pressure"),
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    )
+    .expect("write memory.pressure");
+    let worker_cg_dir = tmp.path().join("worker-cgroup");
+    std::fs::create_dir_all(&worker_cg_dir).expect("mkdir worker-cgroup");
+    let socket_path = tmp.path().join("holder.sock");
+    // SAFETY: `geteuid` has no preconditions and cannot fail on Linux.
+    let self_uid = unsafe { libc::geteuid() };
+    let mut holder_server = HolderServer::bind(HolderConfig {
+        socket_path: socket_path.clone(),
+        cgroup_root: Some(holder_cg_dir),
+        peer_auth: PeerAuthPolicy::for_uid(self_uid),
+    })
+    .expect("bind HolderServer");
+    let holder_shutdown = holder_server.shutdown_handle().expect("shutdown handle");
+    let holder_thread = thread::spawn(move || {
+        let _ = holder_server.run();
+    });
+    let make_worker = |holder: Arc<HolderBridge>, port_start: u16| {
+        let config = WorkerConfig {
+            node_name: "metal-stop-start-test".to_owned(),
+            state_root: state_root.clone(),
+            kernel_path: state_root.join("vmlinux"),
+            snapshot_root: state_root.join("snapshots"),
+            total_vcpus: 16,
+            total_memory_mib: 16_384,
+            max_vms: 64,
+            uid_base: 200_000,
+        };
+        let cgroups = Arc::new(
+            codewire_metal_worker::cgroup::LinuxCgroupV2Manager::new(worker_cg_dir.clone())
+                .with_holder(Arc::clone(&holder)),
+        );
+        let netns = Arc::new(InMemoryNetnsManager::default());
+        let vmm = Arc::new(TestHolderSleepVmm {
+            holder: Arc::clone(&holder),
+            spawned: Mutex::new(std::collections::HashMap::new()),
+        });
+        let udp_cfg = DirectUdpConfig {
+            advertise_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 18)),
+            bind_ip: Ipv4Addr::LOCALHOST,
+            port_start,
+            port_end: port_start + 50,
+        };
+        let pool = DirectUdpPortPool::new(udp_cfg).expect("udp pool");
+        MetalVmManager::new(config, cgroups, netns, vmm)
+            .expect("init MetalVmManager")
+            .with_holder(holder)
+            .with_runtime_artifact_sha256(CURRENT_RUNTIME_SHA.to_owned())
+            .with_direct_udp_pool(pool)
+    };
+
+    let holder_1 = Arc::new(HolderBridge::connect(socket_path.clone()).expect("connect holder 1"));
+    let worker_1 = make_worker(Arc::clone(&holder_1), 45_800);
+
+    let vm_id = "vm-stop-start-adopt-1";
+    worker_1
+        .create_vm(CreateVmRequest {
+            vm_id: vm_id.to_owned(),
+            environment_id: "env-ss-1".to_owned(),
+            organization_id: "org-ss-1".to_owned(),
+            claim_uid: "claim-ss-1".to_owned(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 512,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            image_digest: None,
+            image_ref: None,
+            daemon_token: "daemon-ss-1".to_owned(),
+            egress_token: "egress-ss-1".to_owned(),
+            sandbox_api_token: None,
+            tenant_vni: Some(2100),
+            virtual_ip: Some(Ipv4Addr::new(10, 240, 2, 1)),
+            migration_epoch: None,
+            dedicated_cpu: false,
+            confidential: None,
+            nested_kvm: false,
+            volumes: Vec::new(),
+            inline_binding: None,
+        })
+        .await
+        .expect("create vm");
+
+    let store = ControlManifestStore::new(&state_root).expect("manifest store");
+    let before_stop = store
+        .read(vm_id)
+        .expect("read manifest before stop")
+        .expect("manifest must exist before stop");
+    let old_token = before_stop
+        .holder_vm_token
+        .clone()
+        .expect("initial holder_vm_token");
+    let old_pid = before_stop.supervisor_pid.expect("initial supervisor_pid");
+
+    // Stop and restart the VM; start_vm spawns a brand new holder process group
+    // with a fresh holder_vm_token, supervisor_pid, and start_ticks.
+    worker_1.stop_vm(vm_id).await.expect("stop vm");
+    worker_1.start_vm(vm_id).await.expect("start vm");
+
+    let after_start = store
+        .read(vm_id)
+        .expect("read manifest after start")
+        .expect("manifest must exist after start");
+    assert_ne!(
+        after_start.holder_vm_token.as_deref(),
+        Some(old_token.as_str()),
+        "start_vm must refresh holder_vm_token in persisted control manifest"
+    );
+    assert_ne!(
+        after_start.supervisor_pid,
+        Some(old_pid),
+        "start_vm must refresh supervisor_pid in persisted control manifest"
+    );
+    assert!(
+        after_start.supervisor_start_ticks.is_some(),
+        "start_vm must record refreshed supervisor_start_ticks"
+    );
+
+    // Detach worker 1 cleanly and adopt from a fresh worker 2 with the same UDP port range.
+    let flushed = worker_1.graceful_detach_from_holder();
+    assert_eq!(flushed, 1);
+    drop(worker_1);
+
+    let ch_sock = after_start
+        .ch_api_socket
+        .clone()
+        .unwrap_or_else(|| state_root.join("vms").join(vm_id).join("ch.sock"));
+    let _ch_server = spawn_mock_ch_api(ch_sock, "Running", 512 * 1024 * 1024);
+
+    let holder_2 = Arc::new(HolderBridge::connect(socket_path.clone()).expect("connect holder 2"));
+    let worker_2 = make_worker(Arc::clone(&holder_2), 45_800);
+    let report = worker_2
+        .adopt_from_holder()
+        .await
+        .expect("adopt restarted VM after worker restart");
+    assert!(
+        report.skipped_manifests.is_empty(),
+        "stop->start VM must adopt cleanly without identity mismatch: {:?}",
+        report.skipped_manifests
+    );
+    assert_eq!(report.adopted_vms, vec![vm_id]);
+
+    holder_2.teardown_vm(vm_id, Some(0)).expect("cleanup vm");
+    let _ = holder_shutdown.trigger();
+    let _ = holder_thread.join();
 }

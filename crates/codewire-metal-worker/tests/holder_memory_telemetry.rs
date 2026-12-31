@@ -194,3 +194,74 @@ fn worker_reads_holder_cgroup_stats_not_own_and_fails_closed_when_holder_unavail
     );
     assert!(cgroups.read_stats(&non_local_handle).is_err());
 }
+
+#[test]
+fn cached_holder_memory_telemetry_scans_once_per_sweep() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock_path = tmp.path().join("holder.sock");
+    let worker_cg_dir = tmp.path().join("worker-cgroup");
+    let holder_cg_dir = tmp.path().join("holder-cgroup");
+    fs::create_dir_all(&worker_cg_dir).expect("mkdir worker-cgroup");
+    fs::create_dir_all(&holder_cg_dir).expect("mkdir holder-cgroup");
+    fs::write(
+        holder_cg_dir.join("memory.current"),
+        format!("{}\n", 4_096 * 1024 * 1024_u64),
+    )
+    .expect("write holder memory.current");
+    fs::write(
+        holder_cg_dir.join("memory.max"),
+        format!("{}\n", 16_384 * 1024 * 1024_u64),
+    )
+    .expect("write holder memory.max");
+
+    let vm_count: usize = 50;
+    for i in 0..vm_count {
+        let vm_dir = holder_cg_dir.join(format!("vm-sweep-{i:03}"));
+        fs::create_dir_all(&vm_dir).expect("mkdir vm cgroup");
+        let rss_bytes = ((i as u64) + 1) * 64 * 1024 * 1024;
+        fs::write(vm_dir.join("memory.current"), format!("{rss_bytes}\n"))
+            .expect("write vm memory.current");
+    }
+
+    let mut server = HolderServer::bind(HolderConfig {
+        socket_path: sock_path.clone(),
+        cgroup_root: Some(holder_cg_dir),
+        peer_auth: PeerAuthPolicy {
+            required_uid: None,
+            required_selinux_context: None,
+        },
+    })
+    .expect("bind holder server");
+    let shutdown = server.shutdown_handle().expect("shutdown handle");
+    let server_thread = thread::spawn(move || server.run());
+
+    let bridge = Arc::new(HolderBridge::connect(sock_path).expect("connect HolderBridge"));
+    let cgroups = LinuxCgroupV2Manager::new(worker_cg_dir).with_holder(Arc::clone(&bridge));
+
+    assert_eq!(bridge.memory_telemetry_rpc_count(), 0);
+    for i in 0..vm_count {
+        let handle = CgroupHandle {
+            path: tmp.path().join(format!("unreachable-ns/vm-sweep-{i:03}")),
+            cpu_quota_us: 200_000,
+            cpu_period_us: 100_000,
+            memory_max_bytes: 4 * 1024 * 1024 * 1024,
+            pids_max: 256,
+        };
+        let stats = cgroups.read_stats(&handle).expect("read_stats via cache");
+        let expected_rss = ((i as u64) + 1) * 64 * 1024 * 1024;
+        assert_eq!(stats.memory_current_bytes, expected_rss);
+    }
+
+    // 50 VMs in one sweep must issue exactly 1 GetMemoryTelemetry RPC (not 50).
+    assert_eq!(
+        bridge.memory_telemetry_rpc_count(),
+        1,
+        "sweep across {vm_count} VMs must reuse the cached holder telemetry snapshot"
+    );
+
+    shutdown.trigger().expect("trigger holder shutdown");
+    server_thread
+        .join()
+        .expect("join holder")
+        .expect("holder clean exit");
+}

@@ -217,7 +217,7 @@ impl MetalVmManager {
         // live standby's UID in `uid_pool` if it falls in the workload pool
         // range so no cross-tenant UID collision can occur.
         for standby in standby_entries {
-            if let Some(proc_uid) = read_proc_uid(standby.supervisor_pid) {
+            if let Some(proc_uid) = standby.uid {
                 self.uid_pool.quarantine_uid_if_in_range(proc_uid);
             }
             let digest_matches = match (
@@ -262,14 +262,14 @@ impl MetalVmManager {
             }
         }
 
-        let mut orphans: Vec<(String, u32)> = workload_inventory
+        let mut orphans: Vec<(String, Option<u32>)> = workload_inventory
             .into_iter()
-            .map(|(id, entry)| (id, entry.supervisor_pid))
+            .map(|(id, entry)| (id, entry.uid))
             .collect();
         orphans.sort_by(|a, b| a.0.cmp(&b.0));
         let mut orphan_ids = Vec::with_capacity(orphans.len());
-        for (orphan_id, supervisor_pid) in orphans {
-            if let Some(proc_uid) = read_proc_uid(supervisor_pid) {
+        for (orphan_id, orphan_uid) in orphans {
+            if let Some(proc_uid) = orphan_uid {
                 self.uid_pool.quarantine_uid_if_in_range(proc_uid);
             }
             tracing::warn!(
@@ -439,18 +439,50 @@ impl MetalVmManager {
             let api_proxy = if is_confidential {
                 // Confidential SEV-SNP VMs strictly forbid host-side api_proxy.
                 None
-            } else if let (Some(listener_fd), Some(proxy_cfg)) = (
-                reattached.vsock_api_listener,
-                self.sandbox_api_proxy.as_ref(),
-            ) {
-                attach_reattached_api_proxy(
-                    proxy_cfg,
-                    &manifest.vm_id,
-                    &vsock_socket,
-                    listener_fd,
-                    &credentials,
-                    uid_slot.uid,
-                )
+            } else if let Some(proxy_cfg) = self.sandbox_api_proxy.as_ref() {
+                let mut listener_fd = reattached.vsock_api_listener;
+                if listener_fd.is_none() {
+                    let api_socket_path =
+                        crate::api_proxy::host_api_proxy_socket_path(&vsock_socket);
+                    if holder
+                        .bind_vsock_api_async(
+                            codewire_metal_holder::protocol::BindVsockApiRequest {
+                                vm_id: manifest.vm_id.clone(),
+                                vsock_api_socket_path: api_socket_path,
+                                uid: Some(uid_slot.uid),
+                                gid: Some(uid_slot.gid),
+                            },
+                        )
+                        .await
+                        .is_ok()
+                        && let Ok(rebound) = holder.reattach_fds_async(manifest.vm_id.clone()).await
+                    {
+                        listener_fd = rebound.vsock_api_listener;
+                    }
+                }
+                if let Some(listener_fd) = listener_fd {
+                    attach_reattached_api_proxy(
+                        proxy_cfg,
+                        &manifest.vm_id,
+                        &vsock_socket,
+                        listener_fd,
+                        &credentials,
+                        uid_slot.uid,
+                    )
+                } else {
+                    match credentials.read_sandbox_api_token() {
+                        Ok(Some(token)) => crate::api_proxy::spawn_vm_api_proxy(
+                            proxy_cfg,
+                            &manifest.vm_id,
+                            &vsock_socket,
+                            uid_slot.uid,
+                            uid_slot.gid,
+                            token,
+                        )
+                        .ok(),
+                        _ => None,
+                    }
+                }
             } else {
                 None
             };
@@ -591,13 +623,14 @@ impl MetalVmManager {
             last_fstrim_io_sample: None,
             holder_vm_token: Some(entry.holder_vm_token.clone()),
             supervisor_pid: Some(entry.supervisor_pid),
+            supervisor_start_ticks: Some(entry.supervisor_start_ticks),
             launcher_pid: entry.launcher_pid,
+            launcher_start_ticks: entry.launcher_start_ticks,
             ch_start_ticks: live_start_ticks,
             #[cfg(target_os = "linux")]
             adopted_log_fds,
         };
 
-        let refreshed_manifest = self.snapshot_control_manifest(&managed);
         {
             let mut shard = self
                 .shard_for(&manifest.vm_id)
@@ -613,6 +646,9 @@ impl MetalVmManager {
             }
             shard.insert(manifest.vm_id.clone(), ShardSlot::Ready(Box::new(managed)));
         }
+        // Register adopted VMM paths BEFORE snapshotting the refreshed manifest
+        // so `self.vmm.vsock_socket(&vm_id)` preserves the real per-UID
+        // `vsock.sock` path across subsequent worker restarts.
         self.vmm.register_adopted_vm(
             &manifest.vm_id,
             crate::vmm::AdoptedVmmRegistration {
@@ -633,7 +669,19 @@ impl MetalVmManager {
                     .map(|name| self.config.state_root.join("r").join(name)),
             },
         );
-        self.persist_control_manifest(&refreshed_manifest);
+        let refreshed_manifest = {
+            let shard = self
+                .shard_for(&manifest.vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            shard.get(&manifest.vm_id).and_then(|slot| match slot {
+                ShardSlot::Ready(vm) => Some(self.snapshot_control_manifest(vm)),
+                _ => None,
+            })
+        };
+        if let Some(refreshed_manifest) = refreshed_manifest {
+            self.persist_control_manifest(&refreshed_manifest);
+        }
         Ok(())
     }
 
@@ -730,6 +778,40 @@ fn verify_process_identity(
     manifest: &VmControlManifest,
     entry: &AdoptedVmEntry,
 ) -> Result<(u32, Option<u64>), String> {
+    if let Some(m_sup) = manifest.supervisor_pid
+        && m_sup != entry.supervisor_pid
+    {
+        return Err(format!(
+            "supervisor_pid mismatch: manifest={m_sup}, holder={}",
+            entry.supervisor_pid
+        ));
+    }
+    if let Some(m_sup_ticks) = manifest.supervisor_start_ticks
+        && entry.supervisor_start_ticks != 0
+        && m_sup_ticks != entry.supervisor_start_ticks
+    {
+        return Err(format!(
+            "supervisor_start_ticks mismatch: manifest={m_sup_ticks}, holder={}",
+            entry.supervisor_start_ticks
+        ));
+    }
+    if let (Some(m_launch), Some(h_launch)) = (manifest.launcher_pid, entry.launcher_pid)
+        && m_launch != h_launch
+    {
+        return Err(format!(
+            "launcher_pid mismatch: manifest={m_launch}, holder={h_launch}"
+        ));
+    }
+    if let (Some(m_lticks), Some(h_lticks)) =
+        (manifest.launcher_start_ticks, entry.launcher_start_ticks)
+        && h_lticks != 0
+        && m_lticks != h_lticks
+    {
+        return Err(format!(
+            "launcher_start_ticks mismatch: manifest={m_lticks}, holder={h_lticks}"
+        ));
+    }
+
     if let Some(ch_pid) = entry.ch_pid {
         if let Some(m_pid) = manifest.ch_pid
             && m_pid != ch_pid
@@ -748,14 +830,6 @@ fn verify_process_identity(
         return Ok((ch_pid, entry.ch_start_ticks.or(manifest.ch_start_ticks)));
     }
 
-    if let Some(m_sup) = manifest.supervisor_pid
-        && m_sup != entry.supervisor_pid
-    {
-        return Err(format!(
-            "supervisor_pid mismatch: manifest={m_sup}, holder={}",
-            entry.supervisor_pid
-        ));
-    }
     if manifest.supervisor_pid.is_none()
         && let Some(m_ch) = manifest.ch_pid
         && m_ch != entry.supervisor_pid
@@ -780,19 +854,6 @@ fn verify_process_identity(
         manifest.ch_start_ticks
     };
     Ok((entry.supervisor_pid, ticks))
-}
-
-#[cfg(target_os = "linux")]
-fn read_proc_uid(pid: u32) -> Option<u32> {
-    use std::os::unix::fs::MetadataExt as _;
-    std::fs::metadata(format!("/proc/{pid}"))
-        .ok()
-        .map(|meta| meta.uid())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn read_proc_uid(_pid: u32) -> Option<u32> {
-    None
 }
 
 #[cfg(target_os = "linux")]

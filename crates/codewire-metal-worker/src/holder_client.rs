@@ -11,14 +11,16 @@ use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use codewire_metal_holder::error::HolderError;
 use codewire_metal_holder::protocol::{
-    AdoptInventoryResponse, CgroupLimits, ErrorCode, HealthResponse, MemoryTelemetryResponse,
-    ProcessSpec, ReattachFdsResponse, SignalVmResponse, SpawnVmRequest, SpawnVmResponse,
-    TeardownVmResponse, VmRole, VmSignal,
+    AdoptInventoryResponse, BindVsockApiRequest, BindVsockApiResponse, CgroupLimits, ErrorCode,
+    HealthResponse, MemoryTelemetryResponse, ProcessSpec, ReattachFdsResponse, SignalVmResponse,
+    SpawnVmRequest, SpawnVmResponse, TeardownVmResponse, VmRole, VmSignal, VmStatusResponse,
 };
 
 use crate::api_proxy::host_api_proxy_socket_path;
@@ -45,6 +47,32 @@ pub fn holder_uid_socket_base_dir(holder_socket_path: &Path) -> Option<PathBuf> 
 
 /// Default graceful teardown timeout (ms) passed to `TeardownVm`.
 const DEFAULT_HOLDER_TEARDOWN_GRACE_MS: u64 = 2_000;
+
+/// Short TTL for cached `GetMemoryTelemetry` snapshots so a 500-VM telemetry
+/// or balloon sweep performs 1 cgroupfs scan instead of 500 O(N^2) scans.
+const DEFAULT_MEMORY_TELEMETRY_CACHE_TTL: Duration = Duration::from_millis(500);
+
+struct CachedMemoryTelemetry {
+    fetched_at: Instant,
+    response: MemoryTelemetryResponse,
+    by_vm: HashMap<String, usize>,
+}
+
+impl CachedMemoryTelemetry {
+    fn from_response(response: MemoryTelemetryResponse) -> Self {
+        let by_vm = response
+            .vms
+            .iter()
+            .enumerate()
+            .map(|(idx, vm)| (vm.vm_id.clone(), idx))
+            .collect();
+        Self {
+            fetched_at: Instant::now(),
+            response,
+            by_vm,
+        }
+    }
+}
 
 /// Metadata captured when `cw-metal-holder` spawns a VM process group, stored
 /// in `control/vms/<vm_id>.json` for anti-PID-reuse verification on re-adoption.
@@ -78,6 +106,9 @@ pub struct HolderBridge {
     socket_path: PathBuf,
     #[cfg(target_os = "linux")]
     client: Mutex<Option<codewire_metal_holder::client::linux::HolderClient>>,
+    telemetry_cache: Mutex<Option<Arc<CachedMemoryTelemetry>>>,
+    telemetry_cache_ttl: Duration,
+    telemetry_rpc_count: AtomicU64,
 }
 
 impl std::fmt::Debug for HolderBridge {
@@ -97,6 +128,9 @@ impl HolderBridge {
             socket_path,
             #[cfg(target_os = "linux")]
             client: Mutex::new(None),
+            telemetry_cache: Mutex::new(None),
+            telemetry_cache_ttl: DEFAULT_MEMORY_TELEMETRY_CACHE_TTL,
+            telemetry_rpc_count: AtomicU64::new(0),
         }
     }
 
@@ -128,6 +162,9 @@ impl HolderBridge {
             Ok(Self {
                 socket_path,
                 client: Mutex::new(Some(client)),
+                telemetry_cache: Mutex::new(None),
+                telemetry_cache_ttl: DEFAULT_MEMORY_TELEMETRY_CACHE_TTL,
+                telemetry_rpc_count: AtomicU64::new(0),
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -271,14 +308,69 @@ impl HolderBridge {
     /// RPC 7: `GetMemoryTelemetry` — aggregate holder cgroup memory/PSI and
     /// per-VM memory usage from `cw-metal-holder`'s cgroup root.
     pub fn get_memory_telemetry(&self) -> Result<MemoryTelemetryResponse, WorkerError> {
+        self.telemetry_rpc_count.fetch_add(1, Ordering::Relaxed);
         self.with_client_retry(|client| client.get_memory_telemetry())
+    }
+
+    /// RPC 8: `VmStatus` — query liveness, UID, and Cloud Hypervisor child
+    /// identity for `vm_id` inside `cw-metal-holder`'s PID namespace.
+    pub fn vm_status(&self, vm_id: &str) -> Result<VmStatusResponse, WorkerError> {
+        self.with_client_retry(|client| client.vm_status(vm_id))
+    }
+
+    /// RPC 9: `BindVsockApi` — bind and retain `<vsock_socket>_7785` on an
+    /// already-spawned holder VM so the listening FD survives worker restarts.
+    pub fn bind_vsock_api(
+        &self,
+        req: BindVsockApiRequest,
+    ) -> Result<BindVsockApiResponse, WorkerError> {
+        self.with_client_retry(|client| client.bind_vsock_api(req.clone()))
+    }
+
+    /// Total `GetMemoryTelemetry` RPCs issued over `holder.sock` by this bridge.
+    pub fn memory_telemetry_rpc_count(&self) -> u64 {
+        self.telemetry_rpc_count.load(Ordering::Relaxed)
+    }
+
+    fn get_memory_telemetry_cached(&self) -> Result<Arc<CachedMemoryTelemetry>, WorkerError> {
+        {
+            let guard = self
+                .telemetry_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = guard.as_ref()
+                && cached.fetched_at.elapsed() < self.telemetry_cache_ttl
+            {
+                return Ok(Arc::clone(cached));
+            }
+        }
+        match self.get_memory_telemetry() {
+            Ok(resp) => {
+                let entry = Arc::new(CachedMemoryTelemetry::from_response(resp));
+                let mut guard = self
+                    .telemetry_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *guard = Some(Arc::clone(&entry));
+                Ok(entry)
+            }
+            Err(err) => {
+                let mut guard = self
+                    .telemetry_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *guard = None;
+                Err(err)
+            }
+        }
     }
 
     /// Query the holder's finite cgroup v2 `memory.max` ceiling in MiB,
     /// returning `None` when unbounded or when holder telemetry is unavailable.
     pub fn holder_memory_limit_mib(&self) -> Option<u32> {
-        match self.get_memory_telemetry() {
-            Ok(resp) => resp
+        match self.get_memory_telemetry_cached() {
+            Ok(cached) => cached
+                .response
                 .memory_max_bytes
                 .map(|bytes| u32::try_from(bytes / (1024 * 1024)).unwrap_or(u32::MAX)),
             Err(err) => {
@@ -294,17 +386,32 @@ impl HolderBridge {
 
     /// Query the holder's aggregate cgroup v2 `memory.current` and
     /// `memory.pressure` (`some avg10`), failing closed to empty telemetry
-    /// (`None`, `None`) when the holder is unreachable.
+    /// (`None`, `None`) when the holder is unreachable. Always fetches a fresh
+    /// snapshot so fail-closed admission guardrails never observe stale data
+    /// after holder loss, and refreshes the per-VM sweep cache on success.
     pub fn holder_memory_pressure(&self) -> crate::memory_budget::WorkerMemoryPressure {
         match self.get_memory_telemetry() {
-            Ok(resp) => crate::memory_budget::WorkerMemoryPressure {
-                memory_current_mib: resp.memory_current_bytes.map(|bytes| {
-                    let mib = bytes.div_ceil(1024 * 1024);
-                    u32::try_from(mib).unwrap_or(u32::MAX)
-                }),
-                memory_psi_some_avg10_bps: resp.memory_psi_some_avg10_bps,
-            },
+            Ok(resp) => {
+                let pressure = crate::memory_budget::WorkerMemoryPressure {
+                    memory_current_mib: resp.memory_current_bytes.map(|bytes| {
+                        let mib = bytes.div_ceil(1024 * 1024);
+                        u32::try_from(mib).unwrap_or(u32::MAX)
+                    }),
+                    memory_psi_some_avg10_bps: resp.memory_psi_some_avg10_bps,
+                };
+                let mut guard = self
+                    .telemetry_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *guard = Some(Arc::new(CachedMemoryTelemetry::from_response(resp)));
+                pressure
+            }
             Err(err) => {
+                let mut guard = self
+                    .telemetry_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *guard = None;
                 tracing::warn!(
                     holder_socket = %self.socket_path.display(),
                     error = %err,
@@ -338,16 +445,17 @@ impl HolderBridge {
     }
 
     /// Query per-VM cgroup memory and PSI stats for `vm_id` from
-    /// `cw-metal-holder`.
+    /// `cw-metal-holder`, using the short-TTL cached snapshot so a multi-VM
+    /// sweep performs one holder cgroupfs scan instead of `O(N^2)`.
     pub fn holder_vm_memory_stats(
         &self,
         vm_id: &str,
     ) -> Result<crate::cgroup::CgroupVmStats, WorkerError> {
-        let resp = self.get_memory_telemetry()?;
-        let vm = resp
-            .vms
-            .into_iter()
-            .find(|entry| entry.vm_id == vm_id)
+        let cached = self.get_memory_telemetry_cached()?;
+        let vm = cached
+            .by_vm
+            .get(vm_id)
+            .and_then(|&idx| cached.response.vms.get(idx))
             .ok_or_else(|| {
                 WorkerError::Cgroup(format!(
                     "holder memory telemetry has no vm-{vm_id} cgroup entry"
@@ -410,6 +518,56 @@ impl HolderBridge {
         tokio::task::spawn_blocking(move || bridge.teardown_vm(&vm_id, grace_timeout_ms))
             .await
             .map_err(|err| WorkerError::Vmm(format!("holder TeardownVm task panicked: {err}")))?
+    }
+
+    /// Async wrapper for [`Self::vm_status`] running off the Tokio reactor.
+    pub async fn vm_status_async(
+        self: &Arc<Self>,
+        vm_id: String,
+    ) -> Result<VmStatusResponse, WorkerError> {
+        let bridge = Arc::clone(self);
+        tokio::task::spawn_blocking(move || bridge.vm_status(&vm_id))
+            .await
+            .map_err(|err| WorkerError::Vmm(format!("holder VmStatus task panicked: {err}")))?
+    }
+
+    /// Async wrapper for [`Self::bind_vsock_api`] running off the Tokio reactor.
+    pub async fn bind_vsock_api_async(
+        self: &Arc<Self>,
+        req: BindVsockApiRequest,
+    ) -> Result<BindVsockApiResponse, WorkerError> {
+        let bridge = Arc::clone(self);
+        tokio::task::spawn_blocking(move || bridge.bind_vsock_api(req))
+            .await
+            .map_err(|err| WorkerError::Vmm(format!("holder BindVsockApi task panicked: {err}")))?
+    }
+
+    /// Offload a best-effort `TeardownVm` rollback off Tokio worker threads
+    /// when invoked from synchronous `Drop` guards. Falls back to synchronous
+    /// teardown only when no Tokio runtime is active.
+    pub fn teardown_vm_in_background(
+        self: &Arc<Self>,
+        vm_id: String,
+        grace_timeout_ms: Option<u64>,
+    ) {
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let bridge = Arc::clone(self);
+            rt.spawn_blocking(move || {
+                if let Err(err) = bridge.teardown_vm(&vm_id, grace_timeout_ms) {
+                    tracing::warn!(
+                        vm_id = %vm_id,
+                        error = %err,
+                        "background holder TeardownVm failed"
+                    );
+                }
+            });
+        } else if let Err(err) = self.teardown_vm(&vm_id, grace_timeout_ms) {
+            tracing::warn!(
+                vm_id = %vm_id,
+                error = %err,
+                "synchronous holder TeardownVm failed"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -540,6 +698,7 @@ pub struct HolderVmmBackend {
     runtime_artifact_sha256: Option<String>,
     require_existing_artifacts: bool,
     spawned: Mutex<HashMap<String, HolderVmMetadata>>,
+    adopted_vsock_sockets: Mutex<HashMap<String, (PathBuf, u32)>>,
     #[cfg(target_os = "linux")]
     log_drains: Mutex<HashMap<String, crate::vm_logs::AdoptedLogDrains>>,
 }
@@ -553,6 +712,7 @@ impl HolderVmmBackend {
             runtime_artifact_sha256: None,
             require_existing_artifacts: true,
             spawned: Mutex::new(HashMap::new()),
+            adopted_vsock_sockets: Mutex::new(HashMap::new()),
             #[cfg(target_os = "linux")]
             log_drains: Mutex::new(HashMap::new()),
         }
@@ -641,21 +801,22 @@ impl VmmBackend for HolderVmmBackend {
         };
 
         let resp = self.holder.spawn_vm_async(req).await?;
-        struct HolderSpawnGuard<'a> {
-            holder: &'a HolderBridge,
-            vm_id: &'a str,
+        struct HolderSpawnGuard {
+            holder: Arc<HolderBridge>,
+            vm_id: String,
             armed: bool,
         }
-        impl Drop for HolderSpawnGuard<'_> {
+        impl Drop for HolderSpawnGuard {
             fn drop(&mut self) {
                 if self.armed {
-                    let _ = self.holder.teardown_vm(self.vm_id, Some(0));
+                    self.holder
+                        .teardown_vm_in_background(self.vm_id.clone(), Some(0));
                 }
             }
         }
         let mut spawn_guard = HolderSpawnGuard {
-            holder: &self.holder,
-            vm_id: &spec.vm_id,
+            holder: Arc::clone(&self.holder),
+            vm_id: spec.vm_id.clone(),
             armed: true,
         };
         let metadata = HolderVmMetadata {
@@ -759,6 +920,10 @@ impl VmmBackend for HolderVmmBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
+        self.adopted_vsock_sockets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(vm_id);
         #[cfg(target_os = "linux")]
         self.log_drains
             .lock()
@@ -779,23 +944,24 @@ impl VmmBackend for HolderVmmBackend {
         ch_api::vm_counters(&handle.api_socket).await
     }
 
-    fn is_vmm_exited(&self, _vm_id: &str, handle: &VmmHandle) -> bool {
+    fn is_vmm_exited(&self, vm_id: &str, _handle: &VmmHandle) -> bool {
         #[cfg(target_os = "linux")]
         {
-            let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", handle.pid)) else {
-                return true;
-            };
-            let Some(rparen) = stat.rfind(')') else {
-                return false;
-            };
-            let state = stat
-                .get(rparen + 1..)
-                .and_then(|rest| rest.split_whitespace().next());
-            matches!(state, Some("Z" | "X" | "x"))
+            match self.holder.vm_status(vm_id) {
+                Ok(status) => !status.alive,
+                Err(err) => {
+                    tracing::warn!(
+                        vm_id,
+                        error = %err,
+                        "holder VmStatus failed during is_vmm_exited; assuming VM still live"
+                    );
+                    false
+                }
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = handle;
+            let _ = vm_id;
             false
         }
     }
@@ -814,5 +980,23 @@ impl VmmBackend for HolderVmmBackend {
 
     fn register_adopted_vm(&self, vm_id: &str, adopted: crate::vmm::AdoptedVmmRegistration) {
         self.record_adopted_metadata(vm_id.to_owned(), adopted.metadata);
+        self.adopted_vsock_sockets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(vm_id.to_owned(), (adopted.vsock_socket, adopted.owner_uid));
+    }
+
+    fn vsock_socket(&self, vm_id: &str) -> Option<(PathBuf, PathBuf, u32)> {
+        self.adopted_vsock_sockets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .map(|(sock, uid)| {
+                let root = sock
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| sock.clone());
+                (root, sock.clone(), *uid)
+            })
     }
 }

@@ -113,13 +113,7 @@ impl Drop for SupervisorChild {
                 holder_vm_id,
                 ..
             } => {
-                if let Err(err) = holder.teardown_vm(holder_vm_id, Some(0)) {
-                    tracing::warn!(
-                        vm_id = %holder_vm_id,
-                        error = %err,
-                        "holder TeardownVm failed while dropping uncommitted hosted supervisor"
-                    );
-                }
+                holder.teardown_vm_in_background(holder_vm_id.clone(), Some(0));
             }
         }
     }
@@ -179,17 +173,24 @@ impl SupervisorChild {
                 Ok(None)
             }
             #[cfg(target_os = "linux")]
-            SupervisorProcess::Holder { metadata, .. } => {
+            SupervisorProcess::Holder {
+                holder,
+                holder_vm_id,
+                ..
+            } => {
                 use std::os::unix::process::ExitStatusExt as _;
-                if crate::vmm_teardown::is_pid_exited_or_zombie(metadata.supervisor_pid) {
-                    return Ok(Some(ExitStatus::from_raw(0)));
+                match holder.vm_status(holder_vm_id) {
+                    Ok(status) if !status.alive => Ok(Some(ExitStatus::from_raw(0))),
+                    Ok(_) => Ok(None),
+                    Err(err) => {
+                        tracing::warn!(
+                            vm_id = %holder_vm_id,
+                            error = %err,
+                            "holder VmStatus failed during SupervisorChild::try_wait"
+                        );
+                        Ok(None)
+                    }
                 }
-                if let Some(launcher_pid) = metadata.launcher_pid
-                    && crate::vmm_teardown::is_pid_exited_or_zombie(launcher_pid)
-                {
-                    return Ok(Some(ExitStatus::from_raw(0)));
-                }
-                Ok(None)
             }
         }
     }
@@ -1018,6 +1019,107 @@ mod tests {
         );
 
         holder.teardown_vm(vm_id, Some(0)).expect("cleanup live vm");
+        shutdown.trigger().expect("shutdown holder");
+        server_thread.join().expect("join holder thread");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn holder_supervisor_child_try_wait_and_tokio_drop_offload_teardown() {
+        use codewire_metal_holder::peer_auth::PeerAuthPolicy;
+        use codewire_metal_holder::protocol::{ProcessSpec, SpawnVmRequest, VmRole};
+        use codewire_metal_holder::server::linux::{HolderConfig, HolderServer};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("holder.sock");
+        let mut server = HolderServer::bind(HolderConfig {
+            socket_path: sock_path.clone(),
+            cgroup_root: None,
+            peer_auth: PeerAuthPolicy {
+                required_uid: None,
+                required_selinux_context: None,
+            },
+        })
+        .expect("bind holder server");
+        let shutdown = server.shutdown_handle().expect("shutdown handle");
+        let server_thread = std::thread::spawn(move || {
+            let _ = server.run();
+        });
+
+        let holder = Arc::new(HolderBridge::connect(sock_path).expect("connect holder"));
+        let vm_id = "sandbox-tokio-drop-1";
+        let resp = holder
+            .spawn_vm(SpawnVmRequest {
+                vm_id: vm_id.to_owned(),
+                role: VmRole::Workload,
+                supervisor: ProcessSpec {
+                    program: PathBuf::from("/bin/sleep"),
+                    args: vec!["30".to_owned()],
+                    env: Vec::new(),
+                    working_dir: dir.path().to_path_buf(),
+                    uid: None,
+                    gid: None,
+                },
+                launcher: None,
+                cgroup_limits: None,
+                direct_udp_port: None,
+                vsock_api_socket_path: None,
+                capture_stdio: false,
+                pipe_stdin: false,
+                launcher_fd_env_var: None,
+                launcher_isolate_netns: false,
+                runtime_artifact_sha256: None,
+                image_disk_build_id: None,
+            })
+            .expect("spawn holder vm");
+
+        let mut child = SupervisorChild {
+            process: SupervisorProcess::Holder {
+                holder: Arc::clone(&holder),
+                holder_vm_id: vm_id.to_owned(),
+                metadata: HolderVmMetadata {
+                    holder_vm_token: resp.holder_vm_token,
+                    supervisor_pid: resp.supervisor_pid,
+                    supervisor_start_ticks: resp.supervisor_start_ticks,
+                    launcher_pid: resp.launcher_pid,
+                    launcher_start_ticks: resp.launcher_start_ticks,
+                    cgroup_path: resp.cgroup_path,
+                },
+            },
+            stdin: None,
+            stdout: None,
+            log_buffer: Arc::new(VmLogBuffer::new()),
+            _stderr_drain: None,
+            teardown_on_drop: true,
+        };
+
+        // `try_wait` must delegate liveness to cw-metal-holder and report None while alive.
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "live holder supervisor must report try_wait() == None"
+        );
+
+        // Dropping inside a Tokio runtime offloads TeardownVm via spawn_blocking.
+        drop(child);
+        let mut torn_down = false;
+        for _ in 0..100 {
+            if holder
+                .adopt_inventory_async()
+                .await
+                .expect("inventory")
+                .vms
+                .is_empty()
+            {
+                torn_down = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            torn_down,
+            "offloaded Tokio Drop must tear down uncommitted holder VM asynchronously"
+        );
+
         shutdown.trigger().expect("shutdown holder");
         server_thread.join().expect("join holder thread");
     }

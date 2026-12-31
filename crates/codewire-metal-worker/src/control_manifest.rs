@@ -63,7 +63,11 @@ pub struct VmControlManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_start_ticks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_start_ticks: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ch_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,13 +117,18 @@ impl VmControlManifest {
         attached_volumes: Vec<String>,
         dm_thin_lv: Option<String>,
         runtime_artifact_sha256: Option<String>,
+        vsock_socket: Option<PathBuf>,
     ) -> Self {
         let ch_pid = vm.vmm.as_ref().map(|h| h.pid);
-        let ch_start_ticks = vm
-            .ch_start_ticks
-            .or_else(|| ch_pid.and_then(read_proc_start_ticks));
+        let ch_start_ticks = vm.ch_start_ticks.or_else(|| {
+            if vm.holder_vm_token.is_some() {
+                None
+            } else {
+                ch_pid.and_then(read_proc_start_ticks)
+            }
+        });
         let ch_api_socket = vm.vmm.as_ref().map(|h| h.api_socket.clone());
-        let vsock_socket = Some(vm.vm_state_dir.join("vsock.sock"));
+        let vsock_socket = vsock_socket.or_else(|| Some(vm.vm_state_dir.join("vsock.sock")));
         let disk_path = Some(vm.vm_state_dir.join("workspace.raw"));
         let netns_path = vm.netns.as_ref().map(|n| n.path.clone());
         let direct_udp_port = if vm.record.confidential {
@@ -149,7 +158,9 @@ impl VmControlManifest {
             created_at: vm.record.created_at,
             holder_vm_token: vm.holder_vm_token.clone(),
             supervisor_pid: vm.supervisor_pid,
+            supervisor_start_ticks: vm.supervisor_start_ticks,
             launcher_pid: vm.launcher_pid,
+            launcher_start_ticks: vm.launcher_start_ticks,
             ch_pid,
             ch_start_ticks,
             uid_slot: vm.uid_slot.slot_index,

@@ -9,10 +9,10 @@ pub mod linux {
 
     use crate::error::HolderError;
     use crate::protocol::{
-        AdoptInventoryResponse, HealthResponse, HolderRequest, HolderResponse,
-        MemoryTelemetryResponse, ReattachFdsRequest, ReattachFdsResponse, SignalVmRequest,
-        SignalVmResponse, SpawnVmRequest, SpawnVmResponse, TeardownVmRequest, TeardownVmResponse,
-        VmSignal,
+        AdoptInventoryResponse, BindVsockApiRequest, BindVsockApiResponse, HealthResponse,
+        HolderRequest, HolderResponse, MemoryTelemetryResponse, ReattachFdsRequest,
+        ReattachFdsResponse, SignalVmRequest, SignalVmResponse, SpawnVmRequest, SpawnVmResponse,
+        TeardownVmRequest, TeardownVmResponse, VmSignal, VmStatusRequest, VmStatusResponse,
     };
     use crate::wire::linux as wire_linux;
 
@@ -122,6 +122,35 @@ pub mod linux {
             match self.call(&HolderRequest::GetMemoryTelemetry)?.0 {
                 HolderResponse::MemoryTelemetry(resp) => Ok(resp),
                 other => Err(unexpected_response("MemoryTelemetry", other)),
+            }
+        }
+
+        /// RPC 8: `VmStatus` — query liveness, UID, and Cloud Hypervisor child
+        /// identity for a single VM in the holder's PID namespace.
+        pub fn vm_status(
+            &mut self,
+            vm_id: impl Into<String>,
+        ) -> Result<VmStatusResponse, HolderError> {
+            match self
+                .call(&HolderRequest::VmStatus(VmStatusRequest {
+                    vm_id: vm_id.into(),
+                }))?
+                .0
+            {
+                HolderResponse::VmStatus(resp) => Ok(resp),
+                other => Err(unexpected_response("VmStatus", other)),
+            }
+        }
+
+        /// RPC 9: `BindVsockApi` — bind and retain `<vsock_socket>_7785` on an
+        /// already-spawned VM so the listener survives worker restarts.
+        pub fn bind_vsock_api(
+            &mut self,
+            req: BindVsockApiRequest,
+        ) -> Result<BindVsockApiResponse, HolderError> {
+            match self.call(&HolderRequest::BindVsockApi(req))?.0 {
+                HolderResponse::BindVsockApi(resp) => Ok(resp),
+                other => Err(unexpected_response("BindVsockApi", other)),
             }
         }
 
