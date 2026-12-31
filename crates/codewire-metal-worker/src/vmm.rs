@@ -1560,6 +1560,7 @@ pub struct InProcessVmmBackend {
     auxiliary_supervisor_pids: Mutex<HashMap<String, Vec<u32>>>,
     balloon_bytes: Mutex<HashMap<String, u64>>,
     balloon_calls: Mutex<Vec<(String, u64)>>,
+    cgroup_destroyed_calls: Mutex<Vec<(String, bool)>>,
     tap_interfaces: Mutex<HashMap<String, VmTapInterface>>,
     next_auto_tap_ifindex: AtomicU32,
 }
@@ -1586,9 +1587,18 @@ impl InProcessVmmBackend {
             auxiliary_supervisor_pids: Mutex::new(HashMap::new()),
             balloon_bytes: Mutex::new(HashMap::new()),
             balloon_calls: Mutex::new(Vec::new()),
+            cgroup_destroyed_calls: Mutex::new(Vec::new()),
             tap_interfaces: Mutex::new(HashMap::new()),
             next_auto_tap_ifindex: AtomicU32::new(0),
         }
+    }
+
+    /// Return recorded `(vm_id, cgroup_destroyed)` calls to `on_vm_cgroup_destroyed`.
+    pub fn cgroup_destroyed_calls(&self) -> Vec<(String, bool)> {
+        self.cgroup_destroyed_calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Register a kernel TAP interface for `vm_id` so live VM launch path tests
@@ -2080,6 +2090,13 @@ impl VmmBackend for InProcessVmmBackend {
                 slot.ready_count.max(1).saturating_mul(per_vm)
             });
         ready_mib.saturating_add(in_flight_mib)
+    }
+
+    fn on_vm_cgroup_destroyed(&self, vm_id: &str, cgroup_destroyed: bool) {
+        self.cgroup_destroyed_calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((vm_id.to_owned(), cgroup_destroyed));
     }
 
     async fn evict_idle_warm_standbys(

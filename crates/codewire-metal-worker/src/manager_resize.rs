@@ -311,15 +311,26 @@ impl MetalVmManager {
         }
 
         // Apply any resource *decreases* only after `vmm.resize` completes.
-        let final_cgroup = if has_decrease {
+        // Because `vmm.resize` has already applied `new_resources` to the live
+        // guest, a post-resize cgroup update error must not exit before updating
+        // `vm.record.resources` and releasing any negative compute delta (which
+        // would otherwise leak the positive compute delta in `used_vcpus` /
+        // `used_memory_mib`).
+        let (final_cgroup, post_resize_cgroup_err) = if has_decrease {
             let base_cgroup = pre_resize_cgroup.as_ref().unwrap_or(&old_cgroup);
-            self.cgroups.update(base_cgroup, effective_resources)?
+            match self.cgroups.update(base_cgroup, effective_resources) {
+                Ok(cg) => (cg, None),
+                Err(err) => (base_cgroup.clone(), Some(err)),
+            }
         } else if let Some(cg) = pre_resize_cgroup {
-            cg
+            (cg, None)
         } else {
-            self.cgroups.update(&old_cgroup, effective_resources)?
+            match self.cgroups.update(&old_cgroup, effective_resources) {
+                Ok(cg) => (cg, None),
+                Err(err) => (old_cgroup.clone(), Some(err)),
+            }
         };
-        if new_burst_vcpus.is_some() {
+        if post_resize_cgroup_err.is_none() && new_burst_vcpus.is_some() {
             let weight = new_resources.vcpus.saturating_mul(100).clamp(1, 10_000);
             let _ = self.cgroups.set_cpu_weight(&final_cgroup, weight);
         }
@@ -349,7 +360,9 @@ impl MetalVmManager {
             vm.cgroup = final_cgroup;
             vm.record.resources = new_resources;
             vm.record.burst_vcpus = new_burst_vcpus;
-            if vm.record.desired_resources == Some(new_resources) {
+            if post_resize_cgroup_err.is_none()
+                && vm.record.desired_resources == Some(new_resources)
+            {
                 vm.record.desired_resources = None;
             }
             vm.record.clone()
@@ -357,6 +370,9 @@ impl MetalVmManager {
 
         // Release any negative vCPU / memory delta only after live commit.
         self.release_negative_compute_delta(old_resources, new_resources);
+        if let Some(err) = post_resize_cgroup_err {
+            return Err(err);
+        }
         Ok(record)
     }
 

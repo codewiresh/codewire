@@ -450,9 +450,10 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                     } else {
                         true
                     };
-                    vmm.on_vm_cgroup_destroyed(&vm_id, cgroup_destroyed);
+                    let teardown_clean = holder_teardown_ok && cgroup_destroyed;
+                    vmm.on_vm_cgroup_destroyed(&vm_id, teardown_clean);
                     if let Some(uid_slot) = uid_slot {
-                        if holder_teardown_ok && cgroup_destroyed {
+                        if teardown_clean {
                             uid_pool.release(uid_slot);
                         } else {
                             uid_pool.quarantine(uid_slot);
@@ -522,11 +523,12 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
             } else {
                 true
             };
+            let teardown_clean = sync_holder_teardown_ok && cgroup_destroyed;
             manager
                 .vmm
-                .on_vm_cgroup_destroyed(&self.vm_id, cgroup_destroyed);
+                .on_vm_cgroup_destroyed(&self.vm_id, teardown_clean);
             if let Some(uid_slot) = self.uid_slot.take() {
-                if sync_holder_teardown_ok && cgroup_destroyed {
+                if teardown_clean {
                     manager.uid_pool.release(uid_slot);
                 } else {
                     manager.uid_pool.quarantine(uid_slot);
@@ -7768,5 +7770,121 @@ mod tests {
             manager.uid_pool.allocate().is_err(),
             "quarantined uid_slot must never be reallocated"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn provisioning_guard_drop_failed_holder_teardown_signals_vmm_cgroup_destroyed_false() {
+        use codewire_metal_holder::peer_auth::PeerAuthPolicy;
+        use codewire_metal_holder::server::linux::{HolderConfig, HolderServer};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("holder.sock");
+        // SAFETY: `geteuid` has no preconditions and cannot fail on Linux.
+        let uid = unsafe { libc::geteuid() };
+        let mut server = HolderServer::bind(HolderConfig {
+            socket_path: sock_path.clone(),
+            cgroup_root: None,
+            peer_auth: PeerAuthPolicy::for_uid(uid),
+        })
+        .expect("bind holder");
+        let shutdown = server.shutdown_handle().expect("shutdown handle");
+        let server_thread = std::thread::spawn(move || {
+            let _ = server.run();
+        });
+
+        let bridge =
+            Arc::new(crate::holder_client::HolderBridge::connect(sock_path).expect("connect"));
+        // Shut down the holder so TeardownVm fails while worker-local cgroup
+        // teardown succeeds (simulating split-Pod holder mode).
+        let _ = shutdown.trigger();
+        let _ = server_thread.join();
+        let vmm = Arc::new(crate::vmm::InProcessVmmBackend::default());
+        let manager = Arc::new(
+            MetalVmManager::new(
+                WorkerConfig {
+                    node_name: "metal-guard-drop-uid-gate-test".into(),
+                    state_root: dir.path().join("state"),
+                    kernel_path: dir.path().join("vmlinux"),
+                    snapshot_root: dir.path().join("snapshots"),
+                    total_vcpus: 16,
+                    total_memory_mib: 32_768,
+                    max_vms: 2,
+                    uid_base: 215_000,
+                },
+                Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+                Arc::new(crate::netns::InMemoryNetnsManager::default()),
+                Arc::clone(&vmm) as Arc<dyn crate::vmm::VmmBackend>,
+            )
+            .expect("manager")
+            .with_holder(Arc::clone(&bridge)),
+        );
+
+        // Async path (tokio runtime active): failed holder TeardownVm must pass
+        // `false` to `on_vm_cgroup_destroyed` so standby UID slot is quarantined.
+        let slot_async = manager.uid_pool.allocate().expect("allocate async slot");
+        {
+            let mut guard = ProvisioningGuard::new(
+                Arc::clone(&manager),
+                "sandbox-async-holder-fail".to_owned(),
+            );
+            guard.slot_reserved = false;
+            guard.uid_slot = Some(slot_async);
+            guard.launched_vmm = Some(VmmHandle {
+                pid: 42_001,
+                api_socket: dir.path().join("ch-async.sock"),
+            });
+            guard.holder_vm_id = Some("standby-async-fail".to_owned());
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if vmm
+                .cgroup_destroyed_calls()
+                .iter()
+                .any(|(id, _)| id == "sandbox-async-holder-fail")
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for async on_vm_cgroup_destroyed callback"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            vmm.cgroup_destroyed_calls()
+                .contains(&("sandbox-async-holder-fail".to_owned(), false)),
+            "async ProvisioningGuard::drop must pass false to on_vm_cgroup_destroyed when holder teardown fails; got {:?}",
+            vmm.cgroup_destroyed_calls()
+        );
+        assert_eq!(manager.quarantined_uid_count(), 1);
+
+        // Sync path (no tokio runtime active): failed holder TeardownVm must
+        // likewise pass `false` to `on_vm_cgroup_destroyed`.
+        let slot_sync = manager.uid_pool.allocate().expect("allocate sync slot");
+        let manager_sync = Arc::clone(&manager);
+        let sock_sync = dir.path().join("ch-sync.sock");
+        std::thread::spawn(move || {
+            let mut guard =
+                ProvisioningGuard::new(manager_sync, "sandbox-sync-holder-fail".to_owned());
+            guard.slot_reserved = false;
+            guard.uid_slot = Some(slot_sync);
+            guard.launched_vmm = Some(VmmHandle {
+                pid: 42_002,
+                api_socket: sock_sync,
+            });
+            guard.holder_vm_id = Some("standby-sync-fail".to_owned());
+        })
+        .join()
+        .expect("sync drop thread");
+
+        assert!(
+            vmm.cgroup_destroyed_calls()
+                .contains(&("sandbox-sync-holder-fail".to_owned(), false)),
+            "sync ProvisioningGuard::drop must pass false to on_vm_cgroup_destroyed when holder teardown fails; got {:?}",
+            vmm.cgroup_destroyed_calls()
+        );
+        assert_eq!(manager.quarantined_uid_count(), 2);
     }
 }

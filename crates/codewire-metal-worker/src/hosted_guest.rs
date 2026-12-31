@@ -6753,10 +6753,16 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                 cb(&claim_uid);
                                             }
                                             if let Some(pool) = warm_uid_pool {
+                                                let teardown_cgroup =
+                                                    if child.holder_metadata().is_some() {
+                                                        None
+                                                    } else {
+                                                        adopted_cgroup
+                                                    };
                                                 teardown_standby_resources(
                                                     Some(child),
                                                     engine_root,
-                                                    adopted_cgroup,
+                                                    teardown_cgroup,
                                                     uid_slot,
                                                     pool,
                                                     self.cgroup_manager(),
@@ -6779,10 +6785,16 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                 && !tokens_ack.inline_bound =>
                                         {
                                             if let Some(pool) = warm_uid_pool {
+                                                let teardown_cgroup =
+                                                    if child.holder_metadata().is_some() {
+                                                        None
+                                                    } else {
+                                                        adopted_cgroup
+                                                    };
                                                 teardown_standby_resources(
                                                     Some(child),
                                                     engine_root,
-                                                    adopted_cgroup,
+                                                    teardown_cgroup,
                                                     uid_slot,
                                                     pool,
                                                     self.cgroup_manager(),
