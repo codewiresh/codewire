@@ -18,28 +18,31 @@
 //! - Disk pressure (`NvmePressureEvictor::disk_pressure_snapshot`) is checked
 //!   off Tokio worker threads before staging local CoW parent reflinks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use futures::stream::{self, StreamExt as _};
+use bytes::Bytes;
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use prometheus::{
     Encoder as _, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, Opts, Registry,
     TextEncoder,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, mpsc};
 use zeroize::Zeroizing;
 
 use crate::disk_io::copy_regular_reflink_or_sparse;
 use crate::disk_snapshot_cwds02::{Cwds02ParentInput, seal_cwds02_to_writer};
-use crate::disk_snapshot_r2::{DEFAULT_DISK_CHUNK_BYTES, SINGLE_PART_PUT_THRESHOLD_BYTES};
+use crate::disk_snapshot_r2::{DEFAULT_DISK_CHUNK_BYTES, validate_s3_etag};
+use crate::disk_snapshot_r2_stream::{
+    DEFAULT_MULTIPART_UPLOAD_CONCURRENCY, MultipartChannelWriter, MultipartStreamItem,
+};
 use crate::error::WorkerError;
 use crate::manager::{MetalVmManager, ShardSlot};
 use crate::types::{VmPhase, VmRecord, validate_vm_id};
@@ -76,6 +79,11 @@ pub const DEFAULT_PERIODIC_R2_BACKUP_MIN_DIRTY_BYTES: u64 = 4 * 1024 * 1024;
 pub const DEFAULT_R2_BACKUP_PREFIX: &str = "metal-disk-backups";
 /// Directory under `snapshot_root` storing the latest local CoW parent reflink per VM.
 pub const PERIODIC_R2_PARENTS_DIRNAME: &str = ".periodic-r2-parents";
+/// Default part size (16 MiB) for streaming S3/R2 multipart periodic backups.
+/// Keeps per-backup memory strictly bounded to `part_size * concurrency` and
+/// supports multi-GiB disks beyond the 5 GiB single-PUT object limit.
+pub const DEFAULT_PERIODIC_R2_MULTIPART_PART_BYTES: usize = 16 * 1024 * 1024;
+const MIN_PERIODIC_R2_MULTIPART_PART_BYTES: usize = 64 * 1024;
 
 const R2_BACKUP_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const PERIODIC_POLL_MIN_SECS: u64 = 60;
@@ -492,6 +500,10 @@ pub trait PeriodicR2BackupHook: Send + Sync {
         &self,
         event: IncrementalR2BackupHookEvent,
     ) -> Result<IncrementalR2BackupHookOutcome, WorkerError>;
+
+    /// Release any per-VM cached state (such as parent chunk digests) when a
+    /// VM is destroyed.
+    fn on_vm_destroyed(&self, _vm_id: &str) {}
 }
 
 /// Default no-op hook used when no R2 backup target is attached.
@@ -510,49 +522,10 @@ impl PeriodicR2BackupHook for NoopPeriodicR2BackupHook {
     }
 }
 
-struct BoundedBufferWriter {
-    buf: Vec<u8>,
-    max_bytes: usize,
-}
-
-impl BoundedBufferWriter {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            buf: Vec::new(),
-            max_bytes,
-        }
-    }
-
-    fn into_inner(self) -> Vec<u8> {
-        self.buf
-    }
-}
-
-impl Write for BoundedBufferWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if self.buf.len().saturating_add(data.len()) > self.max_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                format!(
-                    "sealed CWDS02 backup exceeds single-part limit ({} bytes)",
-                    self.max_bytes
-                ),
-            ));
-        }
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-struct StagedCwds02Payload {
+struct SealedCwds02Backup {
     capture_name: String,
     staging_dir: PathBuf,
     prev_parent_dir: Option<PathBuf>,
-    ciphertext: Vec<u8>,
     ciphertext_bytes: u64,
     delta_bytes_skipped: u64,
     sha256_hex: String,
@@ -560,19 +533,49 @@ struct StagedCwds02Payload {
     skipped_below_threshold: bool,
 }
 
+#[derive(Default)]
+struct ParentDigestState {
+    digests: HashMap<String, HashMap<u64, [u8; 32]>>,
+    /// Cancellation flags for currently executing backups per `vm_id`.
+    /// Entries exist only while a backup is in flight, so destroyed VMs never
+    /// leave stale keys behind.
+    in_flight: HashMap<String, Vec<Arc<AtomicBool>>>,
+}
+
+struct ActiveHookBackupGuard<'a> {
+    state: &'a Mutex<ParentDigestState>,
+    vm_id: String,
+    destroyed: Arc<AtomicBool>,
+}
+
+impl Drop for ActiveHookBackupGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entries) = guard.in_flight.get_mut(&self.vm_id) {
+            entries.retain(|flag| !Arc::ptr_eq(flag, &self.destroyed));
+            if entries.is_empty() {
+                guard.in_flight.remove(&self.vm_id);
+            }
+        }
+    }
+}
+
 /// Built-in [`PeriodicR2BackupHook`] that snapshots a VM's writable disk via
 /// `FICLONE` CoW reflink, seals an incremental `CWDS02` delta against the
 /// previous local parent off Tokio worker threads (`spawn_blocking`), and
-/// streams the AEAD ciphertext to the configured R2 HTTP gateway.
+/// streams the AEAD ciphertext to the configured R2 HTTP gateway with bounded
+/// memory (single-part PUT when `<= multipart_part_size_bytes`, streaming S3
+/// multipart upload otherwise).
 pub struct Cwds02R2BackupHook {
     target: PeriodicR2BackupTargetConfig,
     vmm: Arc<dyn VmmBackend>,
     snapshot_root: PathBuf,
     node_name: String,
     min_dirty_bytes: u64,
+    multipart_part_size_bytes: usize,
     client: reqwest::Client,
     seq: AtomicU64,
-    parent_digests: Mutex<HashMap<String, HashMap<u64, [u8; 32]>>>,
+    parent_digests: Mutex<ParentDigestState>,
 }
 
 impl Cwds02R2BackupHook {
@@ -594,10 +597,35 @@ impl Cwds02R2BackupHook {
             snapshot_root,
             node_name,
             min_dirty_bytes,
+            multipart_part_size_bytes: DEFAULT_PERIODIC_R2_MULTIPART_PART_BYTES,
             client,
             seq: AtomicU64::new(1),
-            parent_digests: Mutex::new(HashMap::new()),
+            parent_digests: Mutex::new(ParentDigestState::default()),
         })
+    }
+
+    /// Override the streaming multipart part size (clamped to `>= 64 KiB`).
+    pub fn with_multipart_part_size_bytes(mut self, part_size_bytes: usize) -> Self {
+        self.multipart_part_size_bytes = part_size_bytes.max(MIN_PERIODIC_R2_MULTIPART_PART_BYTES);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_parent_digests(&self, vm_id: &str) -> bool {
+        self.parent_digests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .digests
+            .contains_key(vm_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_parent_digest_vm_count(&self) -> usize {
+        self.parent_digests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .digests
+            .len()
     }
 
     fn next_capture_name(&self, vm_id: &str) -> String {
@@ -641,10 +669,266 @@ impl Cwds02R2BackupHook {
             ))
         }
     }
+
+    fn apply_auth_header(
+        &self,
+        mut req: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder, WorkerError> {
+        if let Some(token) = &self.target.auth_token {
+            let header = HeaderValue::from_str(&format!("Bearer {}", token.as_str()))
+                .map_err(|err| WorkerError::InvalidRequest(format!("R2 auth header: {err}")))?;
+            req = req.header(AUTHORIZATION, header);
+        }
+        Ok(req)
+    }
+
+    fn apply_backup_headers(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        event: &IncrementalR2BackupHookEvent,
+        sha256_hex: Option<&str>,
+    ) -> Result<reqwest::RequestBuilder, WorkerError> {
+        req = req
+            .header("x-cw-node-name", &self.node_name)
+            .header("x-cw-backup-trigger", event.trigger.as_str());
+        if let Some(sha) = sha256_hex {
+            req = req.header("x-cw-sha256", sha);
+        }
+        if let Some(parent) = event.parent_capture_name.as_deref() {
+            req = req.header("x-cw-parent-capture", parent);
+        }
+        self.apply_auth_header(req)
+    }
+
+    async fn put_single_part(
+        &self,
+        object_url: &str,
+        event: &IncrementalR2BackupHookEvent,
+        sha256_hex: &str,
+        body: Bytes,
+    ) -> Result<(), WorkerError> {
+        let req = self
+            .client
+            .put(object_url)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .header(CONTENT_LENGTH, body.len());
+        let req = self.apply_backup_headers(req, event, Some(sha256_hex))?;
+        let resp = req
+            .body(body)
+            .send()
+            .await
+            .map_err(|err| WorkerError::Vmm(format!("R2 periodic backup PUT failed: {err}")))?;
+        if !resp.status().is_success() {
+            return Err(WorkerError::Vmm(format!(
+                "R2 periodic backup PUT returned HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn initiate_multipart_upload(
+        &self,
+        object_url: &str,
+        event: &IncrementalR2BackupHookEvent,
+    ) -> Result<String, WorkerError> {
+        let mut init_url = reqwest::Url::parse(object_url)
+            .map_err(|err| WorkerError::InvalidRequest(format!("invalid R2 object URL: {err}")))?;
+        init_url.set_query(Some("uploads"));
+        let req = self.client.post(init_url);
+        let req = self.apply_backup_headers(req, event, None)?;
+        let resp = req.send().await.map_err(|err| {
+            WorkerError::Vmm(format!(
+                "R2 periodic backup CreateMultipartUpload failed: {err}"
+            ))
+        })?;
+        if !resp.status().is_success() {
+            return Err(WorkerError::Vmm(format!(
+                "R2 periodic backup CreateMultipartUpload returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let body = resp.text().await.map_err(|err| {
+            WorkerError::Vmm(format!(
+                "R2 periodic backup CreateMultipartUpload body read failed: {err}"
+            ))
+        })?;
+        extract_s3_upload_id(&body)
+    }
+
+    async fn upload_multipart_part(
+        &self,
+        object_url: &str,
+        upload_id: &str,
+        part_num: usize,
+        payload: Bytes,
+    ) -> Result<(usize, String), WorkerError> {
+        let mut part_url = reqwest::Url::parse(object_url)
+            .map_err(|err| WorkerError::InvalidRequest(format!("invalid R2 object URL: {err}")))?;
+        part_url
+            .query_pairs_mut()
+            .append_pair("partNumber", &part_num.to_string())
+            .append_pair("uploadId", upload_id);
+        let req = self
+            .client
+            .put(part_url)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .header(CONTENT_LENGTH, payload.len());
+        let req = self.apply_auth_header(req)?;
+        let resp = req.body(payload).send().await.map_err(|err| {
+            WorkerError::Vmm(format!(
+                "R2 periodic backup multipart PUT part {part_num} failed: {err}"
+            ))
+        })?;
+        if !resp.status().is_success() {
+            return Err(WorkerError::Vmm(format!(
+                "R2 periodic backup multipart PUT part {part_num} returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let raw_etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                WorkerError::Vmm(format!(
+                    "R2 periodic backup multipart PUT part {part_num} missing ETag header"
+                ))
+            })?;
+        let etag = validate_s3_etag(raw_etag)?;
+        Ok((part_num, etag))
+    }
+
+    async fn complete_multipart_upload(
+        &self,
+        object_url: &str,
+        upload_id: &str,
+        event: &IncrementalR2BackupHookEvent,
+        sha256_hex: &str,
+        parts: &[(usize, String)],
+    ) -> Result<(), WorkerError> {
+        let mut complete_url = reqwest::Url::parse(object_url)
+            .map_err(|err| WorkerError::InvalidRequest(format!("invalid R2 object URL: {err}")))?;
+        complete_url
+            .query_pairs_mut()
+            .append_pair("uploadId", upload_id);
+        let mut xml = String::from("<CompleteMultipartUpload>");
+        for (part_num, etag) in parts {
+            use std::fmt::Write as _;
+            let _ = write!(
+                &mut xml,
+                "<Part><PartNumber>{part_num}</PartNumber><ETag>{etag}</ETag></Part>"
+            );
+        }
+        xml.push_str("</CompleteMultipartUpload>");
+        let req = self
+            .client
+            .post(complete_url)
+            .header(CONTENT_TYPE, "application/xml");
+        let req = self.apply_backup_headers(req, event, Some(sha256_hex))?;
+        let resp = req.body(xml).send().await.map_err(|err| {
+            WorkerError::Vmm(format!(
+                "R2 periodic backup CompleteMultipartUpload failed: {err}"
+            ))
+        })?;
+        if !resp.status().is_success() {
+            return Err(WorkerError::Vmm(format!(
+                "R2 periodic backup CompleteMultipartUpload returned HTTP {}",
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn abort_multipart_upload(&self, object_url: &str, upload_id: &str) {
+        let Ok(mut abort_url) = reqwest::Url::parse(object_url) else {
+            return;
+        };
+        abort_url
+            .query_pairs_mut()
+            .append_pair("uploadId", upload_id);
+        if let Ok(req) = self.apply_auth_header(self.client.delete(abort_url)) {
+            // Best-effort abort so R2 does not retain orphan multipart parts.
+            let _ = req.send().await;
+        }
+    }
+
+    async fn finalize_completed_backup(
+        &self,
+        vm_id: &str,
+        sealed: SealedCwds02Backup,
+        destroyed: &AtomicBool,
+    ) -> IncrementalR2BackupHookOutcome {
+        let destroyed_mid_flight = {
+            let mut state = self
+                .parent_digests
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if destroyed.load(Ordering::Acquire) {
+                true
+            } else {
+                state.digests.insert(vm_id.to_owned(), sealed.chunk_digests);
+                false
+            }
+        };
+        if destroyed_mid_flight {
+            cleanup_staging_dir(sealed.staging_dir).await;
+            if let Some(prev_dir) = sealed.prev_parent_dir {
+                cleanup_staging_dir(prev_dir).await;
+            }
+            cleanup_staging_dir(vm_backup_parent_dir(&self.snapshot_root, vm_id)).await;
+            return IncrementalR2BackupHookOutcome::Skipped {
+                reason: "vm_destroyed_in_flight",
+            };
+        }
+        if let Some(prev_dir) = sealed.prev_parent_dir {
+            let _ = tokio::task::spawn_blocking(move || {
+                // Best-effort pruning of superseded local CoW parent reflink.
+                let _ = fs::remove_dir_all(prev_dir);
+            })
+            .await;
+        }
+        IncrementalR2BackupHookOutcome::Completed {
+            capture_name: sealed.capture_name,
+            ciphertext_bytes: sealed.ciphertext_bytes,
+            delta_bytes_skipped: sealed.delta_bytes_skipped,
+        }
+    }
+}
+
+fn extract_s3_upload_id(xml: &str) -> Result<String, WorkerError> {
+    let start_tag = "<UploadId>";
+    let end_tag = "</UploadId>";
+    let start = xml.find(start_tag).ok_or_else(|| {
+        WorkerError::Vmm("R2 CreateMultipartUpload response missing <UploadId>".into())
+    })? + start_tag.len();
+    let end = xml[start..].find(end_tag).ok_or_else(|| {
+        WorkerError::Vmm("R2 CreateMultipartUpload response missing </UploadId>".into())
+    })? + start;
+    let upload_id = xml[start..end].trim();
+    if upload_id.is_empty()
+        || upload_id.len() > 1024
+        || upload_id
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(WorkerError::Vmm(
+            "R2 CreateMultipartUpload returned invalid <UploadId>".into(),
+        ));
+    }
+    Ok(upload_id.to_owned())
+}
+
+async fn cleanup_staging_dir(staging_dir: PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || {
+        // Best-effort cleanup so failed or skipped backup never replaces prior parent.
+        let _ = fs::remove_dir_all(staging_dir);
+    })
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stage_and_seal_cwds02_blocking(
+fn stage_and_seal_cwds02_streaming_blocking(
     vmm: &dyn VmmBackend,
     snapshot_root: &Path,
     vm_id: &str,
@@ -655,28 +939,44 @@ fn stage_and_seal_cwds02_blocking(
     dek: &[u8; R2_AES_256_KEY_BYTES],
     trigger: BackupTrigger,
     min_dirty_bytes: u64,
-) -> Result<Option<StagedCwds02Payload>, WorkerError> {
+    part_size_bytes: usize,
+    tx: mpsc::Sender<MultipartStreamItem>,
+) -> Result<Option<SealedCwds02Backup>, WorkerError> {
+    let tx_signal = tx.clone();
     let Some(src_disk) = vmm.writable_disk_path(vm_id) else {
+        let _ = tx_signal.blocking_send(Ok(None));
         return Ok(None);
     };
     let meta = match fs::symlink_metadata(&src_disk) {
         Ok(m) if m.file_type().is_file() => m,
-        _ => return Ok(None),
+        _ => {
+            let _ = tx_signal.blocking_send(Ok(None));
+            return Ok(None);
+        }
     };
     if meta.len() == 0 {
+        let _ = tx_signal.blocking_send(Ok(None));
         return Ok(None);
     }
 
     let vm_parents_dir = vm_backup_parent_dir(snapshot_root, vm_id);
     let staging_dir = vm_parents_dir.join(capture_name);
-    fs::create_dir_all(&staging_dir).map_err(WorkerError::Io)?;
-    fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700))
-        .map_err(WorkerError::Io)?;
+    if let Err(err) = fs::create_dir_all(&staging_dir)
+        .and_then(|()| fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700)))
+    {
+        let _ = tx_signal.blocking_send(Err(WorkerError::Vmm(format!(
+            "create periodic backup staging dir failed: {err}"
+        ))));
+        return Err(WorkerError::Io(err));
+    }
     let staged_disk = staging_dir.join("state.raw");
 
     if let Err(err) = copy_regular_reflink_or_sparse(&src_disk, &staged_disk, 0o600, false) {
         // Best-effort cleanup of incomplete staging directory.
         let _ = fs::remove_dir_all(&staging_dir);
+        let _ = tx_signal.blocking_send(Err(WorkerError::Vmm(format!(
+            "stage periodic backup disk failed: {err}"
+        ))));
         return Err(WorkerError::Io(err));
     }
 
@@ -703,8 +1003,7 @@ fn stage_and_seal_cwds02_blocking(
         _ => None,
     };
 
-    let max_single = usize::try_from(SINGLE_PART_PUT_THRESHOLD_BYTES).unwrap_or(usize::MAX);
-    let mut writer = BoundedBufferWriter::new(max_single);
+    let writer = MultipartChannelWriter::new(part_size_bytes, tx);
     let stats = match seal_cwds02_to_writer(
         &staged_disk,
         organization_id,
@@ -712,37 +1011,32 @@ fn stage_and_seal_cwds02_blocking(
         dek,
         DEFAULT_DISK_CHUNK_BYTES,
         parent_input.as_ref(),
-        &mut writer,
+        writer,
     ) {
-        Ok(stats) => stats,
+        Ok(stats) => {
+            let _ = tx_signal.blocking_send(Ok(None));
+            stats
+        }
         Err(err) => {
             // Best-effort cleanup of failed staging directory; keep prior parent intact.
             let _ = fs::remove_dir_all(&staging_dir);
+            let _ = tx_signal.blocking_send(Err(WorkerError::Vmm(format!(
+                "CWDS02 periodic backup seal failed: {err}"
+            ))));
             return Err(err);
         }
     };
 
-    let dirty_bytes = stats
-        .logical_size_bytes
-        .saturating_sub(stats.delta_bytes_skipped);
+    // Count only actual non-hole dirty plaintext bytes written, never sparse holes.
+    let dirty_bytes = stats.data_bytes_written;
     let skipped_below_threshold = trigger == BackupTrigger::Periodic
         && parent_input.is_some()
         && (stats.data_chunk_count == 0 || dirty_bytes < min_dirty_bytes);
 
-    if skipped_below_threshold {
-        // Keep the existing local parent when skipping an unchanged periodic tick.
-        let _ = fs::remove_dir_all(&staging_dir);
-    }
-
-    Ok(Some(StagedCwds02Payload {
+    Ok(Some(SealedCwds02Backup {
         capture_name: capture_name.to_owned(),
         staging_dir,
         prev_parent_dir,
-        ciphertext: if skipped_below_threshold {
-            Vec::new()
-        } else {
-            writer.into_inner()
-        },
         ciphertext_bytes: stats.ciphertext_bytes,
         delta_bytes_skipped: stats.delta_bytes_skipped,
         sha256_hex: stats.sha256_hex,
@@ -751,9 +1045,8 @@ fn stage_and_seal_cwds02_blocking(
     }))
 }
 
-#[async_trait]
-impl PeriodicR2BackupHook for Cwds02R2BackupHook {
-    async fn on_backup_requested(
+impl Cwds02R2BackupHook {
+    async fn execute_backup(
         &self,
         event: IncrementalR2BackupHookEvent,
     ) -> Result<IncrementalR2BackupHookOutcome, WorkerError> {
@@ -767,18 +1060,35 @@ impl PeriodicR2BackupHook for Cwds02R2BackupHook {
         let org_id = event.organization_id.clone();
         let cap_for_seal = capture_name.clone();
         let parent_for_seal = event.parent_capture_name.clone();
-        let parent_digests = parent_for_seal.as_deref().and_then(|_| {
-            self.parent_digests
+        let destroyed_flag = Arc::new(AtomicBool::new(false));
+        let parent_digests = {
+            let mut state = self
+                .parent_digests
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&event.vm_id)
-                .cloned()
-        });
+                .unwrap_or_else(PoisonError::into_inner);
+            state
+                .in_flight
+                .entry(event.vm_id.clone())
+                .or_default()
+                .push(Arc::clone(&destroyed_flag));
+            parent_for_seal
+                .as_deref()
+                .and_then(|_| state.digests.get(&event.vm_id).cloned())
+        };
+        let _active_guard = ActiveHookBackupGuard {
+            state: &self.parent_digests,
+            vm_id: event.vm_id.clone(),
+            destroyed: Arc::clone(&destroyed_flag),
+        };
         let trigger = event.trigger;
         let min_dirty_bytes = self.min_dirty_bytes;
+        let part_size_bytes = self.multipart_part_size_bytes;
 
-        let staged = tokio::task::spawn_blocking(move || {
-            stage_and_seal_cwds02_blocking(
+        let (tx, mut rx) =
+            mpsc::channel::<MultipartStreamItem>(DEFAULT_MULTIPART_UPLOAD_CONCURRENCY);
+
+        let seal_handle = tokio::task::spawn_blocking(move || {
+            stage_and_seal_cwds02_streaming_blocking(
                 vmm.as_ref(),
                 &snapshot_root,
                 &vm_id,
@@ -789,81 +1099,258 @@ impl PeriodicR2BackupHook for Cwds02R2BackupHook {
                 &dek,
                 trigger,
                 min_dirty_bytes,
+                part_size_bytes,
+                tx,
             )
-        })
-        .await
-        .map_err(|err| WorkerError::Vmm(format!("CWDS02 backup seal task failed: {err}")))??;
+        });
 
-        let Some(payload) = staged else {
-            return Ok(IncrementalR2BackupHookOutcome::Skipped {
-                reason: "no_writable_disk",
-            });
-        };
-        if payload.skipped_below_threshold {
-            return Ok(IncrementalR2BackupHookOutcome::Skipped {
-                reason: "below_min_dirty_bytes",
-            });
-        }
-
-        let mut req = self
-            .client
-            .put(&url)
-            .header(CONTENT_TYPE, "application/octet-stream")
-            .header(CONTENT_LENGTH, payload.ciphertext.len())
-            .header("x-cw-node-name", &self.node_name)
-            .header("x-cw-backup-trigger", event.trigger.as_str())
-            .header("x-cw-sha256", &payload.sha256_hex);
-        if let Some(parent) = event.parent_capture_name.as_deref() {
-            req = req.header("x-cw-parent-capture", parent);
-        }
-        if let Some(token) = &self.target.auth_token {
-            let header = HeaderValue::from_str(&format!("Bearer {}", token.as_str()))
-                .map_err(|err| WorkerError::InvalidRequest(format!("R2 auth header: {err}")))?;
-            req = req.header(AUTHORIZATION, header);
-        }
-
-        let upload_result = req.body(payload.ciphertext).send().await;
-        match upload_result {
-            Ok(resp) if resp.status().is_success() => {
-                self.parent_digests
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(event.vm_id.clone(), payload.chunk_digests);
-                if let Some(prev_dir) = payload.prev_parent_dir {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        // Best-effort pruning of superseded local CoW parent reflink.
-                        let _ = fs::remove_dir_all(prev_dir);
-                    })
-                    .await;
+        let first = rx.recv().await;
+        let (part1_num, part1_bytes) = match first {
+            Some(Ok(Some(part1))) => part1,
+            Some(Ok(None)) => {
+                drop(rx);
+                let staged = seal_handle.await.map_err(|err| {
+                    WorkerError::Vmm(format!("CWDS02 backup seal task failed: {err}"))
+                })??;
+                return match staged {
+                    None => Ok(IncrementalR2BackupHookOutcome::Skipped {
+                        reason: "no_writable_disk",
+                    }),
+                    Some(sealed) => {
+                        cleanup_staging_dir(sealed.staging_dir).await;
+                        Err(WorkerError::Vmm(
+                            "CWDS02 backup produced empty ciphertext stream".into(),
+                        ))
+                    }
+                };
+            }
+            Some(Err(stream_err)) => {
+                drop(rx);
+                let seal_res = seal_handle.await.map_err(|err| {
+                    WorkerError::Vmm(format!("CWDS02 backup seal task failed: {err}"))
+                })?;
+                if let Some(sealed) = seal_res? {
+                    cleanup_staging_dir(sealed.staging_dir).await;
                 }
-                Ok(IncrementalR2BackupHookOutcome::Completed {
-                    capture_name: payload.capture_name,
-                    ciphertext_bytes: payload.ciphertext_bytes,
-                    delta_bytes_skipped: payload.delta_bytes_skipped,
-                })
+                return Err(stream_err);
             }
-            Ok(resp) => {
-                let status = resp.status();
-                let staging_dir = payload.staging_dir;
-                let _ = tokio::task::spawn_blocking(move || {
-                    // Best-effort cleanup so failed backup never replaces prior parent.
-                    let _ = fs::remove_dir_all(staging_dir);
-                })
-                .await;
-                Err(WorkerError::Vmm(format!(
-                    "R2 periodic backup PUT returned HTTP {status}"
-                )))
+            None => {
+                let seal_res = seal_handle.await.map_err(|err| {
+                    WorkerError::Vmm(format!("CWDS02 backup seal task failed: {err}"))
+                })?;
+                if let Some(sealed) = seal_res? {
+                    cleanup_staging_dir(sealed.staging_dir).await;
+                }
+                return Err(WorkerError::Vmm(
+                    "CWDS02 backup seal stream ended unexpectedly".into(),
+                ));
             }
-            Err(err) => {
-                let staging_dir = payload.staging_dir;
-                let _ = tokio::task::spawn_blocking(move || {
-                    // Best-effort cleanup so failed backup never replaces prior parent.
-                    let _ = fs::remove_dir_all(staging_dir);
-                })
-                .await;
-                Err(WorkerError::Vmm(format!(
-                    "R2 periodic backup PUT failed: {err}"
-                )))
+        };
+
+        let second = rx.recv().await;
+        match second {
+            Some(Ok(None)) => {
+                // Entire sealed backup fit within a single bounded part buffer.
+                drop(rx);
+                let Some(sealed) = seal_handle.await.map_err(|err| {
+                    WorkerError::Vmm(format!("CWDS02 backup seal task failed: {err}"))
+                })??
+                else {
+                    return Ok(IncrementalR2BackupHookOutcome::Skipped {
+                        reason: "no_writable_disk",
+                    });
+                };
+                if sealed.skipped_below_threshold {
+                    cleanup_staging_dir(sealed.staging_dir).await;
+                    return Ok(IncrementalR2BackupHookOutcome::Skipped {
+                        reason: "below_min_dirty_bytes",
+                    });
+                }
+                if let Err(err) = self
+                    .put_single_part(&url, &event, &sealed.sha256_hex, part1_bytes)
+                    .await
+                {
+                    cleanup_staging_dir(sealed.staging_dir).await;
+                    return Err(err);
+                }
+                Ok(self
+                    .finalize_completed_backup(&event.vm_id, sealed, &destroyed_flag)
+                    .await)
+            }
+            Some(Err(stream_err)) => {
+                drop(rx);
+                let seal_res = seal_handle.await.map_err(|err| {
+                    WorkerError::Vmm(format!("CWDS02 backup seal task failed: {err}"))
+                })?;
+                if let Some(sealed) = seal_res? {
+                    cleanup_staging_dir(sealed.staging_dir).await;
+                }
+                Err(stream_err)
+            }
+            None => {
+                let seal_res = seal_handle.await.map_err(|err| {
+                    WorkerError::Vmm(format!("CWDS02 backup seal task failed: {err}"))
+                })?;
+                if let Some(sealed) = seal_res? {
+                    cleanup_staging_dir(sealed.staging_dir).await;
+                }
+                Err(WorkerError::Vmm(
+                    "CWDS02 backup seal stream ended before completion".into(),
+                ))
+            }
+            Some(Ok(Some((part2_num, part2_bytes)))) => {
+                // Multi-part streaming upload: memory stays bounded to
+                // `multipart_part_size_bytes * DEFAULT_MULTIPART_UPLOAD_CONCURRENCY`.
+                let upload_id = match self.initiate_multipart_upload(&url, &event).await {
+                    Ok(id) => id,
+                    Err(err) => {
+                        drop(rx);
+                        if let Ok(Ok(Some(sealed))) = seal_handle.await {
+                            cleanup_staging_dir(sealed.staging_dir).await;
+                        }
+                        return Err(err);
+                    }
+                };
+
+                let seal_completed = Arc::new(AtomicBool::new(false));
+                let seal_completed_for_stream = Arc::clone(&seal_completed);
+                let tail_stream = stream::unfold(rx, move |mut rx| {
+                    let seal_completed = Arc::clone(&seal_completed_for_stream);
+                    async move {
+                        match rx.recv().await {
+                            Some(Ok(Some(part))) => Some((Ok(part), rx)),
+                            Some(Ok(None)) => {
+                                seal_completed.store(true, Ordering::Release);
+                                None
+                            }
+                            Some(Err(err)) => Some((Err(err), rx)),
+                            None => None,
+                        }
+                    }
+                });
+
+                let initial_parts = stream::iter([
+                    Ok::<(usize, Bytes), WorkerError>((part1_num, part1_bytes)),
+                    Ok((part2_num, part2_bytes)),
+                ]);
+
+                let parts_res: Result<Vec<(usize, String)>, WorkerError> = initial_parts
+                    .chain(tail_stream)
+                    .map(|item| {
+                        let url_owned = url.clone();
+                        let upload_id_owned = upload_id.clone();
+                        async move {
+                            let (part_num, payload) = item?;
+                            self.upload_multipart_part(
+                                &url_owned,
+                                &upload_id_owned,
+                                part_num,
+                                payload,
+                            )
+                            .await
+                        }
+                    })
+                    .buffer_unordered(DEFAULT_MULTIPART_UPLOAD_CONCURRENCY)
+                    .try_collect::<Vec<_>>()
+                    .await;
+
+                let seal_res = seal_handle.await.map_err(|err| {
+                    WorkerError::Vmm(format!("CWDS02 backup seal task failed: {err}"))
+                });
+
+                let (mut uploaded_parts, sealed) = match (parts_res, seal_res) {
+                    (Ok(parts), Ok(Ok(Some(sealed)))) if seal_completed.load(Ordering::Acquire) => {
+                        (parts, sealed)
+                    }
+                    (Ok(_), Ok(Ok(Some(sealed)))) => {
+                        self.abort_multipart_upload(&url, &upload_id).await;
+                        cleanup_staging_dir(sealed.staging_dir).await;
+                        return Err(WorkerError::Vmm(
+                            "CWDS02 backup seal stream ended before completion; aborted multipart upload"
+                                .into(),
+                        ));
+                    }
+                    (Ok(_), Ok(Ok(None))) => {
+                        self.abort_multipart_upload(&url, &upload_id).await;
+                        return Ok(IncrementalR2BackupHookOutcome::Skipped {
+                            reason: "no_writable_disk",
+                        });
+                    }
+                    (Err(upload_err), Ok(Ok(Some(sealed)))) => {
+                        self.abort_multipart_upload(&url, &upload_id).await;
+                        cleanup_staging_dir(sealed.staging_dir).await;
+                        return Err(upload_err);
+                    }
+                    (Err(upload_err), Ok(Err(WorkerError::Io(ref io_err))))
+                        if io_err.kind() == std::io::ErrorKind::BrokenPipe =>
+                    {
+                        self.abort_multipart_upload(&url, &upload_id).await;
+                        return Err(upload_err);
+                    }
+                    (_, Ok(Err(seal_err))) => {
+                        self.abort_multipart_upload(&url, &upload_id).await;
+                        return Err(seal_err);
+                    }
+                    (Err(upload_err), _) => {
+                        self.abort_multipart_upload(&url, &upload_id).await;
+                        return Err(upload_err);
+                    }
+                    (_, Err(join_err)) => {
+                        self.abort_multipart_upload(&url, &upload_id).await;
+                        return Err(join_err);
+                    }
+                };
+
+                if sealed.skipped_below_threshold {
+                    self.abort_multipart_upload(&url, &upload_id).await;
+                    cleanup_staging_dir(sealed.staging_dir).await;
+                    return Ok(IncrementalR2BackupHookOutcome::Skipped {
+                        reason: "below_min_dirty_bytes",
+                    });
+                }
+
+                uploaded_parts.sort_unstable_by_key(|(part_num, _)| *part_num);
+                if let Err(err) = self
+                    .complete_multipart_upload(
+                        &url,
+                        &upload_id,
+                        &event,
+                        &sealed.sha256_hex,
+                        &uploaded_parts,
+                    )
+                    .await
+                {
+                    self.abort_multipart_upload(&url, &upload_id).await;
+                    cleanup_staging_dir(sealed.staging_dir).await;
+                    return Err(err);
+                }
+
+                Ok(self
+                    .finalize_completed_backup(&event.vm_id, sealed, &destroyed_flag)
+                    .await)
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl PeriodicR2BackupHook for Cwds02R2BackupHook {
+    async fn on_backup_requested(
+        &self,
+        event: IncrementalR2BackupHookEvent,
+    ) -> Result<IncrementalR2BackupHookOutcome, WorkerError> {
+        self.execute_backup(event).await
+    }
+
+    fn on_vm_destroyed(&self, vm_id: &str) {
+        let mut state = self
+            .parent_digests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.digests.remove(vm_id);
+        if let Some(flags) = state.in_flight.get(vm_id) {
+            for flag in flags {
+                flag.store(true, Ordering::Release);
             }
         }
     }
@@ -875,20 +1362,33 @@ struct VmBackupState {
     last_parent_capture_name: String,
 }
 
+#[derive(Default)]
+struct TrackerInner {
+    state: HashMap<String, VmBackupState>,
+    in_flight: HashMap<String, Arc<AtomicBool>>,
+}
+
 /// RAII guard clearing per-VM in-flight status when a backup attempt ends.
 pub(crate) struct InFlightBackupGuard {
     tracker: Arc<PeriodicR2BackupTracker>,
     vm_id: String,
+    destroyed: Arc<AtomicBool>,
 }
 
 impl Drop for InFlightBackupGuard {
     fn drop(&mut self) {
         let mut guard = self
             .tracker
-            .in_flight
+            .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        guard.remove(&self.vm_id);
+        if guard
+            .in_flight
+            .get(&self.vm_id)
+            .is_some_and(|flag| Arc::ptr_eq(flag, &self.destroyed))
+        {
+            guard.in_flight.remove(&self.vm_id);
+        }
     }
 }
 
@@ -897,8 +1397,7 @@ impl Drop for InFlightBackupGuard {
 /// previous capture for `CWDS02` FIEMAP deltas.
 #[derive(Default)]
 pub struct PeriodicR2BackupTracker {
-    state: Mutex<HashMap<String, VmBackupState>>,
-    in_flight: Mutex<HashSet<String>>,
+    inner: Mutex<TrackerInner>,
 }
 
 impl PeriodicR2BackupTracker {
@@ -909,24 +1408,25 @@ impl PeriodicR2BackupTracker {
     /// Acquire exclusive in-flight backup ownership for `vm_id`, returning
     /// `None` if a backup for `vm_id` is already executing.
     pub(crate) fn try_begin_vm(self: &Arc<Self>, vm_id: &str) -> Option<InFlightBackupGuard> {
-        let mut guard = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if guard.insert(vm_id.to_owned()) {
-            Some(InFlightBackupGuard {
-                tracker: Arc::clone(self),
-                vm_id: vm_id.to_owned(),
-            })
-        } else {
-            None
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.in_flight.contains_key(vm_id) {
+            return None;
         }
+        let destroyed = Arc::new(AtomicBool::new(false));
+        guard
+            .in_flight
+            .insert(vm_id.to_owned(), Arc::clone(&destroyed));
+        Some(InFlightBackupGuard {
+            tracker: Arc::clone(self),
+            vm_id: vm_id.to_owned(),
+            destroyed,
+        })
     }
 
     /// Record a completed incremental backup and advance the VM's parent pointer.
     pub fn record_completed_backup(&self, vm_id: &str, capture_name: String, at: Instant) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.insert(
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.state.insert(
             vm_id.to_owned(),
             VmBackupState {
                 last_backup_at: at,
@@ -935,18 +1435,46 @@ impl PeriodicR2BackupTracker {
         );
     }
 
+    /// Record a completed incremental backup only if `vm_id` was not destroyed
+    /// while `in_flight` was executing. Returns `false` if skipped due to
+    /// mid-flight VM destruction.
+    pub(crate) fn record_completed_backup_if_live(
+        &self,
+        in_flight: &InFlightBackupGuard,
+        capture_name: String,
+        at: Instant,
+    ) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if in_flight.destroyed.load(Ordering::Acquire) {
+            return false;
+        }
+        guard.state.insert(
+            in_flight.vm_id.clone(),
+            VmBackupState {
+                last_backup_at: at,
+                last_parent_capture_name: capture_name,
+            },
+        );
+        true
+    }
+
     /// Look up the last recorded backup instant and parent capture name for `vm_id`.
     pub fn last_backup_for_vm(&self, vm_id: &str) -> Option<(Instant, String)> {
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard
+            .state
             .get(vm_id)
             .map(|s| (s.last_backup_at, s.last_parent_capture_name.clone()))
     }
 
-    /// Remove tracking state when a VM is destroyed.
+    /// Remove tracking state when a VM is destroyed and mark any in-flight
+    /// backup for `vm_id` as destroyed so it cannot re-insert stale state.
     pub fn remove_vm(&self, vm_id: &str) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.remove(vm_id);
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.state.remove(vm_id);
+        if let Some(destroyed) = guard.in_flight.get(vm_id) {
+            destroyed.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -1218,7 +1746,7 @@ impl MetalVmManager {
         target: SandboxBackupTarget,
         trigger: BackupTrigger,
     ) -> Result<IncrementalR2BackupHookOutcome, WorkerError> {
-        let Some(_in_flight_guard) = self.periodic_r2_backup_tracker.try_begin_vm(&target.vm_id)
+        let Some(in_flight_guard) = self.periodic_r2_backup_tracker.try_begin_vm(&target.vm_id)
         else {
             let skipped = Ok(IncrementalR2BackupHookOutcome::Skipped {
                 reason: "already_in_flight",
@@ -1257,11 +1785,12 @@ impl MetalVmManager {
             ref capture_name, ..
         }) = outcome
         {
-            self.periodic_r2_backup_tracker.record_completed_backup(
-                &target.vm_id,
-                capture_name.clone(),
-                Instant::now(),
-            );
+            self.periodic_r2_backup_tracker
+                .record_completed_backup_if_live(
+                    &in_flight_guard,
+                    capture_name.clone(),
+                    Instant::now(),
+                );
         }
         self.periodic_r2_backup_metrics
             .record_outcome_with_duration(trigger, elapsed, &outcome);

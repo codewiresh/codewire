@@ -8,9 +8,11 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::{Bytes, BytesMut};
-use futures::stream::{self, StreamExt as _};
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
@@ -45,18 +47,25 @@ struct UnifiedSealStats {
     delta_bytes_skipped: u64,
 }
 
+/// Channel message streamed from a blocking CWDS seal task to an async
+/// multipart uploader:
+/// - `Ok(Some((part_num, payload)))`: one sealed multipart chunk.
+/// - `Ok(None)`: explicit clean EOF sentinel after the seal task succeeded.
+/// - `Err(err)`: explicit abort signal after a mid-stream seal failure.
+pub(crate) type MultipartStreamItem = Result<Option<(usize, Bytes)>, WorkerError>;
+
 /// `std::io::Write` adapter that accumulates sealed ciphertext into fixed-size
 /// multipart buffers and sends them to an async parallel uploader with zero
 /// local disk staging.
-struct MultipartChannelWriter {
+pub(crate) struct MultipartChannelWriter {
     part_size: usize,
     buf: BytesMut,
     next_part_num: usize,
-    tx: mpsc::Sender<(usize, Bytes)>,
+    tx: mpsc::Sender<MultipartStreamItem>,
 }
 
 impl MultipartChannelWriter {
-    fn new(part_size: usize, tx: mpsc::Sender<(usize, Bytes)>) -> Self {
+    pub(crate) fn new(part_size: usize, tx: mpsc::Sender<MultipartStreamItem>) -> Self {
         Self {
             part_size,
             buf: BytesMut::with_capacity(part_size),
@@ -73,7 +82,7 @@ impl MultipartChannelWriter {
         self.next_part_num = self.next_part_num.saturating_add(1);
         let payload = self.buf.split().freeze();
         self.tx
-            .blocking_send((part_num, payload))
+            .blocking_send(Ok(Some((part_num, payload))))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "multipart uploader closed"))
     }
 }
@@ -241,7 +250,7 @@ fn seal_into_writer<W: Write>(
 async fn upload_streaming_multipart(
     client: &reqwest::Client,
     multipart: &CaptureDiskR2MultipartGrant,
-    rx: mpsc::Receiver<(usize, Bytes)>,
+    rx: mpsc::Receiver<MultipartStreamItem>,
 ) -> Result<(), WorkerError> {
     validate_multipart_grant(multipart)?;
     let complete_url = validate_presigned_url(&multipart.complete_url)?;
@@ -258,22 +267,39 @@ async fn upload_streaming_multipart(
         .collect::<Result<Vec<_>, _>>()?;
 
     let upload_res: Result<(), WorkerError> = async {
-        let part_stream = stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
+        let seal_completed = Arc::new(AtomicBool::new(false));
+        let seal_completed_for_stream = Arc::clone(&seal_completed);
+        let part_stream = stream::unfold(rx, move |mut rx| {
+            let seal_completed = Arc::clone(&seal_completed_for_stream);
+            async move {
+                match rx.recv().await {
+                    Some(Ok(Some((part_num, payload)))) => Some((Ok((part_num, payload)), rx)),
+                    Some(Ok(None)) => {
+                        seal_completed.store(true, Ordering::Release);
+                        None
+                    }
+                    Some(Err(err)) => Some((Err(err), rx)),
+                    None => None,
+                }
+            }
         });
 
         let mut uploaded_parts: Vec<(usize, String)> = part_stream
-            .map(|(part_num, payload)| {
-                let url_res = validated_urls
-                    .get(part_num.saturating_sub(1))
-                    .cloned()
-                    .ok_or_else(|| {
-                        WorkerError::Vmm(
-                            "sealed disk snapshot exceeded presigned multipart URLs".into(),
-                        )
-                    });
+            .map(|item| {
                 let client = client.clone();
+                let url_res = match &item {
+                    Ok((part_num, _)) => validated_urls
+                        .get(part_num.saturating_sub(1))
+                        .cloned()
+                        .ok_or_else(|| {
+                            WorkerError::Vmm(
+                                "sealed disk snapshot exceeded presigned multipart URLs".into(),
+                            )
+                        }),
+                    Err(_) => Err(WorkerError::Vmm(String::new())),
+                };
                 async move {
+                    let (part_num, payload) = item?;
                     let part_url = url_res?;
                     let part_len = payload.len();
                     let resp = client
@@ -308,10 +334,15 @@ async fn upload_streaming_multipart(
                 }
             })
             .buffer_unordered(DEFAULT_MULTIPART_UPLOAD_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
+            .try_collect::<Vec<_>>()
+            .await?;
+
+        if !seal_completed.load(Ordering::Acquire) {
+            return Err(WorkerError::Vmm(
+                "disk snapshot seal stream ended before completion; aborting multipart upload"
+                    .into(),
+            ));
+        }
 
         uploaded_parts.sort_unstable_by_key(|(part_num, _)| *part_num);
 
@@ -382,11 +413,12 @@ pub async fn upload_capture_disk_to_r2_streaming(
         let part_size = usize::try_from(mp.part_size_bytes).map_err(|_| {
             WorkerError::InvalidRequest("multipart part_size_bytes overflow".into())
         })?;
-        let (tx, rx) = mpsc::channel::<(usize, Bytes)>(DEFAULT_MULTIPART_UPLOAD_CONCURRENCY);
+        let (tx, rx) = mpsc::channel::<MultipartStreamItem>(DEFAULT_MULTIPART_UPLOAD_CONCURRENCY);
+        let tx_signal = tx.clone();
 
         let seal_handle = tokio::task::spawn_blocking(move || {
             let writer = MultipartChannelWriter::new(part_size, tx);
-            seal_into_writer(
+            let res = seal_into_writer(
                 format,
                 &src_owned,
                 parent_name_owned.as_deref(),
@@ -395,16 +427,34 @@ pub async fn upload_capture_disk_to_r2_streaming(
                 &cap_owned,
                 &dek,
                 writer,
-            )
+            );
+            match &res {
+                Ok(_) => {
+                    let _ = tx_signal.blocking_send(Ok(None));
+                }
+                Err(err) => {
+                    let _ = tx_signal.blocking_send(Err(WorkerError::Vmm(format!(
+                        "disk snapshot seal failed: {err}"
+                    ))));
+                }
+            }
+            res
         });
 
         let upload_res = upload_streaming_multipart(&client, mp, rx).await;
         let seal_res = seal_handle
             .await
             .map_err(|err| WorkerError::Vmm(format!("disk snapshot seal task failed: {err}")))?;
-        let stats = seal_res?;
-        upload_res?;
-        stats
+        match (seal_res, upload_res) {
+            (Ok(stats), Ok(())) => stats,
+            (Ok(_), Err(upload_err)) => return Err(upload_err),
+            (Err(WorkerError::Io(ref io_err)), Err(upload_err))
+                if io_err.kind() == io::ErrorKind::BrokenPipe =>
+            {
+                return Err(upload_err);
+            }
+            (Err(seal_err), _) => return Err(seal_err),
+        }
     } else {
         let max_single = usize::try_from(SINGLE_PART_PUT_THRESHOLD_BYTES).unwrap_or(usize::MAX);
         let (stats, sealed_bytes) = tokio::task::spawn_blocking(move || {
@@ -588,7 +638,7 @@ mod tests {
     use axum::body::Bytes as AxumBytes;
     use axum::extract::{Path as AxumPath, State};
     use axum::http::{HeaderMap, StatusCode};
-    use axum::routing::{get, post, put};
+    use axum::routing::{delete, get, post, put};
     use zeroize::Zeroizing;
 
     use super::*;
@@ -601,6 +651,7 @@ mod tests {
         multipart_parts: Mutex<BTreeMap<usize, Vec<u8>>>,
         completed_object: Mutex<Vec<u8>>,
         complete_calls: Mutex<usize>,
+        abort_calls: Mutex<usize>,
     }
 
     async fn handle_single_put(
@@ -650,6 +701,12 @@ mod tests {
         StatusCode::OK
     }
 
+    async fn handle_abort_multipart(State(state): State<Arc<MockR2State>>) -> StatusCode {
+        *state.abort_calls.lock().unwrap() += 1;
+        state.multipart_parts.lock().unwrap().clear();
+        StatusCode::NO_CONTENT
+    }
+
     async fn handle_completed_get(State(state): State<Arc<MockR2State>>) -> (StatusCode, Vec<u8>) {
         let data = state.completed_object.lock().unwrap().clone();
         (StatusCode::OK, data)
@@ -661,6 +718,7 @@ mod tests {
             .route("/single", put(handle_single_put).get(handle_single_get))
             .route("/part/{part_num}", put(handle_part_put))
             .route("/complete", post(handle_complete_multipart))
+            .route("/abort", delete(handle_abort_multipart))
             .route("/completed", get(handle_completed_get))
             .with_state(Arc::clone(&state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -794,5 +852,90 @@ mod tests {
         let mut got = vec![0u8; b"legacy-cwds01-payload".len()];
         dst_file.read_exact_at(&mut got, 8192).expect("read");
         assert_eq!(&got, b"legacy-cwds01-payload");
+    }
+
+    #[tokio::test]
+    async fn seal_error_aborts_multipart_upload_and_never_completes() {
+        let (base_url, state) = spawn_mock_r2().await;
+        let client =
+            build_transfer_client(&validate_presigned_url(&format!("{base_url}/single")).unwrap())
+                .expect("client");
+        let multipart = CaptureDiskR2MultipartGrant {
+            upload_id: "mp-abort-on-err".into(),
+            part_size_bytes: 64 * 1024,
+            part_urls: (1..=4).map(|n| format!("{base_url}/part/{n}")).collect(),
+            complete_url: format!("{base_url}/complete"),
+            abort_url: Some(format!("{base_url}/abort")),
+        };
+
+        let (tx, rx) = mpsc::channel::<MultipartStreamItem>(4);
+        tx.send(Ok(Some((1, Bytes::from(vec![0xAAu8; 64 * 1024])))))
+            .await
+            .expect("send part 1");
+        tx.send(Err(WorkerError::Vmm(
+            "simulated mid-stream seal I/O error".into(),
+        )))
+        .await
+        .expect("send seal error");
+        drop(tx);
+
+        let err = upload_streaming_multipart(&client, &multipart, rx)
+            .await
+            .expect_err("seal error must fail multipart upload");
+        assert!(
+            err.to_string()
+                .contains("simulated mid-stream seal I/O error"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            *state.complete_calls.lock().unwrap(),
+            0,
+            "CompleteMultipartUpload must never be called after a seal error"
+        );
+        assert_eq!(
+            *state.abort_calls.lock().unwrap(),
+            1,
+            "AbortMultipartUpload must be called after a seal error"
+        );
+    }
+
+    #[tokio::test]
+    async fn unexpected_seal_channel_drop_aborts_multipart_upload_and_never_completes() {
+        let (base_url, state) = spawn_mock_r2().await;
+        let client =
+            build_transfer_client(&validate_presigned_url(&format!("{base_url}/single")).unwrap())
+                .expect("client");
+        let multipart = CaptureDiskR2MultipartGrant {
+            upload_id: "mp-abort-on-drop".into(),
+            part_size_bytes: 64 * 1024,
+            part_urls: (1..=4).map(|n| format!("{base_url}/part/{n}")).collect(),
+            complete_url: format!("{base_url}/complete"),
+            abort_url: Some(format!("{base_url}/abort")),
+        };
+
+        let (tx, rx) = mpsc::channel::<MultipartStreamItem>(4);
+        tx.send(Ok(Some((1, Bytes::from(vec![0xBBu8; 64 * 1024])))))
+            .await
+            .expect("send part 1");
+        // Drop sender without sending explicit Ok(None) EOF marker (e.g., seal panic).
+        drop(tx);
+
+        let err = upload_streaming_multipart(&client, &multipart, rx)
+            .await
+            .expect_err("unexpected channel close must fail multipart upload");
+        assert!(
+            err.to_string().contains("ended before completion"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            *state.complete_calls.lock().unwrap(),
+            0,
+            "CompleteMultipartUpload must never be called on unexpected EOF"
+        );
+        assert_eq!(
+            *state.abort_calls.lock().unwrap(),
+            1,
+            "AbortMultipartUpload must be called on unexpected EOF"
+        );
     }
 }

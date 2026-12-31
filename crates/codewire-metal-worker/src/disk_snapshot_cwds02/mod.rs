@@ -35,7 +35,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
-use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
+use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
@@ -108,6 +108,10 @@ pub struct Cwds02SealedStats {
     pub ciphertext_bytes: u64,
     pub sha256_hex: String,
     pub data_chunk_count: u32,
+    /// Total plaintext bytes written across non-hole, non-parent-ref `DATA`
+    /// records (excludes sparse holes, all-zero 4 KiB blocks, and unchanged
+    /// `PARENT_REF` extents).
+    pub data_bytes_written: u64,
     pub parent_ref_chunk_count: u32,
     pub delta_bytes_skipped: u64,
     pub used_fiemap_delta: bool,
@@ -402,8 +406,10 @@ fn plan_cwds02_chunks(
 ) -> Result<(Vec<PlannedChunk>, bool), WorkerError> {
     if let Some(parent_in) = parent
         && let Some(parent_path) = parent_in.parent_disk_path
+        && let Ok(src_meta) = src_file.metadata()
         && let Ok(parent_file) = open_regular_readonly(parent_path)
         && let Ok(parent_meta) = parent_file.metadata()
+        && src_meta.dev() == parent_meta.dev()
     {
         let parent_len = parent_meta.len().min(logical_size_bytes);
         if let (Ok(parent_extents), Ok(src_extents)) = (
@@ -794,6 +800,7 @@ pub fn seal_cwds02_to_writer<W: Write>(
 
     let mut record_index: u32 = 0;
     let mut data_chunk_count: u32 = 0;
+    let mut data_bytes_written: u64 = 0;
     let mut parent_ref_chunk_count: u32 = 0;
     let mut delta_bytes_skipped: u64 = 0;
     let mut chunk_digests = Vec::new();
@@ -822,6 +829,8 @@ pub fn seal_cwds02_to_writer<W: Write>(
                     delta_bytes_skipped.saturating_add(u64::from(frame.plaintext_len));
             } else {
                 data_chunk_count = data_chunk_count.saturating_add(1);
+                data_bytes_written =
+                    data_bytes_written.saturating_add(u64::from(frame.plaintext_len));
             }
             if frame.content_digest != [0u8; 32] {
                 chunk_digests.push((frame.disk_offset, frame.content_digest));
@@ -870,6 +879,7 @@ pub fn seal_cwds02_to_writer<W: Write>(
         ciphertext_bytes,
         sha256_hex,
         data_chunk_count,
+        data_bytes_written,
         parent_ref_chunk_count,
         delta_bytes_skipped,
         used_fiemap_delta,

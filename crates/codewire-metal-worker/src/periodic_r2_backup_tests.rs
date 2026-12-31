@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Cursor;
 use std::os::unix::fs::FileExt as _;
@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
-use axum::routing::put;
+use axum::routing::{post, put};
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 use zeroize::Zeroizing;
@@ -829,4 +829,527 @@ async fn spawn_periodic_r2_backup_loop_respects_enabled_flag_and_shutdown_signal
         .await
         .expect("loop must exit promptly on shutdown")
         .expect("loop task must not panic");
+}
+
+#[derive(Default)]
+struct MockMultipartR2State {
+    initiate_calls: Mutex<usize>,
+    single_put_calls: Mutex<usize>,
+    part_sizes: Mutex<Vec<usize>>,
+    parts: Mutex<BTreeMap<usize, Vec<u8>>>,
+    complete_calls: Mutex<usize>,
+    abort_calls: Mutex<usize>,
+    completed_objects: Mutex<Vec<MockUploadedObject>>,
+}
+
+async fn mock_mp_post(
+    State(state): State<Arc<MockMultipartR2State>>,
+    uri: Uri,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> (StatusCode, String) {
+    if query.contains_key("uploads") {
+        *state
+            .initiate_calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) += 1;
+        return (
+            StatusCode::OK,
+            "<InitiateMultipartUploadResult><UploadId>mp-periodic-1</UploadId></InitiateMultipartUploadResult>".to_owned(),
+        );
+    }
+    if query.get("uploadId").map(String::as_str) == Some("mp-periodic-1") {
+        let xml = String::from_utf8_lossy(&body);
+        assert!(xml.contains("<CompleteMultipartUpload>"));
+        let mut merged = Vec::new();
+        {
+            let parts = state.parts.lock().unwrap_or_else(PoisonError::into_inner);
+            for bytes in parts.values() {
+                merged.extend_from_slice(bytes);
+            }
+        }
+        let auth = headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let trigger = headers
+            .get("x-cw-backup-trigger")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let parent_capture = headers
+            .get("x-cw-parent-capture")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        state
+            .completed_objects
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(MockUploadedObject {
+                path: uri.path().to_owned(),
+                auth,
+                trigger,
+                parent_capture,
+                body: merged,
+            });
+        *state
+            .complete_calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) += 1;
+        return (StatusCode::OK, String::new());
+    }
+    (StatusCode::BAD_REQUEST, String::new())
+}
+
+async fn mock_mp_put(
+    State(state): State<Arc<MockMultipartR2State>>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> (StatusCode, HeaderMap) {
+    let mut headers = HeaderMap::new();
+    if let (Some(part_num_str), Some(upload_id)) = (query.get("partNumber"), query.get("uploadId"))
+    {
+        assert_eq!(upload_id, "mp-periodic-1");
+        let part_num: usize = part_num_str.parse().expect("valid partNumber");
+        state
+            .part_sizes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(body.len());
+        state
+            .parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(part_num, body.to_vec());
+        headers.insert(
+            reqwest::header::ETAG,
+            format!("\"etag-part-{part_num}\"").parse().unwrap(),
+        );
+        return (StatusCode::OK, headers);
+    }
+    *state
+        .single_put_calls
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) += 1;
+    (StatusCode::OK, headers)
+}
+
+async fn mock_mp_delete(
+    State(state): State<Arc<MockMultipartR2State>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> StatusCode {
+    if query.contains_key("uploadId") {
+        *state
+            .abort_calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) += 1;
+        state
+            .parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        return StatusCode::NO_CONTENT;
+    }
+    StatusCode::BAD_REQUEST
+}
+
+#[tokio::test]
+async fn cwds02_r2_backup_hook_streams_multipart_with_bounded_part_buffers() {
+    let dir = tempdir().expect("tempdir");
+    let mp_state = Arc::new(MockMultipartR2State::default());
+    let app = Router::new()
+        .route(
+            "/{*path}",
+            post(mock_mp_post).put(mock_mp_put).delete(mock_mp_delete),
+        )
+        .with_state(Arc::clone(&mp_state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dek_hex = "223344556677889900aabbccddeeff11223344556677889900aabbccddeeff11";
+    let dek = decode_r2_dek_hex(dek_hex).expect("decode dek");
+    let vmm = Arc::new(DiskBackedMockVmm::new());
+    let disk_path = dir.path().join("sandbox-mp-1.raw");
+    // 512 KiB of incompressible random bytes so CWDS02 ciphertext spans >= 8
+    // 64 KiB multipart parts without buffering the whole payload in RAM.
+    let mut raw = vec![0u8; 512 * 1024];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw);
+    fs::write(&disk_path, &raw).expect("write random disk");
+    vmm.register_disk("sandbox-mp-1", disk_path);
+
+    let part_limit = 64 * 1024usize;
+    let target = PeriodicR2BackupTargetConfig::new(
+        format!("http://{addr}"),
+        "metal-disk-backups",
+        Zeroizing::new(dek_hex.to_owned()),
+        Some(Arc::new("mp-token".into())),
+    )
+    .expect("target config");
+    let hook = Arc::new(
+        Cwds02R2BackupHook::new(
+            target,
+            Arc::clone(&vmm) as _,
+            dir.path().join("snapshots"),
+            "metal-node-mp".into(),
+            0,
+        )
+        .expect("build hook")
+        .with_multipart_part_size_bytes(part_limit),
+    );
+    let outcome = hook
+        .on_backup_requested(IncrementalR2BackupHookEvent {
+            vm_id: "sandbox-mp-1".into(),
+            organization_id: "org-r2-test".into(),
+            trigger: BackupTrigger::Periodic,
+            parent_capture_name: None,
+        })
+        .await
+        .expect("streaming multipart periodic backup");
+
+    let capture_name = match outcome {
+        IncrementalR2BackupHookOutcome::Completed { capture_name, .. } => capture_name,
+        other => panic!("expected Completed, got {other:?}"),
+    };
+
+    assert_eq!(*mp_state.initiate_calls.lock().unwrap(), 1);
+    assert_eq!(*mp_state.complete_calls.lock().unwrap(), 1);
+    assert_eq!(*mp_state.abort_calls.lock().unwrap(), 0);
+    assert_eq!(*mp_state.single_put_calls.lock().unwrap(), 0);
+    let part_sizes = mp_state.part_sizes.lock().unwrap().clone();
+    assert!(
+        part_sizes.len() >= 4,
+        "expected >= 4 streamed parts, got {}",
+        part_sizes.len()
+    );
+    assert!(
+        part_sizes.iter().all(|&sz| sz <= part_limit),
+        "every streamed part must stay within the bounded part size {part_limit}: {part_sizes:?}"
+    );
+
+    let completed = mp_state.completed_objects.lock().unwrap().clone();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].auth.as_deref(), Some("Bearer mp-token"));
+    assert_eq!(completed[0].trigger.as_deref(), Some("periodic"));
+    assert!(completed[0].body.starts_with(&DISK_SNAPSHOT_MAGIC_V2));
+
+    let hydrated_path = dir.path().join("hydrated-mp.raw");
+    hydrate_sparse_disk_from_reader_with_parent(
+        Cursor::new(&completed[0].body),
+        &hydrated_path,
+        "org-r2-test",
+        &capture_name,
+        &dek,
+        None,
+        None,
+    )
+    .expect("hydrate multipart periodic backup");
+    assert_eq!(fs::read(&hydrated_path).expect("read hydrated"), raw);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn sparse_disk_min_dirty_bytes_ignores_holes_and_destroy_prunes_parent_digests() {
+    let dir = tempdir().expect("tempdir");
+    let gw_state = Arc::new(MockR2GatewayState::default());
+    let app = Router::new()
+        .route("/{*path}", put(mock_r2_put))
+        .with_state(Arc::clone(&gw_state));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dek_hex = "3344556677889900aabbccddeeff11223344556677889900aabbccddeeff1122";
+    let vmm = Arc::new(DiskBackedMockVmm::new());
+    let disk_path = dir.path().join("sandbox-sparse-1.raw");
+    let disk_file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&disk_path)
+        .expect("create sparse disk");
+    // 32 MiB sparse disk with only 64 KiB allocated data (31.9+ MiB of sparse holes).
+    disk_file.set_len(32 * 1024 * 1024).expect("set_len");
+    disk_file
+        .write_all_at(&[0x11u8; 64 * 1024], 0)
+        .expect("write initial 64 KiB");
+    disk_file.sync_all().expect("sync");
+    vmm.register_disk("sandbox-sparse-1", disk_path);
+
+    let min_dirty_bytes = 4 * 1024 * 1024u64;
+    let target = PeriodicR2BackupTargetConfig::new(
+        format!("http://{addr}"),
+        "metal-disk-backups",
+        Zeroizing::new(dek_hex.to_owned()),
+        None,
+    )
+    .expect("target config");
+    let cfg = PeriodicR2BackupConfig {
+        enabled: true,
+        min_dirty_bytes,
+        ..PeriodicR2BackupConfig::default()
+    };
+    let hook = Arc::new(
+        Cwds02R2BackupHook::new(
+            target,
+            Arc::clone(&vmm) as _,
+            dir.path().join("snapshots"),
+            "metal-node-sparse".into(),
+            min_dirty_bytes,
+        )
+        .expect("build hook"),
+    );
+    let manager = test_manager_with_vmm(&dir, vmm, cfg, Arc::clone(&hook) as _);
+    manager
+        .create_vm(create_vm_request("sandbox-sparse-1", "env-sparse-1"))
+        .await
+        .expect("create VM");
+
+    // 1. Initial periodic backup uploads full baseline and caches parent_digests.
+    let report = manager.run_periodic_r2_backup_once().await;
+    assert_eq!(report.completed_vms, 1);
+    assert_eq!(gw_state.uploads.lock().unwrap().len(), 1);
+    assert!(hook.has_parent_digests("sandbox-sparse-1"));
+    assert_eq!(hook.cached_parent_digest_vm_count(), 1);
+    let parent_capture = manager
+        .periodic_r2_backup_tracker()
+        .last_backup_for_vm("sandbox-sparse-1")
+        .expect("tracked parent")
+        .1;
+
+    // 2. Write only 64 KiB of dirty data (well below 4 MiB min_dirty_bytes).
+    // Sparse holes (~31.8 MiB) must NOT be counted as dirty bytes.
+    disk_file
+        .write_all_at(&[0x22u8; 64 * 1024], 16 * 1024 * 1024)
+        .expect("write 64 KiB dirty");
+    disk_file.sync_all().expect("sync");
+
+    let skipped = hook
+        .on_backup_requested(IncrementalR2BackupHookEvent {
+            vm_id: "sandbox-sparse-1".into(),
+            organization_id: "org-r2-test".into(),
+            trigger: BackupTrigger::Periodic,
+            parent_capture_name: Some(parent_capture.clone()),
+        })
+        .await
+        .expect("below threshold periodic evaluation");
+    assert_eq!(
+        skipped,
+        IncrementalR2BackupHookOutcome::Skipped {
+            reason: "below_min_dirty_bytes",
+        }
+    );
+    assert_eq!(
+        gw_state.uploads.lock().unwrap().len(),
+        1,
+        "below-threshold periodic tick must not upload"
+    );
+
+    // 3. Write 5 MiB of dirty data (>= 4 MiB min_dirty_bytes) -> periodic backup uploads.
+    let dirty_5mib = vec![0x33u8; 5 * 1024 * 1024];
+    disk_file
+        .write_all_at(&dirty_5mib, 16 * 1024 * 1024)
+        .expect("write 5 MiB dirty");
+    disk_file.sync_all().expect("sync");
+
+    let uploaded = hook
+        .on_backup_requested(IncrementalR2BackupHookEvent {
+            vm_id: "sandbox-sparse-1".into(),
+            organization_id: "org-r2-test".into(),
+            trigger: BackupTrigger::Periodic,
+            parent_capture_name: Some(parent_capture),
+        })
+        .await
+        .expect("above threshold periodic backup");
+    assert!(matches!(
+        uploaded,
+        IncrementalR2BackupHookOutcome::Completed { .. }
+    ));
+    assert_eq!(gw_state.uploads.lock().unwrap().len(), 2);
+
+    // 4. Destroying the VM must prune parent_digests so memory does not leak.
+    manager
+        .destroy_vm("sandbox-sparse-1")
+        .await
+        .expect("destroy VM");
+    assert!(
+        !hook.has_parent_digests("sandbox-sparse-1"),
+        "parent_digests entry must be pruned on VM destroy"
+    );
+    assert_eq!(hook.cached_parent_digest_vm_count(), 0);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn destroy_during_in_flight_backup_prevents_stale_state_and_cleans_staging() {
+    let dir = tempdir().expect("tempdir");
+    let put_entered = Arc::new(tokio::sync::Notify::new());
+    let allow_put_finish = Arc::new(tokio::sync::Notify::new());
+    let entered_for_srv = Arc::clone(&put_entered);
+    let release_for_srv = Arc::clone(&allow_put_finish);
+
+    let app = Router::new().route(
+        "/{*path}",
+        put(move |_body: Bytes| {
+            let entered = Arc::clone(&entered_for_srv);
+            let release = Arc::clone(&release_for_srv);
+            async move {
+                entered.notify_waiters();
+                release.notified().await;
+                StatusCode::OK
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dek_hex = "44556677889900aabbccddeeff11223344556677889900aabbccddeeff112233";
+    let vmm = Arc::new(DiskBackedMockVmm::new());
+    let disk_path = dir.path().join("sandbox-destroy-race-1.raw");
+    fs::write(&disk_path, vec![0x5Au8; 128 * 1024]).expect("write disk");
+    vmm.register_disk("sandbox-destroy-race-1", disk_path);
+
+    let snapshot_root = dir.path().join("snapshots");
+    let target = PeriodicR2BackupTargetConfig::new(
+        format!("http://{addr}"),
+        "metal-disk-backups",
+        Zeroizing::new(dek_hex.to_owned()),
+        None,
+    )
+    .expect("target config");
+    let cfg = PeriodicR2BackupConfig {
+        enabled: true,
+        min_dirty_bytes: 0,
+        ..PeriodicR2BackupConfig::default()
+    };
+    let hook = Arc::new(
+        Cwds02R2BackupHook::new(
+            target,
+            Arc::clone(&vmm) as _,
+            snapshot_root.clone(),
+            "metal-node-race".into(),
+            0,
+        )
+        .expect("build hook"),
+    );
+    let manager = Arc::new(test_manager_with_vmm(
+        &dir,
+        Arc::clone(&vmm) as _,
+        cfg.clone(),
+        Arc::clone(&hook) as _,
+    ));
+    manager
+        .create_vm(create_vm_request(
+            "sandbox-destroy-race-1",
+            "env-destroy-race-1",
+        ))
+        .await
+        .expect("create VM");
+
+    let mgr_for_backup = Arc::clone(&manager);
+    let backup_task =
+        tokio::spawn(async move { mgr_for_backup.run_periodic_r2_backup_once().await });
+
+    // Wait until staging_dir is created and the HTTP PUT is in flight.
+    tokio::time::timeout(Duration::from_secs(5), put_entered.notified())
+        .await
+        .expect("backup PUT must start");
+    let vm_parent_dir = vm_backup_parent_dir(&snapshot_root, "sandbox-destroy-race-1");
+    assert!(
+        vm_parent_dir.exists(),
+        "staging parent dir should exist while backup is in flight"
+    );
+
+    // Destroy the VM while the backup PUT is still in flight.
+    manager
+        .destroy_vm("sandbox-destroy-race-1")
+        .await
+        .expect("destroy VM mid-backup");
+
+    // Let the in-flight PUT finish and run finalize_completed_backup + tracker update.
+    allow_put_finish.notify_waiters();
+    let report = backup_task.await.expect("backup task join");
+    assert_eq!(report.skipped_vms, 1);
+    assert_eq!(report.completed_vms, 0);
+    assert!(
+        !hook.has_parent_digests("sandbox-destroy-race-1"),
+        "destroyed VM must not be re-inserted into parent_digests"
+    );
+    assert_eq!(hook.cached_parent_digest_vm_count(), 0);
+    assert!(
+        manager
+            .periodic_r2_backup_tracker()
+            .last_backup_for_vm("sandbox-destroy-race-1")
+            .is_none(),
+        "destroyed VM must not be re-inserted into periodic_r2_backup_tracker"
+    );
+    assert!(
+        !vm_parent_dir.exists(),
+        "staging directory must be deleted when VM is destroyed mid-flight"
+    );
+
+    // Also verify PeriodicR2BackupTracker itself rejects stale re-insertion even
+    // when a custom hook returns Completed after destroy_vm ran mid-flight.
+    struct BarrierCompletedHook {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait]
+    impl PeriodicR2BackupHook for BarrierCompletedHook {
+        async fn on_backup_requested(
+            &self,
+            event: IncrementalR2BackupHookEvent,
+        ) -> Result<IncrementalR2BackupHookOutcome, WorkerError> {
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            Ok(IncrementalR2BackupHookOutcome::Completed {
+                capture_name: format!("cw-r2bak-{}-stale", event.vm_id),
+                ciphertext_bytes: 1024,
+                delta_bytes_skipped: 0,
+            })
+        }
+    }
+
+    let hook_entered = Arc::new(tokio::sync::Notify::new());
+    let hook_release = Arc::new(tokio::sync::Notify::new());
+    let barrier_hook = Arc::new(BarrierCompletedHook {
+        entered: Arc::clone(&hook_entered),
+        release: Arc::clone(&hook_release),
+    });
+    let mgr2 = Arc::new(test_manager_with_vmm(&dir, vmm, cfg, barrier_hook));
+    mgr2.create_vm(create_vm_request(
+        "sandbox-tracker-race-1",
+        "env-tracker-race-1",
+    ))
+    .await
+    .expect("create VM 2");
+
+    let mgr2_for_backup = Arc::clone(&mgr2);
+    let task2 = tokio::spawn(async move { mgr2_for_backup.run_periodic_r2_backup_once().await });
+    tokio::time::timeout(Duration::from_secs(5), hook_entered.notified())
+        .await
+        .expect("barrier hook must start");
+    mgr2.destroy_vm("sandbox-tracker-race-1")
+        .await
+        .expect("destroy VM 2 mid-backup");
+    hook_release.notify_waiters();
+    let _ = task2.await.expect("task2 join");
+    assert!(
+        mgr2.periodic_r2_backup_tracker()
+            .last_backup_for_vm("sandbox-tracker-race-1")
+            .is_none(),
+        "tracker must ignore Completed outcome for VM destroyed mid-flight"
+    );
+
+    server.abort();
 }

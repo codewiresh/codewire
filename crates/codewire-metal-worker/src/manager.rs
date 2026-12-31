@@ -3805,6 +3805,7 @@ impl MetalVmManager {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
         self.periodic_r2_backup_tracker.remove_vm(vm_id);
+        self.periodic_r2_backup_hook.on_vm_destroyed(vm_id);
         self.teardown_queue
             .enqueue_dir_remove(crate::periodic_r2_backup::vm_backup_parent_dir(
                 &self.config.snapshot_root,
