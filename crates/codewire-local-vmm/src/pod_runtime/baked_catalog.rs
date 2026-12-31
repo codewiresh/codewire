@@ -363,4 +363,59 @@ mod tests {
 
         set_tree_dir_mode(&runtime_dir, 0o700);
     }
+
+    fn copy_private_tree(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        fs::set_permissions(dst, fs::Permissions::from_mode(0o700)).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let src_path = entry.path();
+            let dst_path = dst.join(entry.file_name());
+            let meta = fs::symlink_metadata(&src_path).unwrap();
+            if meta.is_dir() {
+                copy_private_tree(&src_path, &dst_path);
+            } else {
+                fs::copy(&src_path, &dst_path).unwrap();
+                fs::set_permissions(&dst_path, meta.permissions()).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn baked_catalog_rejects_cross_copy_pre_admitted_and_admits_fresh_when_omitted() {
+        let scratch = tempfile::tempdir().unwrap();
+        fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let worker_runtime = scratch.path().join("worker-runtime");
+        let holder_runtime = scratch.path().join("holder-runtime");
+        let engine_root = scratch.path().join("state-runtime");
+        fs::create_dir(&engine_root).unwrap();
+        fs::set_permissions(&engine_root, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let worker_paths = fixture_runtime_dir(&worker_runtime);
+        let baked_gen = prepare_baked_catalog(&worker_paths).unwrap();
+        let (_, worker_admitted) =
+            resolve_cw_runtime_admitted(&engine_root, &worker_paths.cw_runtime_lock, None).unwrap();
+
+        // Simulate a separate Pod's emptyDir populated with identical bytes but
+        // distinct inodes.
+        copy_private_tree(&worker_runtime, &holder_runtime);
+        let holder_lock = holder_runtime.join("cw-runtime.lock.json");
+
+        assert!(
+            matches!(
+                resolve_cw_runtime_admitted(&engine_root, &holder_lock, Some(&worker_admitted)),
+                Err(PodRuntimeError::CwRuntime(CwRuntimeError::DiskChanged))
+            ),
+            "cross-Pod pre_admitted disk with mismatched inode must fail closed with DiskChanged"
+        );
+
+        let (resolved_root, holder_admitted) =
+            resolve_cw_runtime_admitted(&engine_root, &holder_lock, None).unwrap();
+        assert_eq!(resolved_root, holder_runtime);
+        assert_eq!(holder_admitted.generation, baked_gen);
+        assert_ne!(
+            holder_admitted.identity, worker_admitted.identity,
+            "separate emptyDir copies have distinct FileIdentity"
+        );
+    }
 }

@@ -2772,6 +2772,30 @@ impl HostedGuestVmmBackend {
         config
     }
 
+    /// Build a [`MetalHostedGuestConfig`] for workload supervisors spawned via
+    /// [`Self::spawn_workload_supervisor`].
+    ///
+    /// When `cw-metal-holder` is active, workload supervisors execute in the
+    /// separate `cw-metal-vmm-holder` Pod, whose `/opt/codewire/runtime`
+    /// `emptyDir` has distinct `(device, inode)` `FileIdentity` and
+    /// `(ctime, mtime)` values from `cw-metal-worker`'s Pod. Forwarding
+    /// `cw-metal-worker`'s pod-local `pre_admitted_runtime` across that Pod
+    /// boundary causes `revalidate_attachment` (`DiskChanged`) and
+    /// `AdmittedArtifacts::revalidate` (`IdentityChanged`) to reject every
+    /// workload boot and golden restore. Leaving `pre_admitted_runtime` unset
+    /// lets each holder-spawned supervisor admit `/opt/codewire/runtime`
+    /// directly in its own mount namespace against `cw-runtime.lock.json` and
+    /// `artifacts.lock`.
+    async fn config_for_workload_supervisor(&self) -> MetalHostedGuestConfig {
+        if self.holder.is_some() {
+            let mut config = self.config.clone();
+            config.pre_admitted_runtime = None;
+            config.hotplug_volumes_dir = None;
+            return config;
+        }
+        self.config_for_supervisor().await
+    }
+
     async fn supports_inline_binding_async_access(&self) -> bool {
         let caps = self
             .guest_capabilities
@@ -4334,7 +4358,7 @@ impl HostedGuestVmmBackend {
             extra_volumes: crate::hosted_guest_volumes::to_extra_volume_disks(&spec.extra_volumes),
         };
         let mut req_line = match serde_json::to_string(&HostedSupervisorCommand::RestoreGolden {
-            config: self.config_for_supervisor().await,
+            config: self.config_for_workload_supervisor().await,
             spec: vm_spec,
             manifest: Box::new(manifest),
         }) {
@@ -5895,7 +5919,7 @@ impl HostedGuestVmmBackend {
             cold_boot_gid,
         )?;
         let mut req_line = serde_json::to_string(&HostedSupervisorCommand::ConfidentialColdBoot {
-            config: self.config_for_supervisor().await,
+            config: self.config_for_workload_supervisor().await,
             spec: conf_spec,
         })
         .map_err(|err| {
@@ -6673,7 +6697,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                 .collect(),
         };
         let mut req_line = serde_json::to_string(&HostedSupervisorCommand::ColdBoot {
-            config: self.config_for_supervisor().await,
+            config: self.config_for_workload_supervisor().await,
             spec: vm_spec,
         })
         .map_err(|err| WorkerError::Vmm(format!("encode hosted supervisor request: {err}")))?;
@@ -10429,6 +10453,128 @@ mod tests {
         assert!(
             cfg.hotplug_volumes_dir.is_none(),
             "supervisor config must not expose shared volumes dir in Landlock rules"
+        );
+    }
+
+    #[tokio::test]
+    async fn config_for_workload_supervisor_omits_pre_admitted_runtime_when_holder_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let pre_admitted: PreAdmittedMetalRuntime = serde_json::from_value(serde_json::json!({
+            "artifacts": {
+                "cloud_hypervisor": {
+                    "root": "/opt/codewire/runtime/runtime/artifacts",
+                    "relative_path": "cloud-hypervisor",
+                    "path": "/opt/codewire/runtime/runtime/artifacts/cloud-hypervisor",
+                    "identity": { "device": 1, "inode": 10, "size": 1, "uid": 0, "mode": 33088, "links": 1 },
+                    "ctime": [1, 0],
+                    "mtime": [1, 0],
+                    "size": 1,
+                    "sha256": "a".repeat(64),
+                    "executable": true,
+                    "guest_seed_abi_verified": false,
+                    "guest_checkpoint_abi_verified": false
+                },
+                "virtiofsd": null,
+                "kernel": {
+                    "root": "/opt/codewire/runtime/runtime/artifacts",
+                    "relative_path": "kernel",
+                    "path": "/opt/codewire/runtime/runtime/artifacts/kernel",
+                    "identity": { "device": 1, "inode": 11, "size": 1, "uid": 0, "mode": 33024, "links": 1 },
+                    "ctime": [1, 0],
+                    "mtime": [1, 0],
+                    "size": 1,
+                    "sha256": "b".repeat(64),
+                    "executable": false,
+                    "guest_seed_abi_verified": false,
+                    "guest_checkpoint_abi_verified": false
+                },
+                "initramfs": {
+                    "root": "/opt/codewire/runtime/runtime/artifacts",
+                    "relative_path": "initramfs",
+                    "path": "/opt/codewire/runtime/runtime/artifacts/initramfs",
+                    "identity": { "device": 1, "inode": 12, "size": 1, "uid": 0, "mode": 33024, "links": 1 },
+                    "ctime": [1, 0],
+                    "mtime": [1, 0],
+                    "size": 1,
+                    "sha256": "c".repeat(64),
+                    "executable": false,
+                    "guest_seed_abi_verified": false,
+                    "guest_checkpoint_abi_verified": false
+                },
+                "igvm": null
+            },
+            "cw_runtime_root": "/opt/codewire/runtime/runtime",
+            "cw_runtime_disk": {
+                "generation": "d".repeat(64),
+                "path": format!("/opt/codewire/runtime/runtime/cw-runtimes/catalogs/{}/runtime.raw", "d".repeat(64)),
+                "identity": { "device": 1, "inode": 13, "size": 67108864, "uid": 0, "mode": 33024, "links": 1 },
+                "manifest": {
+                    "schema_version": 1,
+                    "catalog": {
+                        "schema_version": 1,
+                        "active_sha256": "e".repeat(64),
+                        "runtimes": []
+                    },
+                    "disk": {
+                        "path": "runtime.raw",
+                        "size": 67108864,
+                        "sha256": "f".repeat(64)
+                    }
+                }
+            },
+            "cw_runtime_timestamps": [[1, 0], [1, 0]],
+            "executable_digests": [],
+            "pvh_kernel_path": null
+        }))
+        .expect("decode synthetic PreAdmittedMetalRuntime");
+
+        // Direct-spawn mode (no holder): workload supervisors run in the same
+        // Pod and reuse pre_admitted_runtime.
+        let direct_backend = make_preseed_test_backend(
+            dir.path(),
+            OciPreseedConfig::from_lookup(|_| None),
+            None,
+            None,
+        );
+        direct_backend
+            .pre_admitted_runtime
+            .set(Some(pre_admitted.clone()))
+            .expect("seed direct backend pre_admitted_runtime");
+        let direct_cfg = direct_backend.config_for_workload_supervisor().await;
+        assert!(
+            direct_cfg.pre_admitted_runtime.is_some(),
+            "direct-spawn workload supervisors share /opt/codewire/runtime and should keep pre_admitted_runtime"
+        );
+        assert!(direct_cfg.hotplug_volumes_dir.is_none());
+
+        // Holder mode: workload supervisors run in cw-metal-vmm-holder's Pod
+        // with a separate /opt/codewire/runtime emptyDir, so workload config
+        // must omit pre_admitted_runtime while same-Pod helper config keeps it.
+        let holder_backend = make_preseed_test_backend(
+            dir.path(),
+            OciPreseedConfig::from_lookup(|_| None),
+            None,
+            None,
+        )
+        .with_holder(Arc::new(crate::holder_client::HolderBridge::for_test(
+            dir.path().join("holder.sock"),
+        )));
+        holder_backend
+            .pre_admitted_runtime
+            .set(Some(pre_admitted))
+            .expect("seed holder backend pre_admitted_runtime");
+
+        let workload_cfg = holder_backend.config_for_workload_supervisor().await;
+        assert!(
+            workload_cfg.pre_admitted_runtime.is_none(),
+            "holder-spawned workload supervisors must not receive cw-metal-worker's pod-local pre_admitted_runtime"
+        );
+        assert!(workload_cfg.hotplug_volumes_dir.is_none());
+
+        let local_helper_cfg = holder_backend.config_for_supervisor().await;
+        assert!(
+            local_helper_cfg.pre_admitted_runtime.is_some(),
+            "same-Pod helper supervisors (OCI pull, golden capture) should still reuse pre_admitted_runtime"
         );
     }
 
