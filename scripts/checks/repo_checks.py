@@ -32,6 +32,7 @@ from repo_policy.public_api_semantics import check_public_api_semantics
 from repo_policy.dashboard_security import check_dashboard_security
 from repo_policy.design_dom_sinks import check_design_dom_sinks
 from repo_policy.fixture_sidebar_sync import check_fixture_sidebar_sync
+from repo_policy.metal_worker_split_pod import check_metal_worker_split_pod
 from repo_policy.mesh import check_mesh_surface_freeze
 from repo_policy.orchestration_layer_boundary import check_orchestration_layer_boundary
 from repo_policy.orchestration_security import check_orchestration_authz
@@ -250,6 +251,9 @@ def main(argv: list[str] | None = None) -> int:
     fixture_sidebar_sync_parser.add_argument("--sync", action="store_true")
     fixture_sidebar_sync_parser.add_argument("--root", default=str(ROOT))
     fixture_sidebar_sync_parser.set_defaults(func=check_fixture_sidebar_sync)
+    metal_split_pod_parser = subparsers.add_parser("metal-worker-split-pod")
+    metal_split_pod_parser.add_argument("--self-test", action="store_true")
+    metal_split_pod_parser.set_defaults(func=check_metal_worker_split_pod)
 
     args = parser.parse_args(argv)
     return args.func(args)

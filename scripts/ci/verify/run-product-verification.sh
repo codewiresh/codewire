@@ -981,6 +981,9 @@ run_repo_rules() {
   python3 scripts/checks/repo_checks.py design-dom-sinks
   python3 scripts/checks/repo_checks.py fixture-sidebar-sync --self-test
   python3 scripts/checks/repo_checks.py fixture-sidebar-sync
+  python3 scripts/checks/repo_checks.py metal-worker-split-pod --self-test
+  python3 scripts/checks/repo_checks.py metal-worker-split-pod
+  python3 -I -B scripts/ci/tests/test-metal-worker-split-pod.py
 STEPS
   )
 }

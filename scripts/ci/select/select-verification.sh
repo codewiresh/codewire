@@ -1147,6 +1147,7 @@ if [ "$event_selected" = false ]; then
       scripts/ci/ci-job-budgets.json|\
       scripts/ci/tests/test-ci-speed-guards.py|\
       scripts/ci/tests/test-no-debug-timing-assertions.py|\
+      scripts/ci/tests/test-metal-worker-split-pod.py|\
       scripts/ci/tests/test-merge-pr.sh|\
       scripts/ci/tests/test-ci-runner-image-contract.sh|\
       scripts/ci/tests/test-ci-tool-downloads.sh|\
@@ -1310,7 +1311,8 @@ if [ "$event_selected" = false ]; then
         recognized=true
         ;;
       scripts/checks/repo_policy/licensing.py|scripts/checks/repo_policy/public_addresses.py|scripts/checks/repo_policy/private_hosts.py|\
-      scripts/checks/repo_policy/live_state.py|scripts/checks/repo_policy/os-splits.toml)
+      scripts/checks/repo_policy/live_state.py|scripts/checks/repo_policy/os-splits.toml|\
+      scripts/checks/repo_policy/metal_worker_split_pod.py)
         # The package inventory, the public address and private host guards,
         # the live-state polling guard and the os-splits ledger run only in
         # policy-core; they do not execute contracts, deployments, releases,
