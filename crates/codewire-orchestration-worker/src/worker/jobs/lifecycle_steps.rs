@@ -21,13 +21,21 @@ pub(super) struct EnvStateRow {
     pub(super) state: String,
     pub(super) desired_state: String,
     pub(super) hibernated: bool,
+    pub(super) setup_complete: bool,
+    pub(super) setup_failed: bool,
 }
 
 async fn load_env_state(pool: &sqlx::PgPool, environment_id: &str) -> Option<EnvStateRow> {
     sqlx::query_as::<_, EnvStateRow>(
-        "SELECT state, desired_state, (hibernated_at IS NOT NULL) AS hibernated
-           FROM public.environments
-          WHERE id = $1",
+        "SELECT e.state,
+                e.desired_state,
+                (e.hibernated_at IS NOT NULL) AS hibernated,
+                COALESCE(b.setup_complete, e.runtime_backend = 'host') AS setup_complete,
+                (NULLIF(BTRIM(COALESCE(b.setup_error, '')), '') IS NOT NULL) AS setup_failed
+           FROM public.environments e
+           LEFT JOIN public.sandbox_environment_backend b
+             ON b.environment_id = e.id
+          WHERE e.id = $1",
     )
     .bind(environment_id)
     .fetch_optional(pool)
@@ -349,33 +357,51 @@ pub(super) async fn run_boot_step(
     }
 }
 
-async fn run_boot_execute(ctx: &WorkerContext, op_kind: &str, environment_id: &str) -> StepOutcome {
-    let needs_boot = load_env_state(&ctx.pool, environment_id)
-        .await
-        .is_some_and(|row| {
-            row.desired_state == "started" && matches!(row.state.as_str(), "pending" | "creating")
-        });
-    if !needs_boot {
-        return StepOutcome::Complete {
+pub(super) fn classify_boot_execute_precheck(row: Option<&EnvStateRow>) -> Option<StepOutcome> {
+    match row {
+        Some(row)
+            if row.desired_state == "started"
+                && matches!(row.state.as_str(), "pending" | "creating") =>
+        {
+            None
+        }
+        Some(row)
+            if row.desired_state == "started"
+                && row.state == "running"
+                && !row.setup_complete
+                && !row.setup_failed =>
+        {
+            // Inline create (e.g. Metal V2 TX3) already transitioned
+            // `creating -> running` while deferring durable setup. Advance
+            // directly to `Finalize` so `environment.setup` runs instead of
+            // settling with `setup_complete = false`.
+            Some(StepOutcome::Advance {
+                next_step: JobStep::Finalize,
+                checkpoint: serde_json::json!({
+                    "already_running": true,
+                    "advancing_to_setup": true,
+                }),
+            })
+        }
+        _ => Some(StepOutcome::Complete {
             checkpoint: serde_json::json!({ "already_settled": true }),
-        };
+        }),
+    }
+}
+
+async fn run_boot_execute(ctx: &WorkerContext, op_kind: &str, environment_id: &str) -> StepOutcome {
+    let initial = load_env_state(&ctx.pool, environment_id).await;
+    if let Some(outcome) = classify_boot_execute_precheck(initial.as_ref()) {
+        return outcome;
     }
 
     let authority =
         match ActivityAuthority::claim_inline_booting(&ctx.pool, environment_id, op_kind).await {
             Ok(Some(authority)) => authority,
             Ok(None) => {
-                let still_pending =
-                    load_env_state(&ctx.pool, environment_id)
-                        .await
-                        .is_some_and(|row| {
-                            row.desired_state == "started"
-                                && matches!(row.state.as_str(), "pending" | "creating")
-                        });
-                if !still_pending {
-                    return StepOutcome::Complete {
-                        checkpoint: serde_json::json!({ "already_settled": true }),
-                    };
+                let current = load_env_state(&ctx.pool, environment_id).await;
+                if let Some(outcome) = classify_boot_execute_precheck(current.as_ref()) {
+                    return outcome;
                 }
                 if ctx.temporal_trigger.is_none() {
                     return StepOutcome::Retry(format!(
@@ -475,7 +501,12 @@ async fn run_boot_finalize(
 ) -> StepOutcome {
     let needs_setup = load_env_state(&ctx.pool, environment_id)
         .await
-        .is_some_and(|row| row.desired_state == "started" && row.state == "running");
+        .is_some_and(|row| {
+            row.desired_state == "started"
+                && row.state == "running"
+                && !row.setup_complete
+                && !row.setup_failed
+        });
     if !needs_setup {
         return StepOutcome::Complete {
             checkpoint: serde_json::json!({ "already_settled": true }),
@@ -677,7 +708,9 @@ async fn run_retry_setup_execute(
     let needs_setup = load_env_state(&ctx.pool, environment_id)
         .await
         .is_some_and(|row| {
-            row.desired_state == "started" && matches!(row.state.as_str(), "running" | "creating")
+            row.desired_state == "started"
+                && matches!(row.state.as_str(), "running" | "creating")
+                && !row.setup_complete
         });
     if !needs_setup {
         return StepOutcome::Complete {
@@ -694,6 +727,7 @@ async fn run_retry_setup_execute(
                     .is_some_and(|row| {
                         row.desired_state == "started"
                             && matches!(row.state.as_str(), "running" | "creating")
+                            && !row.setup_complete
                     });
             if !still_pending {
                 return StepOutcome::Complete {

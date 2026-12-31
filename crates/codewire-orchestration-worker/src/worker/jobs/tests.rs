@@ -6,7 +6,8 @@ use sqlx::postgres::PgListener;
 use super::dispatch::resolve_native_job_kind;
 use super::executor::{StepOutcome, retry_backoff};
 use super::lifecycle_steps::{
-    EnvStateRow, classify_r2_hibernate_verify, classify_r2_uffd_wake_verify,
+    EnvStateRow, classify_boot_execute_precheck, classify_r2_hibernate_verify,
+    classify_r2_uffd_wake_verify,
 };
 use super::{
     COLD_OCI_PULL_JOBS_ENV, DESTROY_GC_JOBS_ENV, EnqueueJobRequest, EnqueueOutcome, JobKind,
@@ -139,90 +140,202 @@ fn temporal_disabled_flag_implies_all_d3b_job_flags() {
 #[test]
 fn resolve_native_job_kind_maps_supported_actions_and_rejects_unmigrated() {
     assert_eq!(
-        resolve_native_job_kind("destroy", "running", "destroyed", "standard").unwrap(),
+        resolve_native_job_kind("destroy", "running", "destroyed", "standard", true, false)
+            .unwrap(),
         Some(JobKind::DestroyGc)
     );
     assert_eq!(
-        resolve_native_job_kind("stop", "running", "stopped", "standard").unwrap(),
+        resolve_native_job_kind("stop", "running", "stopped", "standard", true, false).unwrap(),
         Some(JobKind::R2Hibernate)
     );
     assert_eq!(
-        resolve_native_job_kind("start", "stopped", "started", "standard").unwrap(),
+        resolve_native_job_kind("start", "stopped", "started", "standard", true, false).unwrap(),
         Some(JobKind::R2UffdWake)
     );
     assert_eq!(
-        resolve_native_job_kind("restore", "running", "started", "standard").unwrap(),
+        resolve_native_job_kind("restore", "running", "started", "standard", true, false).unwrap(),
         Some(JobKind::CheckpointRestore)
     );
     assert_eq!(
-        resolve_native_job_kind("create", "pending", "started", "standard").unwrap(),
+        resolve_native_job_kind("create", "pending", "started", "standard", false, false).unwrap(),
         Some(JobKind::ColdOciPull)
     );
     assert_eq!(
-        resolve_native_job_kind("create", "pending", "started", "confidential").unwrap(),
+        resolve_native_job_kind("create", "pending", "started", "confidential", false, false)
+            .unwrap(),
         Some(JobKind::SevSnpBoot)
+    );
+    // Inline create already transitioned creating -> running with setup_complete = false:
+    // both `create` and `reconcile` must dispatch RetrySetup so setup never hangs.
+    assert_eq!(
+        resolve_native_job_kind("create", "running", "started", "standard", false, false).unwrap(),
+        Some(JobKind::RetrySetup)
     );
 
     assert_eq!(
-        resolve_native_job_kind("resize", "resizing", "resized", "standard").unwrap(),
+        resolve_native_job_kind("resize", "resizing", "resized", "standard", true, false).unwrap(),
         Some(JobKind::EnvironmentResize)
     );
     assert_eq!(
-        resolve_native_job_kind("retry_setup", "running", "started", "standard").unwrap(),
+        resolve_native_job_kind(
+            "retry_setup",
+            "running",
+            "started",
+            "standard",
+            false,
+            false
+        )
+        .unwrap(),
         Some(JobKind::RetrySetup)
     );
     assert_eq!(
-        resolve_native_job_kind("restart_sources", "stopping", "started", "standard").unwrap(),
+        resolve_native_job_kind(
+            "restart_sources",
+            "stopping",
+            "started",
+            "standard",
+            true,
+            false
+        )
+        .unwrap(),
         Some(JobKind::RestartSources)
     );
 
-    // Reconcile resolves based on desired_state + state + isolation_tier.
+    // Reconcile resolves based on desired_state + state + isolation_tier + setup state.
     assert_eq!(
-        resolve_native_job_kind("reconcile", "destroying", "destroyed", "standard").unwrap(),
+        resolve_native_job_kind(
+            "reconcile",
+            "destroying",
+            "destroyed",
+            "standard",
+            true,
+            false
+        )
+        .unwrap(),
         Some(JobKind::DestroyGc)
     );
     assert_eq!(
-        resolve_native_job_kind("reconcile", "resizing", "resized", "standard").unwrap(),
+        resolve_native_job_kind("reconcile", "resizing", "resized", "standard", true, false)
+            .unwrap(),
         Some(JobKind::EnvironmentResize)
     );
     assert_eq!(
-        resolve_native_job_kind("reconcile", "stopping", "started", "standard").unwrap(),
+        resolve_native_job_kind("reconcile", "stopping", "started", "standard", true, false)
+            .unwrap(),
         Some(JobKind::RestartSources)
     );
     assert_eq!(
-        resolve_native_job_kind("reconcile", "restoring", "started", "standard").unwrap(),
+        resolve_native_job_kind("reconcile", "restoring", "started", "standard", true, false)
+            .unwrap(),
         Some(JobKind::CheckpointRestore)
     );
     assert_eq!(
-        resolve_native_job_kind("reconcile", "running", "stopped", "standard").unwrap(),
+        resolve_native_job_kind("reconcile", "running", "stopped", "standard", true, false)
+            .unwrap(),
         Some(JobKind::R2Hibernate)
     );
     assert_eq!(
-        resolve_native_job_kind("reconcile", "stopped", "stopped", "standard").unwrap(),
+        resolve_native_job_kind("reconcile", "stopped", "stopped", "standard", true, false)
+            .unwrap(),
         None
     );
     assert_eq!(
-        resolve_native_job_kind("reconcile", "pending", "started", "standard").unwrap(),
+        resolve_native_job_kind("reconcile", "pending", "started", "standard", false, false)
+            .unwrap(),
         Some(JobKind::ColdOciPull)
     );
     assert_eq!(
-        resolve_native_job_kind("reconcile", "creating", "started", "confidential").unwrap(),
+        resolve_native_job_kind(
+            "reconcile",
+            "creating",
+            "started",
+            "confidential",
+            false,
+            false
+        )
+        .unwrap(),
         Some(JobKind::SevSnpBoot)
     );
     assert_eq!(
-        resolve_native_job_kind("reconcile", "stopped", "started", "standard").unwrap(),
+        resolve_native_job_kind("reconcile", "stopped", "started", "standard", true, false)
+            .unwrap(),
         Some(JobKind::R2UffdWake)
     );
     assert_eq!(
-        resolve_native_job_kind("reconcile", "running", "started", "standard").unwrap(),
+        resolve_native_job_kind("reconcile", "running", "started", "standard", false, false)
+            .unwrap(),
+        Some(JobKind::RetrySetup)
+    );
+    assert_eq!(
+        resolve_native_job_kind("reconcile", "running", "started", "standard", true, false)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        resolve_native_job_kind("reconcile", "running", "started", "standard", false, true)
+            .unwrap(),
         None
     );
 
     // Unknown actions still fail closed when Temporal is disabled.
     assert!(
-        resolve_native_job_kind("unknown", "running", "started", "standard").is_err(),
+        resolve_native_job_kind("unknown", "running", "started", "standard", true, false).is_err(),
         "expected unknown action to fail closed without Temporal"
     );
+}
+
+#[test]
+fn boot_execute_precheck_advances_running_unsetup_sandbox_to_finalize() {
+    let running_needs_setup = EnvStateRow {
+        state: "running".to_owned(),
+        desired_state: "started".to_owned(),
+        hibernated: false,
+        setup_complete: false,
+        setup_failed: false,
+    };
+    assert!(
+        matches!(
+            classify_boot_execute_precheck(Some(&running_needs_setup)),
+            Some(StepOutcome::Advance {
+                next_step: JobStep::Finalize,
+                ..
+            })
+        ),
+        "running sandbox with setup_complete=false must advance to Finalize so setup runs"
+    );
+
+    let running_setup_done = EnvStateRow {
+        state: "running".to_owned(),
+        desired_state: "started".to_owned(),
+        hibernated: false,
+        setup_complete: true,
+        setup_failed: false,
+    };
+    assert!(matches!(
+        classify_boot_execute_precheck(Some(&running_setup_done)),
+        Some(StepOutcome::Complete { .. })
+    ));
+
+    let running_setup_failed = EnvStateRow {
+        state: "running".to_owned(),
+        desired_state: "started".to_owned(),
+        hibernated: false,
+        setup_complete: false,
+        setup_failed: true,
+    };
+    assert!(matches!(
+        classify_boot_execute_precheck(Some(&running_setup_failed)),
+        Some(StepOutcome::Complete { .. })
+    ));
+
+    let creating = EnvStateRow {
+        state: "creating".to_owned(),
+        desired_state: "started".to_owned(),
+        hibernated: false,
+        setup_complete: false,
+        setup_failed: false,
+    };
+    assert!(classify_boot_execute_precheck(Some(&creating)).is_none());
 }
 
 #[test]
@@ -231,6 +344,8 @@ fn verify_steps_reschedule_with_backoff_instead_of_hot_spinning_to_execute() {
         state: "running".to_owned(),
         desired_state: "stopped".to_owned(),
         hibernated: false,
+        setup_complete: true,
+        setup_failed: false,
     };
     assert!(
         matches!(
@@ -247,6 +362,8 @@ fn verify_steps_reschedule_with_backoff_instead_of_hot_spinning_to_execute() {
         state: "stopped".to_owned(),
         desired_state: "stopped".to_owned(),
         hibernated: true,
+        setup_complete: true,
+        setup_failed: false,
     };
     assert!(matches!(
         classify_r2_hibernate_verify("env-spin-1", Some(&settled_hibernate)),
@@ -257,6 +374,8 @@ fn verify_steps_reschedule_with_backoff_instead_of_hot_spinning_to_execute() {
         state: "starting".to_owned(),
         desired_state: "started".to_owned(),
         hibernated: false,
+        setup_complete: true,
+        setup_failed: false,
     };
     assert!(
         matches!(
@@ -273,6 +392,8 @@ fn verify_steps_reschedule_with_backoff_instead_of_hot_spinning_to_execute() {
         state: "error".to_owned(),
         desired_state: "started".to_owned(),
         hibernated: false,
+        setup_complete: true,
+        setup_failed: false,
     };
     assert!(matches!(
         classify_r2_uffd_wake_verify("env-spin-2", Some(&errored_wake)),
@@ -851,6 +972,18 @@ async fn insert_test_environment(
     desired_state: &str,
     isolation_tier: &str,
 ) -> anyhow::Result<(String, String)> {
+    insert_test_environment_with_profile(pool, suffix, state, desired_state, isolation_tier, None)
+        .await
+}
+
+async fn insert_test_environment_with_profile(
+    pool: &sqlx::PgPool,
+    suffix: &str,
+    state: &str,
+    desired_state: &str,
+    isolation_tier: &str,
+    runtime_profile: Option<&str>,
+) -> anyhow::Result<(String, String)> {
     let user_id = format!("usr_p2_{suffix}");
     let org_id = format!("org_p2_{suffix}");
     let preset_id = format!("pre_p2_{suffix}");
@@ -878,22 +1011,42 @@ async fn insert_test_environment(
     .bind(format!("jobs-p2-{suffix}"))
     .execute(pool)
     .await?;
-    sqlx::query(
-        "INSERT INTO environments
-                (id, org_id, created_by, type, state, desired_state, isolation_tier,
-                 preset_id, project_spec)
-         VALUES ($1, $2, $3, 'sandbox', $4, $5, $6, $7,
-                 '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb)",
-    )
-    .bind(&env_id)
-    .bind(&org_id)
-    .bind(&user_id)
-    .bind(state)
-    .bind(desired_state)
-    .bind(isolation_tier)
-    .bind(&preset_id)
-    .execute(pool)
-    .await?;
+    if let Some(profile) = runtime_profile {
+        sqlx::query(
+            "INSERT INTO environments
+                    (id, org_id, created_by, type, state, desired_state, isolation_tier,
+                     runtime_profile, preset_id, project_spec)
+             VALUES ($1, $2, $3, 'sandbox', $4, $5, $6, $7, $8,
+                     '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb)",
+        )
+        .bind(&env_id)
+        .bind(&org_id)
+        .bind(&user_id)
+        .bind(state)
+        .bind(desired_state)
+        .bind(isolation_tier)
+        .bind(profile)
+        .bind(&preset_id)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO environments
+                    (id, org_id, created_by, type, state, desired_state, isolation_tier,
+                     preset_id, project_spec)
+             VALUES ($1, $2, $3, 'sandbox', $4, $5, $6, $7,
+                     '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb)",
+        )
+        .bind(&env_id)
+        .bind(&org_id)
+        .bind(&user_id)
+        .bind(state)
+        .bind(desired_state)
+        .bind(isolation_tier)
+        .bind(&preset_id)
+        .execute(pool)
+        .await?;
+    }
 
     Ok((org_id, env_id))
 }
@@ -1597,6 +1750,100 @@ async fn temporal_disabled_cutover_takeover_non_running_stop_destroy_and_crash_r
             .await?
             .expect("reclaim_expired_leases must release orphaned inline-op-active claim");
         recovered_auth.mark_inline_op_done("hibernate").await?;
+
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn metal_v2_inline_needs_setup_dispatches_setup_instead_of_hanging_at_starting()
+-> anyhow::Result<()> {
+    let db = crate::test_database_support::TestDatabase::create().await?;
+    let pool = db.pool.clone();
+    let result = async {
+        // Simulate a Metal V2 inline create that finished TX3 (`creating -> running`)
+        // with `setup_complete = false` and marked its inline create claim done.
+        let s = uuid::Uuid::new_v4().simple().to_string();
+        let (_, env_id) = insert_test_environment_with_profile(
+            &pool,
+            &s,
+            "running",
+            "started",
+            "standard",
+            Some("metal-v2"),
+        )
+        .await?;
+        sqlx::query(
+            "UPDATE public.environments
+                SET environment_operation_generation = 1
+              WHERE id = $1",
+        )
+        .bind(&env_id)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO public.sandbox_environment_backend
+                (environment_id, namespace, setup_phase, setup_complete)
+             VALUES ($1, 'metal-v2', 0, false)
+             ON CONFLICT (environment_id) DO UPDATE
+               SET setup_phase = 0, setup_complete = false, setup_error = NULL",
+        )
+        .bind(&env_id)
+        .execute(&pool)
+        .await?;
+        let done_claim = format!("inline-create-done:{env_id}:1");
+        sqlx::query(
+            "INSERT INTO public.environment_operation_generation_claims
+                (environment_id, generation, workflow_run_id, scheduled_at_unix_nanos)
+             VALUES ($1, 1, $2, 1)
+             ON CONFLICT (environment_id, generation) DO UPDATE
+               SET workflow_run_id = EXCLUDED.workflow_run_id,
+                   scheduled_at_unix_nanos = 1",
+        )
+        .bind(&env_id)
+        .bind(&done_claim)
+        .execute(&pool)
+        .await?;
+
+        // 1. Native `reconcile` (e.g. running bootstrap check) and `create` must
+        //    both enqueue `RetrySetup` while `setup_complete = false`.
+        let reconcile_outcome =
+            super::dispatch::enqueue_environment_action_job(&pool, &env_id, "reconcile").await?;
+        assert!(matches!(
+            reconcile_outcome,
+            Some(EnqueueOutcome::Enqueued { .. })
+        ));
+        let job = store::claim_next_job(&pool, "worker-metal-v2", Duration::from_secs(30))
+            .await?
+            .expect("reconcile on running unsetup metal-v2 sandbox must enqueue retry_setup");
+        assert_eq!(job.parsed_kind(), Some(JobKind::RetrySetup));
+
+        // 2. `claim_inline_setup` must take over the completed inline-create claim
+        //    in place without blocking on Temporal.
+        let auth = ActivityAuthority::claim_inline_setup(&pool, &env_id)
+            .await?
+            .expect("claim_inline_setup must take over inline-create-done claim");
+        auth.mark_inline_op_done("retry_setup").await?;
+
+        // 3. Once setup completes (`setup_complete = true`), `reconcile` settles
+        //    to `Ok(None)` so it stops enqueueing jobs.
+        sqlx::query(
+            "UPDATE public.sandbox_environment_backend
+                SET setup_phase = 2, setup_complete = true
+              WHERE environment_id = $1",
+        )
+        .bind(&env_id)
+        .execute(&pool)
+        .await?;
+        let settled_outcome =
+            super::dispatch::enqueue_environment_action_job(&pool, &env_id, "reconcile").await?;
+        assert!(
+            settled_outcome.is_none(),
+            "settled running sandbox with setup_complete=true must not enqueue reconcile jobs"
+        );
 
         Ok(())
     }

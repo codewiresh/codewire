@@ -2776,6 +2776,7 @@ pub(crate) async fn create_environment_with_withheld_core(
                     .await?;
                     tracing::Span::current().record("environment_id", env.id.as_str());
 
+                    let mut inline_needs_setup = false;
                     if is_local_cell {
                         let is_snapshot_restore = body.source_snapshot_id.is_some();
                         let prefetch = if is_snapshot_restore {
@@ -2805,30 +2806,30 @@ pub(crate) async fn create_environment_with_withheld_core(
                             pending_audit,
                         )
                         .await;
-                        if let inline_warm::InlineWarmOutcome::Completed(updated) = inline {
-                            return Ok(CreateEnvironmentOutcome {
-                                environment: updated.map(|updated| *updated).unwrap_or(env),
-                                withheld_credentials,
-                                withheld_credentials_checked: true,
-                                operation_id: None,
-                            });
+                        match inline {
+                            inline_warm::InlineWarmOutcome::Completed(updated) => {
+                                return Ok(CreateEnvironmentOutcome {
+                                    environment: updated.map(|updated| *updated).unwrap_or(env),
+                                    withheld_credentials,
+                                    withheld_credentials_checked: true,
+                                    operation_id: None,
+                                });
+                            }
+                            inline_warm::InlineWarmOutcome::NeedsSetup => {
+                                inline_needs_setup = true;
+                            }
+                            inline_warm::InlineWarmOutcome::NotCandidate
+                            | inline_warm::InlineWarmOutcome::FallbackToTemporal => {}
                         }
                     }
-                    let local_boot_job_kind = if is_local_cell {
-                        if env.isolation_tier == "confidential"
-                            && crate::worker::jobs::sev_snp_boot_jobs_enabled()
-                        {
-                            Some(crate::worker::jobs::JobKind::SevSnpBoot)
-                        } else if env.isolation_tier != "confidential"
-                            && crate::worker::jobs::cold_oci_pull_jobs_enabled()
-                        {
-                            Some(crate::worker::jobs::JobKind::ColdOciPull)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
+                    let local_boot_job_kind = select_local_create_job_kind(
+                        is_local_cell,
+                        inline_needs_setup,
+                        &env.isolation_tier,
+                        crate::worker::jobs::temporal_disabled(),
+                        crate::worker::jobs::cold_oci_pull_jobs_enabled(),
+                        crate::worker::jobs::sev_snp_boot_jobs_enabled(),
+                    );
                     let operation_id = if let Some(kind) = local_boot_job_kind {
                         let req = crate::worker::jobs::EnqueueJobRequest::new(kind, &env.id)
                             .with_environment_id(&env.id);
@@ -2890,6 +2891,42 @@ pub(crate) async fn create_environment_with_withheld_core(
     .await
 }
 
+/// Select the native `orchestration_jobs` kind to enqueue for a local-cell
+/// environment create when inline creation did not complete setup.
+///
+/// When inline create already booted the VM/Pod and committed
+/// `creating -> running` (`inline_needs_setup == true`), enqueue
+/// `JobKind::RetrySetup` directly so durable `environment.setup` runs instead
+/// of a cold-boot job whose `Execute` precheck only boots `pending`/`creating`
+/// rows.
+fn select_local_create_job_kind(
+    is_local_cell: bool,
+    inline_needs_setup: bool,
+    isolation_tier: &str,
+    temporal_disabled: bool,
+    cold_oci_pull_enabled: bool,
+    sev_snp_boot_enabled: bool,
+) -> Option<crate::worker::jobs::JobKind> {
+    if !is_local_cell {
+        return None;
+    }
+    let boot_jobs_enabled = if isolation_tier == "confidential" {
+        sev_snp_boot_enabled
+    } else {
+        cold_oci_pull_enabled
+    };
+    if inline_needs_setup && (temporal_disabled || boot_jobs_enabled) {
+        return Some(crate::worker::jobs::JobKind::RetrySetup);
+    }
+    if isolation_tier == "confidential" && sev_snp_boot_enabled {
+        Some(crate::worker::jobs::JobKind::SevSnpBoot)
+    } else if isolation_tier != "confidential" && cold_oci_pull_enabled {
+        Some(crate::worker::jobs::JobKind::ColdOciPull)
+    } else {
+        None
+    }
+}
+
 mod create_defaults;
 mod fast_insert;
 pub(crate) mod inline_warm;
@@ -2917,6 +2954,48 @@ mod tests {
     use super::inline_warm::finish_inline_create_and_load_api_environment;
     use super::*;
     use crate::api::environments::get_org_quota;
+
+    #[test]
+    fn select_local_create_job_kind_routes_inline_needs_setup_to_retry_setup() {
+        use crate::worker::jobs::JobKind;
+
+        // Metal V2 / inline create returning NeedsSetup with CODEWIRE_TEMPORAL_DISABLED=1
+        // must enqueue RetrySetup so environment.setup runs immediately.
+        assert_eq!(
+            select_local_create_job_kind(true, true, "standard", true, true, true),
+            Some(JobKind::RetrySetup)
+        );
+        assert_eq!(
+            select_local_create_job_kind(true, true, "confidential", true, true, true),
+            Some(JobKind::RetrySetup)
+        );
+        // Even with Temporal enabled, when the native boot job flag is active,
+        // inline NeedsSetup routes directly to RetrySetup.
+        assert_eq!(
+            select_local_create_job_kind(true, true, "standard", false, true, false),
+            Some(JobKind::RetrySetup)
+        );
+        // When Temporal is enabled and native boot job flags are off, fall back
+        // to Temporal ("create") as before.
+        assert_eq!(
+            select_local_create_job_kind(true, true, "standard", false, false, false),
+            None
+        );
+        // Non-inline creates keep routing to ColdOciPull / SevSnpBoot.
+        assert_eq!(
+            select_local_create_job_kind(true, false, "standard", true, true, true),
+            Some(JobKind::ColdOciPull)
+        );
+        assert_eq!(
+            select_local_create_job_kind(true, false, "confidential", true, true, true),
+            Some(JobKind::SevSnpBoot)
+        );
+        // Remote-cell creates never enqueue a local job.
+        assert_eq!(
+            select_local_create_job_kind(false, true, "standard", true, true, true),
+            None
+        );
+    }
 
     /// #4027, #6817: a repository at /workspace only where /workspace starts empty.
     #[test]

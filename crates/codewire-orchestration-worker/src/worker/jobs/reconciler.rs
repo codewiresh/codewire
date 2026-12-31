@@ -174,6 +174,32 @@ pub async fn reconcile_orchestration_jobs(ctx: &WorkerContext) -> anyhow::Result
         enqueue_stranded(&ctx.pool, JobKind::SevSnpBoot, stranded_sev).await;
     }
 
+    // Sweep stranded running sandboxes whose durable setup never ran (e.g.
+    // after inline create transitioned `creating -> running` with
+    // `setup_complete = false` and setup dispatch was interrupted).
+    if super::temporal_disabled()
+        || super::cold_oci_pull_jobs_enabled()
+        || super::sev_snp_boot_jobs_enabled()
+    {
+        let stranded_setups: Vec<String> = sqlx::query_scalar(
+            "SELECT e.id
+               FROM public.environments e
+               JOIN public.sandbox_environment_backend b
+                 ON b.environment_id = e.id
+              WHERE e.desired_state = 'started'
+                AND e.state = 'running'
+                AND NOT b.setup_complete
+                AND NULLIF(BTRIM(COALESCE(b.setup_error, '')), '') IS NULL
+                AND e.state_changed_at <= now() - make_interval(mins => $1)
+              LIMIT 100",
+        )
+        .bind(STRANDED_RESTORE_AFTER_MINUTES)
+        .fetch_all(&ctx.pool)
+        .await?;
+
+        enqueue_stranded(&ctx.pool, JobKind::RetrySetup, stranded_setups).await;
+    }
+
     // When Temporal is disabled, also sweep stranded resizes and source restarts.
     if super::temporal_disabled() {
         let stranded_resizes: Vec<String> = sqlx::query_scalar(

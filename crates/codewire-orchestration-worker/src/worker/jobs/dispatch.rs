@@ -16,22 +16,29 @@ struct EnvironmentDispatchRow {
     state: String,
     desired_state: String,
     isolation_tier: String,
+    setup_complete: bool,
+    setup_failed: bool,
 }
 
 /// Resolve the native [`JobKind`] for a lifecycle `action` given the
-/// environment's committed state and isolation tier. Returns `Ok(None)` when a
-/// `reconcile` action observes an already-settled environment.
+/// environment's committed state, isolation tier, and setup completion flags.
+/// Returns `Ok(None)` when a `reconcile` action observes an already-settled
+/// environment.
 pub(crate) fn resolve_native_job_kind(
     action: &str,
     state: &str,
     desired_state: &str,
     isolation_tier: &str,
+    setup_complete: bool,
+    setup_failed: bool,
 ) -> anyhow::Result<Option<JobKind>> {
     let boot_kind = if isolation_tier == "confidential" {
         JobKind::SevSnpBoot
     } else {
         JobKind::ColdOciPull
     };
+    let needs_running_setup =
+        desired_state == "started" && state == "running" && !setup_complete && !setup_failed;
     match action {
         "destroy" => Ok(Some(JobKind::DestroyGc)),
         "stop" => Ok(Some(JobKind::R2Hibernate)),
@@ -40,12 +47,14 @@ pub(crate) fn resolve_native_job_kind(
         "resize" => Ok(Some(JobKind::EnvironmentResize)),
         "retry_setup" => Ok(Some(JobKind::RetrySetup)),
         "restart_sources" => Ok(Some(JobKind::RestartSources)),
+        "create" if needs_running_setup => Ok(Some(JobKind::RetrySetup)),
         "create" => Ok(Some(boot_kind)),
         "reconcile" => match desired_state {
             "destroyed" => Ok(Some(JobKind::DestroyGc)),
             "resized" => Ok(Some(JobKind::EnvironmentResize)),
             "stopped" if state != "stopped" => Ok(Some(JobKind::R2Hibernate)),
             "started" if matches!(state, "pending" | "creating") => Ok(Some(boot_kind)),
+            "started" if needs_running_setup => Ok(Some(JobKind::RetrySetup)),
             "started" if state == "stopping" => Ok(Some(JobKind::RestartSources)),
             "started" if state == "restoring" => Ok(Some(JobKind::CheckpointRestore)),
             "started" if matches!(state, "stopped" | "starting") => Ok(Some(JobKind::R2UffdWake)),
@@ -53,6 +62,26 @@ pub(crate) fn resolve_native_job_kind(
         },
         other => anyhow::bail!("unknown lifecycle action '{other}' for orchestration_jobs"),
     }
+}
+
+async fn load_environment_dispatch_row(
+    pool: &PgPool,
+    env_id: &str,
+) -> Result<Option<EnvironmentDispatchRow>, sqlx::Error> {
+    sqlx::query_as::<_, EnvironmentDispatchRow>(
+        "SELECT e.state,
+                e.desired_state,
+                e.isolation_tier,
+                COALESCE(b.setup_complete, e.runtime_backend = 'host') AS setup_complete,
+                (NULLIF(BTRIM(COALESCE(b.setup_error, '')), '') IS NOT NULL) AS setup_failed
+           FROM public.environments e
+           LEFT JOIN public.sandbox_environment_backend b
+             ON b.environment_id = e.id
+          WHERE e.id = $1",
+    )
+    .bind(env_id)
+    .fetch_optional(pool)
+    .await
 }
 
 /// Translate an environment lifecycle `action` into a durable
@@ -74,24 +103,24 @@ pub async fn enqueue_environment_action_job(
         "retry_setup" => Some(JobKind::RetrySetup),
         "restart_sources" => Some(JobKind::RestartSources),
         "create" | "reconcile" => {
-            let row = sqlx::query_as::<_, EnvironmentDispatchRow>(
-                "SELECT state, desired_state, isolation_tier
-                   FROM public.environments
-                  WHERE id = $1",
-            )
-            .bind(env_id)
-            .fetch_optional(pool)
-            .await?;
+            let row = load_environment_dispatch_row(pool, env_id).await?;
             let Some(row) = row else {
                 if action == "reconcile" {
                     return Ok(None);
                 }
                 anyhow::bail!("cannot dispatch '{action}' for unknown environment '{env_id}'");
             };
-            resolve_native_job_kind(action, &row.state, &row.desired_state, &row.isolation_tier)?
+            resolve_native_job_kind(
+                action,
+                &row.state,
+                &row.desired_state,
+                &row.isolation_tier,
+                row.setup_complete,
+                row.setup_failed,
+            )?
         }
         other => {
-            resolve_native_job_kind(other, "", "", "")?;
+            resolve_native_job_kind(other, "", "", "", false, false)?;
             None
         }
     };
@@ -121,24 +150,24 @@ pub async fn enqueue_environment_action_job_returning_id(
         "retry_setup" => Some(JobKind::RetrySetup),
         "restart_sources" => Some(JobKind::RestartSources),
         "create" | "reconcile" => {
-            let row = sqlx::query_as::<_, EnvironmentDispatchRow>(
-                "SELECT state, desired_state, isolation_tier
-                   FROM public.environments
-                  WHERE id = $1",
-            )
-            .bind(env_id)
-            .fetch_optional(pool)
-            .await?;
+            let row = load_environment_dispatch_row(pool, env_id).await?;
             let Some(row) = row else {
                 if action == "reconcile" {
                     return Ok(None);
                 }
                 anyhow::bail!("cannot dispatch '{action}' for unknown environment '{env_id}'");
             };
-            resolve_native_job_kind(action, &row.state, &row.desired_state, &row.isolation_tier)?
+            resolve_native_job_kind(
+                action,
+                &row.state,
+                &row.desired_state,
+                &row.isolation_tier,
+                row.setup_complete,
+                row.setup_failed,
+            )?
         }
         other => {
-            resolve_native_job_kind(other, "", "", "")?;
+            resolve_native_job_kind(other, "", "", "", false, false)?;
             None
         }
     };
