@@ -18,6 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::net::IpAddr;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,6 +39,8 @@ pub(crate) const POD_METADATA_CACHE_TTL: Duration = Duration::from_secs(12);
 pub(crate) const MAX_TOKEN_REVIEW_ENTRIES: usize = 2048;
 /// Strict upper bound on cached Pod metadata entries (`O(1)` memory).
 pub(crate) const MAX_POD_METADATA_ENTRIES: usize = 2048;
+/// Strict upper bound on cached per-node `cw-metal-vmm-holder` Pod IP entries.
+pub(crate) const MAX_HOLDER_IP_ENTRIES: usize = 256;
 /// Strict upper bound on per-Pod / per-environment invalidation watermarks
 /// (`O(1)` memory). If older watermarks are ever evicted under extreme churn,
 /// `evicted_floor` forces any older in-flight fetch to fail closed.
@@ -58,6 +61,12 @@ struct CachedTokenReview {
 #[derive(Clone, Debug)]
 struct CachedPodFacts {
     facts: MemberFacts,
+    cached_until: Instant,
+}
+
+#[derive(Clone, Debug)]
+struct CachedHolderIps {
+    ips: Vec<IpAddr>,
     cached_until: Instant,
 }
 
@@ -207,6 +216,8 @@ impl InvalidationWatermarks {
 struct CacheInner {
     token_reviews: HashMap<TokenReviewKey, CachedTokenReview>,
     pods: HashMap<(String, String), CachedPodFacts>,
+    metal_vmm_holder_ips: HashMap<(String, String), CachedHolderIps>,
+    holder_invalidation_seq: u64,
     /// Secondary index mapping `environment_id -> known bound Pod coordinates`
     /// so `invalidate_environment` evicts `TokenReview` entries even if the
     /// corresponding Pod metadata entry was already evicted.
@@ -224,6 +235,7 @@ pub(crate) struct PodAttestationCache {
     inner: Mutex<CacheInner>,
     token_review_flights: SingleflightMap<TokenReviewKey>,
     pod_flights: SingleflightMap<(String, String)>,
+    holder_ip_flights: SingleflightMap<(String, String)>,
 }
 
 impl PodAttestationCache {
@@ -705,6 +717,118 @@ impl PodAttestationCache {
         }
     }
 
+    /// Coalesces `LIST Pod` lookups for `cw-metal-vmm-holder` Pods on
+    /// `(server_namespace, node_name)` with short TTL and invalidation epoch
+    /// fencing (#8109). Errors are never cached.
+    pub(crate) async fn coalesce_metal_vmm_holder_ips<F, Fut>(
+        &self,
+        server_namespace: &str,
+        node_name: &str,
+        fetch: F,
+    ) -> anyhow::Result<Vec<IpAddr>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<Vec<IpAddr>>>,
+    {
+        if server_namespace.is_empty() || node_name.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(ips) = self.get_metal_vmm_holder_ips(server_namespace, node_name) {
+            return Ok(ips);
+        }
+        let key = (server_namespace.to_owned(), node_name.to_owned());
+        let flight = self.holder_ip_flights.acquire(key);
+        let _guard = flight.lock().await;
+        if let Some(ips) = self.get_metal_vmm_holder_ips(server_namespace, node_name) {
+            return Ok(ips);
+        }
+        let start_seq = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .holder_invalidation_seq;
+        let ips = fetch().await?;
+        self.observe_live_metal_vmm_holder_ips_if_seq(
+            server_namespace,
+            node_name,
+            &ips,
+            Some(start_seq),
+        );
+        Ok(ips)
+    }
+
+    pub(crate) fn observe_live_metal_vmm_holder_ips(
+        &self,
+        server_namespace: &str,
+        node_name: &str,
+        ips: &[IpAddr],
+    ) {
+        self.observe_live_metal_vmm_holder_ips_if_seq(server_namespace, node_name, ips, None);
+    }
+
+    fn get_metal_vmm_holder_ips(
+        &self,
+        server_namespace: &str,
+        node_name: &str,
+    ) -> Option<Vec<IpAddr>> {
+        let now = Instant::now();
+        let key = (server_namespace.to_owned(), node_name.to_owned());
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let valid = inner
+            .metal_vmm_holder_ips
+            .get(&key)
+            .is_some_and(|entry| now < entry.cached_until);
+        if !valid {
+            inner.metal_vmm_holder_ips.remove(&key);
+            return None;
+        }
+        inner
+            .metal_vmm_holder_ips
+            .get(&key)
+            .map(|entry| entry.ips.clone())
+    }
+
+    fn observe_live_metal_vmm_holder_ips_if_seq(
+        &self,
+        server_namespace: &str,
+        node_name: &str,
+        ips: &[IpAddr],
+        expected_seq: Option<u64>,
+    ) {
+        if server_namespace.is_empty() || node_name.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let key = (server_namespace.to_owned(), node_name.to_owned());
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if expected_seq.is_some_and(|seq| inner.holder_invalidation_seq != seq) {
+            return;
+        }
+        if !inner.metal_vmm_holder_ips.contains_key(&key)
+            && inner.metal_vmm_holder_ips.len() >= MAX_HOLDER_IP_ENTRIES
+        {
+            inner
+                .metal_vmm_holder_ips
+                .retain(|_, entry| now < entry.cached_until);
+            if inner.metal_vmm_holder_ips.len() >= MAX_HOLDER_IP_ENTRIES
+                && let Some(oldest_key) = inner
+                    .metal_vmm_holder_ips
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.cached_until)
+                    .map(|(k, _)| k.clone())
+            {
+                inner.metal_vmm_holder_ips.remove(&oldest_key);
+            }
+        }
+        inner.metal_vmm_holder_ips.insert(
+            key,
+            CachedHolderIps {
+                ips: ips.to_vec(),
+                cached_until: now + POD_METADATA_CACHE_TTL,
+            },
+        );
+    }
+
     /// Immediately evicts all cached `TokenReview` and Pod metadata entries for
     /// `pod_uid` (called on binding release, revocation, or Pod termination).
     pub(crate) fn invalidate_pod_uid(&self, pod_uid: &str) {
@@ -714,6 +838,8 @@ impl PodAttestationCache {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let seq = inner.invalidations.advance_seq();
         inner.invalidations.record_pod_uid(pod_uid, seq);
+        inner.holder_invalidation_seq = inner.holder_invalidation_seq.saturating_add(1);
+        inner.metal_vmm_holder_ips.clear();
         evict_token_reviews_for_uid(&mut inner.token_reviews, pod_uid);
         inner
             .pods
@@ -737,6 +863,8 @@ impl PodAttestationCache {
         inner
             .invalidations
             .record_pod_name(namespace, pod_name, seq);
+        inner.holder_invalidation_seq = inner.holder_invalidation_seq.saturating_add(1);
+        inner.metal_vmm_holder_ips.clear();
         let removed_uid = inner.pods.remove(&key).and_then(|entry| entry.facts.uid);
         if let Some(uid) = removed_uid.as_deref() {
             inner.invalidations.record_pod_uid(uid, seq);

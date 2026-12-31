@@ -1176,6 +1176,20 @@ pub trait RuntimeAttestation: Send + Sync {
         self.attested_pod(namespace, name).await
     }
 
+    /// Live Kubernetes-attested IP addresses of any running, non-terminating
+    /// `cw-metal-vmm-holder` Pod on `node_name` in `server_namespace` (or the
+    /// runtime's configured `server_namespace` when `None`). Fail-closed:
+    /// returns an empty list on direct-mode nodes without a holder Pod or on
+    /// runtimes without Kubernetes Pod attestation (#8109).
+    async fn attested_metal_vmm_holder_ips(
+        &self,
+        _server_namespace: Option<&str>,
+        _node_name: &str,
+        _live: bool,
+    ) -> anyhow::Result<Vec<std::net::IpAddr>> {
+        Ok(Vec::new())
+    }
+
     /// Evicts any cached `TokenReview` and Pod metadata entries for `pod_uid`.
     fn invalidate_pod_attestation(&self, _pod_uid: &str) {}
 

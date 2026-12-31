@@ -174,6 +174,37 @@ impl RoutingRuntimeDriver {
     fn driver_for_claim(&self, claim: &ClaimRef) -> &dyn RuntimeDriver {
         self.driver_for_env(&claim.placement, &claim.environment_id)
     }
+
+    /// Appends Kubernetes-attested `cw-metal-vmm-holder` Pod IPs for
+    /// `member.node_name` to `member.ips` so guest VM outbound streams
+    /// originating from a separate per-node holder Pod pass `peer_is_pod`
+    /// while remaining strictly fail-closed on node, namespace, SA, label,
+    /// phase, and termination state (#8109).
+    async fn append_attested_metal_holder_ips(
+        &self,
+        member: &mut MemberFacts,
+        live: bool,
+    ) -> anyhow::Result<()> {
+        let Some(node_name) = member
+            .node_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        else {
+            return Ok(());
+        };
+        let holder_ips = self
+            .primary
+            .attested_metal_vmm_holder_ips(None, node_name, live)
+            .await?;
+        for ip in holder_ips {
+            let ip_str = ip.to_string();
+            if !member.ips.contains(&ip_str) {
+                member.ips.push(ip_str);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -969,7 +1000,11 @@ impl RuntimeAttestation for RoutingRuntimeDriver {
         if identity.namespace() == RUNTIME_PROFILE_METAL_V2
             || self.has_metal_key(identity.pod_name())
         {
-            self.metal.attested_member(identity).await
+            let mut facts = self.metal.attested_member(identity).await?;
+            if let Some(member) = facts.as_mut() {
+                self.append_attested_metal_holder_ips(member, false).await?;
+            }
+            Ok(facts)
         } else {
             self.primary.attested_member(identity).await
         }
@@ -982,7 +1017,11 @@ impl RuntimeAttestation for RoutingRuntimeDriver {
         if identity.namespace() == RUNTIME_PROFILE_METAL_V2
             || self.has_metal_key(identity.pod_name())
         {
-            self.metal.attested_member_live(identity).await
+            let mut facts = self.metal.attested_member_live(identity).await?;
+            if let Some(member) = facts.as_mut() {
+                self.append_attested_metal_holder_ips(member, true).await?;
+            }
+            Ok(facts)
         } else {
             self.primary.attested_member_live(identity).await
         }
@@ -1057,10 +1096,14 @@ impl RuntimeAttestation for RoutingRuntimeDriver {
         name: &str,
     ) -> anyhow::Result<Option<MemberFacts>> {
         if namespace == RUNTIME_PROFILE_METAL_V2 || self.has_metal_key(name) {
-            return self
+            let mut facts = self
                 .metal
                 .attested_pod(RUNTIME_PROFILE_METAL_V2, name)
-                .await;
+                .await?;
+            if let Some(member) = facts.as_mut() {
+                self.append_attested_metal_holder_ips(member, false).await?;
+            }
+            return Ok(facts);
         }
         if let Some(facts) = self.primary.attested_pod(namespace, name).await? {
             return Ok(Some(facts));
@@ -1069,9 +1112,14 @@ impl RuntimeAttestation for RoutingRuntimeDriver {
         // name a `metal-v2` VM using the default sandbox namespace on a replica
         // whose in-memory `metal_keys` map did not create it. Fall back to
         // `MetalDriver` only after the primary runtime reports not found.
-        self.metal
+        let mut facts = self
+            .metal
             .attested_pod(RUNTIME_PROFILE_METAL_V2, name)
-            .await
+            .await?;
+        if let Some(member) = facts.as_mut() {
+            self.append_attested_metal_holder_ips(member, false).await?;
+        }
+        Ok(facts)
     }
 
     async fn attested_pod_live(
@@ -1080,16 +1128,36 @@ impl RuntimeAttestation for RoutingRuntimeDriver {
         name: &str,
     ) -> anyhow::Result<Option<MemberFacts>> {
         if namespace == RUNTIME_PROFILE_METAL_V2 || self.has_metal_key(name) {
-            return self
+            let mut facts = self
                 .metal
                 .attested_pod_live(RUNTIME_PROFILE_METAL_V2, name)
-                .await;
+                .await?;
+            if let Some(member) = facts.as_mut() {
+                self.append_attested_metal_holder_ips(member, true).await?;
+            }
+            return Ok(facts);
         }
         if let Some(facts) = self.primary.attested_pod_live(namespace, name).await? {
             return Ok(Some(facts));
         }
-        self.metal
+        let mut facts = self
+            .metal
             .attested_pod_live(RUNTIME_PROFILE_METAL_V2, name)
+            .await?;
+        if let Some(member) = facts.as_mut() {
+            self.append_attested_metal_holder_ips(member, true).await?;
+        }
+        Ok(facts)
+    }
+
+    async fn attested_metal_vmm_holder_ips(
+        &self,
+        server_namespace: Option<&str>,
+        node_name: &str,
+        live: bool,
+    ) -> anyhow::Result<Vec<std::net::IpAddr>> {
+        self.primary
+            .attested_metal_vmm_holder_ips(server_namespace, node_name, live)
             .await
     }
 

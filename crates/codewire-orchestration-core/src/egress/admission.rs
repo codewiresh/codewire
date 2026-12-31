@@ -27,12 +27,15 @@ use crate::sandbox::warm_pool::{MEMBER_POOL_LABEL, POOL_REVISION_ENV};
 use crate::sandbox::{
     DIRECT_WARM_POOL_LABEL, LABEL_ENV_ID, LABEL_OPERATION_GENERATION, LABEL_ORG_ID, LABEL_TYPE,
 };
-use crate::workspace_binding::authorize::peer_is_pod;
+use crate::workspace_binding::authorize::{peer_is_pod, peer_matches_any_ip};
 use crate::workspace_binding::store::LiveBinding;
 
 const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
 const MANAGED_BY_CODEWIRE: &str = "codewire";
 const APP_NAME_LABEL: &str = "app.kubernetes.io/name";
+/// Pod `app.kubernetes.io/name` label for the per-node `cw-metal-vmm-holder`
+/// Pod that hosts `metal-v2` guest VMs and Phase-1 OCI pull VMs (#8109).
+pub const METAL_VMM_HOLDER_APP_NAME: &str = "cw-metal-vmm-holder";
 
 /// The Pod label orchestration renders on every broker-mode sandbox at
 /// creation. Only orchestration sets it.
@@ -360,6 +363,53 @@ pub fn metal_worker_image_pull_on_node(
     Ok(())
 }
 
+/// Extracts live Kubernetes-attested IP addresses of `cw-metal-vmm-holder`
+/// Pods on `node_name` in `server_namespace` (#8109).
+///
+/// Fail-closed: a Pod contributes its parsed, non-unspecified IP addresses
+/// only when ALL of the following match:
+/// - `namespace == server_namespace` (non-empty)
+/// - `node_name == node_name` (non-empty)
+/// - label `app.kubernetes.io/name == "cw-metal-vmm-holder"`
+/// - `service_account == "cw-metal-worker"`
+/// - `phase == "Running"`
+/// - `!terminating`
+pub fn attested_metal_vmm_holder_ips<'a>(
+    pods: impl IntoIterator<Item = &'a MemberFacts>,
+    server_namespace: &str,
+    node_name: &str,
+) -> Vec<IpAddr> {
+    if server_namespace.is_empty() || node_name.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for pod in pods {
+        if pod.terminating
+            || pod.namespace.as_deref() != Some(server_namespace)
+            || pod.node_name.as_deref() != Some(node_name)
+            || label(pod, APP_NAME_LABEL) != Some(METAL_VMM_HOLDER_APP_NAME)
+            || pod.service_account.as_deref() != Some(METAL_WORKER_SERVICE_ACCOUNT)
+            || pod.phase.as_deref() != Some("Running")
+        {
+            continue;
+        }
+        let raw_ips = pod
+            .ips
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(pod.ip.as_str()));
+        for raw in raw_ips {
+            if let Ok(ip) = raw.trim().parse::<IpAddr>()
+                && !ip.is_unspecified()
+                && !out.contains(&ip)
+            {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
 /// Admits a new Phase-1 `ImagePull` stream from `cw-metal-worker` on
 /// `caller_node` whose source IP matches the live `cw-metal-worker` Pod IP.
 pub fn admit_metal_worker_image_pull_guest(
@@ -369,8 +419,30 @@ pub fn admit_metal_worker_image_pull_guest(
     peer: IpAddr,
     server_namespace: &str,
 ) -> Result<(), GuestRefusal> {
+    admit_metal_worker_image_pull_guest_with_holder_ips(
+        identity,
+        guest,
+        &[],
+        caller_node,
+        peer,
+        server_namespace,
+    )
+}
+
+/// Admits a new Phase-1 `ImagePull` stream from `cw-metal-worker` on
+/// `caller_node` whose source IP matches either the live `cw-metal-worker`
+/// Pod IP or a Kubernetes-attested `cw-metal-vmm-holder` Pod IP on the exact
+/// same `caller_node` in `server_namespace` (#8109).
+pub fn admit_metal_worker_image_pull_guest_with_holder_ips(
+    identity: Reviewed<'_>,
+    guest: &MemberFacts,
+    holder_ips: &[IpAddr],
+    caller_node: &str,
+    peer: IpAddr,
+    server_namespace: &str,
+) -> Result<(), GuestRefusal> {
     metal_worker_image_pull_on_node(identity, guest, caller_node, server_namespace)?;
-    if !peer_is_pod(guest, peer) {
+    if !peer_is_pod(guest, peer) && !peer_matches_any_ip(holder_ips, peer) {
         return Err(GuestRefusal::PeerIsNotThePod);
     }
     Ok(())

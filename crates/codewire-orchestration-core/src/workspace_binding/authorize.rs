@@ -173,6 +173,15 @@ pub(crate) fn peer_is_pod(member: &MemberFacts, peer: IpAddr) -> bool {
         .any(|ip| ip == peer || normalize(ip) == normalize(peer))
 }
 
+/// Whether `peer` matches any attested IP address in `candidates` (accounting
+/// for IPv4-mapped IPv6 addresses identically to [`peer_is_pod`]).
+pub(crate) fn peer_matches_any_ip(candidates: &[IpAddr], peer: IpAddr) -> bool {
+    let normalized_peer = normalize(peer);
+    candidates
+        .iter()
+        .any(|&ip| ip == peer || normalize(ip) == normalized_peer)
+}
+
 fn normalize(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6

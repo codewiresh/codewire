@@ -396,6 +396,29 @@ impl RuntimeAttestation for KubernetesDriver {
         Ok(live)
     }
 
+    async fn attested_metal_vmm_holder_ips(
+        &self,
+        server_namespace: Option<&str>,
+        node_name: &str,
+        live: bool,
+    ) -> anyhow::Result<Vec<std::net::IpAddr>> {
+        let namespace = server_namespace.unwrap_or(&self.rendering.server_namespace);
+        if namespace.is_empty() || node_name.is_empty() {
+            return Ok(Vec::new());
+        }
+        if live {
+            let ips = attestation::metal_vmm_holder_ips(&self.client, namespace, node_name).await?;
+            self.attestation_cache
+                .observe_live_metal_vmm_holder_ips(namespace, node_name, &ips);
+            return Ok(ips);
+        }
+        self.attestation_cache
+            .coalesce_metal_vmm_holder_ips(namespace, node_name, || {
+                attestation::metal_vmm_holder_ips(&self.client, namespace, node_name)
+            })
+            .await
+    }
+
     fn invalidate_pod_attestation(&self, pod_uid: &str) {
         self.attestation_cache.invalidate_pod_uid(pod_uid);
     }

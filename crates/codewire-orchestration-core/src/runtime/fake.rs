@@ -103,6 +103,11 @@ pub struct FakeRuntimeDriver {
     pub defer_daemon_service: Mutex<bool>,
     /// Recorded calls to `ensure_access` / `ensure_access_for_create`, in order.
     pub ensure_access_calls: Mutex<Vec<&'static str>>,
+    /// Configured `server_namespace` used when `attested_metal_vmm_holder_ips`
+    /// is called with `server_namespace = None`.
+    pub server_namespace: Mutex<String>,
+    /// Candidate Pods filtered by `attested_metal_vmm_holder_ips` in tests.
+    pub metal_vmm_holder_pods: Mutex<Vec<MemberFacts>>,
     /// Recorded `apply_deferred_daemon_service` operations, in order.
     pub deferred_daemon_service_ops: Mutex<Vec<(String, DeferredDaemonServiceOp)>>,
     /// Recorded `apply_deferred_direct_udp_service` operations, in order.
@@ -280,6 +285,20 @@ impl RuntimeAttestation for FakeRuntimeDriver {
         _name: &str,
     ) -> anyhow::Result<Option<MemberFacts>> {
         anyhow::bail!("not scripted")
+    }
+
+    async fn attested_metal_vmm_holder_ips(
+        &self,
+        server_namespace: Option<&str>,
+        node_name: &str,
+        _live: bool,
+    ) -> anyhow::Result<Vec<std::net::IpAddr>> {
+        let configured_ns = self.server_namespace.lock().unwrap().clone();
+        let ns = server_namespace.unwrap_or(configured_ns.as_str());
+        let pods = self.metal_vmm_holder_pods.lock().unwrap().clone();
+        Ok(crate::egress::admission::attested_metal_vmm_holder_ips(
+            &pods, ns, node_name,
+        ))
     }
 
     async fn workspace_network_policies(

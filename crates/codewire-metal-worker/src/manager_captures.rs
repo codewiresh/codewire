@@ -1617,7 +1617,7 @@ impl MetalVmManager {
                     vm_id: &vm_id,
                     pod_uid: record.pod_uid(),
                     vm_state_dir: &vm_state_dir,
-                    uid_slot: &uid_slot,
+                    uid: uid_slot.uid,
                     credentials: &credentials,
                     is_confidential: confidential.is_some(),
                 },

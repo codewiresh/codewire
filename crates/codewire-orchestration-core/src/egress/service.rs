@@ -1325,9 +1325,23 @@ impl EgressService for EgressConnectService {
                 if !request.image_pull {
                     return Err(denied());
                 }
-                admission::admit_metal_worker_image_pull_guest(
+                let holder_ips = if crate::workspace_binding::authorize::peer_is_pod(&facts, peer) {
+                    Vec::new()
+                } else {
+                    self.state
+                        .attestation
+                        .attested_metal_vmm_holder_ips(
+                            Some(&self.state.server_namespace),
+                            &node,
+                            false,
+                        )
+                        .await
+                        .map_err(|error| unavailable("read the metal-vmm-holder Pod", error))?
+                };
+                admission::admit_metal_worker_image_pull_guest_with_holder_ips(
                     guest.reviewed(),
                     &facts,
+                    &holder_ips,
                     &node,
                     peer,
                     &self.state.server_namespace,

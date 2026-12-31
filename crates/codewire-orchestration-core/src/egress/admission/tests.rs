@@ -932,3 +932,226 @@ fn metal_worker_image_pull_admission_accepts_only_running_metal_worker_on_caller
         Err(GuestRefusal::NotImagePullPod)
     );
 }
+
+fn holder_pod(
+    namespace: &str,
+    node: &str,
+    sa: &str,
+    app_label: Option<&str>,
+    phase: Option<&str>,
+    terminating: bool,
+    ip: &str,
+) -> MemberFacts {
+    let mut labels = BTreeMap::new();
+    if let Some(app) = app_label {
+        labels.insert("app.kubernetes.io/name".to_owned(), app.to_owned());
+    }
+    MemberFacts {
+        name: Some("cw-metal-vmm-holder-4287t".to_owned()),
+        namespace: Some(namespace.to_owned()),
+        uid: Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned()),
+        terminating,
+        service_account: Some(sa.to_owned()),
+        controllers: Vec::new(),
+        labels,
+        annotations: BTreeMap::new(),
+        has_spec: true,
+        volumes: Vec::new(),
+        containers: Vec::new(),
+        init_containers: Vec::new(),
+        image_ids: Vec::new(),
+        ip: ip.to_owned(),
+        ips: vec![ip.to_owned()],
+        phase: phase.map(str::to_owned),
+        node_name: Some(node.to_owned()),
+        spec_json: serde_json::json!({}),
+    }
+}
+
+#[test]
+fn metal_vmm_holder_ips_and_preseed_admission_are_fail_closed() {
+    let identity = Reviewed {
+        namespace: SERVER,
+        pod_name: "cw-metal-worker-xnglk",
+        pod_uid: "11111111-2222-3333-4444-555555555555",
+    };
+    let worker_pod = facts(
+        identity,
+        codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+        &[(
+            "app.kubernetes.io/name",
+            codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+        )],
+    );
+    let holder_ip: IpAddr = "10.92.4.36".parse().unwrap();
+    let holder_ip_v6_mapped: IpAddr = "::ffff:10.92.4.36".parse().unwrap();
+
+    // Direct mode (no holder Pod): worker Pod IP is admitted; unattested IP is refused.
+    let direct_holders = attested_metal_vmm_holder_ips(&[], SERVER, NODE);
+    assert!(direct_holders.is_empty());
+    assert_eq!(
+        admit_metal_worker_image_pull_guest_with_holder_ips(
+            identity,
+            &worker_pod,
+            &direct_holders,
+            NODE,
+            peer(),
+            SERVER,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        admit_metal_worker_image_pull_guest_with_holder_ips(
+            identity,
+            &worker_pod,
+            &direct_holders,
+            NODE,
+            holder_ip,
+            SERVER,
+        ),
+        Err(GuestRefusal::PeerIsNotThePod)
+    );
+
+    // Valid holder Pod on the exact same node in server_namespace is admitted.
+    let valid_holder = holder_pod(
+        SERVER,
+        NODE,
+        codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+        Some(METAL_VMM_HOLDER_APP_NAME),
+        Some("Running"),
+        false,
+        "10.92.4.36",
+    );
+    let valid_ips =
+        attested_metal_vmm_holder_ips(std::slice::from_ref(&valid_holder), SERVER, NODE);
+    assert_eq!(valid_ips, vec![holder_ip]);
+    assert_eq!(
+        admit_metal_worker_image_pull_guest_with_holder_ips(
+            identity,
+            &worker_pod,
+            &valid_ips,
+            NODE,
+            holder_ip,
+            SERVER,
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        admit_metal_worker_image_pull_guest_with_holder_ips(
+            identity,
+            &worker_pod,
+            &valid_ips,
+            NODE,
+            holder_ip_v6_mapped,
+            SERVER,
+        ),
+        Ok(())
+    );
+    // Worker's own Pod IP remains admitted alongside the holder Pod IP.
+    assert_eq!(
+        admit_metal_worker_image_pull_guest_with_holder_ips(
+            identity,
+            &worker_pod,
+            &valid_ips,
+            NODE,
+            peer(),
+            SERVER,
+        ),
+        Ok(())
+    );
+
+    // Fail-closed negative cases: wrong node, wrong namespace, wrong SA, wrong/missing label,
+    // terminating, non-Running, and unspecified IP are all refused with PeerIsNotThePod.
+    let bad_holders = [
+        holder_pod(
+            SERVER,
+            "other-node",
+            codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+            Some(METAL_VMM_HOLDER_APP_NAME),
+            Some("Running"),
+            false,
+            "10.92.4.36",
+        ),
+        holder_pod(
+            "other-namespace",
+            NODE,
+            codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+            Some(METAL_VMM_HOLDER_APP_NAME),
+            Some("Running"),
+            false,
+            "10.92.4.36",
+        ),
+        holder_pod(
+            SERVER,
+            NODE,
+            SANDBOX_SERVICE_ACCOUNT,
+            Some(METAL_VMM_HOLDER_APP_NAME),
+            Some("Running"),
+            false,
+            "10.92.4.36",
+        ),
+        holder_pod(
+            SERVER,
+            NODE,
+            codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+            Some("cw-metal-worker"),
+            Some("Running"),
+            false,
+            "10.92.4.36",
+        ),
+        holder_pod(
+            SERVER,
+            NODE,
+            codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+            None,
+            Some("Running"),
+            false,
+            "10.92.4.36",
+        ),
+        holder_pod(
+            SERVER,
+            NODE,
+            codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+            Some(METAL_VMM_HOLDER_APP_NAME),
+            Some("Running"),
+            true,
+            "10.92.4.36",
+        ),
+        holder_pod(
+            SERVER,
+            NODE,
+            codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+            Some(METAL_VMM_HOLDER_APP_NAME),
+            Some("Pending"),
+            false,
+            "10.92.4.36",
+        ),
+        holder_pod(
+            SERVER,
+            NODE,
+            codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+            Some(METAL_VMM_HOLDER_APP_NAME),
+            Some("Running"),
+            false,
+            "0.0.0.0",
+        ),
+    ];
+    for bad in &bad_holders {
+        let ips = attested_metal_vmm_holder_ips(std::slice::from_ref(bad), SERVER, NODE);
+        assert!(
+            ips.is_empty(),
+            "bad holder pod must not be attested: {bad:?}"
+        );
+        assert_eq!(
+            admit_metal_worker_image_pull_guest_with_holder_ips(
+                identity,
+                &worker_pod,
+                &ips,
+                NODE,
+                holder_ip,
+                SERVER,
+            ),
+            Err(GuestRefusal::PeerIsNotThePod)
+        );
+    }
+}

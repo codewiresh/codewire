@@ -33,6 +33,43 @@ pub(super) async fn member(
         .transpose()
 }
 
+/// Live Kubernetes-attested IP addresses of any running, non-terminating
+/// `cw-metal-vmm-holder` Pod on `node_name` in `server_namespace` (#8109).
+///
+/// Queries the API server with label + node selectors and still applies the
+/// full fail-closed `attested_metal_vmm_holder_ips` predicate locally so an
+/// unexpected or terminating Pod can never slip through.
+pub(super) async fn metal_vmm_holder_ips(
+    client: &kube::Client,
+    server_namespace: &str,
+    node_name: &str,
+) -> anyhow::Result<Vec<IpAddr>> {
+    if server_namespace.is_empty() || node_name.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pods: Api<Pod> = Api::namespaced(client.clone(), server_namespace);
+    let label_selector = format!(
+        "app.kubernetes.io/name={}",
+        crate::egress::admission::METAL_VMM_HOLDER_APP_NAME
+    );
+    let field_selector = format!("spec.nodeName={node_name}");
+    let params = ListParams::default()
+        .labels(&label_selector)
+        .fields(&field_selector);
+    let members: Vec<MemberFacts> = pods
+        .list(&params)
+        .await?
+        .items
+        .iter()
+        .map(member_facts)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(crate::egress::admission::attested_metal_vmm_holder_ips(
+        &members,
+        server_namespace,
+        node_name,
+    ))
+}
+
 /// One named NetworkPolicy in `namespace`, or `None` when absent.
 pub(super) async fn network_policy(
     client: &kube::Client,

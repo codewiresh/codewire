@@ -63,7 +63,7 @@ pub(crate) struct DirectUdpActivation<'a> {
     pub vm_id: &'a str,
     pub pod_uid: &'a str,
     pub vm_state_dir: &'a Path,
-    pub uid_slot: &'a UidSlot,
+    pub uid: u32,
     pub credentials: &'a ScopedVmCredentials,
     pub is_confidential: bool,
 }
@@ -892,7 +892,7 @@ impl MetalVmManager {
             let vsock_target = self.resolve_vm_vsock_target(
                 activation.vm_id,
                 activation.vm_state_dir,
-                activation.uid_slot.uid,
+                activation.uid,
             );
             let spec = crate::direct_udp::SupervisorDirectUdpSpec {
                 vm_id: activation.vm_id.to_owned(),
@@ -933,7 +933,7 @@ impl MetalVmManager {
             vm_id,
             pod_uid,
             vm_state_dir,
-            uid_slot,
+            uid,
             credentials,
             is_confidential,
         } = activation;
@@ -954,7 +954,7 @@ impl MetalVmManager {
                     return Some(crate::direct_udp::MetalDirectUdpHandle::from_lease(lease));
                 }
             };
-            let vsock_target = self.resolve_vm_vsock_target(vm_id, vm_state_dir, uid_slot.uid);
+            let vsock_target = self.resolve_vm_vsock_target(vm_id, vm_state_dir, uid);
             match crate::direct_udp::spawn_vm_direct_udp_tailnet(
                 tailnet_cfg,
                 vm_id,
@@ -975,7 +975,7 @@ impl MetalVmManager {
             }
         }
         #[cfg(not(feature = "hosted-guest"))]
-        let _ = (vm_id, pod_uid, vm_state_dir, uid_slot, credentials);
+        let _ = (vm_id, pod_uid, vm_state_dir, uid, credentials);
         Some(crate::direct_udp::MetalDirectUdpHandle::from_lease(lease))
     }
 
@@ -2876,8 +2876,20 @@ impl MetalVmManager {
             }
         };
         let handle = outcome.handle;
+        struct PendingRestartDirectUdp {
+            lease: crate::direct_udp::DirectUdpLease,
+            pod_uid: String,
+            vm_state_dir: PathBuf,
+            uid: u32,
+            credentials: ScopedVmCredentials,
+            is_confidential: bool,
+        }
         let commit_result: Result<
-            (VmRecord, crate::control_manifest::VmControlManifest),
+            (
+                VmRecord,
+                crate::control_manifest::VmControlManifest,
+                Option<PendingRestartDirectUdp>,
+            ),
             (WorkerError, bool),
         > = {
             let mut shard = self
@@ -2949,24 +2961,23 @@ impl MetalVmManager {
                         vm.record.direct_udp_endpoint = direct_udp_lease
                             .as_ref()
                             .map(|lease| lease.advertise_endpoint().to_owned());
-                        vm.direct_udp = self.activate_vm_direct_udp(
-                            DirectUdpActivation {
-                                vm_id,
-                                pod_uid: vm.record.pod_uid(),
-                                vm_state_dir: &vm.vm_state_dir,
-                                uid_slot: &vm.uid_slot,
-                                credentials: &vm.credentials,
+                        let pending_direct_udp =
+                            direct_udp_lease.map(|lease| PendingRestartDirectUdp {
+                                lease,
+                                pod_uid: vm.record.pod_uid().to_owned(),
+                                vm_state_dir: vm.vm_state_dir.clone(),
+                                uid: vm.uid_slot.uid,
+                                credentials: vm.credentials.clone(),
                                 is_confidential: vm.confidential.is_some(),
-                            },
-                            direct_udp_lease,
-                        );
-                        if vm.direct_udp.is_none() {
-                            vm.record.direct_udp_endpoint = None;
-                        }
+                            });
                         vm.record.phase = VmPhase::Running;
                         vm.record.stopped_at = None;
                         vm.record.restore_generation = None;
-                        Ok((vm.record.clone(), self.snapshot_control_manifest(vm)))
+                        Ok((
+                            vm.record.clone(),
+                            self.snapshot_control_manifest(vm),
+                            pending_direct_udp,
+                        ))
                     }
                 }
                 _ => Err((WorkerError::NotFound(vm_id.to_owned()), false)),
@@ -2974,7 +2985,36 @@ impl MetalVmManager {
         };
 
         match commit_result {
-            Ok((record, manifest)) => {
+            Ok((mut record, mut manifest, pending_direct_udp)) => {
+                if let Some(pending) = pending_direct_udp {
+                    let direct_udp = self
+                        .activate_vm_direct_udp_async(
+                            DirectUdpActivation {
+                                vm_id,
+                                pod_uid: &pending.pod_uid,
+                                vm_state_dir: &pending.vm_state_dir,
+                                uid: pending.uid,
+                                credentials: &pending.credentials,
+                                is_confidential: pending.is_confidential,
+                            },
+                            Some(pending.lease),
+                        )
+                        .await;
+                    let mut shard = self
+                        .shard_for(vm_id)
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(ShardSlot::Ready(vm)) = shard.get_mut(vm_id) {
+                        if direct_udp.is_none() {
+                            vm.record.direct_udp_endpoint = None;
+                            record.direct_udp_endpoint = None;
+                        }
+                        vm.direct_udp = direct_udp;
+                        manifest = self.snapshot_control_manifest(vm);
+                    } else if let Some(handle) = direct_udp {
+                        handle.shutdown();
+                    }
+                }
                 self.persist_control_manifest(&manifest);
                 Ok(record)
             }

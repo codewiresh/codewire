@@ -2966,3 +2966,260 @@ async fn metal_driver_propagates_w3c_traceparent_to_metal_worker_control_api() {
     assert_eq!(worker_create.parent_span_id, worker_http.span_id);
     assert_no_secret_in_spans(&spans, &[secret_token]);
 }
+
+#[tokio::test]
+async fn routing_runtime_driver_attests_metal_vmm_holder_pod_ip_fail_closed() {
+    use crate::egress::admission::{
+        GuestRefusal, METAL_VMM_HOLDER_APP_NAME, Reviewed, admit_guest,
+    };
+    use crate::runtime::fake::FakeRuntimeDriver;
+    use crate::runtime::routing::RoutingRuntimeDriver;
+    use crate::workspace_binding::authorize::peer_is_pod;
+    use axum::http::HeaderMap;
+    use std::net::IpAddr;
+
+    let (dir, base_url) = spawn_test_worker("holder-attest-token").await;
+    let metal = Arc::new(
+        MetalDriver::new(MetalDriverConfig {
+            endpoints: vec![MetalWorkerEndpoint {
+                node_name: "metal-v2-test-node-0".into(),
+                base_url,
+            }],
+            auth_token: "holder-attest-token".into(),
+            default_golden_snapshot_id: None,
+            org_gate: MetalV2OrgGate::parse("org-holder").expect("parse gate"),
+            request_timeout: Duration::from_secs(10),
+            tls: None,
+            epoch_authority: None,
+            default_igvm_path: None,
+            r2_gateway_url: None,
+            confidential_render: None,
+        })
+        .expect("construct MetalDriver"),
+    );
+    let primary = Arc::new(FakeRuntimeDriver::default());
+    *primary.server_namespace.lock().unwrap() = "dev".to_owned();
+    let router = RoutingRuntimeDriver::new(
+        Arc::clone(&primary) as Arc<dyn RuntimeDriver>,
+        Arc::clone(&metal) as Arc<dyn RuntimeDriver>,
+    );
+
+    let placement = Placement::new("metal-v2");
+    let created = router
+        .claim_with_details(&placement, &sample_claim("org-holder", "env-holder"))
+        .await
+        .expect("claim VM");
+    let vm_id = created.claim.name.clone();
+    let daemon_token = std::fs::read_to_string(
+        dir.path()
+            .join("vms")
+            .join(&vm_id)
+            .join("credentials")
+            .join("daemon.token"),
+    )
+    .expect("read daemon.token");
+    let mut daemon_headers = HeaderMap::new();
+    daemon_headers.insert(
+        axum::http::header::AUTHORIZATION,
+        format!("Bearer {daemon_token}").parse().expect("header"),
+    );
+    let verified = router
+        .review_member_credential(&daemon_headers)
+        .await
+        .expect("attest metal daemon token");
+    let reviewed = Reviewed {
+        namespace: "metal-v2",
+        pod_name: &vm_id,
+        pod_uid: &created.claim.uid,
+    };
+    let holder_ip: IpAddr = "10.92.4.36".parse().unwrap();
+
+    // Direct mode (no holder Pod): virtual_ip is admitted, unattested holder_ip is refused.
+    let direct_member = router
+        .attested_member(&verified)
+        .await
+        .expect("attested_member")
+        .expect("member present");
+    let virtual_ip: IpAddr = direct_member.ip.parse().expect("virtual IP");
+    assert!(peer_is_pod(&direct_member, virtual_ip));
+    assert!(!peer_is_pod(&direct_member, holder_ip));
+    assert_eq!(
+        admit_guest(
+            reviewed,
+            &direct_member,
+            "metal-v2-test-node-0",
+            virtual_ip,
+            "dev-sandboxes"
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        admit_guest(
+            reviewed,
+            &direct_member,
+            "metal-v2-test-node-0",
+            holder_ip,
+            "dev-sandboxes"
+        ),
+        Err(GuestRefusal::PeerIsNotThePod)
+    );
+
+    let make_holder = |namespace: &str,
+                       node: &str,
+                       sa: &str,
+                       app_label: Option<&str>,
+                       phase: Option<&str>,
+                       terminating: bool| {
+        let mut labels = BTreeMap::new();
+        if let Some(app) = app_label {
+            labels.insert("app.kubernetes.io/name".to_owned(), app.to_owned());
+        }
+        MemberFacts {
+            name: Some("cw-metal-vmm-holder-4287t".to_owned()),
+            namespace: Some(namespace.to_owned()),
+            uid: Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned()),
+            terminating,
+            service_account: Some(sa.to_owned()),
+            controllers: Vec::new(),
+            labels,
+            annotations: BTreeMap::new(),
+            has_spec: true,
+            volumes: Vec::new(),
+            containers: Vec::new(),
+            init_containers: Vec::new(),
+            image_ids: Vec::new(),
+            ip: holder_ip.to_string(),
+            ips: vec![holder_ip.to_string()],
+            phase: phase.map(str::to_owned),
+            node_name: Some(node.to_owned()),
+            spec_json: serde_json::json!({}),
+        }
+    };
+
+    // Holder mode: live running non-terminating cw-metal-vmm-holder on the SAME node is admitted
+    // through both attested_member(_live) and attested_pod(_live).
+    *primary.metal_vmm_holder_pods.lock().unwrap() = vec![make_holder(
+        "dev",
+        "metal-v2-test-node-0",
+        codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+        Some(METAL_VMM_HOLDER_APP_NAME),
+        Some("Running"),
+        false,
+    )];
+    for facts in [
+        router.attested_member(&verified).await.unwrap().unwrap(),
+        router
+            .attested_member_live(&verified)
+            .await
+            .unwrap()
+            .unwrap(),
+        router
+            .attested_pod("metal-v2", &vm_id)
+            .await
+            .unwrap()
+            .unwrap(),
+        router
+            .attested_pod_live("metal-v2", &vm_id)
+            .await
+            .unwrap()
+            .unwrap(),
+    ] {
+        assert_eq!(facts.ip, virtual_ip.to_string());
+        assert!(peer_is_pod(&facts, virtual_ip));
+        assert!(peer_is_pod(&facts, holder_ip));
+        assert_eq!(
+            admit_guest(
+                reviewed,
+                &facts,
+                "metal-v2-test-node-0",
+                holder_ip,
+                "dev-sandboxes"
+            ),
+            Ok(())
+        );
+    }
+
+    // Fail-closed: wrong node, wrong namespace, wrong SA, wrong label, non-Running,
+    // or terminating holder Pod IP is refused with PeerIsNotThePod.
+    let bad_holders = [
+        make_holder(
+            "dev",
+            "metal-v2-test-node-1",
+            codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+            Some(METAL_VMM_HOLDER_APP_NAME),
+            Some("Running"),
+            false,
+        ),
+        make_holder(
+            "prod",
+            "metal-v2-test-node-0",
+            codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+            Some(METAL_VMM_HOLDER_APP_NAME),
+            Some("Running"),
+            false,
+        ),
+        make_holder(
+            "dev",
+            "metal-v2-test-node-0",
+            codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT,
+            Some(METAL_VMM_HOLDER_APP_NAME),
+            Some("Running"),
+            false,
+        ),
+        make_holder(
+            "dev",
+            "metal-v2-test-node-0",
+            codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+            Some("cw-metal-worker"),
+            Some("Running"),
+            false,
+        ),
+        make_holder(
+            "dev",
+            "metal-v2-test-node-0",
+            codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+            Some(METAL_VMM_HOLDER_APP_NAME),
+            Some("Pending"),
+            false,
+        ),
+        make_holder(
+            "dev",
+            "metal-v2-test-node-0",
+            codewire_daemon_proto::METAL_WORKER_SERVICE_ACCOUNT,
+            Some(METAL_VMM_HOLDER_APP_NAME),
+            Some("Running"),
+            true,
+        ),
+    ];
+    for bad in bad_holders {
+        *primary.metal_vmm_holder_pods.lock().unwrap() = vec![bad];
+        let member = router.attested_member(&verified).await.unwrap().unwrap();
+        assert!(!peer_is_pod(&member, holder_ip));
+        assert_eq!(
+            admit_guest(
+                reviewed,
+                &member,
+                "metal-v2-test-node-0",
+                holder_ip,
+                "dev-sandboxes"
+            ),
+            Err(GuestRefusal::PeerIsNotThePod)
+        );
+        let pod = router
+            .attested_pod("metal-v2", &vm_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!peer_is_pod(&pod, holder_ip));
+        assert_eq!(
+            admit_guest(
+                reviewed,
+                &pod,
+                "metal-v2-test-node-0",
+                holder_ip,
+                "dev-sandboxes"
+            ),
+            Err(GuestRefusal::PeerIsNotThePod)
+        );
+    }
+}
