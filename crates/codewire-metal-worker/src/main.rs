@@ -1152,15 +1152,18 @@ async fn run_worker() -> anyhow::Result<()> {
         && let Some(valkey_endpoint) =
             codewire_metal_worker::overlay_pubsub::OverlayPubSubEndpoint::from_env()
     {
+        let fallback = codewire_metal_worker::overlay_pubsub::OverlayPullFallback::from_env();
         tracing::info!(
             host = %valkey_endpoint.host,
             port = valkey_endpoint.port,
             channel = codewire_metal_worker::overlay_pubsub::OVERLAY_PUBSUB_CHANNEL,
+            fallback_configured = fallback.is_some(),
             "starting Valkey overlay route pub/sub subscriber"
         );
-        codewire_metal_worker::overlay_pubsub::spawn_overlay_pubsub_subscriber(
+        codewire_metal_worker::overlay_pubsub::spawn_overlay_pubsub_subscriber_with_fallback(
             valkey_endpoint,
             Arc::clone(&state.manager),
+            fallback,
             shutdown_rx.clone(),
         );
     }

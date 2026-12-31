@@ -1719,6 +1719,37 @@ impl MetalVmManager {
         overlay.remove_route(&req.certificate, OffsetDateTime::now_utc().unix_timestamp())
     }
 
+    /// Verify an overlay [`EpochCertificate`] against this worker's configured
+    /// [`EpochVerifier`] and tenant VNI derivation without mutating local
+    /// route state.
+    pub fn verify_overlay_certificate(
+        &self,
+        cert: &crate::migration::EpochCertificate,
+    ) -> Result<(), WorkerError> {
+        let overlay = self.overlay.as_ref().ok_or_else(|| {
+            WorkerError::EpochFencingViolation(
+                "worker has no EpochVerifier configured; refusing overlay certificate check".into(),
+            )
+        })?;
+        overlay.verify_certificate(cert, OffsetDateTime::now_utc().unix_timestamp())
+    }
+
+    /// Prune local overlay routes absent from `authoritative_keys`, preserving
+    /// all monotonic epoch watermarks so removed routes cannot be resurrected
+    /// by stale certificates.
+    pub fn prune_stale_overlay_routes(
+        &self,
+        authoritative_keys: &std::collections::HashSet<crate::overlay::OverlayRouteKey>,
+    ) -> usize {
+        match &self.overlay {
+            Some(overlay) => overlay.prune_stale_routes(
+                authoritative_keys,
+                OffsetDateTime::now_utc().unix_timestamp(),
+            ),
+            None => 0,
+        }
+    }
+
     /// Return all active routes in this worker's local overlay dataplane.
     pub fn list_overlay_routes(&self) -> OverlayRoutesResponse {
         match &self.overlay {

@@ -187,6 +187,23 @@ pub trait OverlayDataplane: Send + Sync {
     /// live migrated VM's route.
     fn remove_route(&self, cert: &EpochCertificate, now_unix_secs: i64) -> Result<(), WorkerError>;
 
+    /// Verify an [`EpochCertificate`] against this dataplane's [`EpochVerifier`]
+    /// and tenant VNI derivation without mutating local route state.
+    fn verify_certificate(
+        &self,
+        cert: &EpochCertificate,
+        now_unix_secs: i64,
+    ) -> Result<(), WorkerError>;
+
+    /// Prune local routes whose `(tenant_vni, virtual_ip)` key is absent from
+    /// `authoritative_keys`, preserving monotonic epoch watermarks so removed
+    /// routes can never be resurrected by stale certificates.
+    fn prune_stale_routes(
+        &self,
+        authoritative_keys: &HashSet<OverlayRouteKey>,
+        now_unix_secs: i64,
+    ) -> usize;
+
     /// Export a deterministic snapshot of all `(OverlayRouteKey, OverlayRouteValue)`
     /// entries ready to program into an `aya::maps::HashMap`.
     fn export_bpf_map_entries(&self) -> Vec<(OverlayRouteKey, OverlayRouteValue)>;
@@ -459,6 +476,57 @@ impl OverlayDataplane for InMemoryOverlayDataplane {
             );
         }
         Ok(())
+    }
+
+    fn verify_certificate(
+        &self,
+        cert: &EpochCertificate,
+        now_unix_secs: i64,
+    ) -> Result<(), WorkerError> {
+        self.verifier.verify_certificate(cert, now_unix_secs)?;
+        let expected_vni = derive_tenant_vni(&cert.organization_id);
+        if cert.tenant_vni != expected_vni {
+            return Err(WorkerError::EpochFencingViolation(format!(
+                "certificate tenant_vni {} does not match organization {} VNI {}",
+                cert.tenant_vni, cert.organization_id, expected_vni
+            )));
+        }
+        Ok(())
+    }
+
+    fn prune_stale_routes(
+        &self,
+        authoritative_keys: &HashSet<OverlayRouteKey>,
+        now_unix_secs: i64,
+    ) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let stale_keys: Vec<OverlayRouteKey> = state
+            .routes
+            .keys()
+            .copied()
+            .filter(|k| !authoritative_keys.contains(k))
+            .collect();
+        let mut pruned = 0_usize;
+        for key in stale_keys {
+            if let Some(entry) = state.routes.remove(&key) {
+                if state.vm_index.get(&entry.vm_id) == Some(&key) {
+                    state.vm_index.remove(&entry.vm_id);
+                }
+                let OverlayTableState {
+                    vm_index,
+                    epoch_watermarks,
+                    ..
+                } = &mut *state;
+                epoch_watermarks.record_with_protected(
+                    entry.vm_id,
+                    entry.active_epoch,
+                    now_unix_secs,
+                    |id| vm_index.contains_key(id),
+                );
+                pruned += 1;
+            }
+        }
+        pruned
     }
 
     fn export_bpf_map_entries(&self) -> Vec<(OverlayRouteKey, OverlayRouteValue)> {
