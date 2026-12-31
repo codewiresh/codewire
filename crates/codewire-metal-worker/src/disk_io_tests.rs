@@ -240,3 +240,63 @@ fn direct_io_enables_for_block_and_4k_aligned_files_and_disables_for_unaligned_e
         }
     }
 }
+
+#[test]
+fn hole_punch_coalescer_merges_contiguous_ranges_and_flushes_gaps() {
+    let mut coalescer = HolePunchCoalescer::default();
+    assert_eq!(coalescer.push(0, 65_536), None);
+    assert_eq!(coalescer.push(65_536, 65_536), None);
+    assert_eq!(coalescer.push(131_072, 65_536), None);
+    // Discontiguous range flushes the coalesced [0..196_608) span.
+    assert_eq!(coalescer.push(1_048_576, 65_536), Some((0, 196_608)));
+    assert_eq!(coalescer.take(), Some((1_048_576, 65_536)));
+    assert_eq!(coalescer.take(), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn punch_hole_or_zero_shrinks_st_blocks_while_preserving_size_and_neighbors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("punch.raw");
+    let logical_len = 4 * 1024 * 1024u64;
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .expect("create punch file");
+    // Allocate the full 4 MiB with non-zero data.
+    let block = vec![0xABu8; 64 * 1024];
+    for i in 0..64u64 {
+        file.write_all_at(&block, i * 64 * 1024)
+            .expect("write initial block");
+    }
+    file.sync_all().expect("sync before punch");
+    let blocks_before = fs::metadata(&path).expect("stat before").blocks();
+
+    // Punch a 2 MiB hole in the middle [1 MiB..3 MiB).
+    let punched = punch_hole_or_zero(&file, 1024 * 1024, 2 * 1024 * 1024).expect("punch hole");
+    file.sync_all().expect("sync after punch");
+    let meta_after = fs::metadata(&path).expect("stat after");
+    assert_eq!(meta_after.len(), logical_len);
+    if punched {
+        assert!(
+            meta_after.blocks() < blocks_before,
+            "expected st_blocks to shrink after FALLOC_FL_PUNCH_HOLE ({} -> {})",
+            blocks_before,
+            meta_after.blocks()
+        );
+    }
+
+    let mut head = [0u8; 4096];
+    let mut mid = [0xFFu8; 4096];
+    let mut tail = [0u8; 4096];
+    file.read_exact_at(&mut head, 0).expect("read head");
+    file.read_exact_at(&mut mid, 2 * 1024 * 1024)
+        .expect("read mid");
+    file.read_exact_at(&mut tail, 3 * 1024 * 1024)
+        .expect("read tail");
+    assert!(head.iter().all(|&b| b == 0xAB));
+    assert!(mid.iter().all(|&b| b == 0x00));
+    assert!(tail.iter().all(|&b| b == 0xAB));
+}

@@ -39,11 +39,14 @@ use zeroize::Zeroize as _;
 
 use crate::ch_api::{DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
 use crate::credentials::chown_if_root;
+use crate::disk_io::{HolePunchCoalescer, punch_hole_or_zero};
 use crate::dm_thin::DmThinPool;
 use crate::error::WorkerError;
 use crate::migration_disk_diff::{
-    DiskDiffKind, Pass2DiffStrategy, RetainedPass1Snapshot, create_pass1_snapshot,
+    CreatedPass1SnapshotKind, DiskDiffKind, Pass2DiffStrategy, RetainedPass1Snapshot,
+    create_pass1_snapshot,
 };
+use crate::migration_disk_manifest::{Pass1BlockState, Pass1Manifest, Pass1ManifestReader};
 use crate::migration_tunnel::{MigrationStreamContext, MigrationStreamKey};
 
 const DISK_PROTOCOL_MAGIC: &[u8; 8] = b"CWDSK01\0";
@@ -514,10 +517,10 @@ impl DiskMigrationServer {
         let mut rx_seq = 1u64;
         let mut tx_seq = 1u64;
         let mut stats = DiskSyncStats::default();
-        let zero_buf: Arc<[u8]> = Arc::from(vec![0u8; DISK_SYNC_BLOCK_BYTES]);
 
         tokio::time::timeout(timeout, async {
             for expected_pass in [1u8, 2u8] {
+                let mut pending_holes = HolePunchCoalescer::default();
                 let (frame_type, payload) =
                     read_frame(&mut tcp, &ciphers.s2t, DIR_SOURCE_TO_TARGET, &mut rx_seq, &ctx)
                         .await?;
@@ -625,6 +628,9 @@ impl DiskMigrationServer {
                                     "BLOCK_WRITE exceeds logical_size".into(),
                                 ));
                             }
+                            if let Some((hole_off, hole_len)) = pending_holes.take() {
+                                flush_hole_punch(&target_file, hole_off, hole_len).await?;
+                            }
                             let file = Arc::clone(&target_file);
                             tokio::task::spawn_blocking(move || {
                                 file.write_all_at(&body[12..], offset)
@@ -669,8 +675,9 @@ impl DiskMigrationServer {
                                     "BLOCK_ZERO length exceeds block_size".into(),
                                 ));
                             }
+                            let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
                             let end = offset
-                                .checked_add(u64::try_from(len).unwrap_or(u64::MAX))
+                                .checked_add(len_u64)
                                 .ok_or_else(|| {
                                     WorkerError::Migration("BLOCK_ZERO offset overflow".into())
                                 })?;
@@ -679,16 +686,10 @@ impl DiskMigrationServer {
                                     "BLOCK_ZERO exceeds logical_size".into(),
                                 ));
                             }
-                            let file = Arc::clone(&target_file);
-                            let zeros = Arc::clone(&zero_buf);
-                            tokio::task::spawn_blocking(move || {
-                                file.write_all_at(&zeros[..len], offset)
-                                    .map_err(WorkerError::Io)
-                            })
-                            .await
-                            .map_err(|err| {
-                                WorkerError::Migration(format!("disk zero task failed: {err}"))
-                            })??;
+                            if let Some((hole_off, hole_len)) = pending_holes.push(offset, len_u64)
+                            {
+                                flush_hole_punch(&target_file, hole_off, hole_len).await?;
+                            }
                             if expected_pass == 2 {
                                 stats.pass2_zeroed_blocks =
                                     stats.pass2_zeroed_blocks.saturating_add(1);
@@ -699,6 +700,9 @@ impl DiskMigrationServer {
                                 return Err(WorkerError::Migration(format!(
                                     "malformed PASS_END for pass {expected_pass}"
                                 )));
+                            }
+                            if let Some((hole_off, hole_len)) = pending_holes.take() {
+                                flush_hole_punch(&target_file, hole_off, hole_len).await?;
                             }
                             if expected_pass == 2 {
                                 // Flush all Pass 1 + Pass 2 writes to NVMe before acknowledging
@@ -827,14 +831,21 @@ pub struct SourceDiskPass1Session {
     tx_seq: u64,
     rx_seq: u64,
     logical_bytes: u64,
-    /// Per-64-KiB-block SHA-256 digest observed during Pass 1 (`None` = all-zero/hole).
-    manifest: Vec<Option<[u8; 32]>>,
+    /// Bounded Pass-1 manifest: 1-bit presence bitmap (`2 MiB/TiB`) for
+    /// `Fiemap`/`DmThin`, or unlinked temp-file streaming digests (`<= 4 MiB`
+    /// RAM) for `FullScan`.
+    manifest: Pass1Manifest,
     pass1_snapshot: RetainedPass1Snapshot,
     stats: DiskSyncStats,
     started: Instant,
 }
 
 impl SourceDiskPass1Session {
+    /// Approximate heap bytes reserved by this session's Pass-1 manifest.
+    pub fn manifest_ram_bytes(&self) -> usize {
+        self.manifest.ram_bytes()
+    }
+
     /// Connect to target's `cwmig://` disk listener, snapshot `source_disk_path`
     /// while the VM is still running, stream Pass 1 allocated extents, and
     /// return an open session ready for pause-time Pass 2 dirty flush.
@@ -898,9 +909,16 @@ impl SourceDiskPass1Session {
             .map_err(|err| WorkerError::Migration(format!("pass 1 snapshot task failed: {err}")))??
         };
 
-        let block_count = usize::try_from(logical_bytes.div_ceil(DISK_SYNC_BLOCK_BYTES as u64))
-            .map_err(|_| WorkerError::Migration("disk block count overflow".into()))?;
-        let mut manifest: Vec<Option<[u8; 32]>> = vec![None; block_count];
+        let block_count = logical_bytes.div_ceil(DISK_SYNC_BLOCK_BYTES as u64);
+        let mut manifest = match &created.kind {
+            CreatedPass1SnapshotKind::ReflinkFile | CreatedPass1SnapshotKind::DmThin { .. } => {
+                Pass1Manifest::new_bitmap(block_count)?
+            }
+            CreatedPass1SnapshotKind::SparseCopy => {
+                Pass1Manifest::new_temp_file(block_count, source_disk_path.parent())?
+            }
+        };
+        let needs_digest = manifest.needs_digest();
 
         let mut tx_seq = 1u64;
         let mut rx_seq = 1u64;
@@ -921,11 +939,16 @@ impl SourceDiskPass1Session {
         };
         let mut buf = vec![0u8; DISK_SYNC_BLOCK_BYTES];
         let mut frame_buf = Vec::with_capacity(12 + DISK_SYNC_BLOCK_BYTES);
+        let mut last_seen_block: Option<u64> = None;
 
         for (range_start, range_end) in data_ranges {
             let first_block = range_start / (DISK_SYNC_BLOCK_BYTES as u64);
             let last_block = range_end.saturating_sub(1) / (DISK_SYNC_BLOCK_BYTES as u64);
             for block_idx in first_block..=last_block {
+                if last_seen_block.is_some_and(|prev| block_idx <= prev) {
+                    continue;
+                }
+                last_seen_block = Some(block_idx);
                 let offset = block_idx * (DISK_SYNC_BLOCK_BYTES as u64);
                 let len = usize::try_from(
                     (logical_bytes.saturating_sub(offset)).min(DISK_SYNC_BLOCK_BYTES as u64),
@@ -935,26 +958,25 @@ impl SourceDiskPass1Session {
                     continue;
                 }
                 let file = Arc::clone(&snap_file);
-                let (returned_buf, digest_opt) = tokio::task::spawn_blocking(move || {
+                let (returned_buf, non_zero, digest_opt) = tokio::task::spawn_blocking(move || {
                     let slice = &mut buf[..len];
                     file.read_exact_at(slice, offset).map_err(WorkerError::Io)?;
-                    let digest = if is_all_zero(slice) {
-                        None
+                    if is_all_zero(slice) {
+                        Ok::<_, WorkerError>((buf, false, None))
                     } else {
-                        Some(sha256_bytes(slice))
-                    };
-                    Ok::<_, WorkerError>((buf, digest))
+                        let digest = needs_digest.then(|| sha256_bytes(slice));
+                        Ok((buf, true, digest))
+                    }
                 })
                 .await
                 .map_err(|err| {
                     WorkerError::Migration(format!("pass 1 read task failed: {err}"))
                 })??;
                 buf = returned_buf;
-                let Some(digest) = digest_opt else {
+                if !non_zero {
                     continue;
-                };
-                let idx = usize::try_from(block_idx).unwrap_or(0);
-                manifest[idx] = Some(digest);
+                }
+                manifest.record_present(block_idx, digest_opt)?;
 
                 frame_buf.clear();
                 frame_buf.extend_from_slice(&offset.to_be_bytes());
@@ -1069,6 +1091,8 @@ impl SourceDiskPass1Session {
             .map_err(|err| WorkerError::Migration(format!("pass 2 diff task failed: {err}")))?
         };
         self.stats.pass2_diff_strategy = Some(strategy);
+        let block_count = self.manifest.block_count();
+        let mut manifest_reader = self.manifest.into_reader()?;
         match block_actions {
             Some(actions) => {
                 Self::send_pass2_from_block_actions(
@@ -1076,7 +1100,8 @@ impl SourceDiskPass1Session {
                     &self.ciphers.s2t,
                     &mut self.tx_seq,
                     &self.ctx,
-                    &self.manifest,
+                    &mut manifest_reader,
+                    block_count,
                     &mut self.stats,
                     &live_file,
                     logical_bytes,
@@ -1090,7 +1115,8 @@ impl SourceDiskPass1Session {
                     &self.ciphers.s2t,
                     &mut self.tx_seq,
                     &self.ctx,
-                    &self.manifest,
+                    &mut manifest_reader,
+                    block_count,
                     &mut self.stats,
                     &live_file,
                     source_disk_path,
@@ -1160,19 +1186,18 @@ impl SourceDiskPass1Session {
         cipher: &Aes256Gcm,
         tx_seq: &mut u64,
         ctx: &MigrationStreamContext,
-        manifest: &[Option<[u8; 32]>],
+        manifest: &mut Pass1ManifestReader,
+        block_count: u64,
         stats: &mut DiskSyncStats,
         live_file: &Arc<File>,
         logical_bytes: u64,
         actions: &[(u64, DiskDiffKind)],
     ) -> Result<(), WorkerError> {
-        let block_count = manifest.len();
         let mut buf = vec![0u8; DISK_SYNC_BLOCK_BYTES];
         let mut frame_buf = Vec::with_capacity(12 + DISK_SYNC_BLOCK_BYTES);
 
         for &(block_idx, kind) in actions {
-            let idx = usize::try_from(block_idx).unwrap_or(usize::MAX);
-            if idx >= block_count {
+            if block_idx >= block_count {
                 continue;
             }
             let offset = block_idx * (DISK_SYNC_BLOCK_BYTES as u64);
@@ -1183,9 +1208,10 @@ impl SourceDiskPass1Session {
             if len == 0 {
                 continue;
             }
+            let prev_state = manifest.take_state_at(block_idx)?;
 
             if kind == DiskDiffKind::Zeroed {
-                if manifest[idx].is_some() {
+                if prev_state.was_present() {
                     send_block_zero(tcp, cipher, tx_seq, ctx, offset, len).await?;
                     stats.pass2_zeroed_blocks = stats.pass2_zeroed_blocks.saturating_add(1);
                 }
@@ -1197,10 +1223,9 @@ impl SourceDiskPass1Session {
                 cipher,
                 tx_seq,
                 ctx,
-                manifest,
+                prev_state,
                 stats,
                 live_file,
-                idx,
                 offset,
                 len,
                 buf,
@@ -1217,7 +1242,8 @@ impl SourceDiskPass1Session {
         cipher: &Aes256Gcm,
         tx_seq: &mut u64,
         ctx: &MigrationStreamContext,
-        manifest: &[Option<[u8; 32]>],
+        manifest: &mut Pass1ManifestReader,
+        block_count: u64,
         stats: &mut DiskSyncStats,
         live_file: &Arc<File>,
         source_disk_path: &Path,
@@ -1233,20 +1259,35 @@ impl SourceDiskPass1Session {
             .await
             .map_err(|err| WorkerError::Migration(format!("pass 2 range scan failed: {err}")))??
         };
-        let block_count = manifest.len();
-        let mut visited_allocated = vec![false; block_count];
         let mut buf = vec![0u8; DISK_SYNC_BLOCK_BYTES];
         let mut frame_buf = Vec::with_capacity(12 + DISK_SYNC_BLOCK_BYTES);
+        let mut last_seen_block: Option<u64> = None;
 
         for (range_start, range_end) in data_ranges {
             let first_block = range_start / (DISK_SYNC_BLOCK_BYTES as u64);
             let last_block = range_end.saturating_sub(1) / (DISK_SYNC_BLOCK_BYTES as u64);
             for block_idx in first_block..=last_block {
-                let idx = usize::try_from(block_idx).unwrap_or(0);
-                if idx >= block_count || visited_allocated[idx] {
+                if block_idx >= block_count || last_seen_block.is_some_and(|prev| block_idx <= prev)
+                {
                     continue;
                 }
-                visited_allocated[idx] = true;
+                last_seen_block = Some(block_idx);
+
+                // Any block present in Pass 1 that is absent from Pass 2's
+                // allocated ranges became a sparse hole and must be punched.
+                while let Some(zeroed_idx) = manifest.next_present_before(block_idx)? {
+                    let zero_off = zeroed_idx * (DISK_SYNC_BLOCK_BYTES as u64);
+                    let zero_len = usize::try_from(
+                        (logical_bytes.saturating_sub(zero_off)).min(DISK_SYNC_BLOCK_BYTES as u64),
+                    )
+                    .unwrap_or(0);
+                    if zero_len > 0 {
+                        send_block_zero(tcp, cipher, tx_seq, ctx, zero_off, zero_len).await?;
+                        stats.pass2_zeroed_blocks = stats.pass2_zeroed_blocks.saturating_add(1);
+                    }
+                }
+
+                let prev_state = manifest.take_state_at(block_idx)?;
                 let offset = block_idx * (DISK_SYNC_BLOCK_BYTES as u64);
                 let len = usize::try_from(
                     (logical_bytes.saturating_sub(offset)).min(DISK_SYNC_BLOCK_BYTES as u64),
@@ -1260,10 +1301,9 @@ impl SourceDiskPass1Session {
                     cipher,
                     tx_seq,
                     ctx,
-                    manifest,
+                    prev_state,
                     stats,
                     live_file,
-                    idx,
                     offset,
                     len,
                     buf,
@@ -1273,19 +1313,15 @@ impl SourceDiskPass1Session {
             }
         }
 
-        // Any block that was non-zero in Pass 1 but became a sparse hole in Pass 2
-        // must be explicitly zeroed on target.
-        for (idx, had_data) in manifest.iter().enumerate() {
-            if had_data.is_some() && !visited_allocated[idx] {
-                let offset = u64::try_from(idx).unwrap_or(0) * (DISK_SYNC_BLOCK_BYTES as u64);
-                let len = usize::try_from(
-                    (logical_bytes.saturating_sub(offset)).min(DISK_SYNC_BLOCK_BYTES as u64),
-                )
-                .unwrap_or(0);
-                if len > 0 {
-                    send_block_zero(tcp, cipher, tx_seq, ctx, offset, len).await?;
-                    stats.pass2_zeroed_blocks = stats.pass2_zeroed_blocks.saturating_add(1);
-                }
+        while let Some(zeroed_idx) = manifest.next_remaining_present()? {
+            let offset = zeroed_idx * (DISK_SYNC_BLOCK_BYTES as u64);
+            let len = usize::try_from(
+                (logical_bytes.saturating_sub(offset)).min(DISK_SYNC_BLOCK_BYTES as u64),
+            )
+            .unwrap_or(0);
+            if len > 0 {
+                send_block_zero(tcp, cipher, tx_seq, ctx, offset, len).await?;
+                stats.pass2_zeroed_blocks = stats.pass2_zeroed_blocks.saturating_add(1);
             }
         }
         Ok(())
@@ -1297,38 +1333,40 @@ impl SourceDiskPass1Session {
         cipher: &Aes256Gcm,
         tx_seq: &mut u64,
         ctx: &MigrationStreamContext,
-        manifest: &[Option<[u8; 32]>],
+        prev_state: Pass1BlockState,
         stats: &mut DiskSyncStats,
         live_file: &Arc<File>,
-        idx: usize,
         offset: u64,
         len: usize,
         mut buf: Vec<u8>,
         frame_buf: &mut Vec<u8>,
     ) -> Result<Vec<u8>, WorkerError> {
         stats.pass2_blocks_scanned = stats.pass2_blocks_scanned.saturating_add(1);
+        let compare_digest = match prev_state {
+            Pass1BlockState::PresentDigest(digest) => Some(digest),
+            Pass1BlockState::Absent | Pass1BlockState::PresentNoDigest => None,
+        };
         let file = Arc::clone(live_file);
-        let (returned_buf, digest_opt) = tokio::task::spawn_blocking(move || {
+        let (returned_buf, is_zero, unchanged) = tokio::task::spawn_blocking(move || {
             let slice = &mut buf[..len];
             file.read_exact_at(slice, offset).map_err(WorkerError::Io)?;
-            let digest = if is_all_zero(slice) {
-                None
-            } else {
-                Some(sha256_bytes(slice))
-            };
-            Ok::<_, WorkerError>((buf, digest))
+            if is_all_zero(slice) {
+                return Ok::<_, WorkerError>((buf, true, false));
+            }
+            let unchanged = compare_digest.is_some_and(|prev| sha256_bytes(slice) == prev);
+            Ok((buf, false, unchanged))
         })
         .await
         .map_err(|err| WorkerError::Migration(format!("pass 2 read task failed: {err}")))??;
         buf = returned_buf;
-        let Some(digest) = digest_opt else {
-            if manifest[idx].is_some() {
+        if is_zero {
+            if prev_state.was_present() {
                 send_block_zero(tcp, cipher, tx_seq, ctx, offset, len).await?;
                 stats.pass2_zeroed_blocks = stats.pass2_zeroed_blocks.saturating_add(1);
             }
             return Ok(buf);
-        };
-        if manifest[idx] == Some(digest) {
+        }
+        if unchanged {
             return Ok(buf);
         }
         frame_buf.clear();
@@ -1351,6 +1389,21 @@ impl SourceDiskPass1Session {
             .saturating_add(u64::try_from(len).unwrap_or(0));
         Ok(buf)
     }
+}
+
+async fn flush_hole_punch(
+    target_file: &Arc<File>,
+    offset: u64,
+    len: u64,
+) -> Result<(), WorkerError> {
+    let file = Arc::clone(target_file);
+    tokio::task::spawn_blocking(move || {
+        punch_hole_or_zero(&file, offset, len)
+            .map(|_| ())
+            .map_err(WorkerError::Io)
+    })
+    .await
+    .map_err(|err| WorkerError::Migration(format!("disk hole-punch task failed: {err}")))?
 }
 
 async fn send_pass_start(
@@ -1906,12 +1959,15 @@ mod tests {
         )
         .await
         .expect("pass 2 start");
+        let block_count = session.manifest.block_count();
+        let mut manifest_reader = session.manifest.into_reader().expect("manifest reader");
         SourceDiskPass1Session::send_pass2_from_block_actions(
             &mut session.tcp,
             &session.ciphers.s2t,
             &mut session.tx_seq,
             &session.ctx,
-            &session.manifest,
+            &mut manifest_reader,
+            block_count,
             &mut session.stats,
             &live_file,
             logical_size,

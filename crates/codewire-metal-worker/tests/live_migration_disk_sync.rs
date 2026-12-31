@@ -516,3 +516,292 @@ async fn pre_fence_transfer_failure_resumes_source_and_aborts_target_cleanly() {
         .expect("abort target");
     assert!(dst_mgr.get_vm(vm_id).is_err());
 }
+
+#[cfg(target_os = "linux")]
+fn current_rss_bytes() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kib: u64 = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            return kib.saturating_mul(1024);
+        }
+    }
+    0
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pass2_zeroed_blocks_punch_holes_and_shrink_target_st_blocks() {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::time::Duration;
+
+    use codewire_metal_worker::disk_io::punch_hole_or_zero;
+    use codewire_metal_worker::migration_disk::{
+        SourceDiskPass1Session, start_target_disk_receive,
+    };
+    use codewire_metal_worker::migration_tunnel::MigrationStreamContext;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src_path = dir.path().join("src-punch.raw");
+    let dst_path = dir.path().join("dst-punch.raw");
+
+    // 16 MiB sparse disk with 4 MiB (64 contiguous 64 KiB blocks) allocated.
+    let logical_size: u64 = 16 * 1024 * 1024;
+    {
+        let f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&src_path)
+            .expect("create src");
+        f.set_len(logical_size).expect("set_len");
+        let block = vec![0x5Eu8; DISK_SYNC_BLOCK_BYTES];
+        for blk in 0..64u64 {
+            f.write_all_at(&block, blk * DISK_SYNC_BLOCK_BYTES as u64)
+                .expect("write initial block");
+        }
+        f.sync_all().expect("sync src");
+    }
+
+    let key = MigrationStreamKey::generate();
+    let ctx = MigrationStreamContext {
+        migration_id: "mig-holepunch-1".into(),
+        vm_id: "sandbox-holepunch-1".into(),
+        target_epoch: 2,
+    };
+    let meta = fs::metadata(dir.path()).expect("stat dir");
+    let (url, rx_task) = start_target_disk_receive(
+        dst_path.clone(),
+        meta.uid(),
+        meta.gid(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        (0, 0),
+        &key.to_hex(),
+        ctx.clone(),
+    )
+    .await
+    .expect("start target disk receive");
+    let MigrationTransportUrl::EncryptedTunnel(addr) = url else {
+        panic!("expected cwmig:// URL");
+    };
+
+    let session = SourceDiskPass1Session::run_pass1(addr, &src_path, None, key, ctx)
+        .await
+        .expect("pass 1");
+    let blocks_after_pass1 = fs::metadata(&dst_path)
+        .expect("stat dst after pass 1")
+        .blocks();
+    assert!(
+        blocks_after_pass1 * 512 >= 3 * 1024 * 1024,
+        "expected >= 3 MiB allocated on target after pass 1, got {} bytes",
+        blocks_after_pass1 * 512
+    );
+
+    // Zero 2 MiB (32 contiguous 64 KiB blocks) between Pass 1 and Pass 2.
+    {
+        let f = OpenOptions::new()
+            .write(true)
+            .open(&src_path)
+            .expect("open src");
+        punch_hole_or_zero(&f, 1024 * 1024, 2 * 1024 * 1024).expect("zero src middle");
+        f.sync_all().expect("sync src");
+    }
+
+    let tx_stats = session.finish_pass2(&src_path).await.expect("pass 2");
+    let rx_stats = rx_task
+        .wait_ready(Duration::from_secs(15))
+        .await
+        .expect("rx ready");
+
+    assert_eq!(tx_stats.pass2_zeroed_blocks, 32);
+    assert_eq!(rx_stats.pass2_zeroed_blocks, 32);
+
+    let dst_meta = fs::metadata(&dst_path).expect("stat dst after pass 2");
+    assert_eq!(dst_meta.len(), logical_size);
+    let blocks_after_pass2 = dst_meta.blocks();
+    assert!(
+        blocks_after_pass2 < blocks_after_pass1,
+        "expected target st_blocks to shrink after coalesced FALLOC_FL_PUNCH_HOLE ({} -> {})",
+        blocks_after_pass1,
+        blocks_after_pass2
+    );
+    let freed_bytes = blocks_after_pass1.saturating_sub(blocks_after_pass2) * 512;
+    assert!(
+        freed_bytes >= 1536 * 1024,
+        "expected >= 1.5 MiB reclaimed on target, reclaimed only {freed_bytes} bytes"
+    );
+
+    assert_eq!(
+        fs::read(&src_path).expect("read src"),
+        fs::read(&dst_path).expect("read dst")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sparse_1_tib_migration_keeps_manifest_ram_and_rss_bounded() {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::time::Duration;
+
+    use codewire_metal_worker::disk_io::punch_hole_or_zero;
+    use codewire_metal_worker::migration_disk::{
+        SourceDiskPass1Session, start_target_disk_receive,
+    };
+    use codewire_metal_worker::migration_disk_manifest::{Pass1Manifest, PresenceBitmap};
+    use codewire_metal_worker::migration_tunnel::MigrationStreamContext;
+
+    const ONE_TIB: u64 = 1024 * 1024 * 1024 * 1024;
+    let blocks_1_tib = ONE_TIB / (DISK_SYNC_BLOCK_BYTES as u64);
+
+    // Prove both manifest representations stay strictly bounded at 1 TiB
+    // (2 MiB for 1-bit PresenceBitmap; <= 4 MiB for FullScan streaming file),
+    // compared to the legacy 528 MiB Vec<Option<[u8; 32]>> allocation.
+    let bitmap_1_tib = PresenceBitmap::new(blocks_1_tib).expect("1 TiB bitmap");
+    assert_eq!(bitmap_1_tib.heap_bytes(), 2 * 1024 * 1024);
+    drop(bitmap_1_tib);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let stream_1_tib =
+        Pass1Manifest::new_temp_file(blocks_1_tib, Some(dir.path())).expect("1 TiB stream");
+    assert!(stream_1_tib.ram_bytes() <= 4 * 1024 * 1024);
+    drop(stream_1_tib);
+
+    let src_path = dir.path().join("src-1tib.raw");
+    let dst_path = dir.path().join("dst-1tib.raw");
+
+    // Sparse 1 TiB logical disk with 4 MiB allocated across low, mid, and tail
+    // offsets: [0..2 MiB), [512 GiB..512 GiB + 1 MiB), [1 TiB - 1 MiB..1 TiB).
+    let mid_off: u64 = 512 * 1024 * 1024 * 1024;
+    let tail_off: u64 = ONE_TIB - 1024 * 1024;
+    {
+        let f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&src_path)
+            .expect("create 1 TiB sparse src");
+        f.set_len(ONE_TIB).expect("set_len 1 TiB");
+        for i in 0..32u64 {
+            f.write_all_at(
+                &[0x11u8; DISK_SYNC_BLOCK_BYTES],
+                i * DISK_SYNC_BLOCK_BYTES as u64,
+            )
+            .expect("write head");
+        }
+        for i in 0..16u64 {
+            f.write_all_at(
+                &[0x22u8; DISK_SYNC_BLOCK_BYTES],
+                mid_off + i * DISK_SYNC_BLOCK_BYTES as u64,
+            )
+            .expect("write mid");
+        }
+        for i in 0..16u64 {
+            f.write_all_at(
+                &[0x33u8; DISK_SYNC_BLOCK_BYTES],
+                tail_off + i * DISK_SYNC_BLOCK_BYTES as u64,
+            )
+            .expect("write tail");
+        }
+        f.sync_all().expect("sync 1 TiB src");
+    }
+
+    let key = MigrationStreamKey::generate();
+    let ctx = MigrationStreamContext {
+        migration_id: "mig-1tib-rss".into(),
+        vm_id: "sandbox-1tib-rss".into(),
+        target_epoch: 2,
+    };
+    let meta = fs::metadata(dir.path()).expect("stat dir");
+    let (url, rx_task) = start_target_disk_receive(
+        dst_path.clone(),
+        meta.uid(),
+        meta.gid(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        (0, 0),
+        &key.to_hex(),
+        ctx.clone(),
+    )
+    .await
+    .expect("start target disk receive");
+    let MigrationTransportUrl::EncryptedTunnel(addr) = url else {
+        panic!("expected cwmig:// URL");
+    };
+
+    let rss_before = current_rss_bytes();
+    let session = SourceDiskPass1Session::run_pass1(addr, &src_path, None, key, ctx)
+        .await
+        .expect("1 TiB pass 1");
+    let manifest_ram = session.manifest_ram_bytes();
+    assert!(
+        manifest_ram <= 4 * 1024 * 1024,
+        "1 TiB Pass-1 manifest exceeded 4 MiB RAM bound: {manifest_ram} bytes"
+    );
+
+    let blocks_after_pass1 = fs::metadata(&dst_path).expect("stat dst pass 1").blocks();
+
+    // Punch 2 MiB ([0..1 MiB) and [512 GiB..512 GiB + 1 MiB)) and dirty the last block.
+    {
+        let f = OpenOptions::new()
+            .write(true)
+            .open(&src_path)
+            .expect("open 1 TiB src");
+        punch_hole_or_zero(&f, 0, 1024 * 1024).expect("punch head");
+        punch_hole_or_zero(&f, mid_off, 1024 * 1024).expect("punch mid");
+        f.write_all_at(&[0x99u8; 4096], ONE_TIB - DISK_SYNC_BLOCK_BYTES as u64)
+            .expect("dirty tail block");
+        f.sync_all().expect("sync 1 TiB src pass 2");
+    }
+
+    let tx_stats = session.finish_pass2(&src_path).await.expect("1 TiB pass 2");
+    let rx_stats = rx_task
+        .wait_ready(Duration::from_secs(30))
+        .await
+        .expect("1 TiB rx ready");
+    let rss_after = current_rss_bytes();
+    let rss_delta = rss_after.saturating_sub(rss_before);
+
+    assert_eq!(tx_stats.logical_bytes, ONE_TIB);
+    assert_eq!(tx_stats.pass1_blocks_sent, 64);
+    assert_eq!(tx_stats.pass2_zeroed_blocks, 32);
+    assert_eq!(rx_stats.pass2_zeroed_blocks, 32);
+    assert_eq!(tx_stats.pass2_dirty_blocks_sent, 1);
+
+    // Worker RSS delta across the entire 1 TiB migration must stay far below
+    // the legacy 528 MiB dense manifest (target < 32 MiB accounting for
+    // parallel test runtime noise).
+    assert!(
+        rss_delta < 32 * 1024 * 1024,
+        "1 TiB migration RSS delta {rss_delta} bytes exceeded 32 MiB bound (before={rss_before}, after={rss_after})"
+    );
+
+    let dst_meta = fs::metadata(&dst_path).expect("stat 1 TiB dst");
+    assert_eq!(dst_meta.len(), ONE_TIB);
+    assert!(
+        dst_meta.blocks() < blocks_after_pass1,
+        "expected 1 TiB target st_blocks to shrink after Pass-2 hole-punch ({} -> {})",
+        blocks_after_pass1,
+        dst_meta.blocks()
+    );
+
+    // Spot-check punched, preserved, and dirtied regions at 0, 512 GiB, and 1 TiB.
+    let dst_file = fs::File::open(&dst_path).expect("open 1 TiB dst");
+    let mut buf = [0u8; 4096];
+    dst_file.read_exact_at(&mut buf, 0).expect("read 0");
+    assert!(buf.iter().all(|&b| b == 0x00));
+    dst_file
+        .read_exact_at(&mut buf, 1024 * 1024)
+        .expect("read 1 MiB");
+    assert!(buf.iter().all(|&b| b == 0x11));
+    dst_file
+        .read_exact_at(&mut buf, mid_off)
+        .expect("read 512 GiB");
+    assert!(buf.iter().all(|&b| b == 0x00));
+    dst_file
+        .read_exact_at(&mut buf, ONE_TIB - DISK_SYNC_BLOCK_BYTES as u64)
+        .expect("read tail dirty");
+    assert!(buf.iter().all(|&b| b == 0x99));
+}

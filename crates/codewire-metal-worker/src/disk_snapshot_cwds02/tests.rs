@@ -362,3 +362,168 @@ fn cwds02_rejects_tamper_wrong_org_wrong_capture_and_trailing_bytes() {
     .expect_err("trailing byte must fail");
     assert!(matches!(err, WorkerError::EpochFencingViolation(_)));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cwds02_zero_records_coalesce_and_punch_holes_shrinking_st_blocks() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dst = dir.path().join("cwds02-punched.raw");
+    let dek = test_dek();
+    let org_id = "org-zero-punch";
+    let cap_name = "cw-snap-zero-punch";
+    let logical_size = 4 * 1024 * 1024u64;
+    let chunk_size = 512 * 1024u32;
+    let base_nonce = [0x44u8; R2_BASE_NONCE_BYTES];
+    let cipher = Aes256Gcm::new_from_slice(&*dek).expect("cipher");
+
+    let mut wire = Vec::new();
+    let mut header = [0u8; CWDS02_HEADER_BYTES];
+    header[0..8].copy_from_slice(&DISK_SNAPSHOT_MAGIC_V2);
+    header[8..16].copy_from_slice(&logical_size.to_le_bytes());
+    header[16..20].copy_from_slice(&chunk_size.to_le_bytes());
+    header[20..28].copy_from_slice(&base_nonce);
+    wire.extend_from_slice(&header);
+
+    // Record 0..4: write 2 MiB of non-zero data across [0..2 MiB).
+    let mut rec_idx = 0u32;
+    for i in 0..4u64 {
+        let offset = i * u64::from(chunk_size);
+        let plain = vec![0x77u8; chunk_size as usize];
+        let digest = compute_keyed_chunk_digest(org_id, &dek, &plain);
+        let compressed = compress_zstd_level1(&plain);
+        let comp_len = u32::try_from(compressed.len()).unwrap();
+        let aad = encode_cwds02_record_aad(
+            org_id,
+            cap_name,
+            "",
+            logical_size,
+            rec_idx,
+            offset,
+            chunk_size,
+            comp_len,
+            CWDS02_RECORD_DATA,
+            &digest,
+        )
+        .unwrap();
+        let nonce = derive_record_nonce(base_nonce, rec_idx);
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &compressed,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let mut rh = [0u8; CWDS02_RECORD_HEADER_BYTES];
+        rh[0..8].copy_from_slice(&offset.to_le_bytes());
+        rh[8..12].copy_from_slice(&chunk_size.to_le_bytes());
+        rh[12..16].copy_from_slice(&comp_len.to_le_bytes());
+        rh[16] = CWDS02_RECORD_DATA;
+        rh[17..49].copy_from_slice(&digest);
+        wire.extend_from_slice(&rh);
+        wire.extend_from_slice(&ct);
+        rec_idx += 1;
+    }
+
+    // Record 4..7: 3 contiguous ZERO records over [512 KiB..2 MiB) (1.5 MiB punched).
+    for i in 1..4u64 {
+        let offset = i * u64::from(chunk_size);
+        let zero_digest = [0u8; 32];
+        let aad = encode_cwds02_record_aad(
+            org_id,
+            cap_name,
+            "",
+            logical_size,
+            rec_idx,
+            offset,
+            chunk_size,
+            0,
+            CWDS02_RECORD_ZERO,
+            &zero_digest,
+        )
+        .unwrap();
+        let nonce = derive_record_nonce(base_nonce, rec_idx);
+        let tag = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: b"",
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let mut rh = [0u8; CWDS02_RECORD_HEADER_BYTES];
+        rh[0..8].copy_from_slice(&offset.to_le_bytes());
+        rh[8..12].copy_from_slice(&chunk_size.to_le_bytes());
+        rh[16] = CWDS02_RECORD_ZERO;
+        wire.extend_from_slice(&rh);
+        wire.extend_from_slice(&tag);
+        rec_idx += 1;
+    }
+
+    // Authenticated EOF sentinel.
+    let zero_digest = [0u8; 32];
+    let eof_aad = encode_cwds02_record_aad(
+        org_id,
+        cap_name,
+        "",
+        logical_size,
+        rec_idx,
+        logical_size,
+        0,
+        0,
+        CWDS02_RECORD_EOF,
+        &zero_digest,
+    )
+    .unwrap();
+    let eof_nonce = derive_record_nonce(base_nonce, rec_idx);
+    let eof_tag = cipher
+        .encrypt(
+            Nonce::from_slice(&eof_nonce),
+            Payload {
+                msg: b"",
+                aad: &eof_aad,
+            },
+        )
+        .unwrap();
+    let mut eof_hdr = [0u8; CWDS02_RECORD_HEADER_BYTES];
+    eof_hdr[0..8].copy_from_slice(&logical_size.to_le_bytes());
+    eof_hdr[16] = CWDS02_RECORD_EOF;
+    wire.extend_from_slice(&eof_hdr);
+    wire.extend_from_slice(&eof_tag);
+
+    let stats = hydrate_sparse_disk_from_reader_with_parent(
+        Cursor::new(&wire),
+        &dst,
+        org_id,
+        cap_name,
+        &dek,
+        None,
+        None,
+    )
+    .expect("hydrate CWDS02 with ZERO records");
+    assert_eq!(stats.logical_size_bytes, logical_size);
+
+    let meta = fs::metadata(&dst).expect("stat dst");
+    assert_eq!(meta.len(), logical_size);
+    // Only the first 512 KiB remains allocated; the 1.5 MiB punched region must
+    // not remain allocated on disk.
+    let allocated_bytes = meta.blocks() * 512;
+    assert!(
+        allocated_bytes <= 1024 * 1024,
+        "expected punched CWDS02 image to hold <= 1 MiB allocated, got {allocated_bytes} bytes"
+    );
+
+    let dst_file = File::open(&dst).expect("open dst");
+    let mut kept = [0u8; 4096];
+    let mut punched = [0xFFu8; 4096];
+    dst_file.read_exact_at(&mut kept, 0).expect("read kept");
+    dst_file
+        .read_exact_at(&mut punched, 1024 * 1024)
+        .expect("read punched");
+    assert!(kept.iter().all(|&b| b == 0x77));
+    assert!(punched.iter().all(|&b| b == 0x00));
+}

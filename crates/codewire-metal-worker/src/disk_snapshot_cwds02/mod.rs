@@ -46,6 +46,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use rand::RngCore as _;
 use sha2::{Digest as _, Sha256};
 
+use crate::disk_io::{HolePunchCoalescer, punch_hole_or_zero};
 use crate::disk_snapshot_r2::{
     HashingReader, HashingWriter, HydratedDiskStats, MAX_DISK_CHUNK_BYTES, MAX_LOGICAL_DISK_BYTES,
     MIN_DISK_CHUNK_BYTES, derive_record_nonce, is_all_zero,
@@ -1062,6 +1063,7 @@ fn hydrate_cwds02_records<R: Read>(
 
     let mut record_index: u32 = 0;
     let mut rec_hdr = [0u8; CWDS02_RECORD_HEADER_BYTES];
+    let mut pending_holes = HolePunchCoalescer::default();
 
     loop {
         match reader.read_exact(&mut rec_hdr) {
@@ -1128,6 +1130,7 @@ fn hydrate_cwds02_records<R: Read>(
                         "CWDS02 EOF sentinel had non-empty payload".into(),
                     ));
                 }
+                pending_holes.flush_to(dst_file).map_err(WorkerError::Io)?;
                 break;
             }
             CWDS02_RECORD_DATA => {
@@ -1184,6 +1187,7 @@ fn hydrate_cwds02_records<R: Read>(
                         "CWDS02 record {record_index} keyed content digest mismatch"
                     )));
                 }
+                pending_holes.flush_to(dst_file).map_err(WorkerError::Io)?;
                 dst_file
                     .write_all_at(&plaintext, disk_offset)
                     .map_err(WorkerError::Io)?;
@@ -1246,6 +1250,7 @@ fn hydrate_cwds02_records<R: Read>(
                         )));
                     }
                 }
+                pending_holes.flush_to(dst_file).map_err(WorkerError::Io)?;
                 dst_file
                     .write_all_at(&buf, disk_offset)
                     .map_err(WorkerError::Io)?;
@@ -1282,6 +1287,11 @@ fn hydrate_cwds02_records<R: Read>(
                             "CWDS02 ZERO AEAD authentication failed at record {record_index}"
                         ))
                     })?;
+                if let Some((hole_off, hole_len)) =
+                    pending_holes.push(disk_offset, u64::from(plaintext_len))
+                {
+                    punch_hole_or_zero(dst_file, hole_off, hole_len).map_err(WorkerError::Io)?;
+                }
             }
             other => {
                 return Err(WorkerError::EpochFencingViolation(format!(

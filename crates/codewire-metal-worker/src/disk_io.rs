@@ -18,8 +18,10 @@ use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
+#[cfg(unix)]
+use std::os::unix::fs::FileExt as _;
 #[cfg(target_os = "linux")]
-use std::os::unix::fs::{FileExt as _, FileTypeExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd as _;
 
@@ -367,6 +369,114 @@ fn is_in_memory_fs(file: &File) -> bool {
     // `f_type` and `TMPFS_MAGIC` widths vary across Linux targets (FFI type).
     let fs_type = stat.f_type as libc::c_long;
     fs_type == (libc::TMPFS_MAGIC as libc::c_long) || fs_type == RAMFS_MAGIC
+}
+
+/// Buffer size used by the `write_all_at` zero-fill fallback when
+/// `FALLOC_FL_PUNCH_HOLE` is unsupported.
+const ZERO_FALLBACK_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Deallocate `[offset, offset + len)` on `file` via Linux
+/// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`, falling back to
+/// writing explicit zeros (`write_all_at`) only when the filesystem or device
+/// does not support hole-punching (`EOPNOTSUPP` / `ENOSYS` or non-Linux).
+///
+/// Returns `Ok(true)` when the kernel accepted `FALLOC_FL_PUNCH_HOLE`, or
+/// `Ok(false)` when the zero-write fallback was used.
+pub fn punch_hole_or_zero(file: &File, offset: u64, len: u64) -> io::Result<bool> {
+    if len == 0 {
+        return Ok(true);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let off = libc::off_t::try_from(offset).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "hole-punch offset overflow")
+        })?;
+        let length = libc::off_t::try_from(len).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "hole-punch length overflow")
+        })?;
+        let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+        loop {
+            // SAFETY: `file` is a live open descriptor; `fallocate` takes only
+            // scalar arguments and dereferences no pointers.
+            let rc = unsafe { libc::fallocate(file.as_raw_fd(), mode, off, length) };
+            if rc == 0 {
+                return Ok(true);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS)) {
+                write_zeros_at(file, offset, len)?;
+                return Ok(false);
+            }
+            return Err(err);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        write_zeros_at(file, offset, len)?;
+        Ok(false)
+    }
+}
+
+fn write_zeros_at(file: &File, offset: u64, len: u64) -> io::Result<()> {
+    let zeros = [0u8; ZERO_FALLBACK_CHUNK_BYTES];
+    let mut pos = offset;
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "zero-write offset overflow"))?;
+    while pos < end {
+        let chunk = usize::try_from(end - pos)
+            .unwrap_or(ZERO_FALLBACK_CHUNK_BYTES)
+            .min(ZERO_FALLBACK_CHUNK_BYTES);
+        file.write_all_at(&zeros[..chunk], pos)?;
+        pos = pos.saturating_add(u64::try_from(chunk).unwrap_or(0));
+    }
+    Ok(())
+}
+
+/// Coalesces contiguous zero ranges before issuing a single
+/// `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)` syscall.
+#[derive(Debug, Default)]
+pub struct HolePunchCoalescer {
+    pending: Option<(u64, u64)>,
+}
+
+impl HolePunchCoalescer {
+    /// Queue `[offset, offset + len)`. If this range is not contiguous with the
+    /// currently buffered range, returns the previous `(offset, len)` range to
+    /// flush before buffering the new one.
+    pub fn push(&mut self, offset: u64, len: u64) -> Option<(u64, u64)> {
+        if len == 0 {
+            return None;
+        }
+        if let Some((start, cur_len)) = self.pending {
+            if start.checked_add(cur_len) == Some(offset)
+                && let Some(merged_len) = cur_len.checked_add(len)
+            {
+                self.pending = Some((start, merged_len));
+                return None;
+            }
+            self.pending = Some((offset, len));
+            return Some((start, cur_len));
+        }
+        self.pending = Some((offset, len));
+        None
+    }
+
+    /// Take the currently buffered `(offset, len)` range, if any.
+    pub fn take(&mut self) -> Option<(u64, u64)> {
+        self.pending.take()
+    }
+
+    /// Flush any buffered range directly to `file` via [`punch_hole_or_zero`].
+    pub fn flush_to(&mut self, file: &File) -> io::Result<Option<bool>> {
+        match self.pending.take() {
+            Some((offset, len)) => punch_hole_or_zero(file, offset, len).map(Some),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Returns Cloud Hypervisor `--disk` direct-I/O option prefix for `disk_path`.

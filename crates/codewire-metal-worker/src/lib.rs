@@ -56,6 +56,7 @@ pub mod memory_budget_metrics;
 pub mod migration;
 pub mod migration_disk;
 pub mod migration_disk_diff;
+pub mod migration_disk_manifest;
 pub mod migration_tunnel;
 pub mod mtls;
 pub mod net_egress;
