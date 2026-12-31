@@ -960,13 +960,16 @@ tag_line="$(grep -n 'kvm-device-plugin-image-tag.sh tag' <<<"$plugin_sign_job" |
   ((source_check_line < sign_line && sign_line < tag_line)) ||
   fail 'the device plugin sign job does not check the source tag, then sign, then tag, in that order'
 # The parallel bare-metal Talos worker image (cw-metal-worker, #8109) is built
-# and signed on the run that holds the delivery turn, never delivered, and
-# signed only after main CI's verdict, as the build reported it. It waits for
-# publish-runtime-images so it does not compete with the runtime image builds
-# for the trusted BuildKit builder's two parallel slots.
+# and signed on the run that holds the delivery turn, and signed only after
+# main CI's verdict, as the build reported it. Because it consumes nothing from
+# publish-runtime-images and publish-release-manifest waits for its sign job,
+# it starts in parallel right after dev-delivery-turn.
 [[ -n "$metal_worker_build_job" && -n "$metal_worker_sign_job" ]] || fail 'the metal-worker build or sign job is missing'
-grep -Fxq '    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images]' <<<"$metal_worker_build_job" ||
-  fail 'the metal-worker build does not wait for publish-runtime-images'
+grep -Fxq '    needs: [deploy-selection, dev-delivery-turn]' <<<"$metal_worker_build_job" ||
+  fail 'the metal-worker build does not start right after deploy-selection and dev-delivery-turn'
+if grep -E '^    needs:.*publish-runtime-images' <<<"$metal_worker_build_job"; then
+  fail 'the metal-worker build must not serialize behind publish-runtime-images'
+fi
 grep -Fq "needs.dev-delivery-turn.outputs.turn == 'go'" <<<"$metal_worker_build_job" ||
   fail 'the metal-worker build runs on a commit that does not hold the delivery turn'
 grep -Fq "scripts/ci/images/check-fp-reuse.sh metal-worker" <<<"$metal_worker_build_job" ||
