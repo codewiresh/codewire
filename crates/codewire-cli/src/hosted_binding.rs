@@ -975,7 +975,7 @@ const INLINE_BINDING_CLOCK_SKEW_SECS: i64 = 60;
 /// Result of binding either via verified inline vsock payload (`from_inline = true`)
 /// or via the standard `BindWorkspace` HTTPS RPC (`from_inline = false`).
 #[cfg(target_os = "linux")]
-pub(crate) struct InlineBindResult {
+pub(crate) struct InlineBindResult<K = codewire_workspace_access::daemon_access::PendingHostKey> {
     pub bound: BoundWorkspace,
     /// When a pre-booted warm standby adopted orchestration's `claim_uid` from
     /// a verified `SignedInlineBinding`, carries the adopted Pod UID.
@@ -984,7 +984,7 @@ pub(crate) struct InlineBindResult {
     /// SSH host key generated strictly after projected tenant tokens arrived on
     /// disk (post-CRNG reseed on golden snapshot restore) so pre-booted golden
     /// snapshots never freeze a shared host private key in RAM (#8109).
-    pub bind_host_key: Option<codewire_workspace_access::daemon_access::PendingHostKey>,
+    pub bind_host_key: Option<K>,
     /// Optional open in-VM Unix socket connected from guest PID 1 when the
     /// `SignedInlineBinding` was pushed over `inline-bind.sock`, allowing
     /// `cw-daemon` to reply directly with `InlineBindAckFile` without tmpfs
@@ -1322,16 +1322,15 @@ async fn read_inline_binding_from_socket_stream(
 /// or freeze an SSH host private key in RAM before tenant activation and CRNG
 /// reseed.
 #[cfg(target_os = "linux")]
-pub(crate) async fn bind_until_accepted_with_inline(
+pub(crate) async fn bind_until_accepted_with_inline<K>(
     client: &BindingClient,
     config: &WorkspaceBindingConfig,
     pubkey_hex: Option<&str>,
     allow_pod_uid_adoption: bool,
     inline_socket: Option<&InlineBindSocket>,
-    mut prepare_host_key: impl FnMut()
-        -> Option<codewire_workspace_access::daemon_access::PendingHostKey>,
+    mut prepare_host_key: impl FnMut() -> Option<K>,
     mut on_inline_fallback: impl FnMut(),
-) -> InlineBindResult {
+) -> InlineBindResult<K> {
     let timing = client.timing;
     let mut backoff = timing.initial_backoff;
     let mut attempts = 0_u64;

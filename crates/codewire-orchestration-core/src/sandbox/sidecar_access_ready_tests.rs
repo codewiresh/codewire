@@ -164,31 +164,68 @@ async fn proxy_eof_before_guest_ssh_bind_retries_fast_instead_of_polling() {
     );
 }
 
-/// Presenting a different host key must remain a `ProbeFailure::Key` failure
-/// and fail closed without ever succeeding.
+/// Presenting a different host key must classify as a deterministic
+/// `ProbeFailure::HostKeyMismatch` on the same Pod, fail fast instead of
+/// waiting out the full readiness timeout, and remain a retryable
+/// `ProbeFailure::Key` when the dialed Pod UID differs from the recorded one.
 #[tokio::test]
 async fn wrong_host_key_still_classifies_as_key_failure_and_refuses() {
+    let key_line = host_key(21).public_key().to_openssh().unwrap();
     assert!(matches!(
-        classify_handshake_error(russh::Error::Disconnect),
+        classify_handshake_error(
+            russh::Error::Disconnect,
+            Some(POD_UID.to_owned()),
+            key_line.clone(),
+            true,
+        ),
         ProbeFailure::Transport(_)
     ));
     assert!(matches!(
-        classify_handshake_error(russh::Error::HUP),
+        classify_handshake_error(
+            russh::Error::HUP,
+            Some(POD_UID.to_owned()),
+            key_line.clone(),
+            true,
+        ),
         ProbeFailure::Transport(_)
     ));
     assert!(matches!(
-        classify_handshake_error(russh::Error::IO(std::io::Error::new(
-            std::io::ErrorKind::ConnectionReset,
-            "reset",
-        ))),
+        classify_handshake_error(
+            russh::Error::IO(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "reset",
+            )),
+            Some(POD_UID.to_owned()),
+            key_line.clone(),
+            true,
+        ),
         ProbeFailure::Transport(_)
     ));
     assert!(matches!(
-        classify_handshake_error(russh::Error::UnknownKey),
+        classify_handshake_error(
+            russh::Error::UnknownKey,
+            Some(POD_UID.to_owned()),
+            key_line.clone(),
+            true,
+        ),
+        ProbeFailure::HostKeyMismatch { .. }
+    ));
+    assert!(matches!(
+        classify_handshake_error(
+            russh::Error::UnknownKey,
+            Some(POD_UID.to_owned()),
+            key_line.clone(),
+            false,
+        ),
         ProbeFailure::Key(_)
     ));
     assert!(matches!(
-        classify_handshake_error(russh::Error::WrongServerSig),
+        classify_handshake_error(
+            russh::Error::WrongServerSig,
+            Some(POD_UID.to_owned()),
+            key_line,
+            true,
+        ),
         ProbeFailure::Key(_)
     ));
 
@@ -237,18 +274,31 @@ async fn wrong_host_key_still_classifies_as_key_failure_and_refuses() {
         host_keys: &host_keys,
     };
 
+    // Use a long 10s timeout to prove confirmed UnknownKey fails fast instead
+    // of hanging for the full readiness budget.
+    let started = Instant::now();
     let error = client
-        .wait_for_workspace_access_ready_with(probe, Duration::from_millis(250), wakeups)
+        .wait_for_workspace_access_ready_with(probe, Duration::from_secs(10), wakeups)
         .await
         .expect_err("wrong host key must be refused");
+    let elapsed = started.elapsed();
     server.abort();
     assert!(
-        error.to_string().contains("recorded host key"),
-        "timeout must preserve the recorded host key reason: {error}"
+        is_host_key_mismatch(&error),
+        "confirmed UnknownKey on the recorded Pod must return HostKeyMismatchError: {error:#}"
     );
     assert!(
-        wrong_key_reads.load(Ordering::SeqCst) >= 2,
-        "key failures must invalidate the cached host key and re-read Postgres"
+        error.to_string().contains("recorded host key"),
+        "error must preserve the recorded host key reason: {error}"
+    );
+    assert_eq!(
+        wrong_key_reads.load(Ordering::SeqCst),
+        HOST_KEY_MISMATCH_CONFIRM_ATTEMPTS,
+        "mismatch guard must re-read Postgres once to confirm before failing fast"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "confirmed host-key mismatch must fail fast instead of waiting out the 10s timeout (took {elapsed:?})"
     );
 }
 

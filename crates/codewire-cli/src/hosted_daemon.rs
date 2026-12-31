@@ -216,16 +216,27 @@ pub(crate) async fn run_bound_hosted_daemon_with(
         let inline_socket = (!measured && preboot_standby && inline_binding_pubkey.is_some())
             .then(|| hosted_binding::InlineBindSocket::bind(&paths.state_directory))
             .flatten();
+        // Keep a lazily generated `PendingHostKey` alive across
+        // `bind_with_check_and_pause` idle-pause / resume retries: if
+        // `WARM_IDLE_PAUSE_GRACE` or `WARM_RESUME_BIND_GRACE` drops an
+        // in-flight `BindWorkspace` RPC after orchestration already recorded
+        // its write-once SSH host key for this Pod, the resumed `BindWorkspace`
+        // attempt must present and adopt the exact same key instead of
+        // generating a conflicting replacement.
+        let pending_bind_host_key = std::sync::Mutex::new(
+            None::<std::sync::Arc<codewire_workspace_access::daemon_access::PendingHostKey>>,
+        );
         let bound_and_check = bind_with_check_and_pause(
             || {
                 let fallback_tx = fallback_tx.clone();
+                let pending_bind_host_key = &pending_bind_host_key;
                 hosted_binding::bind_until_accepted_with_inline(
                     &client,
                     &config,
                     inline_binding_pubkey.as_deref(),
                     preboot_standby,
                     inline_socket.as_ref(),
-                    || prepare_bind_host_key(&paths, &client),
+                    || prepare_bind_host_key(&paths, &client, pending_bind_host_key),
                     move || {
                         let _ = fallback_tx.send(hosted_egress::EgressActivation::Fallback);
                     },
@@ -237,6 +248,7 @@ pub(crate) async fn run_bound_hosted_daemon_with(
             pause_unbound,
         )
         .await?;
+        drop(pending_bind_host_key);
         drop(inline_socket);
         bound_and_check
     };
@@ -613,19 +625,34 @@ async fn submit_confidential_attestation_if_present(client: &hosted_binding::Bin
 
 /// A host key for the bind to record in its own round trip (#6790), sent
 /// with every bind attempt. Only the private half stays here, in memory
-/// until the bind is accepted; nothing listens with it before then. A daemon
-/// restarted in its Pod already has a key and sends none.
+/// until the bind is accepted; nothing listens with it before then. Reuses the
+/// same pending key across idle-pause / resume retries in
+/// [`bind_with_check_and_pause`] so a dropped `BindWorkspace` RPC that already
+/// recorded its key in orchestration never leaves the resumed daemon serving a
+/// different key. A daemon restarted in its Pod already has a key and sends
+/// none.
 #[cfg(target_os = "linux")]
 fn prepare_bind_host_key(
     paths: &codewire_daemon::hosted_state::HostedStatePaths,
     client: &hosted_binding::BindingClient,
-) -> Option<codewire_workspace_access::daemon_access::PendingHostKey> {
+    cached: &std::sync::Mutex<
+        Option<std::sync::Arc<codewire_workspace_access::daemon_access::PendingHostKey>>,
+    >,
+) -> Option<std::sync::Arc<codewire_workspace_access::daemon_access::PendingHostKey>> {
     use codewire_workspace_access::daemon_access::{HostKeyStore, PendingHostKey};
+    let mut guard = cached
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = guard.as_ref() {
+        client.set_bind_host_key(existing.public_key_line());
+        return Some(std::sync::Arc::clone(existing));
+    }
     if HostKeyStore::new(&paths.state_directory).has_any_key() {
         return None;
     }
-    let key = PendingHostKey::generate();
+    let key = std::sync::Arc::new(PendingHostKey::generate());
     client.set_bind_host_key(key.public_key_line());
+    *guard = Some(std::sync::Arc::clone(&key));
     Some(key)
 }
 
@@ -636,12 +663,12 @@ fn prepare_bind_host_key(
 fn keep_bind_host_key(
     paths: &codewire_daemon::hosted_state::HostedStatePaths,
     bound: &hosted_binding::BoundWorkspace,
-    key: Option<codewire_workspace_access::daemon_access::PendingHostKey>,
+    key: Option<std::sync::Arc<codewire_workspace_access::daemon_access::PendingHostKey>>,
 ) -> Option<String> {
     use codewire_workspace_access::daemon_access::HostKeyStore;
     let key = key.filter(|_| bound.host_key_recorded)?;
     match HostKeyStore::new(&paths.state_directory)
-        .adopt(bound.binding.operation_generation(), &key)
+        .adopt(bound.binding.operation_generation(), key.as_ref())
     {
         Ok(()) => Some(key.public_key_line()),
         Err(error) => {
@@ -657,12 +684,12 @@ fn keep_bind_host_key(
 fn adopt_inline_bind_host_key(
     paths: &codewire_daemon::hosted_state::HostedStatePaths,
     bound: &hosted_binding::BoundWorkspace,
-    key: Option<codewire_workspace_access::daemon_access::PendingHostKey>,
+    key: Option<std::sync::Arc<codewire_workspace_access::daemon_access::PendingHostKey>>,
 ) -> Option<String> {
     use codewire_workspace_access::daemon_access::HostKeyStore;
     let key = key?;
     match HostKeyStore::new(&paths.state_directory)
-        .adopt(bound.binding.operation_generation(), &key)
+        .adopt(bound.binding.operation_generation(), key.as_ref())
     {
         Ok(()) => Some(key.public_key_line()),
         Err(error) => {
@@ -1612,5 +1639,71 @@ mod tests {
         assert!(!super::should_defer_inline_bind_ack(true, true, false));
         // Without inline activation or prior self-check, do not defer.
         assert!(!super::should_defer_inline_bind_ack(false, false, false));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn bind_host_key_is_reused_across_warm_idle_pause_and_resume() {
+        use codewire_daemon::hosted_state::HostedStatePaths;
+        use codewire_workspace_access::daemon_access::PendingHostKey;
+
+        let root = tempfile::tempdir().unwrap();
+        let paths = HostedStatePaths::under(root.path());
+        let cert_pem = rcgen::generate_simple_self_signed(vec!["binding.test".into()])
+            .unwrap()
+            .cert
+            .pem();
+        let roots_path = root.path().join("roots.pem");
+        std::fs::write(&roots_path, cert_pem).unwrap();
+        let token_path = root.path().join("token");
+        std::fs::write(&token_path, "synthetic-binding-token").unwrap();
+
+        let client = crate::hosted_binding::BindingClient::new(
+            "https://binding.test:8087",
+            crate::hosted_binding::BindingRoots::Mounted(&roots_path),
+            &token_path,
+            crate::hosted_binding::BindTiming::default(),
+        )
+        .unwrap();
+
+        let pending_bind_host_key = std::sync::Mutex::new(None::<Arc<PendingHostKey>>);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen_public_keys = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let attempts_cb = Arc::clone(&attempts);
+        let seen_cb = Arc::clone(&seen_public_keys);
+
+        let (final_key, pending) = bind_with_check_and_pause(
+            || {
+                let attempt = attempts_cb.fetch_add(1, Ordering::SeqCst);
+                let key = super::prepare_bind_host_key(&paths, &client, &pending_bind_host_key)
+                    .expect("fresh warm Pod must prepare a pending host key");
+                seen_cb.lock().unwrap().push(key.public_key_line());
+                async move {
+                    if attempt == 0 {
+                        // Simulate WARM_IDLE_PAUSE_GRACE expiring while the
+                        // first BindWorkspace RPC (carrying key A) is in flight.
+                        std::future::pending::<Arc<PendingHostKey>>().await
+                    } else {
+                        key
+                    }
+                }
+            },
+            async { Ok("egress-ok") },
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Some(|| async { WarmPauseOutcome::Paused }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(pending.finish().await.unwrap(), "egress-ok");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let keys = seen_public_keys.lock().unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(
+            keys[0], keys[1],
+            "resumed BindWorkspace must reuse the exact same PendingHostKey instead of regenerating a conflicting key"
+        );
+        assert_eq!(final_key.public_key_line(), keys[0]);
     }
 }

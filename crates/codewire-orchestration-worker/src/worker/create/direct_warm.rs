@@ -508,24 +508,32 @@ async fn execute_leased_direct_warm_create(
         }
     };
 
-    let (proven_pod_uid, gateway_elapsed, daemon_read, post_bind_access) =
-        if leased.binding_precommitted {
-            notify_precommitted_binding_and_prove(
-                ctx, authority, &placement, intent, env, &leased, profile,
-            )
-            .await?
-        } else {
-            commit_binding_and_prove(
-                ctx,
-                authority,
-                &placement,
-                intent,
-                &leased,
-                profile,
-                patched_pod_broker,
-            )
-            .await?
-        };
+    let prove_result = if leased.binding_precommitted {
+        notify_precommitted_binding_and_prove(
+            ctx, authority, &placement, intent, env, &leased, profile,
+        )
+        .await
+    } else {
+        commit_binding_and_prove(
+            ctx,
+            authority,
+            &placement,
+            intent,
+            &leased,
+            profile,
+            patched_pod_broker,
+        )
+        .await
+    };
+    let (proven_pod_uid, gateway_elapsed, daemon_read, post_bind_access) = match prove_result {
+        Ok(proven) => proven,
+        Err(error) if env.never_ran && crate::sandbox::sidecar::is_host_key_mismatch(&error) => {
+            retire_poisoned_direct_warm_slot(ctx, kube, authority, env_id, &leased.slot, &error)
+                .await?;
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
 
     let handover = finalize_direct_create(
         authority,
@@ -556,6 +564,118 @@ async fn execute_leased_direct_warm_create(
     }
 
     Ok(handover)
+}
+
+/// Retires a freshly leased direct warm-Pod slot that hit a deterministic SSH
+/// host-key mismatch (`Unknown server key`) before TX3: releases its workspace
+/// binding, removes its mismatched host key and backend anchors under
+/// `authority`, deletes the poisoned Pod/PVC and `warm_pool_slots` row, and
+/// wakes the warm-pool reconciler so the caller can immediately recover on a
+/// healthy slot or cold create without stalling for 10 minutes.
+async fn retire_poisoned_direct_warm_slot(
+    ctx: &WorkerContext,
+    kube: &kube::Client,
+    authority: &ActivityAuthority,
+    env_id: &str,
+    slot: &WarmPoolSlotRow,
+    error: &anyhow::Error,
+) -> anyhow::Result<()> {
+    tracing::warn!(
+        env = env_id,
+        slot = %slot.pod_name,
+        pod_uid = %slot.pod_uid,
+        pool = %slot.pool_name,
+        error = %format!("{error:#}"),
+        "direct warm create: retiring poisoned warm-Pod slot after deterministic SSH host-key mismatch"
+    );
+
+    let mut tx = authority.pool().begin().await?;
+    authority
+        .lock_transaction_for_states(&mut tx, CREATE_MUTATION_STATES)
+        .await?;
+    sqlx::query(
+        r#"WITH rel_bind AS (
+               UPDATE sandbox_workspace_bindings
+                  SET released_at = now()
+                WHERE environment_id = $1
+                  AND pod_uid = $2
+                  AND released_at IS NULL
+           ),
+           del_key AS (
+               DELETE FROM sandbox_ssh_host_keys
+                WHERE environment_id = $1
+                  AND pod_uid = $2
+           )
+           UPDATE sandbox_environment_backend
+              SET sandbox_claim_name = NULL,
+                  sandbox_claim_uid = NULL,
+                  pod_name = NULL,
+                  pod_uid = NULL,
+                  pod_ip = NULL,
+                  workspace_pvc_name = NULL,
+                  workspace_pvc_uid = NULL,
+                  node_name = NULL,
+                  bound_at = NULL
+            WHERE environment_id = $1
+              AND sandbox_claim_uid = $2"#,
+    )
+    .bind(env_id)
+    .bind(&slot.pod_uid)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let delete_params = kube::api::DeleteParams::default();
+    let pods: Api<Pod> = Api::namespaced(kube.clone(), &slot.namespace);
+    if let Err(err) = pods.delete(&slot.pod_name, &delete_params).await
+        && !matches!(
+            &err,
+            kube::Error::Api(status) if status.is_not_found()
+        )
+    {
+        tracing::warn!(
+            env = env_id,
+            slot = %slot.pod_name,
+            pod_uid = %slot.pod_uid,
+            error = %err,
+            "direct warm create: failed to delete poisoned warm Pod"
+        );
+    }
+    if !slot.workspace_pvc_name.is_empty() {
+        let pvcs: Api<k8s_openapi::api::core::v1::PersistentVolumeClaim> =
+            Api::namespaced(kube.clone(), &slot.namespace);
+        if let Err(err) = pvcs.delete(&slot.workspace_pvc_name, &delete_params).await
+            && !matches!(
+                &err,
+                kube::Error::Api(status) if status.is_not_found()
+            )
+        {
+            tracing::warn!(
+                env = env_id,
+                pvc = %slot.workspace_pvc_name,
+                pod_uid = %slot.pod_uid,
+                error = %err,
+                "direct warm create: failed to delete poisoned warm PVC"
+            );
+        }
+    }
+    if let Err(err) =
+        sqlx::query("DELETE FROM warm_pool_slots WHERE pod_uid = $1 AND leased_environment_id = $2")
+            .bind(&slot.pod_uid)
+            .bind(env_id)
+            .execute(&ctx.pool_db)
+            .await
+    {
+        tracing::warn!(
+            env = env_id,
+            slot = %slot.pod_name,
+            pod_uid = %slot.pod_uid,
+            error = %err,
+            "direct warm create: failed to delete poisoned warm_pool_slots row"
+        );
+    }
+    notify_direct_pool_refill();
+    Ok(())
 }
 
 struct LeasedDirectSlot {

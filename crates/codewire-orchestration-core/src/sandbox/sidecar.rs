@@ -66,6 +66,32 @@ const ACCESS_REFUSED_RETRY_STEPS: [Duration; 12] = [
     Duration::from_millis(50),
 ];
 
+/// Consecutive confirmed `Unknown server key` handshakes against the same
+/// bound Pod and freshly re-read recorded host key before failing fast instead
+/// of waiting out the full readiness timeout.
+const HOST_KEY_MISMATCH_CONFIRM_ATTEMPTS: usize = 2;
+
+/// The bound Pod's SSH server presented a host key that does not match the
+/// write-once host key recorded for that Pod in `sandbox_ssh_host_keys`.
+///
+/// Because `sandbox_ssh_host_keys` is write-once per `pod_uid` and the daemon
+/// loads its host key once at startup, this mismatch is deterministic and
+/// cannot self-resolve on the same Pod.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("SSH key exchange with the recorded host key: {detail}")]
+pub struct HostKeyMismatchError {
+    pub pod_uid: Option<String>,
+    pub detail: String,
+}
+
+/// Returns `true` when `error` (or any source in its chain) is a confirmed
+/// [`HostKeyMismatchError`].
+pub fn is_host_key_mismatch(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<HostKeyMismatchError>())
+}
+
 /// What wakes an access readiness attempt early, and where the bound Pod is
 /// (#6790). Without either, attempts are paced by [`ACCESS_READY_POLL`] and
 /// read the Pod each time, as before.
@@ -106,7 +132,10 @@ impl AccessWakeups {
     /// ([`ACCESS_REFUSED_RETRY_STEPS`]) when the key is recorded and only the
     /// guest SSH listener is not ready yet.
     async fn pause(&mut self, last: &ProbeFailure) {
-        let key_missing = matches!(last, ProbeFailure::Key(_));
+        let key_missing = matches!(
+            last,
+            ProbeFailure::Key(_) | ProbeFailure::HostKeyMismatch { .. }
+        );
         if !key_missing && self.bound_pod().is_some() {
             tokio::time::sleep(self.next_transport_retry()).await;
             return;
@@ -246,9 +275,16 @@ enum AccessProbePath {
 }
 
 /// Why one access probe failed: on the host key (none recorded, or the
-/// daemon presented another), or before it reached the daemon at all.
+/// daemon presented another), a deterministic host-key mismatch on the exact
+/// recorded Pod, or before it reached the daemon at all.
 enum ProbeFailure {
     Key(anyhow::Error),
+    HostKeyMismatch {
+        pod_uid: Option<String>,
+        recorded_key: String,
+        detail: String,
+        error: anyhow::Error,
+    },
     Transport(anyhow::Error),
 }
 
@@ -269,6 +305,7 @@ fn access_probe_path(waited: Duration) -> AccessProbePath {
 #[derive(Clone)]
 pub(crate) struct PinnedHostKey {
     pod_uid: Option<String>,
+    raw_key: String,
     key: russh::keys::PublicKey,
 }
 
@@ -277,14 +314,18 @@ impl PinnedHostKey {
         env_id: &str,
         host_keys: &dyn HostKeyStore,
     ) -> anyhow::Result<Self> {
-        let (_, pod_uid, key) = host_keys
+        let (_, pod_uid, raw_key) = host_keys
             .current_host_key_with_pod(env_id)
             .await
             .map_err(|e| anyhow::anyhow!("read the recorded host key: {e}"))?
             .ok_or_else(|| anyhow::anyhow!("no host key is recorded for the bound Pod"))?;
-        let key = russh::keys::PublicKey::from_openssh(&key)
+        let key = russh::keys::PublicKey::from_openssh(&raw_key)
             .map_err(|_| anyhow::anyhow!("the recorded host key is not an OpenSSH key"))?;
-        Ok(Self { pod_uid, key })
+        Ok(Self {
+            pod_uid,
+            raw_key,
+            key,
+        })
     }
 }
 
@@ -524,6 +565,7 @@ impl SandboxClient {
         let mut key = None;
         let mut transport = None;
         let mut cached_host_key: Option<PinnedHostKey> = None;
+        let mut consecutive_mismatches: Option<(Option<String>, String, usize)> = None;
         let started = tokio::time::Instant::now();
         let ready = tokio::time::timeout(timeout, async {
             loop {
@@ -549,12 +591,50 @@ impl SandboxClient {
                     )))
                 });
                 let failure = match attempt {
-                    Ok(pod_uid) => return pod_uid,
+                    Ok(pod_uid) => return Ok(pod_uid),
                     Err(failure) => failure,
                 };
-                if matches!(failure, ProbeFailure::Key(_)) {
+                if matches!(
+                    failure,
+                    ProbeFailure::Key(_) | ProbeFailure::HostKeyMismatch { .. }
+                ) {
                     cached_host_key = None;
                 }
+                if let ProbeFailure::HostKeyMismatch {
+                    pod_uid,
+                    recorded_key,
+                    detail,
+                    error,
+                } = failure
+                {
+                    let count = match consecutive_mismatches.as_mut() {
+                        Some((prev_uid, prev_key, count))
+                            if *prev_uid == pod_uid && *prev_key == recorded_key =>
+                        {
+                            *count += 1;
+                            *count
+                        }
+                        _ => {
+                            consecutive_mismatches =
+                                Some((pod_uid.clone(), recorded_key.clone(), 1));
+                            1
+                        }
+                    };
+                    if count >= HOST_KEY_MISMATCH_CONFIRM_ATTEMPTS {
+                        return Err(anyhow::Error::new(HostKeyMismatchError { pod_uid, detail }));
+                    }
+                    let pause_failure = ProbeFailure::HostKeyMismatch {
+                        pod_uid,
+                        recorded_key,
+                        detail,
+                        error: anyhow::anyhow!(""),
+                    };
+                    wakeups.pause(&pause_failure).await;
+                    key = Some(error);
+                    transport = None;
+                    continue;
+                }
+                consecutive_mismatches = None;
                 wakeups.pause(&failure).await;
                 match failure {
                     ProbeFailure::Key(error) => {
@@ -562,19 +642,23 @@ impl SandboxClient {
                         transport = None;
                     }
                     ProbeFailure::Transport(error) => transport = Some(error),
+                    ProbeFailure::HostKeyMismatch { .. } => unreachable!(),
                 }
             }
         })
         .await;
-        ready.map_err(|_| match (transport.take(), key.take()) {
-            (Some(transport), Some(key)) => anyhow::anyhow!(
-                "workspace SSH access readiness timed out: {transport}, after {key}"
-            ),
-            (Some(error), None) | (None, Some(error)) => {
-                anyhow::anyhow!("workspace SSH access readiness timed out: {error}")
-            }
-            (None, None) => anyhow::anyhow!("workspace SSH access readiness timed out"),
-        })
+        match ready {
+            Ok(result) => result,
+            Err(_) => Err(match (transport.take(), key.take()) {
+                (Some(transport), Some(key)) => anyhow::anyhow!(
+                    "workspace SSH access readiness timed out: {transport}, after {key}"
+                ),
+                (Some(error), None) | (None, Some(error)) => {
+                    anyhow::anyhow!("workspace SSH access readiness timed out: {error}")
+                }
+                (None, None) => anyhow::anyhow!("workspace SSH access readiness timed out"),
+            }),
+        }
     }
 
     async fn pinned_key_exchange(
@@ -610,7 +694,7 @@ impl SandboxClient {
             let stream = direct_stream_to(&bound.pod_ip, probe.port, probe.connect_timeout)
                 .await
                 .map_err(ProbeFailure::Transport)?;
-            return finish_key_exchange(Box::new(stream), pinned)
+            return finish_key_exchange(Box::new(stream), pinned, Some(bound.pod_uid.as_str()))
                 .await
                 .map(|()| bound.pod_uid.clone());
         }
@@ -642,7 +726,8 @@ impl SandboxClient {
                 }
             }
         };
-        finish_key_exchange(stream, pinned).await?;
+        let dialed_uid = (!pod_uid.is_empty()).then_some(pod_uid.as_str());
+        finish_key_exchange(stream, pinned, dialed_uid).await?;
         Ok(pod_uid)
     }
 
@@ -689,8 +774,15 @@ where
 /// Classifies an SSH handshake error so an early proxy disconnect on a
 /// `standard` Pod's published `:2222` listener (closed before the guest daemon
 /// binds SSH) retries on the fast transport cadence instead of sleeping for
-/// [`ACCESS_READY_POLL`] waiting on an already-recorded host key.
-fn classify_handshake_error(error: russh::Error) -> ProbeFailure {
+/// [`ACCESS_READY_POLL`] waiting on an already-recorded host key, while
+/// `UnknownKey` on the exact Pod that recorded the key is surfaced as a
+/// deterministic [`ProbeFailure::HostKeyMismatch`].
+fn classify_handshake_error(
+    error: russh::Error,
+    pod_uid: Option<String>,
+    recorded_key: String,
+    same_pod: bool,
+) -> ProbeFailure {
     match error {
         russh::Error::Disconnect
         | russh::Error::HUP
@@ -699,6 +791,15 @@ fn classify_handshake_error(error: russh::Error) -> ProbeFailure {
         | russh::Error::Elapsed(_) => ProbeFailure::Transport(anyhow::anyhow!(
             "SSH transport closed before key exchange: {error}"
         )),
+        russh::Error::UnknownKey if same_pod => {
+            let detail = error.to_string();
+            ProbeFailure::HostKeyMismatch {
+                pod_uid,
+                recorded_key,
+                error: anyhow::anyhow!("SSH key exchange with the recorded host key: {detail}"),
+                detail,
+            }
+        }
         other => ProbeFailure::Key(anyhow::anyhow!(
             "SSH key exchange with the recorded host key: {other}"
         )),
@@ -710,10 +811,20 @@ fn classify_handshake_error(error: russh::Error) -> ProbeFailure {
 async fn finish_key_exchange(
     stream: Box<dyn AsyncReadWrite>,
     pinned: PinnedHostKey,
+    dialed_pod_uid: Option<&str>,
 ) -> Result<(), ProbeFailure> {
+    let recorded_pod_uid = pinned.pod_uid.clone();
+    let recorded_key = pinned.raw_key.clone();
+    let same_pod = match (recorded_pod_uid.as_deref(), dialed_pod_uid) {
+        (Some(recorded), Some(dialed)) => recorded == dialed,
+        // When the store does not carry a Pod UID (legacy/test stubs), treat
+        // the mismatch as deterministic for the current target.
+        (None, _) => true,
+        (Some(_), None) => false,
+    };
     let handle = russh::client::connect_stream(sidecar_ssh_config(), stream, pinned)
         .await
-        .map_err(classify_handshake_error)?;
+        .map_err(|err| classify_handshake_error(err, recorded_pod_uid, recorded_key, same_pod))?;
     // Proof is complete once the pinned key exchange succeeds; drop the handle
     // immediately instead of waiting on an extra disconnect round-trip.
     drop(handle);
@@ -1198,6 +1309,7 @@ mod tests {
         let key = PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]));
         let mut pinned = PinnedHostKey {
             pod_uid: None,
+            raw_key: key.public_key().to_openssh().unwrap(),
             key: key.public_key().clone(),
         };
         let public_key = key.public_key().clone().into();

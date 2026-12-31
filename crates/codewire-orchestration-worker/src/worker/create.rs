@@ -1469,9 +1469,30 @@ async fn run_environment_create(
                             {
                                 resume_direct_cold = true;
                             } else {
-                                anyhow::bail!(
-                                    "leased direct warm-Pod slot missing for environment {env_id}"
-                                );
+                                // `try_direct_warm_create` clears `sandbox_claim_name`
+                                // when it self-heals by retiring a poisoned warm-Pod
+                                // slot after a deterministic SSH host-key mismatch;
+                                // fall through to a fresh direct cold create instead
+                                // of failing the environment.
+                                let still_direct = sqlx::query_scalar::<_, Option<String>>(
+                                    "SELECT sandbox_claim_name \
+                                       FROM sandbox_environment_backend \
+                                      WHERE environment_id = $1",
+                                )
+                                .bind(env_id)
+                                .fetch_optional(&ctx.pool)
+                                .await?
+                                .flatten()
+                                .is_some_and(|name| {
+                                    crate::sandbox::direct_pool::is_direct_claim_name(&name)
+                                });
+                                if !still_direct {
+                                    direct_pool_missed = ctx.kube.is_some();
+                                } else {
+                                    anyhow::bail!(
+                                        "leased direct warm-Pod slot missing for environment {env_id}"
+                                    );
+                                }
                             }
                         }
                         Ok(None) => {
