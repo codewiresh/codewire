@@ -2447,15 +2447,26 @@ impl HostedGuestVmmBackend {
         }
     }
 
-    async fn check_nvme_pressure(&self, trigger: &'static str) {
+    async fn is_nvme_admission_pressured(&self, trigger: &'static str) -> bool {
         let evictor = self
             .nvme_evictor
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        if let Some(evictor) = evictor {
-            let _ = evictor.check_and_evict_if_pressured_async(trigger).await;
+        match evictor {
+            Some(evictor) => {
+                evictor
+                    .check_and_evict_if_pressured_async(trigger)
+                    .await
+                    .admission_denied
+            }
+            None => false,
         }
+    }
+
+    async fn check_nvme_pressure(&self, trigger: &'static str) {
+        // Best-effort pre-eviction for cache writes; admission gating is enforced separately.
+        let _ = self.is_nvme_admission_pressured(trigger).await;
     }
 
     fn cgroup_manager(&self) -> Option<Arc<dyn crate::cgroup::CgroupManager>> {
@@ -4631,6 +4642,15 @@ impl HostedGuestVmmBackend {
             if pressure_action == Some(crate::memory_budget::WarmPoolPressureAction::PauseRefill) {
                 tracing::warn!(
                     "pausing warm-pool standby refill: host cgroup RSS/PSI guardrail active"
+                );
+                let _ =
+                    tokio::time::timeout(WARM_POOL_RETRY_BACKOFF, pool.refill_notify.notified())
+                        .await;
+                continue;
+            }
+            if self.is_nvme_admission_pressured("warm_pool_refill").await {
+                tracing::warn!(
+                    "pausing warm-pool standby refill: host NVMe storage admission gate active"
                 );
                 let _ =
                     tokio::time::timeout(WARM_POOL_RETRY_BACKOFF, pool.refill_notify.notified())

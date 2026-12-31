@@ -813,3 +813,154 @@ fn admission_gate_fails_closed_when_statvfs_probe_errors() {
     assert!(report.probe_failed);
     assert_eq!(metrics.admission_rejections(), 1);
 }
+
+#[tokio::test]
+async fn async_live_restore_and_capture_hydrate_enforce_nvme_admission_gate() {
+    use crate::cgroup::InMemoryCgroupManager;
+    use crate::manager::{MetalVmManager, WorkerConfig};
+    use crate::netns::InMemoryNetnsManager;
+    use crate::types::{
+        CaptureClearingState, CaptureRecord, CaptureStageKind, CaptureVolumeMode, CreateVmRequest,
+        HydrateCaptureDiskR2Request, LaunchMode, VmResources,
+    };
+    use crate::vmm::InProcessVmmBackend;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let total = 100 * GIB;
+    // 88% used (12 GiB free) -> >85% admission gate active.
+    let probe = Arc::new(SimulatedFsProbe::new(total, 12 * GIB));
+    let config = NvmeEvictorConfig {
+        high_watermark_pct: 85,
+        low_watermark_pct: 75,
+        admission_reject_pct: 85,
+        min_free_bytes: 0,
+        poll_interval: Duration::from_secs(30),
+    };
+    let snapshot_root = dir.path().join("snapshots");
+    let worker_cfg = WorkerConfig {
+        node_name: "metal-node-nvme-bypass".into(),
+        state_root: dir.path().join("state"),
+        kernel_path: dir.path().join("vmlinux"),
+        snapshot_root: snapshot_root.clone(),
+        total_vcpus: 32,
+        total_memory_mib: 32_768,
+        max_vms: 32,
+        uid_base: 100_000,
+    };
+    let mgr = MetalVmManager::new(
+        worker_cfg,
+        Arc::new(InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        Arc::new(InProcessVmmBackend::new()),
+    )
+    .unwrap();
+    let evictor = Arc::new(NvmePressureEvictor::with_probe(
+        config,
+        vec![dir.path().join("state")],
+        Arc::clone(&probe) as Arc<dyn FsSpaceProbe>,
+        mgr.nvme_evictor_metrics(),
+    ));
+    let mgr = Arc::new(mgr.with_nvme_evictor(Arc::clone(&evictor)));
+
+    // 1. Async live-restore path in `create_vm_for_http_with_sync` must fail closed.
+    let async_restore_req = CreateVmRequest {
+        vm_id: "vm-async-restore-denied".into(),
+        environment_id: "env-async-restore".into(),
+        organization_id: "org-nvme".into(),
+        claim_uid: "claim-async-restore".into(),
+        operation_generation: 1,
+        resources: VmResources {
+            vcpus: 1,
+            memory_mib: 1_024,
+            disk_gib: 32,
+        },
+        launch_mode: LaunchMode::CaptureRestore {
+            capture_name: "cap-source".into(),
+            restore_generation: Some(1),
+        },
+        daemon_token: "d".repeat(48),
+        egress_token: "e".repeat(48),
+        sandbox_api_token: None,
+        image_digest: None,
+        image_ref: None,
+        virtual_ip: None,
+        tenant_vni: None,
+        migration_epoch: None,
+        dedicated_cpu: false,
+        inline_binding: None,
+        confidential: None,
+        nested_kvm: false,
+        volumes: Vec::new(),
+    };
+    let err = mgr
+        .create_vm_for_http_with_sync(async_restore_req, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, WorkerError::CapacityExhausted(_)),
+        "expected CapacityExhausted on async live-restore under >85% NVMe, got {err:?}"
+    );
+    assert_eq!(evictor.metrics().admission_rejections(), 1);
+
+    // 2. `hydrate_capture_disk_from_r2` for a missing capture must fail closed
+    //    before creating any staging directory.
+    let hydrate_req = HydrateCaptureDiskR2Request {
+        organization_id: "org-nvme".into(),
+        presigned_get_url: "https://example.invalid/capture.raw.zst.enc".into(),
+        dek_hex: zeroize::Zeroizing::new("a".repeat(64)),
+        expected_sha256_hex: None,
+        parent_capture_name: None,
+    };
+    let err = mgr
+        .hydrate_capture_disk_from_r2("cap-hydrate-denied", &hydrate_req)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, WorkerError::CapacityExhausted(_)),
+        "expected CapacityExhausted on R2 capture hydration under >85% NVMe, got {err:?}"
+    );
+    assert_eq!(evictor.metrics().admission_rejections(), 2);
+    if snapshot_root.exists() {
+        let staging_entries: Vec<_> = std::fs::read_dir(&snapshot_root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".staging-hydrate-")
+            })
+            .collect();
+        assert!(
+            staging_entries.is_empty(),
+            "denied hydration must not create staging directories"
+        );
+    }
+
+    // 3. Idempotent hydration of an already-present local `Kept` capture for
+    //    the same organization consumes no new NVMe space and still succeeds.
+    let existing_dir = snapshot_root.join("cap-existing");
+    std::fs::create_dir_all(&existing_dir).unwrap();
+    let existing_record = CaptureRecord {
+        capture_name: "cap-existing".into(),
+        source_vm_id: "vm-src".into(),
+        organization_id: "org-nvme".into(),
+        node_name: "metal-node-nvme-bypass".into(),
+        stage: CaptureStageKind::Kept,
+        volume_mode: CaptureVolumeMode::StandardVm,
+        size_bytes: 4096,
+        clearing_state: CaptureClearingState::Succeeded { report: None },
+        already_exists: false,
+        dm_thin_snapshot: false,
+    };
+    std::fs::write(
+        existing_dir.join("capture-meta.json"),
+        serde_json::to_vec(&existing_record).unwrap(),
+    )
+    .unwrap();
+    let hydrated = mgr
+        .hydrate_capture_disk_from_r2("cap-existing", &hydrate_req)
+        .await
+        .expect("already-present local capture should return idempotently even under pressure");
+    assert!(hydrated.already_exists);
+}

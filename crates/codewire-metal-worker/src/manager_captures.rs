@@ -1152,6 +1152,9 @@ impl MetalVmManager {
             return Ok(existing);
         }
 
+        self.enforce_nvme_admission_gate("capture_hydrate", "capture disk hydration")
+            .await?;
+
         crate::manager::ensure_snapshot_root_permissions(&self.config.snapshot_root)?;
         let staging_dir = self.config.snapshot_root.join(format!(
             ".staging-hydrate-{capture_name}-{}",
@@ -1381,11 +1384,8 @@ impl MetalVmManager {
         if !async_live_restore {
             return self.create_vm(req).await;
         }
-        if let Some(evictor) = &self.nvme_evictor {
-            let _ = evictor
-                .check_and_evict_if_pressured_async("vm_create")
-                .await;
-        }
+        self.enforce_nvme_admission_gate("vm_create", "new VM placement")
+            .await?;
         let manager = Arc::clone(self);
         let (prepared, guard) =
             self.prepare_create_vm(req, |vm_id| ProvisioningGuard::new(manager, vm_id))?;

@@ -20,9 +20,9 @@
 //!   budget (`budget`, default 2 s).
 
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
-use std::sync::PoisonError;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::stream::{self, StreamExt as _};
@@ -271,11 +271,19 @@ pub struct PeriodicFstrimReport {
     pub reclaimed_bytes_total: u64,
 }
 
+struct RawFstrimCandidate {
+    vm_id: String,
+    handle: VmmHandle,
+    last_fstrim_at: Option<Instant>,
+    last_io_sample: Option<(Instant, u64)>,
+}
+
 struct FstrimCandidate {
     vm_id: String,
     handle: VmmHandle,
     last_fstrim_at: Option<Instant>,
     last_io_sample: Option<(Instant, u64)>,
+    disk_path: Option<PathBuf>,
     allocated_disk_bytes: u64,
 }
 
@@ -288,7 +296,9 @@ fn allocated_file_bytes(path: &Path) -> u64 {
 }
 
 /// Returns `true` when measured virtio-blk write throughput between two
-/// counter samples exceeds `max_busy_write_bytes_per_sec`.
+/// counter samples exceeds `max_busy_write_bytes_per_sec`, or when no prior
+/// baseline sample exists yet (fail-closed so a VM is never trimmed blindly on
+/// its first observation pass).
 pub(crate) fn is_disk_io_busy(
     prev_sample: Option<(Instant, u64)>,
     now: Instant,
@@ -296,11 +306,11 @@ pub(crate) fn is_disk_io_busy(
     max_busy_write_bytes_per_sec: u64,
 ) -> bool {
     let Some((prev_at, prev_bytes)) = prev_sample else {
-        return false;
+        return true;
     };
     let elapsed = now.saturating_duration_since(prev_at);
     if elapsed.is_zero() {
-        return false;
+        return true;
     }
     let delta_bytes = current_write_bytes.saturating_sub(prev_bytes);
     let elapsed_ms = elapsed.as_millis().max(1);
@@ -309,6 +319,93 @@ pub(crate) fn is_disk_io_busy(
 }
 
 impl MetalVmManager {
+    fn collect_fstrim_candidates(
+        &self,
+        cfg: &PeriodicFstrimConfig,
+        now_mono: Instant,
+        now_utc: OffsetDateTime,
+        effective_cooldown: Duration,
+    ) -> Vec<RawFstrimCandidate> {
+        let min_age = time::Duration::try_from(cfg.min_vm_age).unwrap_or(time::Duration::MAX);
+        let mut raw_candidates = Vec::new();
+        for shard in &self.shards {
+            let guard = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            for slot in guard.values() {
+                let ShardSlot::Ready(vm) = slot else {
+                    continue;
+                };
+                if vm.record.phase != VmPhase::Running
+                    || vm.record.confidential
+                    || vm.stopping
+                    || vm.replacing
+                    || vm.pending_migration.is_some()
+                {
+                    continue;
+                }
+                let Some(handle) = vm.vmm.clone() else {
+                    continue;
+                };
+                if now_utc - vm.record.created_at < min_age {
+                    continue;
+                }
+                if let Some(last) = vm.last_fstrim_at
+                    && now_mono.saturating_duration_since(last) < effective_cooldown
+                {
+                    continue;
+                }
+                raw_candidates.push(RawFstrimCandidate {
+                    vm_id: vm.record.vm_id.clone(),
+                    handle,
+                    last_fstrim_at: vm.last_fstrim_at,
+                    last_io_sample: vm.last_fstrim_io_sample,
+                });
+            }
+        }
+        raw_candidates
+    }
+
+    async fn resolve_fstrim_disk_footprints(
+        &self,
+        raw_candidates: Vec<RawFstrimCandidate>,
+    ) -> Vec<FstrimCandidate> {
+        if raw_candidates.is_empty() {
+            return Vec::new();
+        }
+        // Keep synchronous `Path::exists()` and `symlink_metadata()` calls
+        // outside the shard `std::sync::Mutex` and off Tokio worker threads.
+        let vmm = Arc::clone(&self.vmm);
+        tokio::task::spawn_blocking(move || {
+            raw_candidates
+                .into_iter()
+                .map(|raw| {
+                    let disk_path = vmm.writable_disk_path(&raw.vm_id);
+                    let allocated_disk_bytes =
+                        disk_path.as_deref().map(allocated_file_bytes).unwrap_or(0);
+                    FstrimCandidate {
+                        vm_id: raw.vm_id,
+                        handle: raw.handle,
+                        last_fstrim_at: raw.last_fstrim_at,
+                        last_io_sample: raw.last_io_sample,
+                        disk_path,
+                        allocated_disk_bytes,
+                    }
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    fn record_fstrim_io_sample(&self, vm_id: &str, sample: (Instant, u64)) {
+        let mut shard = self
+            .shard_for(vm_id)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(ShardSlot::Ready(vm)) = shard.get_mut(vm_id) {
+            vm.last_fstrim_io_sample = Some(sample);
+        }
+    }
+
     /// Execute one bounded, low-impact periodic idle guest `fstrim` pass across
     /// eligible long-running non-confidential VMs (#9109).
     pub async fn run_periodic_fstrim_once(
@@ -336,48 +433,11 @@ impl MetalVmManager {
             cfg.per_vm_cooldown
         };
 
-        let mut candidates = Vec::new();
-        for shard in &self.shards {
-            let guard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-            for slot in guard.values() {
-                let ShardSlot::Ready(vm) = slot else {
-                    continue;
-                };
-                if vm.record.phase != VmPhase::Running
-                    || vm.record.confidential
-                    || vm.stopping
-                    || vm.replacing
-                    || vm.pending_migration.is_some()
-                {
-                    continue;
-                }
-                let Some(handle) = vm.vmm.clone() else {
-                    continue;
-                };
-                let age = now_utc - vm.record.created_at;
-                let min_age =
-                    time::Duration::try_from(cfg.min_vm_age).unwrap_or(time::Duration::MAX);
-                if age < min_age {
-                    continue;
-                }
-                if let Some(last) = vm.last_fstrim_at
-                    && now_mono.saturating_duration_since(last) < effective_cooldown
-                {
-                    continue;
-                }
-                let allocated_disk_bytes = self
-                    .vmm
-                    .writable_disk_path(&vm.record.vm_id)
-                    .map(|p| allocated_file_bytes(&p))
-                    .unwrap_or(0);
-                candidates.push(FstrimCandidate {
-                    vm_id: vm.record.vm_id.clone(),
-                    handle,
-                    last_fstrim_at: vm.last_fstrim_at,
-                    last_io_sample: vm.last_fstrim_io_sample,
-                    allocated_disk_bytes,
-                });
-            }
+        let raw_candidates =
+            self.collect_fstrim_candidates(cfg, now_mono, now_utc, effective_cooldown);
+        let mut candidates = self.resolve_fstrim_disk_footprints(raw_candidates).await;
+        if candidates.is_empty() {
+            return PeriodicFstrimReport::default();
         }
 
         // Prioritize largest sparse disks under NVMe pressure, and otherwise
@@ -394,61 +454,77 @@ impl MetalVmManager {
                     .then_with(|| b.allocated_disk_bytes.cmp(&a.allocated_disk_bytes))
             }
         });
-        candidates.truncate(cfg.max_vms_per_tick);
 
-        let candidates_considered = candidates.len();
-        if candidates_considered == 0 {
-            return PeriodicFstrimReport::default();
+        let mut report = PeriodicFstrimReport::default();
+        let mut idle_to_trim: Vec<(FstrimCandidate, (Instant, u64))> =
+            Vec::with_capacity(cfg.max_vms_per_tick);
+
+        // Filter out busy and unbaselined VMs BEFORE capping to
+        // `max_vms_per_tick` so busy VMs cannot starve idle VMs, and never trim
+        // on the first pass when `prev_sample == None`.
+        for cand in candidates {
+            report.candidates_considered += 1;
+            let sample_now = Instant::now();
+            let Ok(counters) = self.vmm.counters(&cand.vm_id, &cand.handle).await else {
+                continue;
+            };
+            let current_sample = (sample_now, counters.block_write_bytes);
+            if cand.last_io_sample.is_none() {
+                self.record_fstrim_io_sample(&cand.vm_id, current_sample);
+                continue;
+            }
+            if is_disk_io_busy(
+                cand.last_io_sample,
+                current_sample.0,
+                current_sample.1,
+                cfg.max_busy_write_bytes_per_sec,
+            ) {
+                report.skipped_busy_vms += 1;
+                self.periodic_fstrim_metrics.record_skipped_busy();
+                self.record_fstrim_io_sample(&cand.vm_id, current_sample);
+                continue;
+            }
+            idle_to_trim.push((cand, current_sample));
+            if idle_to_trim.len() >= cfg.max_vms_per_tick {
+                break;
+            }
+        }
+
+        if idle_to_trim.is_empty() {
+            return report;
         }
 
         enum TrimOutcome {
             Trimmed {
                 vm_id: String,
                 reclaimed_bytes: u64,
-                io_sample: Option<(Instant, u64)>,
-            },
-            SkippedBusy {
-                vm_id: String,
                 io_sample: (Instant, u64),
             },
             Failed {
                 vm_id: String,
-                io_sample: Option<(Instant, u64)>,
+                io_sample: (Instant, u64),
             },
         }
 
         let budget = cfg.budget;
-        let max_busy_bps = cfg.max_busy_write_bytes_per_sec;
-        let results: Vec<TrimOutcome> = stream::iter(candidates)
-            .map(|cand| async move {
-                let sample_now = Instant::now();
-                let current_io_sample = self
-                    .vmm
-                    .counters(&cand.vm_id, &cand.handle)
-                    .await
-                    .ok()
-                    .map(|c| (sample_now, c.block_write_bytes));
-                if let Some((at, write_bytes)) = current_io_sample
-                    && is_disk_io_busy(cand.last_io_sample, at, write_bytes, max_busy_bps)
-                {
-                    return TrimOutcome::SkippedBusy {
-                        vm_id: cand.vm_id,
-                        io_sample: (at, write_bytes),
-                    };
-                }
-
-                let disk_path = self.vmm.writable_disk_path(&cand.vm_id);
-                let before_bytes = disk_path.as_deref().map(allocated_file_bytes).unwrap_or(0);
-
+        let results: Vec<TrimOutcome> = stream::iter(idle_to_trim)
+            .map(|(cand, io_sample)| async move {
+                let before_bytes = cand.allocated_disk_bytes;
                 match self.vmm.trim_guest_filesystems(&cand.vm_id, budget).await {
                     Ok(()) => {
-                        let after_bytes =
-                            disk_path.as_deref().map(allocated_file_bytes).unwrap_or(0);
+                        let after_bytes = match cand.disk_path {
+                            Some(path) => {
+                                tokio::task::spawn_blocking(move || allocated_file_bytes(&path))
+                                    .await
+                                    .unwrap_or(0)
+                            }
+                            None => 0,
+                        };
                         let reclaimed_bytes = before_bytes.saturating_sub(after_bytes);
                         TrimOutcome::Trimmed {
                             vm_id: cand.vm_id,
                             reclaimed_bytes,
-                            io_sample: current_io_sample,
+                            io_sample,
                         }
                     }
                     Err(err) => {
@@ -459,7 +535,7 @@ impl MetalVmManager {
                         );
                         TrimOutcome::Failed {
                             vm_id: cand.vm_id,
-                            io_sample: current_io_sample,
+                            io_sample,
                         }
                     }
                 }
@@ -468,12 +544,7 @@ impl MetalVmManager {
             .collect()
             .await;
 
-        let mut report = PeriodicFstrimReport {
-            candidates_considered,
-            ..PeriodicFstrimReport::default()
-        };
         let finished_at = Instant::now();
-
         for outcome in results {
             match outcome {
                 TrimOutcome::Trimmed {
@@ -491,19 +562,6 @@ impl MetalVmManager {
                         .unwrap_or_else(PoisonError::into_inner);
                     if let Some(ShardSlot::Ready(vm)) = shard.get_mut(&vm_id) {
                         vm.last_fstrim_at = Some(finished_at);
-                        if let Some(sample) = io_sample {
-                            vm.last_fstrim_io_sample = Some(sample);
-                        }
-                    }
-                }
-                TrimOutcome::SkippedBusy { vm_id, io_sample } => {
-                    report.skipped_busy_vms += 1;
-                    self.periodic_fstrim_metrics.record_skipped_busy();
-                    let mut shard = self
-                        .shard_for(&vm_id)
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if let Some(ShardSlot::Ready(vm)) = shard.get_mut(&vm_id) {
                         vm.last_fstrim_io_sample = Some(io_sample);
                     }
                 }
@@ -518,9 +576,7 @@ impl MetalVmManager {
                         // Still advance last_fstrim_at so a persistently
                         // failing VM does not starve other VMs every tick.
                         vm.last_fstrim_at = Some(finished_at);
-                        if let Some(sample) = io_sample {
-                            vm.last_fstrim_io_sample = Some(sample);
-                        }
+                        vm.last_fstrim_io_sample = Some(io_sample);
                     }
                 }
             }

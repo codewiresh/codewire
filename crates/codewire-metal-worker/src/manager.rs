@@ -1794,27 +1794,8 @@ impl MetalVmManager {
                 self.config.node_name
             )));
         }
-        if let Some(evictor) = &self.nvme_evictor {
-            let report = evictor
-                .check_and_evict_if_pressured_async("vm_create")
-                .await;
-            if report.admission_denied {
-                self.notify_capacity_changed();
-                if report.probe_failed {
-                    return Err(WorkerError::CapacityExhausted(format!(
-                        "node {} NVMe statvfs admission probe failed; refusing new VM placement fail-closed",
-                        self.config.node_name,
-                    )));
-                }
-                return Err(WorkerError::CapacityExhausted(format!(
-                    "node {} NVMe storage pressured ({}% used, {} MiB free exceeds {}% admission gate after cache eviction); refusing new VM placement",
-                    self.config.node_name,
-                    report.after.used_percent(),
-                    report.after.available_bytes / (1024 * 1024),
-                    evictor.config().admission_reject_pct,
-                )));
-            }
-        }
+        self.enforce_nvme_admission_gate("vm_create", "new VM placement")
+            .await?;
         let warm_credit_key = self.warm_credit_key_for(&req);
         let (prepared, guard) = match self
             .prepare_create_vm(req.clone(), |vm_id| ProvisioningGuard::new(self, vm_id))

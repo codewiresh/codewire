@@ -582,6 +582,10 @@ pub struct NvmePressureEvictor {
     metrics: Arc<NvmeEvictorMetrics>,
 }
 
+fn is_admission_trigger(trigger: &str) -> bool {
+    matches!(trigger, "vm_create" | "capture_hydrate")
+}
+
 impl NvmePressureEvictor {
     pub fn new(
         config: NvmeEvictorConfig,
@@ -697,7 +701,7 @@ impl NvmePressureEvictor {
         }
         let Some((root, before)) = self.probe_most_pressured() else {
             self.metrics.set_disk_pressured(true);
-            if trigger == "vm_create" {
+            if is_admission_trigger(trigger) {
                 self.metrics.record_admission_rejection();
             }
             tracing::warn!(
@@ -716,7 +720,7 @@ impl NvmePressureEvictor {
         if !self.config.is_above_high_watermark(before) {
             let admission_denied = self.config.is_admission_pressured(before);
             self.metrics.set_disk_pressured(admission_denied);
-            if admission_denied && trigger == "vm_create" {
+            if admission_denied && is_admission_trigger(trigger) {
                 self.metrics.record_admission_rejection();
             }
             return PressureEvictionReport {
@@ -746,7 +750,7 @@ impl NvmePressureEvictor {
         if target_reclaim == 0 {
             let admission_denied = self.config.is_admission_pressured(before);
             self.metrics.set_disk_pressured(admission_denied);
-            if admission_denied && trigger == "vm_create" {
+            if admission_denied && is_admission_trigger(trigger) {
                 self.metrics.record_admission_rejection();
             }
             return PressureEvictionReport {
@@ -818,7 +822,7 @@ impl NvmePressureEvictor {
         self.metrics.record_space(after);
         let admission_denied = self.config.is_admission_pressured(after);
         self.metrics.set_disk_pressured(admission_denied);
-        if admission_denied && trigger == "vm_create" {
+        if admission_denied && is_admission_trigger(trigger) {
             self.metrics.record_admission_rejection();
         }
 
@@ -861,6 +865,38 @@ impl NvmePressureEvictor {
             reclaimed_bytes_total,
             per_tier,
         }
+    }
+}
+
+impl crate::manager::MetalVmManager {
+    /// Enforce the fail-closed NVMe `statvfs` admission gate before accepting
+    /// new disk-consuming work (`vm_create`, `capture_hydrate`).
+    pub(crate) async fn enforce_nvme_admission_gate(
+        &self,
+        trigger: &'static str,
+        refusal_target: &str,
+    ) -> Result<(), WorkerError> {
+        let Some(evictor) = &self.nvme_evictor else {
+            return Ok(());
+        };
+        let report = evictor.check_and_evict_if_pressured_async(trigger).await;
+        if report.admission_denied {
+            self.notify_capacity_changed();
+            if report.probe_failed {
+                return Err(WorkerError::CapacityExhausted(format!(
+                    "node {} NVMe statvfs admission probe failed; refusing {refusal_target} fail-closed",
+                    self.config.node_name,
+                )));
+            }
+            return Err(WorkerError::CapacityExhausted(format!(
+                "node {} NVMe storage pressured ({}% used, {} MiB free exceeds {}% admission gate after cache eviction); refusing {refusal_target}",
+                self.config.node_name,
+                report.after.used_percent(),
+                report.after.available_bytes / (1024 * 1024),
+                evictor.config().admission_reject_pct,
+            )));
+        }
+        Ok(())
     }
 }
 

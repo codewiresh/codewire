@@ -543,3 +543,125 @@ async fn standby_effective_footprint_uses_live_cgroup_rss_and_proportional_overh
 
     drop(standby);
 }
+
+#[tokio::test]
+async fn warm_pool_refill_pauses_under_nvme_admission_pressure_and_resumes_when_recovered() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use crate::nvme_evictor::{
+        FsSpaceProbe, FsSpaceStats, NvmeEvictorConfig, NvmeEvictorMetrics, NvmePressureEvictor,
+    };
+
+    struct MutableProbe {
+        total_bytes: u64,
+        available_bytes: AtomicU64,
+    }
+
+    impl FsSpaceProbe for MutableProbe {
+        fn probe(
+            &self,
+            _path: &std::path::Path,
+        ) -> Result<FsSpaceStats, crate::error::WorkerError> {
+            Ok(FsSpaceStats {
+                total_bytes: self.total_bytes,
+                available_bytes: self.available_bytes.load(Ordering::Acquire),
+            })
+        }
+        fn dev_id(&self, _path: &std::path::Path) -> Option<u64> {
+            Some(1)
+        }
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let tmp = TempDir::new().expect("tempdir");
+    let mut backend = test_hosted_backend(tmp.path());
+    let refill_semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+    backend.warm_pool = Some(Arc::new(super::WarmPoolState {
+        targets: vec![super::WarmPoolTarget {
+            shape: WarmPoolShape {
+                vcpus: 2,
+                memory_mib: 2_048,
+                disk_gib: 32,
+            },
+            count: 1,
+        }],
+        universal_enabled: true,
+        memory_cap: crate::memory_budget::WarmPoolMemoryCap {
+            max_memory_mib: None,
+            max_memory_percent: Some(100),
+        },
+        cow_working_set_mib: 128,
+        ready: Mutex::new(HashMap::new()),
+        in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
+        in_flight_standbys: Mutex::new(HashMap::new()),
+        refill_semaphore: Arc::clone(&refill_semaphore),
+        in_flight_done: tokio::sync::Notify::new(),
+        oci_lru_max: 0,
+        oci_lru_ttl: Duration::from_secs(600),
+        oci_targets: Mutex::new(VecDeque::new()),
+        paused: AtomicBool::new(false),
+        refill_notify: tokio::sync::Notify::new(),
+        uid_pool: Arc::new(crate::uid_pool::UidPool::new(210_000, 4).unwrap()),
+        next_seq: AtomicU64::new(1),
+    }));
+
+    // 88% used (12 GiB free) -> >85% NVMe admission gate active.
+    let probe = Arc::new(MutableProbe {
+        total_bytes: 100 * GIB,
+        available_bytes: AtomicU64::new(12 * GIB),
+    });
+    let evictor = Arc::new(NvmePressureEvictor::with_probe(
+        NvmeEvictorConfig {
+            high_watermark_pct: 85,
+            low_watermark_pct: 75,
+            admission_reject_pct: 85,
+            min_free_bytes: 0,
+            poll_interval: Duration::from_secs(30),
+        },
+        vec![tmp.path().to_path_buf()],
+        Arc::clone(&probe) as Arc<dyn FsSpaceProbe>,
+        Arc::new(NvmeEvictorMetrics::new().unwrap()),
+    ));
+    backend.set_nvme_evictor(evictor);
+    let backend = Arc::new(backend);
+
+    assert!(
+        backend
+            .is_nvme_admission_pressured("warm_pool_refill")
+            .await,
+        "88% NVMe usage must pause warm-pool refills"
+    );
+
+    let loop_task = tokio::spawn(Arc::clone(&backend).warm_pool_refill_loop());
+    // Wake the refill loop while NVMe is pressured and verify it stays paused
+    // without acquiring a refill permit or starting any standby boot.
+    if let Some(pool) = &backend.warm_pool {
+        pool.refill_notify.notify_one();
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(refill_semaphore.available_permits(), 1);
+    assert!(
+        backend
+            .warm_pool
+            .as_ref()
+            .unwrap()
+            .in_flight_standbys
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "warm-pool refill loop must not boot standbys while NVMe is >85% pressured"
+    );
+    loop_task.abort();
+    let _ = loop_task.await;
+
+    // Recover NVMe to 80% used (20 GiB free) -> admission gate clears.
+    probe.available_bytes.store(20 * GIB, Ordering::Release);
+    assert!(
+        !backend
+            .is_nvme_admission_pressured("warm_pool_refill")
+            .await,
+        "80% NVMe usage must allow warm-pool refills again"
+    );
+}
