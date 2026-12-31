@@ -478,6 +478,11 @@ pub struct MetalVmManager {
     pub(crate) memory_budget_metrics: Arc<MemoryBudgetMetrics>,
     pub(crate) nvme_evictor_metrics: Arc<NvmeEvictorMetrics>,
     pub(crate) periodic_fstrim_metrics: Arc<crate::periodic_fstrim::PeriodicFstrimMetrics>,
+    pub(crate) periodic_r2_backup_metrics: Arc<crate::periodic_r2_backup::PeriodicR2BackupMetrics>,
+    pub(crate) periodic_r2_backup_tracker: Arc<crate::periodic_r2_backup::PeriodicR2BackupTracker>,
+    pub(crate) periodic_r2_backup_config: crate::periodic_r2_backup::PeriodicR2BackupConfig,
+    pub(crate) periodic_r2_backup_hook: Arc<dyn crate::periodic_r2_backup::PeriodicR2BackupHook>,
+    pub(crate) periodic_r2_backup_semaphore: Arc<tokio::sync::Semaphore>,
     pub(crate) nvme_evictor: Option<Arc<NvmePressureEvictor>>,
     pub(crate) inline_binding_metrics: Arc<InlineBindingMetrics>,
     pub(crate) latest_telemetry: Mutex<HashMap<String, VmTelemetrySnapshot>>,
@@ -639,6 +644,16 @@ impl MetalVmManager {
         let nvme_evictor_metrics = Arc::new(NvmeEvictorMetrics::new()?);
         let periodic_fstrim_metrics =
             Arc::new(crate::periodic_fstrim::PeriodicFstrimMetrics::new()?);
+        let periodic_r2_backup_metrics =
+            Arc::new(crate::periodic_r2_backup::PeriodicR2BackupMetrics::new()?);
+        let periodic_r2_backup_tracker =
+            Arc::new(crate::periodic_r2_backup::PeriodicR2BackupTracker::new());
+        let periodic_r2_backup_config =
+            crate::periodic_r2_backup::PeriodicR2BackupConfig::default();
+        let periodic_r2_backup_semaphore =
+            Self::new_periodic_r2_backup_semaphore(periodic_r2_backup_config.max_concurrent);
+        let periodic_r2_backup_hook: Arc<dyn crate::periodic_r2_backup::PeriodicR2BackupHook> =
+            Arc::new(crate::periodic_r2_backup::NoopPeriodicR2BackupHook);
         let inline_binding_metrics = Arc::new(InlineBindingMetrics::new()?);
         let disk_snapshots = Arc::new(SparseSnapshotStore::new(config.snapshot_root.clone()));
         let initial_effective_total =
@@ -682,6 +697,11 @@ impl MetalVmManager {
             memory_budget_metrics,
             nvme_evictor_metrics,
             periodic_fstrim_metrics,
+            periodic_r2_backup_metrics,
+            periodic_r2_backup_tracker,
+            periodic_r2_backup_config,
+            periodic_r2_backup_hook,
+            periodic_r2_backup_semaphore,
             nvme_evictor: None,
             inline_binding_metrics,
             latest_telemetry: Mutex::new(HashMap::new()),
@@ -1447,11 +1467,41 @@ impl MetalVmManager {
         out.push_str(&nvme_evictor_metrics);
         let periodic_fstrim_metrics = self.periodic_fstrim_metrics.render_prometheus()?;
         out.push_str(&periodic_fstrim_metrics);
+        let periodic_r2_backup_metrics = self.periodic_r2_backup_metrics.render_prometheus()?;
+        out.push_str(&periodic_r2_backup_metrics);
         Ok(out)
     }
 
     pub fn periodic_fstrim_metrics(&self) -> Arc<crate::periodic_fstrim::PeriodicFstrimMetrics> {
         Arc::clone(&self.periodic_fstrim_metrics)
+    }
+
+    pub fn with_periodic_r2_backup(
+        mut self,
+        config: crate::periodic_r2_backup::PeriodicR2BackupConfig,
+        hook: Arc<dyn crate::periodic_r2_backup::PeriodicR2BackupHook>,
+    ) -> Self {
+        self.periodic_r2_backup_semaphore =
+            Self::new_periodic_r2_backup_semaphore(config.max_concurrent);
+        self.periodic_r2_backup_config = config;
+        self.periodic_r2_backup_hook = hook;
+        self
+    }
+
+    pub fn periodic_r2_backup_metrics(
+        &self,
+    ) -> Arc<crate::periodic_r2_backup::PeriodicR2BackupMetrics> {
+        Arc::clone(&self.periodic_r2_backup_metrics)
+    }
+
+    pub fn periodic_r2_backup_tracker(
+        &self,
+    ) -> Arc<crate::periodic_r2_backup::PeriodicR2BackupTracker> {
+        Arc::clone(&self.periodic_r2_backup_tracker)
+    }
+
+    pub fn periodic_r2_backup_config(&self) -> &crate::periodic_r2_backup::PeriodicR2BackupConfig {
+        &self.periodic_r2_backup_config
     }
 
     pub fn with_nvme_evictor(mut self, evictor: Arc<NvmePressureEvictor>) -> Self {
@@ -2646,6 +2696,11 @@ impl MetalVmManager {
             (vm.record.clone(), self.snapshot_control_manifest(vm))
         };
         self.persist_control_manifest(&manifest);
+        // Best-effort incremental R2 backup on stop; errors are logged and
+        // metered inside `trigger_lifecycle_r2_backup` so stop never fails.
+        let _ = self
+            .trigger_lifecycle_r2_backup(&record, crate::periodic_r2_backup::BackupTrigger::OnStop)
+            .await;
         Ok(record)
     }
 
@@ -3184,6 +3239,14 @@ impl MetalVmManager {
             (vm.record.clone(), self.snapshot_control_manifest(vm))
         };
         self.persist_control_manifest(&manifest);
+        // Best-effort incremental R2 backup on hibernate/suspend; errors are
+        // logged and metered inside `trigger_lifecycle_r2_backup`.
+        let _ = self
+            .trigger_lifecycle_r2_backup(
+                &record,
+                crate::periodic_r2_backup::BackupTrigger::OnHibernate,
+            )
+            .await;
         Ok(record)
     }
 
@@ -3508,6 +3571,12 @@ impl MetalVmManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
+        self.periodic_r2_backup_tracker.remove_vm(vm_id);
+        self.teardown_queue
+            .enqueue_dir_remove(crate::periodic_r2_backup::vm_backup_parent_dir(
+                &self.config.snapshot_root,
+                vm_id,
+            ));
     }
 
     fn release_destroyed_vm_accounting(

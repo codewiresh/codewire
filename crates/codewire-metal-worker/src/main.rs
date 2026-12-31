@@ -782,6 +782,9 @@ async fn run_worker() -> anyhow::Result<()> {
     };
     let state_root_for_evictor = config.state_root.clone();
     let snapshot_root_for_evictor = config.snapshot_root.clone();
+    let snapshot_root_for_r2_backup = config.snapshot_root.clone();
+    let node_name_for_r2_backup = config.node_name.clone();
+    let vmm_for_r2_backup = Arc::clone(&vmm);
     let mut manager =
         MetalVmManager::new_with_epoch_verifier(config, cgroups, netns, vmm, epoch_verifier)
             .context("initialize cw-metal-worker VM manager")?
@@ -801,8 +804,33 @@ async fn run_worker() -> anyhow::Result<()> {
         manager = manager.with_dm_thin_pool(pool);
     }
     let r2_auth_configured = uffd_storage.r2_auth_token.is_some();
+    let r2_auth_token_for_backup = uffd_storage.r2_auth_token.clone().map(Arc::new);
     if let Some(r2_token) = uffd_storage.r2_auth_token {
         manager = manager.with_r2_auth_token(r2_token);
+    }
+    let periodic_r2_backup_target =
+        codewire_metal_worker::periodic_r2_backup::PeriodicR2BackupTargetConfig::from_env_lookup(
+            r2_auth_token_for_backup,
+            |key| std::env::var(key).ok(),
+        )
+        .context("configure periodic incremental R2 backup target")?;
+    let periodic_r2_backup_config =
+        codewire_metal_worker::periodic_r2_backup::PeriodicR2BackupConfig::from_env_with_r2_configured(
+            periodic_r2_backup_target.is_some(),
+        );
+    if let Some(target) = periodic_r2_backup_target
+        && periodic_r2_backup_config.enabled
+    {
+        let hook = codewire_metal_worker::periodic_r2_backup::Cwds02R2BackupHook::new(
+            target,
+            vmm_for_r2_backup,
+            snapshot_root_for_r2_backup,
+            node_name_for_r2_backup,
+            periodic_r2_backup_config.min_dirty_bytes,
+        )
+        .context("initialize periodic incremental CWDS02 R2 backup hook")?;
+        manager =
+            manager.with_periodic_r2_backup(periodic_r2_backup_config.clone(), Arc::new(hook));
     }
     let nvme_cache_max_bytes = uffd_storage.nvme_cache.as_ref().map(|(_, cap)| *cap);
     let mut monitored_nvme_roots = vec![state_root_for_evictor, snapshot_root_for_evictor];
@@ -1068,6 +1096,8 @@ async fn run_worker() -> anyhow::Result<()> {
         migration_port_end,
         dm_thin_enabled = dm_thin_pool.is_some(),
         r2_auth_configured,
+        periodic_r2_backup_enabled = manager.periodic_r2_backup_config().enabled,
+        periodic_r2_backup_interval_secs = manager.periodic_r2_backup_config().interval.as_secs(),
         nvme_cache_enabled = nvme_cache_max_bytes.is_some(),
         nvme_cache_max_bytes = nvme_cache_max_bytes.unwrap_or(0),
         disk_max_bw_mib_per_sec = disk_io_limits.max_bw_bytes_per_sec / (1024 * 1024),
@@ -1093,6 +1123,11 @@ async fn run_worker() -> anyhow::Result<()> {
         shutdown_manager.signal_shutdown();
         let _ = shutdown_tx.send(true);
     });
+    let _periodic_r2_backup_handle =
+        codewire_metal_worker::periodic_r2_backup::spawn_periodic_r2_backup_loop(
+            Arc::clone(&state.manager),
+            shutdown_rx.clone(),
+        );
     if state.manager.overlay_dataplane().is_some()
         && let Some(valkey_endpoint) =
             codewire_metal_worker::overlay_pubsub::OverlayPubSubEndpoint::from_env()
