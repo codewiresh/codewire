@@ -872,6 +872,10 @@ jobs:
           MESH_FP: ${{ needs.deploy-selection.outputs.mesh_image_fingerprint }}
         run: |
           set -euo pipefail
+          tag_work="$(mktemp -d "${RUNNER_TEMP:?}/os-scan-fp-tag.XXXXXX")"
+          trap 'rm -rf -- "$tag_work"' EXIT
+          tag_families=()
+          tag_pids=()
           for entry in \
             "dashboard:${DASHBOARD_FP}:${DASHBOARD_REF}" \
             "derp:${DERP_FP}:${DERP_REF}" \
@@ -883,26 +887,44 @@ jobs:
             fp="${rest%%:*}"
             ref="${rest#*:}"
             if [[ "$fp" =~ ^[0-9a-f]{64}$ ]]; then
-              CODEWIRE_SIGNED_IMAGE_REPOSITORY="codewire/$family" \
-                scripts/ci/images/egress-image-tag.sh tag "$ref" "$fp"
+              tag_families+=("$family")
+              (
+                rc=0
+                CODEWIRE_SIGNED_IMAGE_REPOSITORY="codewire/$family" \
+                  scripts/ci/images/egress-image-tag.sh tag "$ref" "$fp" \
+                  >"$tag_work/$family.log" 2>&1 || rc=$?
+                printf '%s\n' "$rc" >"$tag_work/$family.rc"
+              ) &
+              tag_pids+=("$!")
             fi
           done
+          for pid in "${tag_pids[@]}"; do
+            wait "$pid" || true
+          done
+          tag_rc=0
+          for family in "${tag_families[@]}"; do
+            cat "$tag_work/$family.log" || true
+            if [[ "$(cat "$tag_work/$family.rc" 2>/dev/null || echo 1)" != 0 ]]; then
+              tag_rc=1
+            fi
+          done
+          exit "$tag_rc"
 
   # cw-egress is built and signed here but never delivered: only a merged pin
   # in deployments/k8s/egress decides what runs (private-docs
-  # designs/hosted-egress.md, "The image and its deployment"). Its build starts
-  # once the publish job has finished or been skipped, so it never competes
-  # with a delivery for the trusted builder, and nothing on the delivery path
-  # needs either job. It builds only when no signed image of its inputs'
-  # fingerprint exists.
+  # designs/hosted-egress.md, "The image and its deployment"). Because
+  # publish-release-manifest waits for sign-egress-image and this job consumes
+  # nothing from publish-runtime-images, it starts in parallel right after
+  # dev-delivery-turn (or immediately when deploy_dev is false). It builds only
+  # when no signed image of its inputs' fingerprint exists.
   build-egress-image:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this protected job receives only its job-scoped OIDC and allowlisted server-side capabilities.
     name: Build and push the cw-egress image
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     enable-openid-connect: true
     timeout-minutes: 110
-    needs: [deploy-selection, publish-runtime-images]
-    if: ${{ always() && needs.deploy-selection.result == 'success' && needs.deploy-selection.outputs.egress_image_fingerprint != '' }}
+    needs: [deploy-selection, dev-delivery-turn]
+    if: ${{ always() && needs.deploy-selection.result == 'success' && (needs.dev-delivery-turn.result == 'skipped' || (needs.dev-delivery-turn.result == 'success' && needs.dev-delivery-turn.outputs.turn == 'go')) && needs.deploy-selection.outputs.egress_image_fingerprint != '' }}
     outputs:
       candidate_ref: ${{ steps.build.outputs.egress_candidate_ref }}
     env:
@@ -1077,19 +1099,19 @@ jobs:
           scripts/ci/images/egress-image-tag.sh tag "$CODEWIRE_EGRESS_CANDIDATE" "$CODEWIRE_EGRESS_FINGERPRINT"
           echo "signed_ref=$CODEWIRE_EGRESS_CANDIDATE" >>"$GITHUB_OUTPUT"
 
-  # The /dev/kvm device plugin's own image (#6202) is built and signed here and
-  # never delivered, exactly as cw-egress is: only a merged pin in
-  # deployments/k8s/kvm-device-plugin/image.digest decides what a deployment
-  # runs. Its fingerprint is the plugin crate's own closure and its Dockerfile,
-  # so it builds rarely, and only on the run that holds the delivery turn, so
-  # a deferred or replaced commit never builds.
+  # The /dev/kvm device plugin's own image (#6202) is built and signed here on
+  # the run that holds the delivery turn so a deferred or replaced commit never
+  # builds. Because publish-release-manifest waits for sign-kvm-device-plugin-image
+  # and this job consumes nothing from publish-runtime-images, it starts in
+  # parallel right after dev-delivery-turn alongside build-service-images and
+  # build-daemon-image.
   build-kvm-device-plugin-image:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this protected job receives only its job-scoped OIDC and allowlisted server-side capabilities.
     name: Build and push the kvm device plugin image
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     enable-openid-connect: true
     timeout-minutes: 60
-    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images]
+    needs: [deploy-selection, dev-delivery-turn]
     if: ${{ always() && needs.deploy-selection.result == 'success' && needs.dev-delivery-turn.result == 'success' && needs.dev-delivery-turn.outputs.turn == 'go' && needs.deploy-selection.outputs.kvm_device_plugin_image_fingerprint != '' }}
     outputs:
       candidate_ref: ${{ steps.build.outputs.kvm-device-plugin_candidate_ref }}
@@ -1412,18 +1434,18 @@ jobs:
           echo "signed_ref=$CODEWIRE_METAL_WORKER_CANDIDATE" >>"$GITHUB_OUTPUT"
 
   # The in-TEE SEV-SNP Trustee custody daemon image (`codewire-trustee-custody`,
-  # #76) is built and signed here and never delivered, exactly as cw-egress,
-  # kvm-device-plugin, and metal-worker are: only a pinned digest in the
-  # Trustee VM image build consumes it. Its fingerprint is the custody crate's
-  # own closure and Dockerfile, so it builds rarely and only on the run that
-  # holds the delivery turn.
+  # #76) is built and signed here on the run that holds the delivery turn so a
+  # deferred or replaced commit never builds. Because publish-release-manifest
+  # waits for sign-trustee-custody-image and this job consumes nothing from
+  # publish-runtime-images, it starts in parallel right after dev-delivery-turn
+  # alongside build-service-images and build-daemon-image.
   build-trustee-custody-image:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this protected job receives only its job-scoped OIDC and allowlisted server-side capabilities.
     name: Build and push the trustee-custody image
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     enable-openid-connect: true
     timeout-minutes: 60
-    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images]
+    needs: [deploy-selection, dev-delivery-turn]
     if: ${{ always() && needs.deploy-selection.result == 'success' && needs.dev-delivery-turn.result == 'success' && needs.dev-delivery-turn.outputs.turn == 'go' && needs.deploy-selection.outputs.trustee_custody_image_fingerprint != '' }}
     outputs:
       candidate_ref: ${{ steps.build.outputs.trustee-custody_candidate_ref }}
@@ -2283,7 +2305,7 @@ jobs:
           export CODEWIRE_COSIGN_BIN="$work/cosign"
 
           python3 -I -B - "$work/components.json" <<'PY'
-          import json, os, subprocess, sys
+          import concurrent.futures, json, os, subprocess, sys
           from pathlib import Path
 
           out_path = Path(sys.argv[1])
@@ -2294,7 +2316,7 @@ jobs:
 
           def verify_component(family: str, fp: str, pub_key: str, digest: str | None = None) -> dict:
               if not fp:
-                  raise SystemExit(f"missing input fingerprint for {family}")
+                  raise RuntimeError(f"missing input fingerprint for {family}")
               cmd = [
                   sys.executable, "-I", "-B", "scripts/ci/images/verify-fp-reuse.py", "check",
                   "--family", family,
@@ -2308,27 +2330,8 @@ jobs:
                   cmd += ["--digest", digest]
               proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
               if proc.returncode != 0:
-                  raise SystemExit(f"verify-fp-reuse failed for {family}: {proc.stdout}\n{proc.stderr}")
+                  raise RuntimeError(f"verify-fp-reuse failed for {family}: {proc.stdout}\n{proc.stderr}")
               return json.loads(proc.stdout)
-
-          components = {}
-          for fam, ref_env, fp_env in (
-              ("dashboard", "DASHBOARD_REF", "DASHBOARD_FP"),
-              ("derp", "DERP_REF", "DERP_FP"),
-              ("daemon", "DAEMON_REF", "DAEMON_FP"),
-              ("services", "SERVICES_REF", "SERVICES_FP"),
-              ("mesh", "MESH_REF", "MESH_FP"),
-          ):
-              ref = os.environ[ref_env]
-              digest = ref.rsplit("@", 1)[1]
-              res = verify_component(fam, os.environ[fp_env], runtime_pub, digest=digest)
-              components[fam] = {
-                  "repository": res["repository"],
-                  "digest": res["digest"],
-                  "inputFingerprint": res["fingerprint"],
-                  "builtFromSha": res["builtFromSha"],
-                  "osScan": res["osScan"],
-              }
 
           def parse_optional_digest(ref_env: str, family: str) -> str | None:
               ref = os.environ.get(ref_env, "").strip()
@@ -2338,6 +2341,26 @@ jobs:
                   raise SystemExit(f"invalid signed ref for {family}: {ref!r}")
               return ref.rsplit("@", 1)[1]
 
+          ws_digest = subprocess.run(
+              [sys.executable, "-I", "-B", "scripts/ci/images/workspace-disk-source.py", "show", "digest"],
+              capture_output=True, text=True, check=True,
+          ).stdout.strip()
+
+          # Prepare all 11 component verification tasks and execute their
+          # verify-fp-reuse.py (Cosign verify + lineage + OS-scan) checks in
+          # parallel, failing closed if any single verification fails.
+          specs: list[tuple[str, str, str, str | None, str | None]] = []
+          for fam, ref_env, fp_env in (
+              ("dashboard", "DASHBOARD_REF", "DASHBOARD_FP"),
+              ("derp", "DERP_REF", "DERP_FP"),
+              ("daemon", "DAEMON_REF", "DAEMON_FP"),
+              ("services", "SERVICES_REF", "SERVICES_FP"),
+              ("mesh", "MESH_REF", "MESH_FP"),
+          ):
+              ref = os.environ[ref_env]
+              digest = ref.rsplit("@", 1)[1]
+              specs.append((fam, os.environ[fp_env], runtime_pub, digest, None))
+
           for fam, fp_env, signed_ref_env, key in (
               ("pod-runtime", "POD_RUNTIME_FP", "POD_RUNTIME_SIGNED_REF", runtime_pub),
               ("cw-metal-worker", "METAL_WORKER_FP", "METAL_WORKER_SIGNED_REF", runtime_pub),
@@ -2345,12 +2368,44 @@ jobs:
               ("kvm-device-plugin", "KVM_DEVICE_PLUGIN_FP", "KVM_DEVICE_PLUGIN_SIGNED_REF", runtime_pub),
           ):
               built_digest = parse_optional_digest(signed_ref_env, fam)
-              res = verify_component(fam, os.environ[fp_env], key, digest=built_digest)
-              if built_digest is not None and res["builtFromSha"] != head_sha:
-                  raise SystemExit(
-                      f"built-in-run {fam} signed digest {built_digest} has builtFromSha "
-                      f"{res['builtFromSha']} != {head_sha}"
-                  )
+              specs.append((fam, os.environ[fp_env], key, built_digest, built_digest))
+
+          specs.append(("workspace", os.environ["WORKSPACE_FP"], support_pub, ws_digest, None))
+
+          disk_built_digest = parse_optional_digest("WORKSPACE_DISK_SIGNED_REF", "workspace-disk")
+          disk_reused_digest = parse_optional_digest("WORKSPACE_DISK_REUSED_REF", "workspace-disk")
+          disk_target_digest = disk_built_digest or disk_reused_digest
+          specs.append(("workspace-disk", os.environ["WORKSPACE_DISK_FP"], runtime_pub, disk_target_digest, disk_built_digest))
+
+          verified: dict[str, dict] = {}
+          errors: list[str] = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=len(specs)) as pool:
+              futures = {
+                  fam: (built_digest, pool.submit(verify_component, fam, fp, key, digest))
+                  for fam, fp, key, digest, built_digest in specs
+              }
+              for fam, (built_digest, fut) in futures.items():
+                  try:
+                      res = fut.result()
+                  except Exception as exc:
+                      errors.append(str(exc))
+                      continue
+                  if built_digest is not None and res["builtFromSha"] != head_sha:
+                      errors.append(
+                          f"built-in-run {fam} signed digest {built_digest} has builtFromSha "
+                          f"{res['builtFromSha']} != {head_sha}"
+                      )
+                      continue
+                  verified[fam] = res
+
+          if errors:
+              raise SystemExit("\n".join(errors))
+
+          components = {}
+          for fam, _, _, _, _ in specs:
+              if fam == "workspace-disk":
+                  continue
+              res = verified[fam]
               components[fam] = {
                   "repository": res["repository"],
                   "digest": res["digest"],
@@ -2359,30 +2414,8 @@ jobs:
                   "osScan": res["osScan"],
               }
 
-          ws_digest = subprocess.run(
-              [sys.executable, "-I", "-B", "scripts/ci/images/workspace-disk-source.py", "show", "digest"],
-              capture_output=True, text=True, check=True,
-          ).stdout.strip()
-          ws_res = verify_component("workspace", os.environ["WORKSPACE_FP"], support_pub, digest=ws_digest)
-          components["workspace"] = {
-              "repository": ws_res["repository"],
-              "digest": ws_res["digest"],
-              "inputFingerprint": ws_res["fingerprint"],
-              "builtFromSha": ws_res["builtFromSha"],
-              "osScan": ws_res["osScan"],
-          }
-
-          disk_built_digest = parse_optional_digest("WORKSPACE_DISK_SIGNED_REF", "workspace-disk")
-          disk_reused_digest = parse_optional_digest("WORKSPACE_DISK_REUSED_REF", "workspace-disk")
-          disk_target_digest = disk_built_digest or disk_reused_digest
-          disk_res = verify_component(
-              "workspace-disk", os.environ["WORKSPACE_DISK_FP"], runtime_pub, digest=disk_target_digest
-          )
-          if disk_built_digest is not None and disk_res["builtFromSha"] != head_sha:
-              raise SystemExit(
-                  f"built-in-run workspace-disk signed digest {disk_built_digest} has builtFromSha "
-                  f"{disk_res['builtFromSha']} != {head_sha}"
-              )
+          ws_res = verified["workspace"]
+          disk_res = verified["workspace-disk"]
           # Extract dm-verity metadata from the verified workspace-disk OCI manifest/config
           # and derive image_disk_id from the paired workspace image's linux/amd64 manifest
           # without pulling the multi-GiB disk layer onto the light runner.

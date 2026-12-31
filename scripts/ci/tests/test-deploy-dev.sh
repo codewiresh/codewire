@@ -827,12 +827,16 @@ fi
 # cw-egress is built and signed by Dev delivery but never delivered
 # (private-docs designs/hosted-egress.md, "The image and its deployment").
 [[ -n "$egress_build_job" && -n "$egress_sign_job" ]] || fail 'the cw-egress build or sign job is missing'
-# Its build waits for the publish job, so it never competes with a delivery
-# for the trusted builder, and builds only without a signed image of its inputs.
-grep -Fxq '    needs: [deploy-selection, publish-runtime-images]' <<<"$egress_build_job" ||
-  fail 'the cw-egress build does not wait for the publish job'
+# Because publish-release-manifest waits for sign-egress-image and this job
+# consumes nothing from publish-runtime-images, it starts in parallel right
+# after dev-delivery-turn (or immediately when deploy_dev is false).
+grep -Fxq '    needs: [deploy-selection, dev-delivery-turn]' <<<"$egress_build_job" ||
+  fail 'the cw-egress build does not start right after deploy-selection and dev-delivery-turn'
+if grep -E '^    needs:.*publish-runtime-images' <<<"$egress_build_job"; then
+  fail 'the cw-egress build must not serialize behind publish-runtime-images'
+fi
 grep -Fq '    if: ${{ always() && ' <<<"$egress_build_job" ||
-  fail 'the cw-egress build does not run once publish has finished or been skipped'
+  fail 'the cw-egress build does not guard its start condition with always()'
 grep -Fq "scripts/ci/images/check-fp-reuse.sh egress" <<<"$egress_build_job" ||
   fail 'the cw-egress build does not look for a verified signed image of its inputs first'
 if grep -Eq 'sign-runtime-image-set|cosign|egress-image-tag.sh tag|dispatch-deploy-dev' <<<"$egress_build_job"; then
@@ -931,10 +935,15 @@ if grep -Fq 'rerun-pod-runtime-pin-propose.py' <<<"$pod_sign_job"; then
 fi
 # The /dev/kvm device plugin's image (#6202) is built and signed the same way:
 # only on the run that holds the delivery turn, never delivered, and signed
-# only after main CI's verdict, as the build reported it.
+# only after main CI's verdict, as the build reported it. Because it consumes
+# nothing from publish-runtime-images and publish-release-manifest waits for
+# its sign job, it starts in parallel right after dev-delivery-turn.
 [[ -n "$plugin_build_job" && -n "$plugin_sign_job" ]] || fail 'the device plugin build or sign job is missing'
-grep -Fxq '    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images]' <<<"$plugin_build_job" ||
-  fail 'the device plugin build does not wait for the delivery turn and the publish job'
+grep -Fxq '    needs: [deploy-selection, dev-delivery-turn]' <<<"$plugin_build_job" ||
+  fail 'the device plugin build does not start right after deploy-selection and dev-delivery-turn'
+if grep -E '^    needs:.*publish-runtime-images' <<<"$plugin_build_job"; then
+  fail 'the device plugin build must not serialize behind publish-runtime-images'
+fi
 grep -Fq "needs.dev-delivery-turn.outputs.turn == 'go'" <<<"$plugin_build_job" ||
   fail 'the device plugin build runs on a commit that does not hold the delivery turn'
 grep -Fq "scripts/ci/images/check-fp-reuse.sh kvm-device-plugin" <<<"$plugin_build_job" ||
@@ -998,10 +1007,14 @@ if grep -Fq 'rerun-metal-worker-pin-propose.py' <<<"$metal_worker_sign_job"; the
   fail 'the metal-worker sign job still triggers retired per-commit bot pin proposals (#8904)'
 fi
 # The in-TEE SEV-SNP Trustee custody daemon image (codewire-trustee-custody, #76)
-# is built and signed the same way.
+# is built and signed the same way, starting in parallel right after
+# dev-delivery-turn instead of serializing behind publish-runtime-images.
 [[ -n "$trustee_custody_build_job" && -n "$trustee_custody_sign_job" ]] || fail 'the trustee-custody build or sign job is missing'
-grep -Fxq '    needs: [deploy-selection, dev-delivery-turn, publish-runtime-images]' <<<"$trustee_custody_build_job" ||
-  fail 'the trustee-custody build does not wait for the delivery turn and the publish job'
+grep -Fxq '    needs: [deploy-selection, dev-delivery-turn]' <<<"$trustee_custody_build_job" ||
+  fail 'the trustee-custody build does not start right after deploy-selection and dev-delivery-turn'
+if grep -E '^    needs:.*publish-runtime-images' <<<"$trustee_custody_build_job"; then
+  fail 'the trustee-custody build must not serialize behind publish-runtime-images'
+fi
 grep -Fq "needs.dev-delivery-turn.outputs.turn == 'go'" <<<"$trustee_custody_build_job" ||
   fail 'the trustee-custody build runs on a commit that does not hold the delivery turn'
 grep -Fq "scripts/ci/images/check-fp-reuse.sh trustee-custody" <<<"$trustee_custody_build_job" ||
@@ -1234,6 +1247,8 @@ grep -Fq '"verityRootHash": record["image_disk_id"]' <<<"$manifest_publish_job" 
   fail 'publish-release-manifest must populate diskMetadata.verityRootHash from record["image_disk_id"]'
 grep -Fq '"dmVerityRootHash": record["verity_root_hash"]' <<<"$manifest_publish_job" ||
   fail 'publish-release-manifest must populate diskMetadata.dmVerityRootHash from record["verity_root_hash"]'
+grep -Fq 'ThreadPoolExecutor' <<<"$manifest_publish_job" ||
+  fail 'publish-release-manifest does not parallelize component verify-fp-reuse checks'
 if grep -Fq '"docker", "create", disk_res' <<<"$manifest_publish_job"; then
   fail 'publish-release-manifest must not run docker create on workspace-disk'
 fi
