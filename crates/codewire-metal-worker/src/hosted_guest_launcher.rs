@@ -699,6 +699,18 @@ async fn reap_launcher(launcher: &mut Child) {
     }
 }
 
+/// Whether a post-systemd golden snapshot (or a warm standby restored from one)
+/// can safely serve a claim. A golden snapshot's `prebooted_claim_uid` is baked
+/// into its memory image and shared by every clone restored from it, so it may
+/// only be used when the caller supplies a `SignedInlineBinding` that rotates
+/// the guest daemon to the tenant's unique `claim_uid`.
+pub(crate) fn can_use_shared_prebooted_uid(
+    prebooted_claim_uid: Option<&str>,
+    has_inline_binding: bool,
+) -> bool {
+    prebooted_claim_uid.is_none() || has_inline_binding
+}
+
 /// Select the `claim_uid` sent to `activate_standby` and notify
 /// `on_claim_uid_selected` only when a pre-booted standby's UID must be
 /// adopted before tenant tokens enter the guest. Pre-handover standbys
@@ -800,6 +812,24 @@ mod tests {
             Some("standby-uid".into())
         );
         assert_eq!(*recorded.lock().unwrap(), vec!["standby-uid".to_owned()]);
+    }
+
+    #[test]
+    fn can_use_shared_prebooted_uid_requires_inline_binding_for_post_systemd_golden() {
+        // Pre-handover golden snapshot (no prebooted_claim_uid) is safe with or without inline_binding.
+        assert!(can_use_shared_prebooted_uid(None, false));
+        assert!(can_use_shared_prebooted_uid(None, true));
+
+        // Post-systemd golden snapshot (shared prebooted_claim_uid) requires inline_binding so
+        // concurrent/fallback creates never collide on the same pod_uid (BoundElsewhere).
+        assert!(!can_use_shared_prebooted_uid(
+            Some("06f1fb58-d731-4a2d-9b11-a92e5024ef02"),
+            false
+        ));
+        assert!(can_use_shared_prebooted_uid(
+            Some("06f1fb58-d731-4a2d-9b11-a92e5024ef02"),
+            true
+        ));
     }
 
     #[tokio::test]

@@ -502,6 +502,7 @@ async fn standby_effective_footprint_uses_live_cgroup_rss_and_proportional_overh
             pids_max: 256,
         }),
         claim_uid: None,
+        claim_uid_shared: false,
         custom_image: None,
         api_socket: None,
         base_shape: WarmPoolShape {
@@ -739,5 +740,119 @@ fn holder_mode_disables_local_warm_pool_readiness_gate_while_preserving_direct_m
     assert_eq!(
         holder_readiness.reason,
         WarmPoolReadinessReason::WarmPoolAwaitingFirstBoot
+    );
+}
+
+#[tokio::test]
+async fn take_warm_standby_skips_golden_shared_prebooted_uid_without_inline_binding() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+    use std::time::Duration;
+
+    use crate::hosted_guest::{WarmPoolKey, WarmPoolState, WarmPoolTarget};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let shape = WarmPoolShape {
+        vcpus: 1,
+        memory_mib: 1_024,
+        disk_gib: 32,
+    };
+    let mut backend = test_hosted_backend(tmp.path());
+    backend.warm_pool = Some(Arc::new(WarmPoolState {
+        targets: vec![WarmPoolTarget { shape, count: 4 }],
+        universal_enabled: true,
+        memory_cap: crate::memory_budget::WarmPoolMemoryCap {
+            max_memory_mib: None,
+            max_memory_percent: Some(100),
+        },
+        cow_working_set_mib: 128,
+        ready: Mutex::new(HashMap::new()),
+        in_flight_memory_mib: AtomicU32::new(0),
+        in_flight_standbys: Mutex::new(HashMap::new()),
+        refill_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+        in_flight_done: tokio::sync::Notify::new(),
+        oci_lru_max: 0,
+        oci_lru_ttl: Duration::from_secs(600),
+        oci_targets: Mutex::new(VecDeque::new()),
+        paused: AtomicBool::new(false),
+        refill_notify: tokio::sync::Notify::new(),
+        uid_pool: Arc::new(crate::uid_pool::UidPool::new(210_000, 4).unwrap()),
+        next_seq: AtomicU64::new(1),
+    }));
+    let key = WarmPoolKey::for_launch(shape, None, false);
+
+    let make_standby = |name: &str, claim_uid: &str, claim_uid_shared: bool| {
+        let mut sup_child = tokio::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let vmm_child = tokio::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = sup_child.stdin.take().unwrap();
+        let stdout = tokio::io::BufReader::new(sup_child.stdout.take().unwrap());
+        let uid_pool = crate::uid_pool::UidPool::new(220_000, 4).unwrap();
+        let uid_slot = uid_pool.allocate().unwrap();
+        StandbySupervisor {
+            child: SupervisorChild::from_test_children(sup_child, vmm_child),
+            stdin,
+            stdout,
+            engine_root: tmp.path().join(name),
+            uid_slot,
+            standby_cgroup: None,
+            claim_uid: Some(claim_uid.to_owned()),
+            claim_uid_shared,
+            custom_image: None,
+            api_socket: None,
+            base_shape: shape,
+        }
+    };
+
+    {
+        let pool = backend.warm_pool.as_ref().unwrap();
+        let mut ready = pool.ready.lock().unwrap();
+        let queue = ready.entry(key.clone()).or_default();
+        queue.push_back(make_standby(
+            "golden-shared",
+            "06f1fb58-d731-4a2d-9b11-a92e5024ef02",
+            true,
+        ));
+        queue.push_back(make_standby(
+            "cold-unique",
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            false,
+        ));
+    }
+
+    // Without inline_binding (`allow_shared_prebooted_uid = false`), the
+    // golden-backed standby with a shared prebooted_claim_uid is skipped and
+    // only the unique cold-booted standby is returned.
+    let first = backend
+        .take_warm_standby(&key, false)
+        .expect("unique cold-booted standby should be claimed");
+    assert!(!first.claim_uid_shared);
+    assert_eq!(
+        first.claim_uid.as_deref(),
+        Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    );
+
+    // A second non-inline claim must get None rather than the remaining
+    // golden-backed standby.
+    assert!(backend.take_warm_standby(&key, false).is_none());
+
+    // An inline-bound create (`allow_shared_prebooted_uid = true`) can still
+    // claim the golden-backed standby that remained in the pool.
+    let second = backend
+        .take_warm_standby(&key, true)
+        .expect("inline-bound create should claim golden-backed standby");
+    assert!(second.claim_uid_shared);
+    assert_eq!(
+        second.claim_uid.as_deref(),
+        Some("06f1fb58-d731-4a2d-9b11-a92e5024ef02")
     );
 }

@@ -56,8 +56,9 @@ use crate::hosted_guest_golden::{
     parse_bounded_cache_bytes, parse_bounded_cache_max, scan_rehydratable_cache_dirs,
 };
 use crate::hosted_guest_launcher::{
-    SupervisorChild, finalize_standby_claim_uid_override, select_standby_activate_claim_uid,
-    spawn_unprivileged_supervisor as spawn_supervisor_pair, stop_supervisor_child_with_timeout,
+    SupervisorChild, can_use_shared_prebooted_uid, finalize_standby_claim_uid_override,
+    select_standby_activate_claim_uid, spawn_unprivileged_supervisor as spawn_supervisor_pair,
+    stop_supervisor_child_with_timeout,
 };
 use crate::hosted_guest_oci_layer_singleflight::{
     ErofsLayerSingleflight, MAX_SCHEDULER_HINT_CACHED_OCI_IMAGES,
@@ -908,6 +909,11 @@ struct StandbySupervisor {
     uid_slot: crate::uid_pool::UidSlot,
     standby_cgroup: Option<crate::cgroup::CgroupHandle>,
     claim_uid: Option<String>,
+    /// True when `claim_uid` came from a post-systemd golden snapshot manifest
+    /// and is therefore shared across every standby restored from that golden
+    /// snapshot. Shared prebooted UIDs may only be claimed with an inline
+    /// binding that rotates the guest daemon to the tenant's unique `claim_uid`.
+    claim_uid_shared: bool,
     custom_image: Option<MetalCustomOciImage>,
     api_socket: Option<PathBuf>,
     base_shape: WarmPoolShape,
@@ -4251,7 +4257,7 @@ impl HostedGuestVmmBackend {
         inline_binding: Option<codewire_vmm_guest_probe::hosted_control::SignedInlineBinding>,
         inline_binding_fallback: Option<crate::manager::InlineBindingFallbackReason>,
         custom: Option<&CachedOciImage>,
-        on_claim_uid_selected: Option<&crate::vmm::ClaimUidSelectedCallback>,
+        _on_claim_uid_selected: Option<&crate::vmm::ClaimUidSelectedCallback>,
     ) -> Option<Result<crate::vmm::VmmLaunchOutcome, WorkerError>> {
         if spec.confidential.is_some() {
             return Some(Err(WorkerError::Vmm(
@@ -4354,6 +4360,18 @@ impl HostedGuestVmmBackend {
                 return Some(Err(err));
             }
         };
+        if !can_use_shared_prebooted_uid(
+            sealed_handle.manifest().prebooted_claim_uid.as_deref(),
+            inline_binding.is_some(),
+        ) {
+            tracing::info!(
+                vm_id = %spec.vm_id,
+                key = %&key[..12.min(key.len())],
+                "skipping post-systemd golden snapshot restore without inline binding to avoid shared prebooted claim_uid; falling back to cold boot"
+            );
+            let _ = fs::remove_dir_all(&engine_root);
+            return None;
+        }
         let (manifest, mem_mode, created_paths) = match stage_golden_snapshot_with_sealed_handle(
             &golden_dir,
             &engine_root,
@@ -4413,16 +4431,10 @@ impl HostedGuestVmmBackend {
         };
 
         let prebooted_claim_uid = manifest.prebooted_claim_uid.clone();
-        let activate_claim_uid = select_standby_activate_claim_uid(
-            prebooted_claim_uid.as_deref(),
-            claim_uid,
-            inline_binding.is_some(),
-            on_claim_uid_selected,
-        );
         let vm_spec = MetalHostedVmSpec {
             engine_root: engine_root.clone(),
             vm_id: spec.vm_id.clone(),
-            claim_uid: activate_claim_uid.to_owned(),
+            claim_uid: claim_uid.to_owned(),
             vcpus: shape.vcpus,
             memory_mib: shape.memory_mib,
             disk_gib: shape.disk_gib,
@@ -4610,11 +4622,17 @@ impl HostedGuestVmmBackend {
             let _ = fs::remove_dir_all(&engine_root);
             return Some(Err(err));
         }
-        let claim_uid_override = finalize_standby_claim_uid_override(
-            prebooted_claim_uid,
-            tokens_ack.inline_bound,
-            on_claim_uid_selected,
-        );
+        if prebooted_claim_uid.is_some() && !tokens_ack.inline_bound {
+            tracing::warn!(
+                vm_id = %spec.vm_id,
+                key = %&key[..12.min(key.len())],
+                "post-systemd golden snapshot restore did not complete inline binding; refusing shared prebooted claim_uid and falling back to cold boot"
+            );
+            stop_supervisor_child(child).await;
+            cleanup_dm_thin_on_err(&self.dm_thin);
+            let _ = fs::remove_dir_all(&engine_root);
+            return None;
+        }
         let handle = VmmHandle { pid, api_socket };
         let log_buf = child.log_buffer();
         log_buf.push_line(b"metal-v2: vm ready (mode=golden-restore)");
@@ -4643,7 +4661,7 @@ impl HostedGuestVmmBackend {
             vm_id = %spec.vm_id,
             ?shape,
             key = %&key[..12.min(key.len())],
-            post_systemd = claim_uid_override.is_some() || tokens_ack.inline_bound,
+            post_systemd = prebooted_claim_uid.is_some(),
             inline_bound = tokens_ack.inline_bound,
             mem_mode,
             stage_ms,
@@ -4651,7 +4669,7 @@ impl HostedGuestVmmBackend {
         );
         Some(Ok(crate::vmm::VmmLaunchOutcome {
             handle,
-            claim_uid_override,
+            claim_uid_override: None,
             tokens_ack,
             inline_binding_fallback,
             adopted_cgroup: None,
@@ -5407,6 +5425,9 @@ impl HostedGuestVmmBackend {
             ));
         };
 
+        let claim_uid_shared = golden_manifest
+            .as_ref()
+            .is_some_and(|m| m.prebooted_claim_uid.is_some());
         let standby_claim_uid = golden_manifest
             .as_ref()
             .and_then(|m| m.prebooted_claim_uid.clone())
@@ -5563,6 +5584,7 @@ impl HostedGuestVmmBackend {
                     uid_slot,
                     standby_cgroup,
                     claim_uid: prebooted.then_some(standby_claim_uid),
+                    claim_uid_shared: prebooted && claim_uid_shared,
                     custom_image,
                     api_socket,
                     base_shape: shape,
@@ -5602,14 +5624,25 @@ impl HostedGuestVmmBackend {
         }
     }
 
-    fn take_warm_standby(&self, key: &WarmPoolKey) -> Option<StandbySupervisor> {
+    fn take_warm_standby(
+        &self,
+        key: &WarmPoolKey,
+        allow_shared_prebooted_uid: bool,
+    ) -> Option<StandbySupervisor> {
         let pool = self.warm_pool.as_ref()?;
         let mut popped_any = false;
         let mut live = None;
         loop {
             let next = {
                 let mut guard = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
-                let item = guard.get_mut(key).and_then(VecDeque::pop_front);
+                let item = guard.get_mut(key).and_then(|queue| {
+                    if allow_shared_prebooted_uid {
+                        queue.pop_front()
+                    } else {
+                        let idx = queue.iter().position(|s| !s.claim_uid_shared)?;
+                        queue.remove(idx)
+                    }
+                });
                 if item.is_some() {
                     self.sync_warm_pool_ready_gauge(&guard);
                 }
@@ -6361,19 +6394,26 @@ impl VmmBackend for HostedGuestVmmBackend {
                     cached_oci.as_ref().map(|oci| oci.build_id.clone()),
                     spec.nested_kvm,
                 );
-                if let Some(standby) = self.take_warm_standby(&warm_key) {
+                if let Some(standby) =
+                    self.take_warm_standby(&warm_key, effective_inline_binding.is_some())
+                {
                     let base_shape = standby.base_shape;
                     let needs_disk_grow = spec.resources.disk_gib > base_shape.disk_gib;
                     let needs_resize = spec.resources.vcpus != base_shape.vcpus
                         || spec.resources.memory_mib != base_shape.memory_mib
                         || needs_disk_grow;
                     let prebooted_claim_uid = standby.claim_uid.clone();
-                    let activate_claim_uid = select_standby_activate_claim_uid(
-                        prebooted_claim_uid.as_deref(),
-                        claim_uid.as_str(),
-                        effective_inline_binding.is_some(),
-                        on_claim_uid_selected.as_ref(),
-                    );
+                    let standby_claim_uid_shared = standby.claim_uid_shared;
+                    let activate_claim_uid = if standby_claim_uid_shared {
+                        claim_uid.as_str()
+                    } else {
+                        select_standby_activate_claim_uid(
+                            prebooted_claim_uid.as_deref(),
+                            claim_uid.as_str(),
+                            effective_inline_binding.is_some(),
+                            on_claim_uid_selected.as_ref(),
+                        )
+                    };
                     let pre_resize_socket =
                         needs_resize.then(|| standby.api_socket.clone()).flatten();
                     let pre_standby_cgroup = standby.standby_cgroup.clone();
@@ -6660,6 +6700,29 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                 target_disk_gib = spec.resources.disk_gib,
                                                 error = %err,
                                                 "warm-pool standby guest online resize2fs failed; falling back to golden/cold boot"
+                                            );
+                                        }
+                                        Ok(())
+                                            if standby_claim_uid_shared
+                                                && !tokens_ack.inline_bound =>
+                                        {
+                                            if let Some(pool) = warm_uid_pool {
+                                                teardown_standby_resources(
+                                                    Some(child),
+                                                    engine_root,
+                                                    adopted_cgroup,
+                                                    uid_slot,
+                                                    pool,
+                                                    self.cgroup_manager(),
+                                                )
+                                                .await;
+                                            } else {
+                                                stop_supervisor_child(child).await;
+                                                let _ = fs::remove_dir_all(&engine_root);
+                                            }
+                                            tracing::warn!(
+                                                vm_id = %spec.vm_id,
+                                                "golden-backed warm standby did not complete inline binding; refusing shared prebooted claim_uid and falling back to cold boot"
                                             );
                                         }
                                         Ok(()) => {
@@ -10648,6 +10711,182 @@ mod tests {
             .try_restore_golden_snapshot(&spec, "claim-1", "tok-d", "tok-e", None, None, None, None)
             .await;
         assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn try_restore_golden_snapshot_bypasses_post_systemd_golden_without_inline_binding() {
+        use codewire_local_vmm::pod_runtime::metal_guest::{
+            GOLDEN_MANIFEST_FILE, GOLDEN_SNAPSHOT_SCHEMA_VERSION, GoldenSnapshotManifest,
+        };
+        use sha2::{Digest as _, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = dir.path().join("state");
+        let runtime_root = dir.path().join("runtime");
+        fs::create_dir_all(&runtime_root).unwrap();
+        fs::write(runtime_root.join("artifacts.lock"), b"kernel=aaa\n").unwrap();
+        fs::write(
+            runtime_root.join("cw-runtime.lock.json"),
+            b"{\"gen\":\"1\"}",
+        )
+        .unwrap();
+
+        let preseed_cfg = OciPreseedConfig::from_lookup(|_| None);
+        let mut backend = make_preseed_test_backend(dir.path(), preseed_cfg, None, None);
+        backend.config.runtime_root = runtime_root;
+
+        let shape = WarmPoolShape {
+            vcpus: 1,
+            memory_mib: 1024,
+            disk_gib: 32,
+        };
+        let key = compute_golden_snapshot_key_for_image_with_nested_kvm(
+            &backend.config,
+            shape.vcpus,
+            shape.memory_mib,
+            shape.disk_gib,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let golden_root = state_root.join("golden");
+        let bundle = golden_root.join(&key);
+        fs::create_dir_all(bundle.join("vmm")).unwrap();
+        fs::create_dir_all(bundle.join("disks")).unwrap();
+        let config_bytes = b"{\"cpus\":1}";
+        let state_bytes = b"{\"vcpus\":1,\"ok\":true}";
+        let memory_bytes = vec![0x3c_u8; 4096];
+        let shared_golden_uid = "06f1fb58-d731-4a2d-9b11-a92e5024ef02".to_owned();
+        let manifest = GoldenSnapshotManifest {
+            schema_version: GOLDEN_SNAPSHOT_SCHEMA_VERSION,
+            key: key.clone(),
+            vcpus: shape.vcpus,
+            memory_mib: shape.memory_mib,
+            disk_gib: shape.disk_gib,
+            workspace_image: backend.config.workspace_image.clone(),
+            checkpoint_id: uuid::Uuid::new_v4(),
+            source_environment_id: uuid::Uuid::new_v4(),
+            source_generation: 1,
+            config_sha256: format!("{:x}", Sha256::digest(config_bytes)),
+            state_sha256: format!("{:x}", Sha256::digest(state_bytes)),
+            memory_bytes: u64::try_from(memory_bytes.len()).unwrap(),
+            setup_disk_bytes: None,
+            vmm_sha256: "f".repeat(64),
+            unified_disk: true,
+            cw_runtime_catalog_generation: None,
+            daemon_vsock_port: 7777,
+            image_disk: None,
+            prebooted_claim_uid: Some(shared_golden_uid),
+            dm_thin_backed: false,
+            state_bytes: Some(u64::try_from(state_bytes.len()).unwrap()),
+        };
+        fs::write(
+            bundle.join(GOLDEN_MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(bundle.join("vmm/config.json"), config_bytes).unwrap();
+        fs::write(bundle.join("vmm/state.json"), state_bytes).unwrap();
+        fs::write(bundle.join("vmm/memory-ranges"), &memory_bytes).unwrap();
+        fs::set_permissions(
+            bundle.join(GOLDEN_MANIFEST_FILE),
+            fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        fs::set_permissions(
+            bundle.join("vmm/config.json"),
+            fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        fs::set_permissions(
+            bundle.join("vmm/state.json"),
+            fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        fs::set_permissions(
+            bundle.join("vmm/memory-ranges"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+
+        let golden_state =
+            GoldenSnapshotState::new(golden_root, state_root.join("golden-staging"), 220_000, 16);
+        assert!(
+            golden_state.has_ready(&key),
+            "test golden snapshot bundle must be ready before restore attempt"
+        );
+        backend.golden_snapshots = Some(golden_state);
+
+        // Two fallback / async creates (inline_binding = None) targeting the
+        // same post-systemd golden snapshot must both bypass it (return None to
+        // fall back to ColdBoot with unique tenant claim_uids) rather than
+        // handing out the shared `prebooted_claim_uid`.
+        for (idx, (vm_id, claim_uid)) in [
+            (
+                "sandbox-env-burst-1",
+                "11111111-1111-4111-8111-111111111111",
+            ),
+            (
+                "sandbox-env-burst-2",
+                "22222222-2222-4222-8222-222222222222",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let selected = Arc::new(Mutex::new(Vec::<String>::new()));
+            let selected_cb = Arc::clone(&selected);
+            let cb: crate::vmm::ClaimUidSelectedCallback = Arc::new(move |uid| {
+                selected_cb.lock().unwrap().push(uid.to_owned());
+            });
+            let spec = VmmLaunchSpec {
+                vm_id: vm_id.to_owned(),
+                vm_state_dir: dir.path().join("vms").join(vm_id),
+                uid_slot: crate::uid_pool::UidSlot {
+                    slot_index: u32::try_from(idx).unwrap(),
+                    uid: 200_000 + u32::try_from(idx).unwrap(),
+                    gid: 200_000 + u32::try_from(idx).unwrap(),
+                },
+                resources: crate::types::VmResources {
+                    vcpus: 2,
+                    memory_mib: 8192,
+                    disk_gib: 120,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                kernel_path: PathBuf::from("/vmlinux"),
+                disk_path: PathBuf::from("/disk.raw"),
+                snapshot_dir: None,
+                netns_path: None,
+                cgroup_path: None,
+                image_ref: None,
+                restore_generation: None,
+                inline_binding: None,
+                confidential: None,
+                nested_kvm: false,
+                extra_volumes: Vec::new(),
+            };
+            let result = backend
+                .try_restore_golden_snapshot(
+                    &spec,
+                    claim_uid,
+                    "tok-d",
+                    "tok-e",
+                    None,
+                    None,
+                    None,
+                    Some(&cb),
+                )
+                .await;
+            assert!(
+                result.is_none(),
+                "post-systemd golden restore without inline_binding must fall back to ColdBoot for {vm_id}"
+            );
+            assert!(
+                selected.lock().unwrap().is_empty(),
+                "must never select shared golden prebooted_claim_uid for {vm_id}"
+            );
+        }
     }
 
     #[test]
