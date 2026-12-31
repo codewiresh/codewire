@@ -207,6 +207,84 @@ mod kernel_bridge {
         Thread(std::thread::JoinHandle<()>),
     }
 
+    /// Synchronous VMM kill target pinning a live external VMM process via
+    /// `pidfd_open(2)` (with `libc::kill` fallback) so `abort_fatal` can
+    /// synchronously `SIGKILL` the VMM strictly BEFORE `UFFDIO_UNREGISTER`.
+    pub struct VmmKillTarget {
+        pid: u32,
+        pidfd: Option<std::os::fd::OwnedFd>,
+    }
+
+    impl VmmKillTarget {
+        /// Construct a kill target for `pid`, refusing PID 0, PID 1, or the
+        /// current worker process itself.
+        pub fn from_pid(pid: u32) -> Option<Self> {
+            if pid <= 1 || pid == std::process::id() {
+                return None;
+            }
+            let raw_pid = libc::pid_t::try_from(pid).ok()?;
+            // SAFETY: `SYS_pidfd_open` takes a positive `pid_t` and `flags=0`,
+            // returning a new fd or `-1` on error.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, raw_pid, 0 as libc::c_uint) };
+            let pidfd = if fd >= 0 {
+                use std::os::fd::FromRawFd as _;
+                // SAFETY: `fd` is a newly created valid file descriptor owned by us.
+                Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as RawFd) })
+            } else {
+                None
+            };
+            Some(Self { pid, pidfd })
+        }
+
+        /// Synchronously deliver `SIGKILL` to the target VMM process via
+        /// `pidfd_send_signal(2)` (falling back to `libc::kill(2)`).
+        pub fn kill_sync(&self) {
+            if let Some(pidfd) = self.pidfd.as_ref() {
+                // SAFETY: `pidfd` is a valid open pidfd; `siginfo` is null and `flags=0`.
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        pidfd.as_raw_fd(),
+                        libc::SIGKILL,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0 as libc::c_uint,
+                    )
+                };
+                if rc == 0 {
+                    return;
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ENOSYS) {
+                    // ESRCH means the process already exited; other errors are logged.
+                    if err.raw_os_error() != Some(libc::ESRCH) {
+                        tracing::warn!(
+                            pid = self.pid,
+                            error = %err,
+                            "pidfd_send_signal(SIGKILL) failed during fatal UFFD abort"
+                        );
+                    }
+                    return;
+                }
+            }
+            if let Ok(raw_pid) = libc::pid_t::try_from(self.pid)
+                && raw_pid > 1
+            {
+                // SAFETY: `raw_pid` is strictly > 1 and not the current process.
+                let rc = unsafe { libc::kill(raw_pid, libc::SIGKILL) };
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::ESRCH) {
+                        tracing::warn!(
+                            pid = self.pid,
+                            error = %err,
+                            "kill(SIGKILL) failed during fatal UFFD abort"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[derive(Clone)]
     struct FaultDispatcherContext {
         session: Arc<LinuxUffdSession>,
@@ -215,8 +293,33 @@ mod kernel_bridge {
         stop_tx: watch::Sender<bool>,
         fatal_error: Arc<Mutex<Option<String>>>,
         on_fatal_fault: Option<FatalFaultCallback>,
+        vmm_kill_target: Option<Arc<VmmKillTarget>>,
         mapping: Option<Arc<AnonymousGuestMapping>>,
         concurrency: usize,
+    }
+
+    /// Execute the fatal UFFD abort sequence in strict order:
+    /// 1. Synchronously `SIGKILL` the VMM (when `first_abort` and a target is
+    ///    pinned) so faulted vCPUs can never resume on zero-filled pages.
+    /// 2. Invoke `on_fatal_fault` (when `first_abort`) to schedule full VM
+    ///    teardown.
+    /// 3. Call `unregister()` so any remaining kernel waiter exits cleanly.
+    pub(super) fn run_fatal_abort_sequence(
+        first_abort: bool,
+        vmm_kill_target: Option<&VmmKillTarget>,
+        on_fatal_fault: Option<&FatalFaultCallback>,
+        reason: &str,
+        unregister: impl FnOnce(),
+    ) {
+        if first_abort {
+            if let Some(target) = vmm_kill_target {
+                target.kill_sync();
+            }
+            if let Some(cb) = on_fatal_fault {
+                cb(reason);
+            }
+        }
+        unregister();
     }
 
     impl FaultDispatcherContext {
@@ -237,12 +340,13 @@ mod kernel_bridge {
             }
             let _ = self.stop_tx.send_replace(true);
             self.pager.cancel();
-            if first_abort && let Some(cb) = self.on_fatal_fault.as_ref() {
-                cb(&reason);
-            }
-            // Unregister immediately so the kernel wakes any vCPU/thread
-            // blocked in `handle_userfault()` instead of deadlocking.
-            self.session.unregister();
+            run_fatal_abort_sequence(
+                first_abort,
+                self.vmm_kill_target.as_deref(),
+                self.on_fatal_fault.as_ref(),
+                &reason,
+                || self.session.unregister(),
+            );
         }
     }
 
@@ -386,6 +490,7 @@ mod kernel_bridge {
         stop_tx: watch::Sender<bool>,
         fatal_error: Arc<Mutex<Option<String>>>,
         on_fatal_fault: Option<FatalFaultCallback>,
+        vmm_kill_target: Option<Arc<VmmKillTarget>>,
         mapping: Option<Arc<AnonymousGuestMapping>>,
         concurrency: usize,
         rt_handle: tokio::runtime::Handle,
@@ -400,6 +505,7 @@ mod kernel_bridge {
             stop_tx,
             fatal_error,
             on_fatal_fault,
+            vmm_kill_target,
             mapping,
             concurrency: bounded_concurrency,
         };
@@ -627,6 +733,7 @@ impl UffdBridge {
                 stop_tx.clone(),
                 Arc::clone(&fatal_error),
                 on_fatal_fault,
+                None,
                 Some(Arc::clone(&mapping)),
                 DEFAULT_UFFD_FAULT_CONCURRENCY,
                 rt_handle,
@@ -738,6 +845,33 @@ impl UffdBridge {
         spawn_background_prefetch: bool,
         scheduler: Option<(String, Arc<DownloadScheduler>)>,
     ) -> Result<Self, WorkerError> {
+        Self::attach_external_uffd_with_scheduler_and_vmm_pid(
+            manifest,
+            cached,
+            uffd_fd,
+            regions,
+            on_fatal_fault,
+            spawn_background_prefetch,
+            scheduler,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::attach_external_uffd_with_scheduler`] that pins
+    /// `vmm_pid` for synchronous `SIGKILL` strictly before `UFFDIO_UNREGISTER`
+    /// on any fatal UFFD fault.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_external_uffd_with_scheduler_and_vmm_pid(
+        manifest: ChunkManifest,
+        cached: Arc<CachedChunkSource>,
+        uffd_fd: std::os::fd::OwnedFd,
+        regions: Vec<UffdRegionMapping>,
+        on_fatal_fault: Option<FatalFaultCallback>,
+        spawn_background_prefetch: bool,
+        scheduler: Option<(String, Arc<DownloadScheduler>)>,
+        vmm_pid: Option<u32>,
+    ) -> Result<Self, WorkerError> {
         manifest.validate()?;
         let session = Arc::new(crate::uffd::linux_uffd::LinuxUffdSession::attach_external(
             uffd_fd,
@@ -756,6 +890,9 @@ impl UffdBridge {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
         let fatal_error = Arc::new(Mutex::new(None));
+        let vmm_kill_target = vmm_pid
+            .and_then(kernel_bridge::VmmKillTarget::from_pid)
+            .map(Arc::new);
         let rt_handle = tokio::runtime::Handle::current();
         let fault_loop = kernel_bridge::spawn_fault_loop(
             Arc::clone(&session),
@@ -764,6 +901,7 @@ impl UffdBridge {
             stop_tx.clone(),
             Arc::clone(&fatal_error),
             on_fatal_fault,
+            vmm_kill_target,
             None,
             DEFAULT_UFFD_FAULT_CONCURRENCY,
             rt_handle,
@@ -1045,6 +1183,32 @@ impl UffdHandoverListener {
         timeout: Duration,
         scheduler: Option<(String, Arc<DownloadScheduler>)>,
     ) -> Result<UffdBridge, WorkerError> {
+        self.accept_and_attach_with_scheduler_and_vmm_pid(
+            manifest,
+            cached,
+            on_fatal_fault,
+            spawn_background_prefetch,
+            timeout,
+            scheduler,
+            None,
+        )
+        .await
+    }
+
+    /// Variant of [`Self::accept_and_attach_with_scheduler`] that pins
+    /// `vmm_pid` for synchronous `SIGKILL` before `UFFDIO_UNREGISTER` on fatal
+    /// UFFD faults.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn accept_and_attach_with_scheduler_and_vmm_pid(
+        self,
+        manifest: ChunkManifest,
+        cached: Arc<CachedChunkSource>,
+        on_fatal_fault: Option<FatalFaultCallback>,
+        spawn_background_prefetch: bool,
+        timeout: Duration,
+        scheduler: Option<(String, Arc<DownloadScheduler>)>,
+        vmm_pid: Option<u32>,
+    ) -> Result<UffdBridge, WorkerError> {
         let (stream, _) = tokio::time::timeout(timeout, self.listener.accept())
             .await
             .map_err(|_| {
@@ -1113,7 +1277,7 @@ impl UffdHandoverListener {
         .await
         .map_err(|err| WorkerError::Uffd(format!("UFFD handover task join failed: {err}")))??;
 
-        let bridge = UffdBridge::attach_external_uffd_with_scheduler(
+        let bridge = UffdBridge::attach_external_uffd_with_scheduler_and_vmm_pid(
             manifest,
             cached,
             uffd_fd,
@@ -1121,6 +1285,7 @@ impl UffdHandoverListener {
             on_fatal_fault,
             spawn_background_prefetch,
             scheduler,
+            vmm_pid,
         )?;
 
         let ack_bytes = serde_json::to_vec(&UffdHandoverAck::ready())
@@ -1284,5 +1449,73 @@ mod tests {
     #[test]
     fn linux_uffd_msg_matches_kernel_abi_size() {
         assert_eq!(std::mem::size_of::<crate::uffd::linux_uffd::UffdMsg>(), 32);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn abort_fatal_sigkills_vmm_synchronously_before_unregister() {
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::{Command, Stdio};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        use super::FatalFaultCallback;
+        use super::kernel_bridge::{VmmKillTarget, run_fatal_abort_sequence};
+
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg("exec sleep 60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child process");
+        let target = VmmKillTarget::from_pid(child.id()).expect("valid child pid");
+
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let events_cb = Arc::clone(&events);
+        let on_fatal: FatalFaultCallback = Arc::new(move |_reason: &str| {
+            events_cb.lock().unwrap().push("on_fatal_fault");
+        });
+
+        let child_slot = Arc::new(Mutex::new(child));
+        let child_for_unregister = Arc::clone(&child_slot);
+        let events_unreg = Arc::clone(&events);
+        run_fatal_abort_sequence(
+            true,
+            Some(&target),
+            Some(&on_fatal),
+            "injected fatal fault",
+            || {
+                // By the time `unregister()` runs, SIGKILL must already have been
+                // delivered synchronously to the child process.
+                let mut guard = child_for_unregister.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let status = loop {
+                    if let Some(status) = guard.try_wait().expect("try_wait") {
+                        break status;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "VMM child was not terminated by SIGKILL before unregister()"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                assert_eq!(
+                    status.signal(),
+                    Some(libc::SIGKILL),
+                    "expected child killed by SIGKILL before unregister(), got {status:?}"
+                );
+                events_unreg
+                    .lock()
+                    .unwrap()
+                    .push("unregister_after_sigkill");
+            },
+        );
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["on_fatal_fault", "unregister_after_sigkill"]
+        );
     }
 }

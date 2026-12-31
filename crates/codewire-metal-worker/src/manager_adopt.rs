@@ -138,6 +138,12 @@ impl MetalVmManager {
                     }
                     let holder_for_cleanup = Arc::clone(&holder);
                     let vm_id_for_cleanup = manifest.vm_id.clone();
+                    let netns_path_for_cleanup = manifest.netns_path.clone().unwrap_or_else(|| {
+                        self.config
+                            .state_root
+                            .join("netns")
+                            .join(format!("cw-vm-{}", manifest.vm_id))
+                    });
                     tokio::spawn(async move {
                         if let Err(err) = holder_for_cleanup
                             .teardown_vm_async(vm_id_for_cleanup.clone(), Some(2_000))
@@ -149,6 +155,13 @@ impl MetalVmManager {
                                 "failed tearing down unadoptable workload VM from holder"
                             );
                         }
+                        let _ = tokio::task::spawn_blocking(move || {
+                            // Best-effort cleanup of orphaned netns bind-mount.
+                            let _ = crate::netns::unmount_and_remove_netns_path(
+                                &netns_path_for_cleanup,
+                            );
+                        })
+                        .await;
                     });
                     report.skipped_manifests.push((manifest.vm_id, reason));
                 }
@@ -222,6 +235,11 @@ impl MetalVmManager {
             );
             let holder_for_orphan = Arc::clone(&holder);
             let orphan_vm_id = orphan_id.clone();
+            let orphan_netns_path = self
+                .config
+                .state_root
+                .join("netns")
+                .join(format!("cw-vm-{orphan_id}"));
             tokio::spawn(async move {
                 if let Err(err) = holder_for_orphan
                     .teardown_vm_async(orphan_vm_id.clone(), Some(2_000))
@@ -233,6 +251,11 @@ impl MetalVmManager {
                         "failed tearing down orphan workload VM from holder"
                     );
                 }
+                let _ = tokio::task::spawn_blocking(move || {
+                    // Best-effort cleanup of orphaned netns bind-mount.
+                    let _ = crate::netns::unmount_and_remove_netns_path(&orphan_netns_path);
+                })
+                .await;
             });
             orphan_ids.push(orphan_id);
         }

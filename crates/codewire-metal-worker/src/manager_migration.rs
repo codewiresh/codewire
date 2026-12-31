@@ -1,6 +1,8 @@
 //! Cross-node live migration lifecycle methods for [`MetalVmManager`] (#8109 M2).
 
 use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 
@@ -10,7 +12,7 @@ use crate::ch_api::{DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
 use crate::error::WorkerError;
 use crate::manager::{MetalVmManager, ShardSlot, StagedMigration};
 use crate::migration::{
-    AbortMigrationRequest, CommitMigrationRequest, CommitMigrationResponse,
+    AbortMigrationRequest, CommitMigrationRequest, CommitMigrationResponse, GcFencedSourceRequest,
     PrepareMigrationRequest, PrepareMigrationResponse, QuiesceAndFenceRequest, SourceFenceReceipt,
     TransferMigrationRequest, TransferMigrationResponse, compute_state_digest,
 };
@@ -431,9 +433,112 @@ impl MetalVmManager {
         })
     }
 
+    fn fence_receipt_path(&self, vm_id: &str) -> PathBuf {
+        self.config
+            .state_root
+            .join("control")
+            .join("fences")
+            .join(format!("{vm_id}.json"))
+    }
+
+    fn persist_fence_receipt_atomic(
+        &self,
+        receipt: &SourceFenceReceipt,
+    ) -> Result<(), WorkerError> {
+        let path = self.fence_receipt_path(&receipt.vm_id);
+        let dir = path
+            .parent()
+            .ok_or_else(|| WorkerError::Migration("fence receipt path missing parent".into()))?;
+        fs::create_dir_all(dir).map_err(WorkerError::Io)?;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        let bytes = serde_json::to_vec_pretty(receipt)
+            .map_err(|err| WorkerError::Migration(format!("encode fence receipt: {err}")))?;
+        let tmp_path = dir.join(format!(
+            ".tmp-{}-{}.json",
+            receipt.vm_id,
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let mut file = {
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                        .open(&tmp_path)
+                        .map_err(WorkerError::Io)?
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(&tmp_path)
+                        .map_err(WorkerError::Io)?
+                }
+            };
+            file.write_all(&bytes).map_err(WorkerError::Io)?;
+            file.sync_all().map_err(WorkerError::Io)?;
+        }
+        fs::rename(&tmp_path, &path).map_err(|err| {
+            let _ = fs::remove_file(&tmp_path);
+            WorkerError::Io(err)
+        })?;
+        if let Ok(dir_file) = fs::File::open(dir) {
+            let _ = dir_file.sync_all();
+        }
+        Ok(())
+    }
+
+    fn load_fence_receipt(&self, vm_id: &str) -> Result<Option<SourceFenceReceipt>, WorkerError> {
+        if let Some(cached) = self
+            .fenced_receipts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .cloned()
+        {
+            return Ok(Some(cached));
+        }
+        let path = self.fence_receipt_path(vm_id);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(WorkerError::Io(err)),
+        };
+        let receipt: SourceFenceReceipt = serde_json::from_slice(&bytes)
+            .map_err(|err| WorkerError::Migration(format!("decode fence receipt: {err}")))?;
+        self.fenced_receipts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(vm_id.to_owned(), receipt.clone());
+        Ok(Some(receipt))
+    }
+
+    /// Return the persisted [`SourceFenceReceipt`] for `vm_id`, if this source
+    /// worker has fenced it for an in-flight or recently committed migration.
+    pub fn get_fence_receipt(
+        &self,
+        vm_id: &str,
+    ) -> Result<Option<SourceFenceReceipt>, WorkerError> {
+        validate_vm_id(vm_id).map_err(WorkerError::InvalidRequest)?;
+        self.load_fence_receipt(vm_id)
+    }
+
     /// Quiesce the source VM, record its final state digest, and permanently
     /// fence `expected_epoch` on this source node (killing the VMM, wiping
-    /// scoped credentials, and recording the fenced epoch watermark).
+    /// scoped credentials, persisting the fence receipt, and recording the
+    /// fenced epoch watermark).
+    ///
+    /// Idempotent for retries carrying the same `(vm_id, migration_id,
+    /// expected_epoch)`. Retains `vm_state_dir` on disk until an explicit
+    /// post-commit [`Self::gc_fenced_source`] call succeeds so a dropped HTTP
+    /// 200 response can never double-delete both source and target.
     #[tracing::instrument(
         name = "metal_worker.migrate_quiesce_and_fence",
         level = "debug",
@@ -445,10 +550,20 @@ impl MetalVmManager {
         vm_id: &str,
         req: QuiesceAndFenceRequest,
     ) -> Result<SourceFenceReceipt, WorkerError> {
+        validate_vm_id(vm_id).map_err(WorkerError::InvalidRequest)?;
         if req.migration_id.trim().is_empty() || req.target_node.trim().is_empty() {
             return Err(WorkerError::InvalidRequest(
                 "migration_id and target_node must be non-empty".into(),
             ));
+        }
+
+        // Idempotent retry: if this exact migration and epoch were already
+        // fenced on this worker, return the persisted receipt without error.
+        if let Some(existing) = self.load_fence_receipt(vm_id)?
+            && existing.migration_id == req.migration_id
+            && existing.fenced_epoch == req.expected_epoch
+        {
+            return Ok(existing);
         }
 
         let managed = {
@@ -517,6 +632,14 @@ impl MetalVmManager {
             req.expected_epoch,
             managed.record.virtual_ip,
         );
+        let receipt = SourceFenceReceipt {
+            vm_id: vm_id.to_owned(),
+            migration_id: req.migration_id,
+            source_node: self.config.node_name.clone(),
+            fenced_epoch: req.expected_epoch,
+            state_digest_sha256,
+            fenced_at: OffsetDateTime::now_utc(),
+        };
 
         // Permanently fence this epoch on the source node BEFORE returning
         // the fence receipt so source cannot replay or attest post-cutover.
@@ -542,7 +665,6 @@ impl MetalVmManager {
             let _ = self.netns.destroy(&vm_netns);
         }
         managed.credentials.wipe();
-        let _ = fs::remove_dir_all(&managed.vm_state_dir);
         if cgroup_destroyed {
             self.uid_pool.release(managed.uid_slot);
         } else {
@@ -552,16 +674,71 @@ impl MetalVmManager {
             managed.record.resources.vcpus,
             managed.record.resources.memory_mib,
         );
+        // Persist the fence receipt BEFORE any disk GC and retain
+        // `managed.vm_state_dir` until explicit post-commit GC runs so a
+        // dropped HTTP 200 can never cause a double-delete.
+        if let Err(err) = self.persist_fence_receipt_atomic(&receipt) {
+            tracing::error!(
+                vm_id = %vm_id,
+                error = %err,
+                "failed to persist source fence receipt to disk; caching in memory"
+            );
+        }
+        {
+            self.fenced_receipts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(vm_id.to_owned(), receipt.clone());
+        }
         self.record_fenced_epoch(vm_id, req.expected_epoch);
 
-        Ok(SourceFenceReceipt {
-            vm_id: vm_id.to_owned(),
-            migration_id: req.migration_id,
-            source_node: self.config.node_name.clone(),
-            fenced_epoch: req.expected_epoch,
-            state_digest_sha256,
-            fenced_at: OffsetDateTime::now_utc(),
+        Ok(receipt)
+    }
+
+    /// Post-commit garbage collection for a fenced migration source: deletes
+    /// the retained `vm_state_dir` and persisted fence receipt once target
+    /// commit has succeeded, while preserving the monotonic `fenced_epochs`
+    /// watermark so the stale epoch can never replay.
+    #[tracing::instrument(
+        name = "metal_worker.migrate_gc_source",
+        level = "debug",
+        skip_all,
+        fields(vm_id, migration_id = %req.migration_id)
+    )]
+    pub async fn gc_fenced_source(
+        &self,
+        vm_id: &str,
+        req: GcFencedSourceRequest,
+    ) -> Result<(), WorkerError> {
+        validate_vm_id(vm_id).map_err(WorkerError::InvalidRequest)?;
+        if req.migration_id.trim().is_empty() {
+            return Err(WorkerError::InvalidRequest(
+                "migration_id must be non-empty".into(),
+            ));
+        }
+
+        let Some(receipt) = self.load_fence_receipt(vm_id)? else {
+            return Ok(());
+        };
+        if receipt.migration_id != req.migration_id {
+            return Err(WorkerError::EpochFencingViolation(format!(
+                "gc_fenced_source migration_id mismatch for VM {vm_id}"
+            )));
+        }
+
+        self.fenced_receipts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(vm_id);
+        let vm_state_dir = self.config.state_root.join("vms").join(vm_id);
+        let receipt_path = self.fence_receipt_path(vm_id);
+        let _ = tokio::task::spawn_blocking(move || {
+            // Best-effort post-commit cleanup of retained source disk and receipt.
+            let _ = fs::remove_dir_all(&vm_state_dir);
+            let _ = fs::remove_file(&receipt_path);
         })
+        .await;
+        Ok(())
     }
 
     /// Verify cryptographic epoch fencing (Guardrail #4), confirm target stream
@@ -748,5 +925,142 @@ impl MetalVmManager {
             }
         }
         self.destroy_vm(vm_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cgroup::InMemoryCgroupManager;
+    use crate::manager::WorkerConfig;
+    use crate::netns::InMemoryNetnsManager;
+    use crate::types::VmResources;
+    use crate::vmm::InProcessVmmBackend;
+
+    #[tokio::test]
+    async fn quiesce_and_fence_is_idempotent_persists_receipt_and_retains_disk_until_gc() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = MetalVmManager::new(
+            WorkerConfig {
+                node_name: "node-src".into(),
+                state_root: dir.path().to_path_buf(),
+                snapshot_root: dir.path().join("snaps"),
+                kernel_path: dir.path().join("vmlinux"),
+                total_vcpus: 4,
+                total_memory_mib: 8192,
+                max_vms: 4,
+                uid_base: 200_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(InProcessVmmBackend::default()),
+        )
+        .unwrap();
+
+        let vm_id = "sandbox-fence-idemp-1";
+        manager
+            .create_vm(CreateVmRequest {
+                vm_id: vm_id.into(),
+                environment_id: "env-1".into(),
+                organization_id: "org-1".into(),
+                claim_uid: "claim-1".into(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 1,
+                    memory_mib: 512,
+                    disk_gib: 10,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: "daemon-tok".into(),
+                egress_token: "egress-tok".into(),
+                sandbox_api_token: None,
+                image_digest: None,
+                image_ref: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+                inline_binding: None,
+                confidential: None,
+                nested_kvm: false,
+                volumes: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        let vm_state_dir = dir.path().join("vms").join(vm_id);
+        fs::write(vm_state_dir.join("disk.raw"), b"important-vm-disk").unwrap();
+
+        let fence_req = QuiesceAndFenceRequest {
+            migration_id: "mig-idemp-1".into(),
+            expected_epoch: 1,
+            target_node: "node-dst".into(),
+        };
+        let receipt_1 = manager
+            .quiesce_and_fence_source(vm_id, fence_req.clone())
+            .await
+            .expect("first fence must succeed");
+
+        // Receipt must be persisted on disk and queryable via `get_fence_receipt`.
+        let receipt_file = dir
+            .path()
+            .join("control")
+            .join("fences")
+            .join(format!("{vm_id}.json"));
+        assert!(
+            receipt_file.is_file(),
+            "fence receipt must be persisted atomically on disk"
+        );
+        assert_eq!(
+            manager.get_fence_receipt(vm_id).unwrap(),
+            Some(receipt_1.clone())
+        );
+
+        // `vm_state_dir` MUST still be retained on disk until explicit post-commit GC.
+        assert!(
+            vm_state_dir.join("disk.raw").is_file(),
+            "vm_state_dir must be retained until post-commit GC succeeds"
+        );
+
+        // Idempotent retry with identical migration_id + expected_epoch returns
+        // the exact same receipt (never StaleEpoch).
+        let receipt_2 = manager
+            .quiesce_and_fence_source(vm_id, fence_req)
+            .await
+            .expect("idempotent retry of quiesce_and_fence_source must succeed");
+        assert_eq!(receipt_1, receipt_2);
+
+        // Mismatched migration_id GC is rejected.
+        let bad_gc = manager
+            .gc_fenced_source(
+                vm_id,
+                GcFencedSourceRequest {
+                    migration_id: "mig-other".into(),
+                },
+            )
+            .await;
+        assert!(matches!(bad_gc, Err(WorkerError::EpochFencingViolation(_))));
+        assert!(vm_state_dir.join("disk.raw").is_file());
+
+        // Post-commit GC deletes `vm_state_dir` and receipt while keeping the
+        // monotonic `fenced_epochs` watermark.
+        manager
+            .gc_fenced_source(
+                vm_id,
+                GcFencedSourceRequest {
+                    migration_id: "mig-idemp-1".into(),
+                },
+            )
+            .await
+            .expect("post-commit GC must succeed");
+        assert!(
+            !vm_state_dir.exists(),
+            "post-commit GC must remove vm_state_dir"
+        );
+        assert!(
+            !receipt_file.exists(),
+            "post-commit GC must remove fence receipt"
+        );
+        assert_eq!(manager.fenced_epoch_for(vm_id), Some(1));
     }
 }

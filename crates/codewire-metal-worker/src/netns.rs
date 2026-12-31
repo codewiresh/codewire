@@ -218,7 +218,7 @@ fn create_persisted_netns(path: &Path) -> Result<(), WorkerError> {
     }
 }
 
-fn unmount_netns(path: &Path) -> std::io::Result<()> {
+pub(crate) fn unmount_netns(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::ffi::CString;
@@ -237,6 +237,19 @@ fn unmount_netns(path: &Path) -> std::io::Result<()> {
     {
         let _ = path;
         Ok(())
+    }
+}
+
+/// Best-effort unmount (`MNT_DETACH`) and removal of an orphaned netns
+/// bind-mount file under `<state_root>/netns/`.
+pub(crate) fn unmount_and_remove_netns_path(path: &Path) -> std::io::Result<()> {
+    // Ignore unmount errors (e.g. `EINVAL` for an unmounted regular file left
+    // behind after a crash, or `ENOENT` if already removed).
+    let _ = unmount_netns(path);
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
 }
 

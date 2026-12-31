@@ -372,25 +372,182 @@ impl MetalVmManager {
         vm_id: String,
         handle: crate::vmm::VmmHandle,
     ) -> FatalFaultCallback {
+        let shard = Arc::clone(self.shard_for(&vm_id));
         let vmm = Arc::clone(&self.vmm);
+        let holder = self.holder.clone();
+        let cgroups = Arc::clone(&self.cgroups);
+        let netns = Arc::clone(&self.netns);
+        let dm_thin = self.dm_thin.clone();
+        let volumes = Arc::clone(&self.volumes);
+        let tap_ebpf = Arc::clone(&self.tap_ebpf);
+        let net_egress = Arc::clone(&self.net_egress);
+        let control_manifests = Arc::clone(&self.control_manifests);
+        let latest_telemetry = Arc::clone(&self.latest_telemetry);
+        let uid_pool = Arc::clone(&self.uid_pool);
+        let active_vms = Arc::clone(&self.active_vms);
+        let used_vcpus = Arc::clone(&self.used_vcpus);
+        let used_memory_mib = Arc::clone(&self.used_memory_mib);
+        let capacity_version_tx = Arc::clone(&self.capacity_version_tx);
+        let teardown_queue = Arc::clone(&self.teardown_queue);
         let rt_handle = tokio::runtime::Handle::current();
+
         Arc::new(move |reason: &str| {
             tracing::error!(
                 vm_id = %vm_id,
                 reason = %reason,
-                "unrecoverable UFFD/AEAD/R2 fault; terminating guest VMM fail-closed"
+                "unrecoverable UFFD/AEAD/R2 fault; routing VM through full fail-closed teardown"
             );
+            let shard = Arc::clone(&shard);
             let vmm = Arc::clone(&vmm);
+            let holder = holder.clone();
+            let cgroups = Arc::clone(&cgroups);
+            let netns = Arc::clone(&netns);
+            let dm_thin = dm_thin.clone();
+            let volumes = Arc::clone(&volumes);
+            let tap_ebpf = Arc::clone(&tap_ebpf);
+            let net_egress = Arc::clone(&net_egress);
+            let control_manifests = Arc::clone(&control_manifests);
+            let latest_telemetry = Arc::clone(&latest_telemetry);
+            let uid_pool = Arc::clone(&uid_pool);
+            let active_vms = Arc::clone(&active_vms);
+            let used_vcpus = Arc::clone(&used_vcpus);
+            let used_memory_mib = Arc::clone(&used_memory_mib);
+            let capacity_version_tx = Arc::clone(&capacity_version_tx);
+            let teardown_queue = Arc::clone(&teardown_queue);
             let vm_id = vm_id.clone();
-            let handle = handle.clone();
+            let fallback_handle = handle.clone();
+
             rt_handle.spawn(async move {
-                if let Err(err) = vmm.destroy(&vm_id, &handle).await {
+                use std::sync::atomic::Ordering;
+
+                // Remove the VM from its shard so it is never left stuck in
+                // `ShardSlot::Ready(Running)` leaking node capacity.
+                let managed = {
+                    let mut guard = shard.lock().unwrap_or_else(PoisonError::into_inner);
+                    match guard.get(&vm_id) {
+                        Some(ShardSlot::Ready(_)) => match guard.remove(&vm_id) {
+                            Some(ShardSlot::Ready(vm)) => Some(*vm),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                };
+
+                let Some(mut managed) = managed else {
+                    // Fault fired before `create_vm` inserted `ShardSlot::Ready`
+                    // (or VM was already removed by a concurrent destroy);
+                    // ensure the VMM handle is terminated fail-closed.
+                    if let Err(err) = vmm.destroy(&vm_id, &fallback_handle).await {
+                        tracing::warn!(
+                            vm_id = %vm_id,
+                            error = %err,
+                            "fail-closed VMM termination after fatal UFFD fault returned error"
+                        );
+                    }
+                    return;
+                };
+
+                let holder_owned = managed.holder_vm_token.is_some();
+                if let Some(proxy) = managed.api_proxy.take() {
+                    proxy.shutdown();
+                }
+                if let Some(direct_udp) = managed.direct_udp.take() {
+                    direct_udp.shutdown();
+                }
+                if let Some(session) = &managed.uffd_session {
+                    session.cancel_and_abort();
+                }
+                if let Some(staged) = &managed.pending_migration
+                    && let Some(task) = &staged.receive_task
+                {
+                    task.abort();
+                }
+                tap_ebpf.detach_vm(&vm_id);
+                net_egress.detach_vm(&vm_id);
+                if let Err(err) = control_manifests.remove(&vm_id) {
                     tracing::warn!(
                         vm_id = %vm_id,
                         error = %err,
-                        "fail-closed VMM termination after fatal UFFD fault returned error"
+                        "failed removing control manifest during fatal UFFD teardown"
                     );
                 }
+                latest_telemetry
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&vm_id);
+                managed.credentials.wipe();
+
+                let vmm_handle = managed.vmm.take().unwrap_or(fallback_handle);
+                let backend_ok = match vmm.destroy(&vm_id, &vmm_handle).await {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::warn!(
+                            vm_id = %vm_id,
+                            error = %err,
+                            "fail-closed VMM termination after fatal UFFD fault returned error"
+                        );
+                        false
+                    }
+                };
+                let holder_ok = if holder_owned && let Some(holder) = holder.as_ref() {
+                    holder.teardown_vm_async(vm_id.clone(), None).await.is_ok()
+                } else {
+                    true
+                };
+                volumes.detach_all_for_vm(&vm_id);
+
+                let uid_slot = managed.uid_slot;
+                let phase = managed.record.phase;
+                let resources = managed.record.resources;
+                let cgroup = managed.cgroup;
+                let vm_netns = managed.netns;
+                let vm_state_dir = managed.vm_state_dir;
+                let vm_id_for_blocking = vm_id.clone();
+                let cgroup_destroyed = tokio::task::spawn_blocking(move || {
+                    let ok = match cgroups.destroy(&cgroup) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            tracing::error!(
+                                vm_id = %vm_id_for_blocking,
+                                uid = uid_slot.uid,
+                                cgroup = %cgroup.path.display(),
+                                error = %err,
+                                "cgroup teardown failed during fatal UFFD teardown; quarantining UID slot"
+                            );
+                            false
+                        }
+                    };
+                    if let Some(vm_netns) = vm_netns {
+                        let _ = netns.destroy(&vm_netns);
+                    }
+                    if let Some(pool) = dm_thin {
+                        let _ = pool.remove_vm_volume(&vm_id_for_blocking);
+                    }
+                    ok
+                })
+                .await
+                .unwrap_or(false);
+
+                let teardown_clean = backend_ok && holder_ok && cgroup_destroyed;
+                vmm.on_vm_cgroup_destroyed(&vm_id, teardown_clean);
+                if teardown_clean {
+                    uid_pool.release(uid_slot);
+                } else {
+                    uid_pool.quarantine(uid_slot);
+                }
+                if phase == crate::types::VmPhase::Stopped {
+                    active_vms.fetch_sub(1, Ordering::AcqRel);
+                } else {
+                    let footprint =
+                        crate::memory_budget::vm_proportional_memory_footprint_mib(
+                            resources.memory_mib,
+                        );
+                    active_vms.fetch_sub(1, Ordering::AcqRel);
+                    used_vcpus.fetch_sub(resources.vcpus, Ordering::AcqRel);
+                    used_memory_mib.fetch_sub(footprint, Ordering::AcqRel);
+                }
+                capacity_version_tx.send_modify(|version| *version = version.wrapping_add(1));
+                teardown_queue.enqueue_dir_remove(vm_state_dir);
             });
         })
     }
@@ -419,7 +576,7 @@ impl MetalVmManager {
                 expected_peer_uid,
             )?;
             let (bridge, ()) = tokio::try_join!(
-                listener.accept_and_attach_with_scheduler(
+                listener.accept_and_attach_with_scheduler_and_vmm_pid(
                     prepared.manifest,
                     prepared.cached,
                     Some(on_fatal_fault),
@@ -429,6 +586,7 @@ impl MetalVmManager {
                         launch_spec.vm_id.clone(),
                         Arc::clone(&self.download_scheduler),
                     )),
+                    Some(handle.pid),
                 ),
                 self.vmm
                     .restore_uffd(&launch_spec.vm_id, handle, snapshot_dir, &uffd_socket),
@@ -550,5 +708,100 @@ impl MetalVmManager {
             .as_ref()
             .ok_or_else(|| WorkerError::NotFound(format!("{vm_id}:uffd")))?;
         Ok(session.read_guest_slice(offset, len))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::cgroup::InMemoryCgroupManager;
+    use crate::manager::WorkerConfig;
+    use crate::netns::InMemoryNetnsManager;
+    use crate::types::{CreateVmRequest, VmResources};
+    use crate::vmm::{InProcessVmmBackend, VmmHandle};
+
+    #[tokio::test]
+    async fn fatal_uffd_callback_routes_through_full_vm_teardown_and_reclaims_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = MetalVmManager::new(
+            WorkerConfig {
+                node_name: "node-uffd-teardown".into(),
+                state_root: dir.path().to_path_buf(),
+                snapshot_root: dir.path().join("snaps"),
+                kernel_path: dir.path().join("vmlinux"),
+                total_vcpus: 4,
+                total_memory_mib: 8192,
+                max_vms: 4,
+                uid_base: 200_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(InProcessVmmBackend::default()),
+        )
+        .unwrap();
+
+        let baseline_memory_mib = manager.capacity().used_memory_mib;
+        let vm_id = "sandbox-uffd-fatal-1";
+        manager
+            .create_vm(CreateVmRequest {
+                vm_id: vm_id.into(),
+                environment_id: "env-uffd-1".into(),
+                organization_id: "org-1".into(),
+                claim_uid: "claim-1".into(),
+                operation_generation: 1,
+                resources: VmResources {
+                    vcpus: 2,
+                    memory_mib: 1024,
+                    disk_gib: 10,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: "daemon-tok".into(),
+                egress_token: "egress-tok".into(),
+                sandbox_api_token: None,
+                image_digest: None,
+                image_ref: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+                inline_binding: None,
+                confidential: None,
+                nested_kvm: false,
+                volumes: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(manager.capacity().active_vms, 1);
+        assert_eq!(manager.capacity().used_vcpus, 2);
+        assert!(manager.capacity().used_memory_mib > baseline_memory_mib);
+
+        let cb = manager.build_fatal_uffd_callback(
+            vm_id.to_owned(),
+            VmmHandle {
+                pid: 42_000,
+                api_socket: dir.path().join("vms").join(vm_id).join("ch.sock"),
+            },
+        );
+        cb("injected fatal UFFD demand-fault error");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if matches!(manager.get_vm(vm_id), Err(WorkerError::NotFound(_)))
+                && manager.capacity().active_vms == 0
+                && manager.capacity().used_vcpus == 0
+                && manager.capacity().used_memory_mib == baseline_memory_mib
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "VM stayed stuck in ShardSlot::Ready or leaked capacity after fatal UFFD fault: cap={:?}",
+                manager.capacity()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }

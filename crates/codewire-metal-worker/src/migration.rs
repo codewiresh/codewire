@@ -839,6 +839,14 @@ pub struct AbortMigrationRequest {
     pub migration_id: String,
 }
 
+/// Request sent to source `cw-metal-worker` (`POST /v1/vms/{vm_id}/migrate/gc`)
+/// strictly after target commit succeeds, authorizing deletion of the retained
+/// fenced VM state directory and persisted fence receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcFencedSourceRequest {
+    pub migration_id: String,
+}
+
 /// Compute a deterministic SHA-256 hex digest representing a quiesced VM's
 /// final migration state checkpoint.
 pub fn compute_state_digest(

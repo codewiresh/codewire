@@ -21,10 +21,10 @@ use anyhow::{Context as _, anyhow, bail};
 use codewire_metal_worker::migration::{
     AbortMigrationRequest, CommitMigrationRequest, CommitMigrationResponse,
     DEFAULT_EPOCH_CERT_TTL_SECS, EpochCertificate, EpochIssueParams, EpochVerifier,
-    INITIAL_MIGRATION_EPOCH, MigrationStartParams, MigrationStateMachine, PrepareMigrationRequest,
-    PrepareMigrationResponse, QuiesceAndFenceRequest, RemoveOverlayRouteRequest,
-    SourceFenceReceipt, SyncOverlayRouteRequest, TransferMigrationRequest,
-    TransferMigrationResponse,
+    GcFencedSourceRequest, INITIAL_MIGRATION_EPOCH, MigrationStartParams, MigrationStateMachine,
+    PrepareMigrationRequest, PrepareMigrationResponse, QuiesceAndFenceRequest,
+    RemoveOverlayRouteRequest, SourceFenceReceipt, SyncOverlayRouteRequest,
+    TransferMigrationRequest, TransferMigrationResponse,
 };
 use codewire_metal_worker::migration_tunnel::MigrationStreamKey;
 use codewire_metal_worker::overlay::{
@@ -37,6 +37,15 @@ use uuid::Uuid;
 
 use super::MetalDriver;
 use super::MetalTraceExt as _;
+
+enum SourceFenceError {
+    /// Source explicitly rejected the fence request (HTTP 4xx), proving source
+    /// did not fence this migration and target may be aborted safely.
+    DefiniteRejection(anyhow::Error),
+    /// Transport, timeout, decode, or HTTP 5xx error where source may have
+    /// already fenced before the response was lost.
+    Ambiguous(anyhow::Error),
+}
 
 struct MigratingVmGuard<'a> {
     driver: &'a MetalDriver,
@@ -379,11 +388,65 @@ impl MetalDriver {
             .await
         {
             Ok(receipt) => receipt,
-            Err(err) => {
+            Err(SourceFenceError::DefiniteRejection(err)) => {
                 let _ = sm.abort();
                 self.best_effort_abort_target(&target_ep.base_url, vm_id, &migration_id)
                     .await;
                 return Err(err);
+            }
+            Err(SourceFenceError::Ambiguous(err)) => {
+                // On an ambiguous network/timeout error, query source fence
+                // state BEFORE ever aborting target so a dropped HTTP 200
+                // cannot destroy both source and target.
+                match self
+                    .query_source_fence_receipt(&source_ep.base_url, vm_id)
+                    .await
+                {
+                    Ok(Some(receipt))
+                        if receipt.migration_id == migration_id
+                            && receipt.fenced_epoch == sm.source_epoch =>
+                    {
+                        tracing::warn!(
+                            vm_id,
+                            migration_id = %migration_id,
+                            source_node = %source_ep.node_name,
+                            error = %err,
+                            "recovered source fence receipt after ambiguous quiesce-and-fence error; continuing cutover"
+                        );
+                        receipt
+                    }
+                    Ok(None) => {
+                        let _ = sm.abort();
+                        self.best_effort_abort_target(&target_ep.base_url, vm_id, &migration_id)
+                            .await;
+                        return Err(err);
+                    }
+                    Ok(Some(other)) => {
+                        tracing::error!(
+                            vm_id,
+                            migration_id = %migration_id,
+                            observed_migration_id = %other.migration_id,
+                            observed_fenced_epoch = other.fenced_epoch,
+                            "source reported unexpected fence receipt after ambiguous fence error; preserving staged target"
+                        );
+                        return Err(err.context(format!(
+                            "source fence state mismatched ({}, epoch {}); target preserved",
+                            other.migration_id, other.fenced_epoch
+                        )));
+                    }
+                    Err(probe_err) => {
+                        tracing::error!(
+                            vm_id,
+                            migration_id = %migration_id,
+                            fence_error = %err,
+                            probe_error = %probe_err,
+                            "source fence state indeterminate after ambiguous error; refusing to abort target to prevent double-delete"
+                        );
+                        return Err(err.context(format!(
+                            "source fence state indeterminate ({probe_err:#}); staged target preserved"
+                        )));
+                    }
+                }
             }
         };
         sm.record_source_fenced(source_fence_receipt.clone())
@@ -451,6 +514,11 @@ impl MetalDriver {
             .await?;
         let pause_duration_ms =
             u64::try_from(pause_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        // Post-commit GC: target is now authoritative and running, so source
+        // may safely remove its retained `vm_state_dir` and fence receipt.
+        self.best_effort_gc_fenced_source(&source_ep.base_url, vm_id, &migration_id)
+            .await;
 
         sm.mark_target_unpaused().context("mark target unpaused")?;
         self.record_vm_endpoint(vm_id, target_idx);
@@ -595,12 +663,13 @@ impl MetalDriver {
         migration_id: &str,
         expected_epoch: u64,
         target_node: &str,
-    ) -> anyhow::Result<SourceFenceReceipt> {
+    ) -> Result<SourceFenceReceipt, SourceFenceError> {
         let url = format!(
             "{}/v1/vms/{vm_id}/migrate/quiesce-and-fence",
             source_base_url.trim_end_matches('/')
         );
-        self.control_client()
+        let resp = self
+            .control_client()
             .post(&url)
             .bearer_auth(&self.config.auth_token)
             .with_trace_context()
@@ -611,12 +680,76 @@ impl MetalDriver {
             })
             .send()
             .await
-            .with_context(|| format!("POST {url}"))?
-            .error_for_status()
-            .with_context(|| format!("POST {url} status"))?
-            .json()
+            .with_context(|| format!("POST {url}"))
+            .map_err(SourceFenceError::Ambiguous)?;
+        let status = resp.status();
+        if status.is_client_error() {
+            let err = resp.error_for_status().expect_err("client error status");
+            return Err(SourceFenceError::DefiniteRejection(
+                anyhow::Error::new(err).context(format!("POST {url} status {status}")),
+            ));
+        }
+        if !status.is_success() {
+            let err = resp.error_for_status().expect_err("non-success status");
+            return Err(SourceFenceError::Ambiguous(
+                anyhow::Error::new(err).context(format!("POST {url} status {status}")),
+            ));
+        }
+        resp.json()
             .await
             .with_context(|| format!("decode {url}"))
+            .map_err(SourceFenceError::Ambiguous)
+    }
+
+    async fn query_source_fence_receipt(
+        &self,
+        source_base_url: &str,
+        vm_id: &str,
+    ) -> anyhow::Result<Option<SourceFenceReceipt>> {
+        let url = format!(
+            "{}/v1/vms/{vm_id}/migrate/fence",
+            source_base_url.trim_end_matches('/')
+        );
+        let resp = self
+            .control_client()
+            .get(&url)
+            .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        resp.error_for_status()
+            .with_context(|| format!("GET {url} status"))?
+            .json()
+            .await
+            .map(Some)
+            .with_context(|| format!("decode {url}"))
+    }
+
+    async fn best_effort_gc_fenced_source(
+        &self,
+        source_base_url: &str,
+        vm_id: &str,
+        migration_id: &str,
+    ) {
+        let gc_url = format!(
+            "{}/v1/vms/{vm_id}/migrate/gc",
+            source_base_url.trim_end_matches('/')
+        );
+        // Best-effort post-commit cleanup of retained source disk state.
+        let _ = self
+            .control_client()
+            .post(&gc_url)
+            .bearer_auth(&self.config.auth_token)
+            .with_trace_context()
+            .json(&GcFencedSourceRequest {
+                migration_id: migration_id.to_owned(),
+            })
+            .send()
+            .await;
     }
 
     /// Synchronously fence only `source_node` and `target_node` before target
@@ -1223,5 +1356,343 @@ mod tests {
         task_b.abort();
         task_c.abort();
         vk_task.abort();
+    }
+
+    #[tokio::test]
+    async fn live_migrate_ambiguous_fence_error_recovers_or_preserves_target_without_double_delete()
+    {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use axum::{
+            Json, Router,
+            extract::Path,
+            http::StatusCode,
+            response::IntoResponse,
+            routing::{get, post},
+        };
+        use codewire_metal_worker::types::{VmPhase, VmResources};
+        use tokio::net::TcpListener;
+
+        use crate::runtime::metal::config::{MetalDriverConfig, MetalWorkerEndpoint};
+        use crate::sandbox::template::MetalV2OrgGate;
+
+        #[derive(Clone, Copy)]
+        enum FenceProbeMode {
+            Fenced,
+            Unreachable,
+            NotFenced,
+        }
+
+        async fn run_case(
+            mode: FenceProbeMode,
+        ) -> (anyhow::Result<LiveMigrationReceipt>, usize, usize) {
+            let vm_id = "vm-ambig-fence-1".to_owned();
+            let tenant_vni = codewire_metal_worker::overlay::derive_tenant_vni("org-1");
+            let virtual_ip = Ipv4Addr::new(100, 96, 0, 42);
+            let source_record = VmRecord {
+                vm_id: vm_id.clone(),
+                environment_id: "env-ambig-1".into(),
+                organization_id: "org-1".into(),
+                claim_uid: "claim-1".into(),
+                incarnation_uid: None,
+                operation_generation: 1,
+                node_name: "node-src".into(),
+                phase: VmPhase::Running,
+                resources: VmResources {
+                    vcpus: 2,
+                    memory_mib: 1024,
+                    disk_gib: 10,
+                },
+                burst_vcpus: None,
+                uid: 100_000,
+                gid: 100_000,
+                cgroup_path: "/sys/fs/cgroup/vm-ambig-fence-1".into(),
+                netns_name: "cw-vm-ambig-fence-1".into(),
+                guest_ip: "100.64.0.2".into(),
+                virtual_ip,
+                worker_ip: Some(Ipv4Addr::new(10, 60, 0, 1)),
+                tenant_vni,
+                migration_epoch: 1,
+                daemon_addr: "100.96.0.42:7777".into(),
+                ssh_addr: "100.96.0.42:2222".into(),
+                shared_memory_disabled: true,
+                pagemap_verified: true,
+                image_digest: None,
+                image_ref: None,
+                created_at: OffsetDateTime::now_utc(),
+                stopped_at: None,
+                inline_bound: false,
+                inline_interception: None,
+                host_public_key_openssh: None,
+                defaults_generation: None,
+                daemon_ready: true,
+                restore_generation: None,
+                confidential: false,
+                nested_kvm: false,
+                desired_resources: None,
+                transport_zone: None,
+                direct_udp_endpoint: None,
+            };
+
+            let stored_receipt: Arc<Mutex<Option<SourceFenceReceipt>>> = Arc::new(Mutex::new(None));
+            let gc_calls = Arc::new(AtomicUsize::new(0));
+            let abort_calls = Arc::new(AtomicUsize::new(0));
+
+            let src_rec_for_get = source_record.clone();
+            let stored_for_fence = Arc::clone(&stored_receipt);
+            let stored_for_query = Arc::clone(&stored_receipt);
+            let gc_calls_srv = Arc::clone(&gc_calls);
+            let src_app = Router::new()
+                .route(
+                    "/v1/vms/{vm_id}",
+                    get(move |Path(id): Path<String>| {
+                        let rec = src_rec_for_get.clone();
+                        async move {
+                            if id == rec.vm_id {
+                                (StatusCode::OK, Json(rec)).into_response()
+                            } else {
+                                StatusCode::NOT_FOUND.into_response()
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/vms/{vm_id}/migrate/transfer",
+                    post(
+                        move |Path(id): Path<String>, Json(req): Json<TransferMigrationRequest>| async move {
+                            Json(TransferMigrationResponse {
+                                migration_id: req.migration_id,
+                                vm_id: id,
+                                source_epoch: req.expected_epoch,
+                                bytes_transferred: 4096,
+                                transfer_duration_ms: 5,
+                                sparse_pagemap_enabled: true,
+                                state_digest_sha256: "abc".into(),
+                                disk_bytes_transferred: 0,
+                                disk_pass1_bytes: 0,
+                                disk_pass2_dirty_bytes: 0,
+                            })
+                        },
+                    ),
+                )
+                .route(
+                    "/v1/vms/{vm_id}/migrate/quiesce-and-fence",
+                    post(
+                        move |Path(id): Path<String>, Json(req): Json<QuiesceAndFenceRequest>| {
+                            let stored = Arc::clone(&stored_for_fence);
+                            async move {
+                                if matches!(mode, FenceProbeMode::Fenced) {
+                                    *stored.lock().unwrap() = Some(SourceFenceReceipt {
+                                        vm_id: id,
+                                        migration_id: req.migration_id,
+                                        source_node: "node-src".into(),
+                                        fenced_epoch: req.expected_epoch,
+                                        state_digest_sha256: "digest".into(),
+                                        fenced_at: OffsetDateTime::now_utc(),
+                                    });
+                                }
+                                // Simulate an ambiguous 502 / dropped response
+                                // after fencing may have completed on source.
+                                StatusCode::BAD_GATEWAY
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/v1/vms/{vm_id}/migrate/fence",
+                    get(move || {
+                        let stored = Arc::clone(&stored_for_query);
+                        async move {
+                            match mode {
+                                FenceProbeMode::Fenced => {
+                                    if let Some(receipt) = stored.lock().unwrap().clone() {
+                                        (StatusCode::OK, Json(receipt)).into_response()
+                                    } else {
+                                        StatusCode::NOT_FOUND.into_response()
+                                    }
+                                }
+                                FenceProbeMode::Unreachable => {
+                                    StatusCode::SERVICE_UNAVAILABLE.into_response()
+                                }
+                                FenceProbeMode::NotFenced => StatusCode::NOT_FOUND.into_response(),
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/vms/{vm_id}/migrate/gc",
+                    post(move |Json(_req): Json<GcFencedSourceRequest>| {
+                        let gc = Arc::clone(&gc_calls_srv);
+                        async move {
+                            gc.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::NO_CONTENT
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/overlay/routes",
+                    post(move |Json(req): Json<SyncOverlayRouteRequest>| async move {
+                        Json(OverlayRouteEntry {
+                            vm_id: req.certificate.vm_id,
+                            organization_id: req.certificate.organization_id,
+                            tenant_vni: req.certificate.tenant_vni,
+                            virtual_ip: req.certificate.virtual_ip,
+                            active_epoch: req.certificate.epoch,
+                            owner_node: req.certificate.owner_node,
+                            owner_node_ip: req.owner_node_ip,
+                            geneve_port: req.geneve_port,
+                            flags: 0,
+                            updated_at: OffsetDateTime::now_utc(),
+                        })
+                    }),
+                );
+
+            let dst_record = VmRecord {
+                node_name: "node-dst".into(),
+                migration_epoch: 2,
+                worker_ip: Some(Ipv4Addr::new(10, 60, 0, 2)),
+                ..source_record.clone()
+            };
+            let abort_calls_srv = Arc::clone(&abort_calls);
+            let dst_app = Router::new()
+                .route("/v1/vms/{vm_id}", get(|| async { StatusCode::NOT_FOUND }))
+                .route(
+                    "/v1/vms/{vm_id}/migrate/prepare",
+                    post(move |Json(req): Json<PrepareMigrationRequest>| async move {
+                        (
+                            StatusCode::CREATED,
+                            Json(PrepareMigrationResponse {
+                                migration_id: req.migration_id,
+                                vm_id: req.vm_id,
+                                target_node: "node-dst".into(),
+                                target_epoch: req.target_epoch,
+                                tenant_vni: req.tenant_vni,
+                                virtual_ip: req.virtual_ip,
+                                staged_phase: VmPhase::Paused,
+                                receiver_url: "cwmig://127.0.0.1:9444".into(),
+                                disk_receiver_url: None,
+                                worker_ip: Some(Ipv4Addr::new(10, 60, 0, 2)),
+                            }),
+                        )
+                    }),
+                )
+                .route(
+                    "/v1/vms/{vm_id}/migrate/commit",
+                    post(move |Json(req): Json<CommitMigrationRequest>| {
+                        let rec = dst_record.clone();
+                        async move {
+                            Json(CommitMigrationResponse {
+                                active_epoch: req.certificate.epoch,
+                                tenant_vni: rec.tenant_vni,
+                                virtual_ip: rec.virtual_ip,
+                                record: rec,
+                                fenced_before_unpause: true,
+                            })
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/vms/{vm_id}/migrate/abort",
+                    post(move |Json(_req): Json<AbortMigrationRequest>| {
+                        let aborts = Arc::clone(&abort_calls_srv);
+                        async move {
+                            aborts.fetch_add(1, Ordering::SeqCst);
+                            StatusCode::NO_CONTENT
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/overlay/routes",
+                    post(move |Json(req): Json<SyncOverlayRouteRequest>| async move {
+                        Json(OverlayRouteEntry {
+                            vm_id: req.certificate.vm_id,
+                            organization_id: req.certificate.organization_id,
+                            tenant_vni: req.certificate.tenant_vni,
+                            virtual_ip: req.certificate.virtual_ip,
+                            active_epoch: req.certificate.epoch,
+                            owner_node: req.certificate.owner_node,
+                            owner_node_ip: req.owner_node_ip,
+                            geneve_port: req.geneve_port,
+                            flags: 0,
+                            updated_at: OffsetDateTime::now_utc(),
+                        })
+                    }),
+                );
+
+            let src_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let src_addr = src_listener.local_addr().unwrap();
+            let src_task = tokio::spawn(async move {
+                let _ = axum::serve(src_listener, src_app).await;
+            });
+            let dst_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dst_addr = dst_listener.local_addr().unwrap();
+            let dst_task = tokio::spawn(async move {
+                let _ = axum::serve(dst_listener, dst_app).await;
+            });
+
+            let driver = MetalDriver::new(MetalDriverConfig {
+                endpoints: vec![
+                    MetalWorkerEndpoint {
+                        node_name: "node-src".into(),
+                        base_url: format!("http://{src_addr}"),
+                    },
+                    MetalWorkerEndpoint {
+                        node_name: "node-dst".into(),
+                        base_url: format!("http://{dst_addr}"),
+                    },
+                ],
+                auth_token: "tok".into(),
+                default_golden_snapshot_id: None,
+                org_gate: MetalV2OrgGate::parse("org-1").unwrap(),
+                request_timeout: Duration::from_secs(5),
+                tls: None,
+                epoch_authority: None,
+                default_igvm_path: None,
+                r2_gateway_url: None,
+                confidential_render: None,
+            })
+            .unwrap();
+
+            let res = driver.live_migrate_vm(&vm_id, "node-dst").await;
+            src_task.abort();
+            dst_task.abort();
+            (
+                res,
+                abort_calls.load(Ordering::SeqCst),
+                gc_calls.load(Ordering::SeqCst),
+            )
+        }
+
+        // Case 1: Source fenced before response dropped -> recovers receipt,
+        // never aborts target, completes commit, and invokes post-commit GC.
+        let (res, aborts, gcs) = run_case(FenceProbeMode::Fenced).await;
+        let receipt = res.expect("migration must recover from dropped fence HTTP 200");
+        assert_eq!(receipt.new_epoch, 2);
+        assert_eq!(
+            aborts, 0,
+            "must never abort target when source already fenced"
+        );
+        assert_eq!(gcs, 1, "must invoke post-commit GC after target commits");
+
+        // Case 2: Source fence probe is unreachable -> refuses to abort target
+        // so both source and target can never be double-deleted.
+        let (res, aborts, gcs) = run_case(FenceProbeMode::Unreachable).await;
+        assert!(res.is_err());
+        assert_eq!(
+            aborts, 0,
+            "must NOT abort target when source fence state is indeterminate"
+        );
+        assert_eq!(gcs, 0);
+
+        // Case 3: Source confirms 404 (not fenced) -> safe to abort target.
+        let (res, aborts, gcs) = run_case(FenceProbeMode::NotFenced).await;
+        assert!(res.is_err());
+        assert_eq!(
+            aborts, 1,
+            "must abort target when source confirms not fenced"
+        );
+        assert_eq!(gcs, 0);
     }
 }

@@ -135,7 +135,11 @@ fn plan_peer_assignments(
 fn is_active_vm_phase(phase: VmPhase) -> bool {
     matches!(
         phase,
-        VmPhase::Creating | VmPhase::Running | VmPhase::Paused | VmPhase::Migrating
+        VmPhase::Creating
+            | VmPhase::Running
+            | VmPhase::Paused
+            | VmPhase::Snapshotting
+            | VmPhase::Migrating
     )
 }
 

@@ -728,8 +728,10 @@ async fn m4_epoch_fencing_rejects_split_brain_and_stale_replayed_rpcs() {
     let real_fence_receipt: SourceFenceReceipt =
         serde_json::from_slice(&qf_body).expect("parse receipt");
 
-    // Replaying quiesce-and-fence, start, resume, or attest on fenced source MUST fail closed.
-    let replay_qf = src_app
+    // Retrying quiesce-and-fence with the identical (migration_id, expected_epoch)
+    // is idempotent so a dropped HTTP 200 can be recovered safely without
+    // double-deleting source and target.
+    let idempotent_qf = src_app
         .clone()
         .oneshot(
             Request::builder()
@@ -738,6 +740,35 @@ async fn m4_epoch_fencing_rejects_split_brain_and_stale_replayed_rpcs() {
                 .header("authorization", format!("Bearer {TEST_AUTH_TOKEN}"))
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::to_vec(&qf_req).expect("json")))
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(idempotent_qf.status(), StatusCode::OK);
+    let idempotent_body = axum::body::to_bytes(idempotent_qf.into_body(), 1024 * 64)
+        .await
+        .expect("read body");
+    let idempotent_receipt: SourceFenceReceipt =
+        serde_json::from_slice(&idempotent_body).expect("parse receipt");
+    assert_eq!(idempotent_receipt, real_fence_receipt);
+
+    // Replaying quiesce-and-fence under a different migration_id, or start,
+    // resume, or attest on fenced source MUST fail closed.
+    let stale_replay_qf_req = QuiesceAndFenceRequest {
+        migration_id: "mig-m4-stale-replay".into(),
+        ..qf_req.clone()
+    };
+    let replay_qf = src_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/vms/{vm_id}/migrate/quiesce-and-fence"))
+                .header("authorization", format!("Bearer {TEST_AUTH_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&stale_replay_qf_req).expect("json"),
+                ))
                 .expect("req"),
         )
         .await

@@ -32,6 +32,8 @@ pub struct StartupScrubReport {
     pub removed_vm_entries: usize,
     pub preserved_vm_entries: usize,
     pub removed_trash_entries: usize,
+    pub removed_netns_entries: usize,
+    pub preserved_netns_entries: usize,
 }
 
 /// Live or adopted VM directories excluded from startup orphan scrubbing so
@@ -42,6 +44,8 @@ pub struct StartupScrubExclusions {
     pub runtime_dir_names: BTreeSet<String>,
     /// VM IDs under `<state_root>/vms/` owned by live/adopted/retained VMs.
     pub vm_ids: BTreeSet<String>,
+    /// Entry basenames under `<state_root>/netns/` owned by live/adopted VMs.
+    pub netns_names: BTreeSet<String>,
 }
 
 impl StartupScrubExclusions {
@@ -50,11 +54,25 @@ impl StartupScrubExclusions {
     pub fn from_control_manifests(manifests: &[VmControlManifest], state_root: &Path) -> Self {
         let mut exclusions = Self::default();
         let runtime_root = state_root.join("r");
+        let netns_root = state_root.join("netns");
         for manifest in manifests {
             if manifest.retains_vm_state_dir() {
                 exclusions.vm_ids.insert(manifest.vm_id.clone());
             }
             if manifest.is_live() {
+                exclusions
+                    .netns_names
+                    .insert(format!("cw-vm-{}", manifest.vm_id));
+                if let Some(netns_path) = manifest.netns_path.as_deref() {
+                    if let Ok(rel) = netns_path.strip_prefix(&netns_root)
+                        && let Some(Component::Normal(first)) = rel.components().next()
+                        && let Some(name) = first.to_str()
+                    {
+                        exclusions.netns_names.insert(name.to_owned());
+                    } else if let Some(name) = netns_path.file_name().and_then(|s| s.to_str()) {
+                        exclusions.netns_names.insert(name.to_owned());
+                    }
+                }
                 if let Some(dir_name) = manifest
                     .runtime_dir_name
                     .as_deref()
@@ -160,16 +178,57 @@ fn scrub_dir_entries_excluding(
     Ok((removed, preserved))
 }
 
+fn scrub_netns_entries_excluding(
+    dir: &Path,
+    excluded_names: &BTreeSet<String>,
+) -> std::io::Result<(usize, usize)> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(err) => return Err(err),
+    };
+    let mut removed = 0usize;
+    let mut preserved = 0usize;
+    for entry in entries {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str()
+            && excluded_names.contains(name)
+        {
+            preserved += 1;
+            continue;
+        }
+        let path = entry.path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if meta.file_type().is_dir() {
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            }
+        } else {
+            // Detach any bind-mounted Linux network namespace before unlinking.
+            crate::netns::unmount_and_remove_netns_path(&path)?;
+        }
+        removed += 1;
+    }
+    Ok((removed, preserved))
+}
+
 /// Scrub all orphaned per-VM runtime directories under `<state_root>/r/`,
-/// orphaned VM state directories under `<state_root>/vms/`, and unfinished
-/// async-delete directories under `<state_root>/trash/` on worker startup.
+/// orphaned VM state directories under `<state_root>/vms/`, orphaned netns
+/// bind-mounts under `<state_root>/netns/`, and unfinished async-delete
+/// directories under `<state_root>/trash/` on worker startup.
 pub fn scrub_orphaned_runtime_dirs(state_root: &Path) -> std::io::Result<StartupScrubReport> {
     scrub_orphaned_runtime_dirs_excluding(state_root, &StartupScrubExclusions::default())
 }
 
 /// Scrub orphaned directories under `<state_root>/r/`, `<state_root>/vms/`,
-/// and `<state_root>/trash/` while preserving every entry owned by an
-/// adopted/live VM listed in `exclusions`.
+/// `<state_root>/netns/`, and `<state_root>/trash/` while preserving every
+/// entry owned by an adopted/live VM listed in `exclusions`.
 ///
 /// Worker-owned sibling trees (`control/`, `runtime-cache/`, `golden/`,
 /// `oci-images/`, `volumes/`) are never modified.
@@ -183,11 +242,15 @@ pub fn scrub_orphaned_runtime_dirs_excluding(
         scrub_dir_entries_excluding(&state_root.join("vms"), &exclusions.vm_ids)?;
     let (removed_trash_entries, _) =
         scrub_dir_entries_excluding(&state_root.join("trash"), &BTreeSet::new())?;
+    let (removed_netns_entries, preserved_netns_entries) =
+        scrub_netns_entries_excluding(&state_root.join("netns"), &exclusions.netns_names)?;
     if removed_runtime_entries > 0
         || preserved_runtime_entries > 0
         || removed_vm_entries > 0
         || preserved_vm_entries > 0
         || removed_trash_entries > 0
+        || removed_netns_entries > 0
+        || preserved_netns_entries > 0
     {
         tracing::info!(
             state_root = %state_root.display(),
@@ -196,7 +259,9 @@ pub fn scrub_orphaned_runtime_dirs_excluding(
             removed_vm_entries,
             preserved_vm_entries,
             removed_trash_entries,
-            "scrubbed orphaned runtime, vm, and trash directories on worker startup"
+            removed_netns_entries,
+            preserved_netns_entries,
+            "scrubbed orphaned runtime, vm, netns, and trash entries on worker startup"
         );
     }
     Ok(StartupScrubReport {
@@ -205,6 +270,8 @@ pub fn scrub_orphaned_runtime_dirs_excluding(
         removed_vm_entries,
         preserved_vm_entries,
         removed_trash_entries,
+        removed_netns_entries,
+        preserved_netns_entries,
     })
 }
 
@@ -911,5 +978,30 @@ mod tests {
         // Sibling directories must be untouched.
         assert!(golden.join("manifest.json").is_file());
         assert!(oci.join("image.raw").is_file());
+    }
+
+    #[test]
+    fn startup_scrub_removes_orphaned_netns_entries_and_preserves_live_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = dir.path();
+        let netns_root = state_root.join("netns");
+        std::fs::create_dir_all(&netns_root).unwrap();
+
+        let orphan_a = netns_root.join("cw-vm-orphan-a");
+        let orphan_b = netns_root.join("cw-vm-orphan-b");
+        let live = netns_root.join("cw-vm-live-1");
+        std::fs::write(&orphan_a, b"").unwrap();
+        std::fs::write(&orphan_b, b"").unwrap();
+        std::fs::write(&live, b"").unwrap();
+
+        let mut exclusions = StartupScrubExclusions::default();
+        exclusions.netns_names.insert("cw-vm-live-1".to_owned());
+
+        let report = scrub_orphaned_runtime_dirs_excluding(state_root, &exclusions).unwrap();
+        assert_eq!(report.removed_netns_entries, 2);
+        assert_eq!(report.preserved_netns_entries, 1);
+        assert!(!orphan_a.exists(), "orphaned netns entry must be removed");
+        assert!(!orphan_b.exists(), "orphaned netns entry must be removed");
+        assert!(live.exists(), "live excluded netns entry must be preserved");
     }
 }

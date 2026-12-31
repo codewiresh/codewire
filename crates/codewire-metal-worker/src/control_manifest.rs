@@ -184,6 +184,7 @@ impl VmControlManifest {
             VmPhase::Creating
                 | VmPhase::Running
                 | VmPhase::Paused
+                | VmPhase::Snapshotting
                 | VmPhase::Migrating
                 | VmPhase::Fenced
         )

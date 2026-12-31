@@ -21,9 +21,9 @@ use crate::credentials::constant_time_token_eq;
 use crate::error::WorkerError;
 use crate::manager::{MetalVmManager, VmVsockTarget};
 use crate::migration::{
-    AbortMigrationRequest, CommitMigrationRequest, CommitMigrationResponse, OverlayRoutesResponse,
-    PrepareMigrationRequest, PrepareMigrationResponse, QuiesceAndFenceRequest,
-    RemoveOverlayRouteRequest, SourceFenceReceipt, SyncOverlayRouteRequest,
+    AbortMigrationRequest, CommitMigrationRequest, CommitMigrationResponse, GcFencedSourceRequest,
+    OverlayRoutesResponse, PrepareMigrationRequest, PrepareMigrationResponse,
+    QuiesceAndFenceRequest, RemoveOverlayRouteRequest, SourceFenceReceipt, SyncOverlayRouteRequest,
     TransferMigrationRequest, TransferMigrationResponse,
 };
 use crate::mtls::{AuthorizedMtlsPeer, MtlsAuthorizer, MtlsCallerRole};
@@ -139,6 +139,8 @@ fn build_control_plane_routes() -> Router<ServerState> {
             "/v1/vms/{vm_id}/migrate/quiesce-and-fence",
             post(quiesce_and_fence_migration),
         )
+        .route("/v1/vms/{vm_id}/migrate/fence", get(get_migration_fence))
+        .route("/v1/vms/{vm_id}/migrate/gc", post(gc_migration_source))
         .route("/v1/vms/{vm_id}/migrate/commit", post(commit_migration))
         .route("/v1/vms/{vm_id}/migrate/abort", post(abort_migration))
         .route(
@@ -979,6 +981,29 @@ async fn quiesce_and_fence_migration(
     Ok(Json(
         state.manager.quiesce_and_fence_source(&vm_id, req).await?,
     ))
+}
+
+async fn get_migration_fence(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+) -> Result<Json<SourceFenceReceipt>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    match state.manager.get_fence_receipt(&vm_id)? {
+        Some(receipt) => Ok(Json(receipt)),
+        None => Err(WorkerError::NotFound(vm_id)),
+    }
+}
+
+async fn gc_migration_source(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Json(req): Json<GcFencedSourceRequest>,
+) -> Result<StatusCode, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    state.manager.gc_fenced_source(&vm_id, req).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn commit_migration(

@@ -469,7 +469,7 @@ pub(crate) struct PreparedVmLaunch {
 /// High-concurrency sharded VM manager for a single bare-metal Talos node.
 pub struct MetalVmManager {
     pub(crate) config: WorkerConfig,
-    pub(crate) uid_pool: UidPool,
+    pub(crate) uid_pool: Arc<UidPool>,
     pub(crate) cgroups: Arc<dyn CgroupManager>,
     pub(crate) netns: Arc<dyn NetnsManager>,
     pub(crate) vmm: Arc<dyn VmmBackend>,
@@ -488,7 +488,7 @@ pub struct MetalVmManager {
     pub(crate) periodic_r2_backup_semaphore: Arc<tokio::sync::Semaphore>,
     pub(crate) nvme_evictor: Option<Arc<NvmePressureEvictor>>,
     pub(crate) inline_binding_metrics: Arc<InlineBindingMetrics>,
-    pub(crate) latest_telemetry: Mutex<HashMap<String, VmTelemetrySnapshot>>,
+    pub(crate) latest_telemetry: Arc<Mutex<HashMap<String, VmTelemetrySnapshot>>>,
     pub(crate) shards: Vec<Arc<Mutex<HashMap<String, ShardSlot>>>>,
     /// Bounded, disk-persisted per-VM highest locally fenced epoch so a fenced
     /// source VM can never be resumed, attested, or replayed at a stale epoch
@@ -497,6 +497,10 @@ pub struct MetalVmManager {
     /// Atomic persistence path (`<state_root>/control/fenced_epochs.json`) for
     /// [`Self::fenced_epochs`].
     pub(crate) fenced_epochs_path: PathBuf,
+    /// Persisted/in-memory source fence receipts keyed by `vm_id` so
+    /// `quiesce_and_fence_source` is idempotent and orchestration can query
+    /// fence state after an ambiguous network/timeout error (#8109).
+    pub(crate) fenced_receipts: Mutex<HashMap<String, crate::migration::SourceFenceReceipt>>,
     /// Public-key-only Ed25519 verifier for cryptographic epoch fencing
     /// (Guardrail #4). Required before any staged migration target can unpause.
     pub(crate) epoch_verifier: Option<EpochVerifier>,
@@ -544,8 +548,8 @@ pub struct MetalVmManager {
     /// Fail-closed memory overcommit ratio for standard VMs (strictly clamped
     /// to `1.0` for AMD SEV-SNP confidential VMs and under RSS/PSI pressure).
     pub(crate) overcommit_ratio: MemoryOvercommitRatio,
-    pub(crate) active_vms: AtomicU32,
-    pub(crate) used_vcpus: AtomicU32,
+    pub(crate) active_vms: Arc<AtomicU32>,
+    pub(crate) used_vcpus: Arc<AtomicU32>,
     pub(crate) used_memory_mib: Arc<AtomicU32>,
     /// In-flight warm-standby claim credits held between `reserve_compute` and
     /// `vmm.launch()` completion so claiming a ready standby transfers its
@@ -560,7 +564,7 @@ pub struct MetalVmManager {
     /// Optional local LVM2 `dm-thin` pool for direct block-backed VM disks (#8109 Lever L2).
     pub(crate) dm_thin: Option<Arc<crate::dm_thin::DmThinPool>>,
     /// Node-local persistent volume store (XFS FICLONE raw files or dm-thin LVs).
-    pub(crate) volumes: crate::volumes::VolumeStore,
+    pub(crate) volumes: Arc<crate::volumes::VolumeStore>,
     /// Per-VM Cloud Hypervisor disk bandwidth/IOPS rate limits (default 600 MiB/s).
     pub(crate) disk_io_limits: DiskIoLimits,
     pub(crate) clearing_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
@@ -584,14 +588,14 @@ pub struct MetalVmManager {
     pub(crate) uffd_ram_cache: Arc<crate::uffd::SharedChunkCache>,
     /// Event-driven capacity-change notifier consumed by `/v1/capacity/watch`
     /// so watchers receive instant deltas without 200 ms polling (#9048).
-    capacity_version_tx: tokio::sync::watch::Sender<u64>,
+    pub(crate) capacity_version_tx: Arc<tokio::sync::watch::Sender<u64>>,
     /// Graceful-shutdown generation notifier so long-lived
     /// `/v1/capacity/watch` streams terminate immediately on worker shutdown
     /// without a 3 s reconnect window.
     shutdown_tx: tokio::sync::watch::Sender<u64>,
     /// Worker-only atomic persisted VM control manifests under
     /// `<state_root>/control/vms/<vm_id>.json` (#8109).
-    pub(crate) control_manifests: crate::control_manifest::ControlManifestStore,
+    pub(crate) control_manifests: Arc<crate::control_manifest::ControlManifestStore>,
     /// Optional content-addressed `<sha256>` runtime artifact bundle staged
     /// under `<state_root>/runtime-cache/<sha256>/` for newly launched VMs.
     pub(crate) runtime_artifact_sha256: Option<String>,
@@ -700,7 +704,7 @@ impl MetalVmManager {
         );
         Ok(Self {
             config,
-            uid_pool,
+            uid_pool: Arc::new(uid_pool),
             cgroups,
             netns,
             vmm,
@@ -719,10 +723,11 @@ impl MetalVmManager {
             periodic_r2_backup_semaphore,
             nvme_evictor: None,
             inline_binding_metrics,
-            latest_telemetry: Mutex::new(HashMap::new()),
+            latest_telemetry: Arc::new(Mutex::new(HashMap::new())),
             shards,
             fenced_epochs: Mutex::new(fenced_epochs),
             fenced_epochs_path,
+            fenced_receipts: Mutex::new(HashMap::new()),
             epoch_verifier,
             overlay,
             migration_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -744,8 +749,8 @@ impl MetalVmManager {
             worker_memory_headroom_mib: DEFAULT_WORKER_MEMORY_HEADROOM_MIB,
             per_vm_memory_overhead_mib: PER_VM_MEMORY_OVERHEAD_MIB,
             overcommit_ratio: MemoryOvercommitRatio::ONE,
-            active_vms: AtomicU32::new(0),
-            used_vcpus: AtomicU32::new(0),
+            active_vms: Arc::new(AtomicU32::new(0)),
+            used_vcpus: Arc::new(AtomicU32::new(0)),
             used_memory_mib,
             in_flight_warm_credits: Mutex::new(HashMap::new()),
             in_flight_warm_credit_mib: AtomicU32::new(0),
@@ -754,7 +759,7 @@ impl MetalVmManager {
             sev_snp_capable,
             igvm_path: None,
             dm_thin: None,
-            volumes,
+            volumes: Arc::new(volumes),
             disk_io_limits: DiskIoLimits::default(),
             clearing_tasks: Mutex::new(HashMap::new()),
             capture_clearer: None,
@@ -770,9 +775,9 @@ impl MetalVmManager {
             uffd_ram_cache: Arc::new(crate::uffd::SharedChunkCache::new(
                 crate::uffd_peer::DEFAULT_HOST_UFFD_CACHE_BYTES,
             )),
-            capacity_version_tx: tokio::sync::watch::channel(0_u64).0,
+            capacity_version_tx: Arc::new(tokio::sync::watch::channel(0_u64).0),
             shutdown_tx: tokio::sync::watch::channel(0_u64).0,
-            control_manifests,
+            control_manifests: Arc::new(control_manifests),
             runtime_artifact_sha256: None,
             holder: None,
             adopted_standbys: Mutex::new(Vec::new()),
@@ -1242,7 +1247,7 @@ impl MetalVmManager {
         if let Ok(store) =
             crate::volumes::VolumeStore::new(&self.config.state_root, Some(Arc::clone(&pool)))
         {
-            self.volumes = store;
+            self.volumes = Arc::new(store);
         }
         self.dm_thin = Some(pool);
         let policy = self
@@ -1374,7 +1379,11 @@ impl MetalVmManager {
         } else {
             self.config.max_vms.clamp(4_096, 10_000)
         };
-        self.uid_pool = UidPool::new_with_cooldown(self.config.uid_base, pool_capacity, cooldown)?;
+        self.uid_pool = Arc::new(UidPool::new_with_cooldown(
+            self.config.uid_base,
+            pool_capacity,
+            cooldown,
+        )?);
         let prev = self.admission.policy().clone();
         let mut updated = VmAdmissionPolicy::from_worker_config_with_uid_capacity(
             &self.config,
@@ -3448,19 +3457,42 @@ impl MetalVmManager {
                 .await;
         }
         let target_dir = self.config.snapshot_root.join(&req.snapshot_id);
-        if target_dir.exists() {
+        let target_exists = {
+            let dir = target_dir.clone();
+            tokio::task::spawn_blocking(move || dir.exists())
+                .await
+                .map_err(|err| WorkerError::Vmm(format!("snapshot target check failed: {err}")))?
+        };
+        if target_exists {
             return Err(WorkerError::AlreadyExists(format!(
                 "snapshot {}",
                 req.snapshot_id
             )));
         }
 
+        // RAII guard restoring `VmPhase::Paused` if `snapshot_vm` returns
+        // (success, error, or future cancellation) while in `Snapshotting`.
+        struct SnapshotPhaseGuard {
+            shard: Arc<Mutex<HashMap<String, ShardSlot>>>,
+            vm_id: String,
+        }
+        impl Drop for SnapshotPhaseGuard {
+            fn drop(&mut self) {
+                let mut shard = self.shard.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(ShardSlot::Ready(vm)) = shard.get_mut(&self.vm_id)
+                    && vm.record.phase == VmPhase::Snapshotting
+                {
+                    vm.record.phase = VmPhase::Paused;
+                }
+            }
+        }
+
         let (handle, vm_state_dir, uid_slot, memory_mib, organization_id, prior_hot_chunks) = {
-            let shard = self
+            let mut shard = self
                 .shard_for(vm_id)
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let vm = match shard.get(vm_id) {
+            let vm = match shard.get_mut(vm_id) {
                 Some(ShardSlot::Ready(vm)) => vm,
                 _ => return Err(WorkerError::NotFound(vm_id.to_owned())),
             };
@@ -3483,6 +3515,9 @@ impl MetalVmManager {
                 .as_ref()
                 .map(|s| s.recorded_hot_chunks())
                 .unwrap_or_default();
+            // Transition phase BEFORE dropping the shard lock so concurrent
+            // `resume_vm` or `snapshot_vm` cannot corrupt an in-flight snapshot.
+            vm.record.phase = VmPhase::Snapshotting;
             (
                 handle,
                 vm.vm_state_dir.clone(),
@@ -3492,107 +3527,149 @@ impl MetalVmManager {
                 prior_hot_chunks,
             )
         };
+        let _phase_guard = SnapshotPhaseGuard {
+            shard: Arc::clone(self.shard_for(vm_id)),
+            vm_id: vm_id.to_owned(),
+        };
 
         // Stage inside the VM's Landlock-admitted state directory so the
         // confined VMM can write snapshot files without widening Landlock.
-        let staging_parent = vm_state_dir.join("snapshots");
-        fs::create_dir_all(&staging_parent).map_err(WorkerError::Io)?;
-        // Reclaim ownership to root before `chmod` so repeated snapshots of
-        // the same VM succeed without `CAP_FOWNER`.
-        chown_if_root(&staging_parent, 0, 0)?;
-        fs::set_permissions(&staging_parent, fs::Permissions::from_mode(0o700))
-            .map_err(WorkerError::Io)?;
-        chown_if_root(&staging_parent, uid_slot.uid, uid_slot.gid)?;
+        let staging_dir = {
+            let vm_state_dir = vm_state_dir.clone();
+            let snapshot_id = req.snapshot_id.clone();
+            tokio::task::spawn_blocking(move || -> Result<PathBuf, WorkerError> {
+                let staging_parent = vm_state_dir.join("snapshots");
+                fs::create_dir_all(&staging_parent).map_err(WorkerError::Io)?;
+                // Reclaim ownership to root before `chmod` so repeated snapshots of
+                // the same VM succeed without `CAP_FOWNER`.
+                chown_if_root(&staging_parent, 0, 0)?;
+                fs::set_permissions(&staging_parent, fs::Permissions::from_mode(0o700))
+                    .map_err(WorkerError::Io)?;
+                chown_if_root(&staging_parent, uid_slot.uid, uid_slot.gid)?;
 
-        let staging_dir = staging_parent.join(&req.snapshot_id);
-        if staging_dir.exists() {
-            fs::remove_dir_all(&staging_dir).map_err(WorkerError::Io)?;
-        }
-        fs::create_dir(&staging_dir).map_err(WorkerError::Io)?;
-        fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700))
-            .map_err(WorkerError::Io)?;
-        chown_if_root(&staging_dir, uid_slot.uid, uid_slot.gid)?;
+                let staging_dir = staging_parent.join(&snapshot_id);
+                if staging_dir.exists() {
+                    fs::remove_dir_all(&staging_dir).map_err(WorkerError::Io)?;
+                }
+                fs::create_dir(&staging_dir).map_err(WorkerError::Io)?;
+                fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700))
+                    .map_err(WorkerError::Io)?;
+                chown_if_root(&staging_dir, uid_slot.uid, uid_slot.gid)?;
+                Ok(staging_dir)
+            })
+            .await
+            .map_err(|err| WorkerError::Vmm(format!("snapshot staging task failed: {err}")))??
+        };
 
         if let Err(err) = self.vmm.snapshot(vm_id, &handle, &staging_dir).await {
-            let _ = fs::remove_dir_all(&staging_dir);
+            let cleanup_dir = staging_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_dir_all(&cleanup_dir);
+            })
+            .await;
             return Err(err);
         }
 
-        let publish_result: Result<(u64, u64, Option<crate::uffd::ChunkManifest>), WorkerError> =
-            (|| {
-                let (memory_nominal_bytes, memory_allocated_bytes) =
-                    measure_snapshot_memory(&staging_dir, memory_mib)?;
+        let publish_result: Result<(u64, u64, Option<crate::uffd::ChunkManifest>), WorkerError> = {
+            let staging_dir = staging_dir.clone();
+            let target_dir = target_dir.clone();
+            let vm_state_dir = vm_state_dir.clone();
+            let snapshot_root = self.config.snapshot_root.clone();
+            let snapshot_id = req.snapshot_id.clone();
+            let chunk_size_bytes = self.disk_snapshots.chunk_size_bytes();
+            tokio::task::spawn_blocking(move || {
+                let res = (|| {
+                    let (memory_nominal_bytes, memory_allocated_bytes) =
+                        measure_snapshot_memory(&staging_dir, memory_mib)?;
 
-                // Index the sparse `memory-ranges` file via SEEK_DATA/SEEK_HOLE
-                // and persist a sealed `uffd-manifest.json` so peer workers and
-                // R2 uploads can serve chunks via `pread` without holding guest
-                // RAM in worker heap.
-                let mem_path = staging_dir.join(MEMORY_RANGES_FILENAME);
-                let indexed_manifest = if fs::symlink_metadata(&mem_path)
-                    .is_ok_and(|meta| meta.file_type().is_file())
-                {
-                    let manifest = index_sparse_memory_file_with_hot_chunks(
-                        &mem_path,
-                        &organization_id,
-                        &req.snapshot_id,
-                        self.disk_snapshots.chunk_size_bytes(),
-                        &prior_hot_chunks,
-                        &[],
-                    )?;
-                    write_sealed_manifest(&staging_dir, &manifest)?;
-                    Some(manifest)
-                } else {
-                    None
-                };
+                    // Index the sparse `memory-ranges` file via SEEK_DATA/SEEK_HOLE
+                    // and persist a sealed `uffd-manifest.json` so peer workers and
+                    // R2 uploads can serve chunks via `pread` without holding guest
+                    // RAM in worker heap.
+                    let mem_path = staging_dir.join(MEMORY_RANGES_FILENAME);
+                    let indexed_manifest = if fs::symlink_metadata(&mem_path)
+                        .is_ok_and(|meta| meta.file_type().is_file())
+                    {
+                        let manifest = index_sparse_memory_file_with_hot_chunks(
+                            &mem_path,
+                            &organization_id,
+                            &snapshot_id,
+                            chunk_size_bytes,
+                            &prior_hot_chunks,
+                            &[],
+                        )?;
+                        write_sealed_manifest(&staging_dir, &manifest)?;
+                        Some(manifest)
+                    } else {
+                        None
+                    };
 
-                // Copy the VM's disk image into the golden snapshot directory so
-                // subsequent CoW forks are self-contained even after the source VM
-                // is destroyed.
-                let source_disk = vm_state_dir.join("disk.raw");
-                let staged_disk = staging_dir.join("disk.raw");
-                if fs::symlink_metadata(&source_disk).is_ok() && !staged_disk.exists() {
-                    #[cfg(target_os = "linux")]
-                    crate::fs_guard::copy_regular_no_follow(&source_disk, &staged_disk, 0o600)
-                        .map_err(WorkerError::Io)?;
-                    #[cfg(not(target_os = "linux"))]
-                    fs::copy(&source_disk, &staged_disk).map_err(WorkerError::Io)?;
+                    // Copy the VM's disk image into the golden snapshot directory so
+                    // subsequent CoW forks are self-contained even after the source VM
+                    // is destroyed.
+                    let source_disk = vm_state_dir.join("disk.raw");
+                    let staged_disk = staging_dir.join("disk.raw");
+                    if fs::symlink_metadata(&source_disk).is_ok() && !staged_disk.exists() {
+                        #[cfg(target_os = "linux")]
+                        crate::fs_guard::copy_regular_no_follow(&source_disk, &staged_disk, 0o600)
+                            .map_err(WorkerError::Io)?;
+                        #[cfg(not(target_os = "linux"))]
+                        fs::copy(&source_disk, &staged_disk).map_err(WorkerError::Io)?;
+                    }
+
+                    // Seal snapshot files read-only (owned by root) so any unprivileged
+                    // VM UID slot can CoW-restore from them without `CAP_FOWNER` and
+                    // under `fs.protected_hardlinks=1`.
+                    seal_snapshot_dir_readonly(&staging_dir)?;
+
+                    ensure_snapshot_root_permissions(&snapshot_root)?;
+                    fs::rename(&staging_dir, &target_dir).map_err(WorkerError::Io)?;
+                    Ok((
+                        memory_nominal_bytes,
+                        memory_allocated_bytes,
+                        indexed_manifest,
+                    ))
+                })();
+                if res.is_err() {
+                    let _ = fs::remove_dir_all(&staging_dir);
                 }
-
-                // Seal snapshot files read-only (owned by root) so any unprivileged
-                // VM UID slot can CoW-restore from them without `CAP_FOWNER` and
-                // under `fs.protected_hardlinks=1`.
-                seal_snapshot_dir_readonly(&staging_dir)?;
-
-                ensure_snapshot_root_permissions(&self.config.snapshot_root)?;
-                fs::rename(&staging_dir, &target_dir).map_err(WorkerError::Io)?;
-                Ok((
-                    memory_nominal_bytes,
-                    memory_allocated_bytes,
-                    indexed_manifest,
-                ))
-            })();
-
-        let (memory_nominal_bytes, memory_allocated_bytes, indexed_manifest) = match publish_result
-        {
-            Ok(stats) => stats,
-            Err(err) => {
-                let _ = fs::remove_dir_all(&staging_dir);
-                return Err(err);
-            }
+                res
+            })
+            .await
+            .map_err(|err| WorkerError::Vmm(format!("snapshot publish task failed: {err}")))?
         };
+
+        let (memory_nominal_bytes, memory_allocated_bytes, indexed_manifest) = publish_result?;
 
         let uffd_present_chunks = if let Some(manifest) = indexed_manifest {
             let count = manifest.present_chunks.len();
             let final_mem_path = target_dir.join(MEMORY_RANGES_FILENAME);
-            if let Some(cache) = &self.nvme_cache
-                && let Err(err) = cache.retain_snapshot_from_file(&manifest, &final_mem_path)
-            {
-                tracing::debug!(
-                    vm_id,
-                    snapshot_id = %req.snapshot_id,
-                    error = %err,
-                    "best-effort NVMe cache retention after snapshot failed"
-                );
+            if let Some(cache) = self.nvme_cache.as_ref().map(Arc::clone) {
+                let manifest_for_cache = manifest.clone();
+                let mem_path_for_cache = final_mem_path.clone();
+                let retain_res = tokio::task::spawn_blocking(move || {
+                    cache.retain_snapshot_from_file(&manifest_for_cache, &mem_path_for_cache)
+                })
+                .await;
+                match retain_res {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        tracing::debug!(
+                            vm_id,
+                            snapshot_id = %req.snapshot_id,
+                            error = %err,
+                            "best-effort NVMe cache retention after snapshot failed"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            vm_id,
+                            snapshot_id = %req.snapshot_id,
+                            error = %err,
+                            "best-effort NVMe cache retention task join failed"
+                        );
+                    }
+                }
             }
             self.disk_snapshots
                 .register_indexed(manifest, final_mem_path)?;
@@ -6966,5 +7043,191 @@ mod tests {
             "vsock:7785 listener must not be bound at <root_dir>_7785"
         );
         drop(proxy);
+    }
+
+    #[tokio::test]
+    async fn snapshot_vm_transitions_phase_before_dropping_lock_and_rejects_concurrent_resume() {
+        use tokio::sync::Notify;
+
+        struct BlockingSnapshotVmm {
+            inner: crate::vmm::InProcessVmmBackend,
+            snapshot_entered: Arc<Notify>,
+            allow_finish: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl VmmBackend for BlockingSnapshotVmm {
+            async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+                self.inner.launch(spec).await
+            }
+            async fn pause(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
+                self.inner.pause(vm_id, handle).await
+            }
+            async fn resume(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
+                self.inner.resume(vm_id, handle).await
+            }
+            async fn snapshot(
+                &self,
+                vm_id: &str,
+                handle: &VmmHandle,
+                snapshot_dir: &Path,
+            ) -> Result<(), WorkerError> {
+                self.snapshot_entered.notify_one();
+                self.allow_finish.notified().await;
+                self.inner.snapshot(vm_id, handle, snapshot_dir).await
+            }
+            async fn stop(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
+                self.inner.stop(vm_id, handle).await
+            }
+            async fn destroy(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
+                self.inner.destroy(vm_id, handle).await
+            }
+            async fn receive_migration(
+                &self,
+                vm_id: &str,
+                handle: &VmmHandle,
+                receiver_url: &crate::ch_api::MigrationTransportUrl,
+            ) -> Result<(), WorkerError> {
+                self.inner
+                    .receive_migration(vm_id, handle, receiver_url)
+                    .await
+            }
+            async fn send_migration(
+                &self,
+                vm_id: &str,
+                handle: &VmmHandle,
+                destination_url: &crate::ch_api::MigrationTransportUrl,
+            ) -> Result<crate::vmm::MigrationTransferStats, WorkerError> {
+                self.inner
+                    .send_migration(vm_id, handle, destination_url)
+                    .await
+            }
+            fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+                Ok(true)
+            }
+            fn requires_existing_artifact_paths(&self) -> bool {
+                false
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let snapshot_entered = Arc::new(Notify::new());
+        let allow_finish = Arc::new(Notify::new());
+        let vmm = Arc::new(BlockingSnapshotVmm {
+            inner: crate::vmm::InProcessVmmBackend::default(),
+            snapshot_entered: Arc::clone(&snapshot_entered),
+            allow_finish: Arc::clone(&allow_finish),
+        });
+        let manager = Arc::new(
+            MetalVmManager::new(
+                WorkerConfig {
+                    node_name: "node-snap-guard".into(),
+                    state_root: tmp.path().to_path_buf(),
+                    snapshot_root: tmp.path().join("snaps"),
+                    kernel_path: tmp.path().join("vmlinux"),
+                    total_vcpus: 4,
+                    total_memory_mib: 8192,
+                    max_vms: 4,
+                    uid_base: 200_000,
+                },
+                Arc::new(InMemoryCgroupManager::default()),
+                Arc::new(InMemoryNetnsManager::default()),
+                vmm,
+            )
+            .unwrap(),
+        );
+
+        let vm_id = "sandbox-snap-guard-1";
+        manager
+            .create_vm(CreateVmRequest {
+                vm_id: vm_id.into(),
+                environment_id: "env-snap-1".into(),
+                organization_id: "org-1".into(),
+                claim_uid: "claim-1".into(),
+                operation_generation: 1,
+                resources: crate::types::VmResources {
+                    vcpus: 1,
+                    memory_mib: 512,
+                    disk_gib: 10,
+                },
+                launch_mode: LaunchMode::ColdBoot,
+                daemon_token: "daemon-tok".into(),
+                egress_token: "egress-tok".into(),
+                sandbox_api_token: None,
+                image_digest: None,
+                image_ref: None,
+                virtual_ip: None,
+                tenant_vni: None,
+                migration_epoch: None,
+                dedicated_cpu: false,
+                inline_binding: None,
+                confidential: None,
+                nested_kvm: false,
+                volumes: Vec::new(),
+            })
+            .await
+            .unwrap();
+        manager.suspend_vm(vm_id).await.unwrap();
+
+        let mgr_for_snap = Arc::clone(&manager);
+        let snap_task = tokio::spawn(async move {
+            mgr_for_snap
+                .snapshot_vm(
+                    vm_id,
+                    SnapshotVmRequest {
+                        snapshot_id: "snap-concurrent-1".into(),
+                    },
+                )
+                .await
+        });
+
+        snapshot_entered.notified().await;
+
+        assert_eq!(
+            manager.get_vm(vm_id).unwrap().phase,
+            VmPhase::Snapshotting,
+            "VM phase must transition to Snapshotting before releasing shard lock"
+        );
+
+        // Concurrent resume_vm MUST be rejected while snapshot is in flight.
+        let resume_err = manager
+            .resume_vm(vm_id)
+            .await
+            .expect_err("concurrent resume_vm must be rejected during snapshot_vm");
+        assert!(matches!(
+            resume_err,
+            WorkerError::InvalidStateTransition {
+                from: "snapshotting",
+                action: "resume"
+            }
+        ));
+
+        // Concurrent second snapshot_vm MUST also be rejected.
+        let second_snap_err = manager
+            .snapshot_vm(
+                vm_id,
+                SnapshotVmRequest {
+                    snapshot_id: "snap-concurrent-2".into(),
+                },
+            )
+            .await
+            .expect_err("concurrent snapshot_vm must be rejected");
+        assert!(matches!(
+            second_snap_err,
+            WorkerError::InvalidStateTransition {
+                from: "snapshotting",
+                action: "snapshot"
+            }
+        ));
+
+        // Release snapshot and verify VM returns cleanly to Paused and can resume.
+        allow_finish.notify_one();
+        snap_task.await.unwrap().expect("snapshot_vm must succeed");
+        assert_eq!(manager.get_vm(vm_id).unwrap().phase, VmPhase::Paused);
+        let resumed = manager
+            .resume_vm(vm_id)
+            .await
+            .expect("resume after snapshot");
+        assert_eq!(resumed.phase, VmPhase::Running);
     }
 }

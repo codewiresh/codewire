@@ -607,7 +607,9 @@ impl MetalDriver {
     fn record_to_member(placement: &Placement, rec: &VmRecord) -> RuntimeMember {
         let phase = match rec.phase {
             VmPhase::Creating => MemberPhase::Pending,
-            VmPhase::Running | VmPhase::Paused | VmPhase::Migrating => MemberPhase::Running,
+            VmPhase::Running | VmPhase::Paused | VmPhase::Snapshotting | VmPhase::Migrating => {
+                MemberPhase::Running
+            }
             VmPhase::Stopped | VmPhase::Fenced | VmPhase::Terminated => MemberPhase::Terminated,
         };
         let cpu_millicores =
@@ -686,7 +688,9 @@ impl MetalDriver {
             );
         }
         let phase_str = match rec.phase {
-            VmPhase::Running | VmPhase::Paused | VmPhase::Migrating => "Running",
+            VmPhase::Running | VmPhase::Paused | VmPhase::Snapshotting | VmPhase::Migrating => {
+                "Running"
+            }
             VmPhase::Creating => "Pending",
             VmPhase::Stopped | VmPhase::Fenced | VmPhase::Terminated => "Succeeded",
         };

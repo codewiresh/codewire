@@ -351,7 +351,7 @@ where
                     rec.phase.as_str()
                 );
             }
-            VmPhase::Creating | VmPhase::Paused | VmPhase::Migrating => {
+            VmPhase::Creating | VmPhase::Paused | VmPhase::Snapshotting | VmPhase::Migrating => {
                 let now = Instant::now();
                 if now >= deadline {
                     return Err(anyhow!(
