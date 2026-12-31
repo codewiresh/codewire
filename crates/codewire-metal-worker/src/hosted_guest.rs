@@ -80,10 +80,11 @@ use crate::hosted_guest_sleep::{
 };
 use crate::hosted_guest_warm_pool::{
     CW_METAL_WARM_POOL_REFILL_CONCURRENCY_ENV, STATE_DISK_CH_ID, UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
-    UNIVERSAL_WARM_POOL_MAX_DISK_GIB, UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB,
-    UNIVERSAL_WARM_POOL_MAX_VCPUS, canonical_warm_pool_shape, collapse_universal_warm_pool_targets,
-    is_universal_warm_pool_eligible, parse_warm_pool_refill_concurrency, resize_standby_for_claim,
-    standby_holder_cgroup_handle, standby_shape_satisfies_request, unified_state_disk_bytes,
+    UNIVERSAL_WARM_POOL_BASE_SHAPE, UNIVERSAL_WARM_POOL_MAX_DISK_GIB,
+    UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB, UNIVERSAL_WARM_POOL_MAX_VCPUS, canonical_warm_pool_shape,
+    collapse_universal_warm_pool_targets, is_universal_warm_pool_eligible,
+    parse_warm_pool_refill_concurrency, resize_standby_for_claim, standby_holder_cgroup_handle,
+    standby_shape_satisfies_request, unified_state_disk_bytes,
     update_standby_cgroup_and_resize_for_claim,
 };
 use crate::nvme_evictor::{
@@ -2794,21 +2795,7 @@ impl HostedGuestVmmBackend {
                 golden_root = %golden.golden_root.display(),
                 "cw-metal-worker automatic content-addressed golden snapshots enabled"
             );
-            // Pre-enqueue any configured warm-pool shapes so golden snapshots
-            // are captured immediately on startup and stale keys pruned.
-            if let Some(pool) = &self.warm_pool {
-                for target in &pool.targets {
-                    if let Ok(key) = compute_golden_snapshot_key_for_image(
-                        &self.config,
-                        target.shape.vcpus,
-                        target.shape.memory_mib,
-                        target.shape.disk_gib,
-                        None,
-                    ) {
-                        golden.enqueue_capture_with_pin(target.shape, key, None, false, true);
-                    }
-                }
-            }
+            self.enqueue_startup_golden_snapshots(golden);
             let backend = Arc::clone(self);
             tokio::spawn(async move {
                 backend.golden_snapshot_capture_loop().await;
@@ -2842,6 +2829,38 @@ impl HostedGuestVmmBackend {
             tokio::spawn(async move {
                 backend.oci_preseed_and_refresh_loop().await;
             });
+        }
+    }
+
+    /// Pre-enqueue startup golden snapshot captures for the default workspace
+    /// image. On file-backed nodes, always pin [`UNIVERSAL_WARM_POOL_BASE_SHAPE`]
+    /// first so non-warm creates of any universal-eligible shape hit a ready
+    /// golden snapshot even when `warm_pool` is unset or holder mode keeps raw
+    /// warm-pool shapes.
+    fn enqueue_startup_golden_snapshots(&self, golden: &GoldenSnapshotState) {
+        if self.dm_thin.is_none()
+            && let Ok(key) = compute_golden_snapshot_key_for_image(
+                &self.config,
+                UNIVERSAL_WARM_POOL_BASE_SHAPE.vcpus,
+                UNIVERSAL_WARM_POOL_BASE_SHAPE.memory_mib,
+                UNIVERSAL_WARM_POOL_BASE_SHAPE.disk_gib,
+                None,
+            )
+        {
+            golden.enqueue_capture_with_pin(UNIVERSAL_WARM_POOL_BASE_SHAPE, key, None, false, true);
+        }
+        if let Some(pool) = &self.warm_pool {
+            for target in &pool.targets {
+                if let Ok(key) = compute_golden_snapshot_key_for_image(
+                    &self.config,
+                    target.shape.vcpus,
+                    target.shape.memory_mib,
+                    target.shape.disk_gib,
+                    None,
+                ) {
+                    golden.enqueue_capture_with_pin(target.shape, key, None, false, true);
+                }
+            }
         }
     }
 
@@ -4295,6 +4314,76 @@ impl HostedGuestVmmBackend {
         }
     }
 
+    /// Select a ready content-addressed golden snapshot for `requested_shape`.
+    /// Prefers an already-ready exact-shape match (avoiding post-restore resize
+    /// for holder-mode warm-pool shapes and pre-seeded OCI shapes), then falls
+    /// back to the canonical universal base shape (`1c/1G/32G` on file-backed
+    /// nodes). When neither is ready, enqueues capture for the canonical shape
+    /// so subsequent non-warm creates hit golden instead of full cold boot.
+    fn resolve_golden_snapshot_for_restore<'a>(
+        &self,
+        golden: &'a GoldenSnapshotState,
+        requested_shape: WarmPoolShape,
+        custom: Option<&CachedOciImage>,
+        nested_kvm: bool,
+    ) -> Option<(WarmPoolShape, String, ActiveKeyLeaseGuard<'a>)> {
+        let canonical_shape = canonical_warm_pool_shape(requested_shape, self.dm_thin.is_none());
+        let custom_key = custom.map(|c| (c.image_ref.as_str(), c.build_id.as_str()));
+
+        if requested_shape != canonical_shape
+            && let Ok(exact_key) = compute_golden_snapshot_key_for_image_with_nested_kvm(
+                &self.config,
+                requested_shape.vcpus,
+                requested_shape.memory_mib,
+                requested_shape.disk_gib,
+                custom_key,
+                nested_kvm,
+            )
+        {
+            let exact_lease = golden.acquire_restore_lease(&exact_key);
+            if golden.has_ready(&exact_key) {
+                return Some((requested_shape, exact_key, exact_lease));
+            }
+        }
+
+        let canonical_key = match compute_golden_snapshot_key_for_image_with_nested_kvm(
+            &self.config,
+            canonical_shape.vcpus,
+            canonical_shape.memory_mib,
+            canonical_shape.disk_gib,
+            custom_key,
+            nested_kvm,
+        ) {
+            Ok(key) => key,
+            Err(err) => {
+                tracing::warn!(error = %err, "compute golden snapshot key failed");
+                return None;
+            }
+        };
+        let canonical_lease = golden.acquire_restore_lease(&canonical_key);
+        if golden.has_ready(&canonical_key) {
+            return Some((canonical_shape, canonical_key, canonical_lease));
+        }
+        golden.enqueue_capture(canonical_shape, canonical_key, custom.cloned(), nested_kvm);
+        None
+    }
+
+    async fn cleanup_failed_golden_restore(
+        &self,
+        child: SupervisorChild,
+        vm_id: &str,
+        owner_uid: u32,
+        engine_root: &Path,
+        holder_backed: bool,
+    ) {
+        stop_supervisor_child(child).await;
+        self.cleanup_uid_socket_root_for_vm(owner_uid, Some(holder_backed));
+        if let Some(pool) = &self.dm_thin {
+            let _ = pool.remove_vm_volume(vm_id);
+        }
+        let _ = fs::remove_dir_all(engine_root);
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn try_restore_golden_snapshot(
         &self,
@@ -4323,26 +4412,12 @@ impl HostedGuestVmmBackend {
             memory_mib: spec.resources.memory_mib,
             disk_gib: spec.resources.disk_gib,
         };
-        let shape = canonical_warm_pool_shape(requested_shape, self.dm_thin.is_none());
-        let key = match compute_golden_snapshot_key_for_image_with_nested_kvm(
-            &self.config,
-            shape.vcpus,
-            shape.memory_mib,
-            shape.disk_gib,
-            custom.map(|c| (c.image_ref.as_str(), c.build_id.as_str())),
+        let (shape, key, _restore_lease) = self.resolve_golden_snapshot_for_restore(
+            golden,
+            requested_shape,
+            custom,
             spec.nested_kvm,
-        ) {
-            Ok(key) => key,
-            Err(err) => {
-                tracing::warn!(error = %err, "compute golden snapshot key failed");
-                return None;
-            }
-        };
-        let _restore_lease = golden.acquire_restore_lease(&key);
-        if !golden.has_ready(&key) {
-            golden.enqueue_capture(shape, key, custom.cloned(), spec.nested_kvm);
-            return None;
-        }
+        )?;
         golden.touch(&key);
 
         let golden_dir = golden.snapshot_dir(&key);
@@ -4524,33 +4599,54 @@ impl HostedGuestVmmBackend {
                 return Some(Err(err));
             }
         };
+        let holder_backed = child.holder_metadata().is_some();
         let Some(mut stdin) = child.stdin.take() else {
-            stop_supervisor_child(child).await;
-            cleanup_dm_thin_on_err(&self.dm_thin);
-            let _ = fs::remove_dir_all(&engine_root);
+            self.cleanup_failed_golden_restore(
+                child,
+                &spec.vm_id,
+                spec.uid_slot.uid,
+                &engine_root,
+                holder_backed,
+            )
+            .await;
             return Some(Err(WorkerError::Vmm("restore_golden stdin missing".into())));
         };
         if let Err(err) = stdin.write_all(req_line.as_bytes()).await {
-            stop_supervisor_child(child).await;
-            cleanup_dm_thin_on_err(&self.dm_thin);
-            let _ = fs::remove_dir_all(&engine_root);
+            self.cleanup_failed_golden_restore(
+                child,
+                &spec.vm_id,
+                spec.uid_slot.uid,
+                &engine_root,
+                holder_backed,
+            )
+            .await;
             return Some(Err(WorkerError::Vmm(format!(
                 "write restore_golden stdin: {err}"
             ))));
         }
         if let Err(err) = stdin.flush().await {
-            stop_supervisor_child(child).await;
-            cleanup_dm_thin_on_err(&self.dm_thin);
-            let _ = fs::remove_dir_all(&engine_root);
+            self.cleanup_failed_golden_restore(
+                child,
+                &spec.vm_id,
+                spec.uid_slot.uid,
+                &engine_root,
+                holder_backed,
+            )
+            .await;
             return Some(Err(WorkerError::Vmm(format!(
                 "flush restore_golden stdin: {err}"
             ))));
         }
 
         let Some(stdout) = child.stdout.take() else {
-            stop_supervisor_child(child).await;
-            cleanup_dm_thin_on_err(&self.dm_thin);
-            let _ = fs::remove_dir_all(&engine_root);
+            self.cleanup_failed_golden_restore(
+                child,
+                &spec.vm_id,
+                spec.uid_slot.uid,
+                &engine_root,
+                holder_backed,
+            )
+            .await;
             return Some(Err(WorkerError::Vmm(
                 "restore_golden stdout missing".into(),
             )));
@@ -4565,6 +4661,7 @@ impl HostedGuestVmmBackend {
         {
             Ok(None) => {
                 let status = child.wait().await.ok();
+                self.cleanup_uid_socket_root_for_vm(spec.uid_slot.uid, Some(holder_backed));
                 cleanup_dm_thin_on_err(&self.dm_thin);
                 let _ = fs::remove_dir_all(&engine_root);
                 return Some(Err(WorkerError::Vmm(format!(
@@ -4574,9 +4671,14 @@ impl HostedGuestVmmBackend {
             }
             Ok(Some(reply)) => reply,
             Err(err) => {
-                stop_supervisor_child(child).await;
-                cleanup_dm_thin_on_err(&self.dm_thin);
-                let _ = fs::remove_dir_all(&engine_root);
+                self.cleanup_failed_golden_restore(
+                    child,
+                    &spec.vm_id,
+                    spec.uid_slot.uid,
+                    &engine_root,
+                    holder_backed,
+                )
+                .await;
                 return Some(Err(err));
             }
         };
@@ -4590,6 +4692,7 @@ impl HostedGuestVmmBackend {
             } => (pid, api_socket, vsock_socket, tokens_ack),
             HostedSupervisorReply::Error { message } => {
                 let _ = child.wait().await;
+                self.cleanup_uid_socket_root_for_vm(spec.uid_slot.uid, Some(holder_backed));
                 cleanup_dm_thin_on_err(&self.dm_thin);
                 let _ = fs::remove_dir_all(&engine_root);
                 return Some(Err(WorkerError::Vmm(format!(
@@ -4598,9 +4701,14 @@ impl HostedGuestVmmBackend {
                 ))));
             }
             _ => {
-                stop_supervisor_child(child).await;
-                cleanup_dm_thin_on_err(&self.dm_thin);
-                let _ = fs::remove_dir_all(&engine_root);
+                self.cleanup_failed_golden_restore(
+                    child,
+                    &spec.vm_id,
+                    spec.uid_slot.uid,
+                    &engine_root,
+                    holder_backed,
+                )
+                .await;
                 return Some(Err(WorkerError::Vmm(format!(
                     "unexpected reply restoring golden snapshot for {}",
                     spec.vm_id
@@ -4616,13 +4724,18 @@ impl HostedGuestVmmBackend {
             pid,
             &api_socket,
             &vsock_socket,
-            child.holder_metadata().is_none(),
+            !holder_backed,
         ) {
             Ok(paths) => paths,
             Err(err) => {
-                stop_supervisor_child(child).await;
-                cleanup_dm_thin_on_err(&self.dm_thin);
-                let _ = fs::remove_dir_all(&engine_root);
+                self.cleanup_failed_golden_restore(
+                    child,
+                    &spec.vm_id,
+                    spec.uid_slot.uid,
+                    &engine_root,
+                    holder_backed,
+                )
+                .await;
                 return Some(Err(err));
             }
         };
@@ -4639,9 +4752,14 @@ impl HostedGuestVmmBackend {
             )
             .await
         {
-            stop_supervisor_child(child).await;
-            cleanup_dm_thin_on_err(&self.dm_thin);
-            let _ = fs::remove_dir_all(&engine_root);
+            self.cleanup_failed_golden_restore(
+                child,
+                &spec.vm_id,
+                spec.uid_slot.uid,
+                &engine_root,
+                holder_backed,
+            )
+            .await;
             return Some(Err(err));
         }
 
@@ -4654,9 +4772,15 @@ impl HostedGuestVmmBackend {
         if grew_disk_after_golden {
             let target_disk_bytes = unified_state_disk_bytes(spec.resources.disk_gib);
             if let Err(err) = live.resize_state_filesystem(target_disk_bytes).await {
-                stop_supervisor_child(child).await;
-                cleanup_dm_thin_on_err(&self.dm_thin);
-                let _ = fs::remove_dir_all(&engine_root);
+                drop(live);
+                self.cleanup_failed_golden_restore(
+                    child,
+                    &spec.vm_id,
+                    spec.uid_slot.uid,
+                    &engine_root,
+                    holder_backed,
+                )
+                .await;
                 return Some(Err(err));
             }
         }
@@ -4665,9 +4789,15 @@ impl HostedGuestVmmBackend {
                 .update_resources(Some(spec.resources.vcpus), Some(spec.resources.memory_mib))
                 .await
         {
-            stop_supervisor_child(child).await;
-            cleanup_dm_thin_on_err(&self.dm_thin);
-            let _ = fs::remove_dir_all(&engine_root);
+            drop(live);
+            self.cleanup_failed_golden_restore(
+                child,
+                &spec.vm_id,
+                spec.uid_slot.uid,
+                &engine_root,
+                holder_backed,
+            )
+            .await;
             return Some(Err(err));
         }
         if prebooted_claim_uid.is_some() && !tokens_ack.inline_bound {
@@ -4676,9 +4806,15 @@ impl HostedGuestVmmBackend {
                 key = %&key[..12.min(key.len())],
                 "post-systemd golden snapshot restore did not complete inline binding; refusing shared prebooted claim_uid and falling back to cold boot"
             );
-            stop_supervisor_child(child).await;
-            cleanup_dm_thin_on_err(&self.dm_thin);
-            let _ = fs::remove_dir_all(&engine_root);
+            drop(live);
+            self.cleanup_failed_golden_restore(
+                child,
+                &spec.vm_id,
+                spec.uid_slot.uid,
+                &engine_root,
+                holder_backed,
+            )
+            .await;
             return None;
         }
         let handle = VmmHandle { pid, api_socket };
@@ -11716,6 +11852,220 @@ mod tests {
             b"tenant-a-live-disk",
             "existing tenant file must remain untouched on AlreadyExists failure"
         );
+    }
+
+    fn seed_ready_golden_manifest(golden_root: &Path, key: &str) {
+        let dir = golden_root.join(key);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(GOLDEN_MANIFEST_FILE), b"{}\n").unwrap();
+    }
+
+    #[test]
+    fn enqueue_startup_golden_snapshots_pins_universal_base_in_holder_and_no_warm_pool_modes() {
+        // 1. Holder mode with raw non-universal warm-pool shapes (e.g. 2c/8G/120G,
+        //    4c/4G/120G — matching Dev/Prod after `with_holder` disables universal
+        //    warm-pool collapsing): startup must still enqueue and pin
+        //    UNIVERSAL_WARM_POOL_BASE_SHAPE (1c/1G/32G) FIRST, followed by the
+        //    configured warm-pool shapes.
+        let dir = tempfile::tempdir().unwrap();
+        let preseed_cfg = crate::hosted_guest_oci_preseed::OciPreseedConfig::from_lookup(|_| None);
+        let raw_targets = vec![
+            WarmPoolTarget {
+                count: 2,
+                shape: WarmPoolShape {
+                    vcpus: 2,
+                    memory_mib: 8_192,
+                    disk_gib: 120,
+                },
+            },
+            WarmPoolTarget {
+                count: 1,
+                shape: WarmPoolShape {
+                    vcpus: 4,
+                    memory_mib: 4_096,
+                    disk_gib: 120,
+                },
+            },
+        ];
+        let mut backend = make_preseed_test_backend(dir.path(), preseed_cfg, None, None)
+            .with_holder(Arc::new(crate::holder_client::HolderBridge::for_test(
+                dir.path().join("holder.sock"),
+            )));
+        let uid_pool = Arc::new(crate::uid_pool::UidPool::new(210_000, 4).unwrap());
+        backend.warm_pool = Some(Arc::new(WarmPoolState {
+            targets: raw_targets.clone(),
+            universal_enabled: false,
+            memory_cap: crate::memory_budget::WarmPoolMemoryCap::default(),
+            cow_working_set_mib: crate::memory_budget::DEFAULT_WARM_STANDBY_COW_WORKING_SET_MIB,
+            ready: Mutex::new(HashMap::new()),
+            in_flight_memory_mib: std::sync::atomic::AtomicU32::new(0),
+            in_flight_standbys: Mutex::new(HashMap::new()),
+            refill_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            in_flight_done: Notify::new(),
+            oci_lru_max: 0,
+            oci_lru_ttl: Duration::from_secs(60),
+            oci_targets: Mutex::new(VecDeque::new()),
+            paused: std::sync::atomic::AtomicBool::new(false),
+            refill_notify: Notify::new(),
+            uid_pool,
+            next_seq: AtomicU64::new(0),
+        }));
+        let golden = GoldenSnapshotState::new(
+            dir.path().join("golden"),
+            dir.path().join("golden-staging"),
+            220_000,
+            16,
+        );
+        backend.enqueue_startup_golden_snapshots(&golden);
+        let queued_shapes: Vec<WarmPoolShape> = golden
+            .queue
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(shape, _, _, _)| *shape)
+            .collect();
+        assert_eq!(
+            queued_shapes,
+            vec![
+                UNIVERSAL_WARM_POOL_BASE_SHAPE,
+                raw_targets[0].shape,
+                raw_targets[1].shape,
+            ],
+            "holder mode startup must enqueue universal 1c/1G/32G golden first, then raw warm shapes"
+        );
+
+        // 2. No warm pool configured (`warm_pool = None`) on a file-backed node:
+        //    startup must still enqueue and pin UNIVERSAL_WARM_POOL_BASE_SHAPE.
+        let dir2 = tempfile::tempdir().unwrap();
+        let preseed_cfg2 = crate::hosted_guest_oci_preseed::OciPreseedConfig::from_lookup(|_| None);
+        let backend_no_pool = make_preseed_test_backend(dir2.path(), preseed_cfg2, None, None);
+        assert!(backend_no_pool.warm_pool.is_none());
+        let golden2 = GoldenSnapshotState::new(
+            dir2.path().join("golden"),
+            dir2.path().join("golden-staging"),
+            220_000,
+            16,
+        );
+        backend_no_pool.enqueue_startup_golden_snapshots(&golden2);
+        let queued_shapes2: Vec<WarmPoolShape> = golden2
+            .queue
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(shape, _, _, _)| *shape)
+            .collect();
+        assert_eq!(
+            queued_shapes2,
+            vec![UNIVERSAL_WARM_POOL_BASE_SHAPE],
+            "no-warm-pool file-backed startup must still pre-enqueue universal 1c/1G/32G golden"
+        );
+    }
+
+    #[test]
+    fn resolve_golden_snapshot_for_restore_prefers_exact_then_universal_canonical() {
+        let dir = tempfile::tempdir().unwrap();
+        let preseed_cfg = crate::hosted_guest_oci_preseed::OciPreseedConfig::from_lookup(|_| None);
+        let backend = make_preseed_test_backend(dir.path(), preseed_cfg, None, None);
+        let golden = GoldenSnapshotState::new(
+            dir.path().join("golden"),
+            dir.path().join("golden-staging"),
+            220_000,
+            16,
+        );
+
+        let canonical_key = compute_golden_snapshot_key_for_image_with_nested_kvm(
+            &backend.config,
+            UNIVERSAL_WARM_POOL_BASE_SHAPE.vcpus,
+            UNIVERSAL_WARM_POOL_BASE_SHAPE.memory_mib,
+            UNIVERSAL_WARM_POOL_BASE_SHAPE.disk_gib,
+            None,
+            false,
+        )
+        .unwrap();
+        let exact_2c8g = WarmPoolShape {
+            vcpus: 2,
+            memory_mib: 8_192,
+            disk_gib: 120,
+        };
+        let exact_2c8g_key = compute_golden_snapshot_key_for_image_with_nested_kvm(
+            &backend.config,
+            exact_2c8g.vcpus,
+            exact_2c8g.memory_mib,
+            exact_2c8g.disk_gib,
+            None,
+            false,
+        )
+        .unwrap();
+        let custom_4c8g = WarmPoolShape {
+            vcpus: 4,
+            memory_mib: 8_192,
+            disk_gib: 80,
+        };
+
+        // Seed only the universal canonical base (1c/1G/32G): both 2c/8G/120G
+        // and custom 4c/8G/80G must resolve to canonical 1c/1G/32G.
+        seed_ready_golden_manifest(&golden.golden_root, &canonical_key);
+        let (shape, key, _lease) = backend
+            .resolve_golden_snapshot_for_restore(&golden, custom_4c8g, None, false)
+            .expect("custom shape must hit universal canonical golden");
+        assert_eq!(shape, UNIVERSAL_WARM_POOL_BASE_SHAPE);
+        assert_eq!(key, canonical_key);
+        drop(_lease);
+
+        // Seed exact 2c/8G/120G as well (e.g. holder-mode warm-pool shape):
+        // 2c/8G/120G must prefer exact (zero resize), while 4c/8G/80G still
+        // falls back to canonical 1c/1G/32G.
+        seed_ready_golden_manifest(&golden.golden_root, &exact_2c8g_key);
+        let (shape, key, _lease) = backend
+            .resolve_golden_snapshot_for_restore(&golden, exact_2c8g, None, false)
+            .expect("ready exact shape must be preferred over canonical");
+        assert_eq!(shape, exact_2c8g);
+        assert_eq!(key, exact_2c8g_key);
+        drop(_lease);
+
+        let (shape, key, _lease) = backend
+            .resolve_golden_snapshot_for_restore(&golden, custom_4c8g, None, false)
+            .expect("unseeded custom shape must still fall back to canonical");
+        assert_eq!(shape, UNIVERSAL_WARM_POOL_BASE_SHAPE);
+        assert_eq!(key, canonical_key);
+        drop(_lease);
+
+        // Nested KVM=true must never match nested_kvm=false; on miss it must
+        // enqueue canonical 1c/1G/32G with nested_kvm=true.
+        assert!(
+            backend
+                .resolve_golden_snapshot_for_restore(&golden, custom_4c8g, None, true)
+                .is_none(),
+            "nested_kvm=true must not reuse nested_kvm=false golden snapshot"
+        );
+        let queued: Vec<(WarmPoolShape, bool)> = golden
+            .queue
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(s, _, _, nested)| (*s, *nested))
+            .collect();
+        assert_eq!(queued, vec![(UNIVERSAL_WARM_POOL_BASE_SHAPE, true)]);
+
+        // Non-universal shape (disk_gib < 32) misses and enqueues its exact
+        // shape rather than canonical 1c/1G/32G (cannot shrink ext4 online).
+        let small_disk = WarmPoolShape {
+            vcpus: 2,
+            memory_mib: 4_096,
+            disk_gib: 20,
+        };
+        assert!(
+            backend
+                .resolve_golden_snapshot_for_restore(&golden, small_disk, None, false)
+                .is_none()
+        );
+        let last_queued = golden
+            .queue
+            .lock()
+            .unwrap()
+            .back()
+            .map(|(s, _, _, nested)| (*s, *nested));
+        assert_eq!(last_queued, Some((small_disk, false)));
     }
 }
 

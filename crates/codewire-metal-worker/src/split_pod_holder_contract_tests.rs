@@ -846,3 +846,191 @@ async fn contract_d_provisioning_guard_drop_holds_uid_slot_until_async_holder_te
         "failed holder teardown in ProvisioningGuard::drop must quarantine uid_slot"
     );
 }
+
+/// Contract (e): Non-warm golden-snapshot restore for a target shape larger
+/// than `1c/1G/32G` (`4c/8G/120G`) in split-Pod holder mode spawns its
+/// `VmRole::Workload` supervisor with holder cgroup limits already sized to
+/// the target shape BEFORE `PUT /api/v1/vm.resize` and
+/// `PUT /api/v1/vm.resize-disk`, leaves worker-local cgroupfs untouched, and
+/// tears down the holder VM cleanly on rollback so fallback `ColdBoot` can
+/// reuse the same `vm_id`.
+#[tokio::test]
+async fn contract_e_golden_restore_workload_holder_cgroup_and_rollback() {
+    let fx = SplitPodHolderFixture::start();
+    let vm_id = "sandbox-golden-contract-e";
+    let target = VmResources {
+        vcpus: 4,
+        memory_mib: 8_192,
+        disk_gib: 120,
+    };
+
+    // 1. Spawn the workload in the real `HolderServer` with target cgroup
+    //    limits (mirroring `HostedGuestVmmBackend::spawn_workload_supervisor`
+    //    called by `try_restore_golden_snapshot`).
+    let spawned = fx
+        .bridge
+        .spawn_vm(SpawnVmRequest {
+            vm_id: vm_id.to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["30".to_owned()],
+                env: Vec::new(),
+                working_dir: fx.dir.path().to_path_buf(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: Some(CgroupLimits {
+                cpu_quota_us: u64::from(target.vcpus) * DEFAULT_CPU_PERIOD_US,
+                cpu_period_us: DEFAULT_CPU_PERIOD_US,
+                memory_max_bytes: cgroup_memory_max_bytes(target.memory_mib),
+                memory_high_bytes: Some(cgroup_memory_high_bytes(target.memory_mib)),
+                pids_max: DEFAULT_VMM_PIDS_MAX,
+                io_weight: None,
+            }),
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn golden-restore workload in holder");
+    let real_holder_cg_dir = spawned
+        .cgroup_path
+        .expect("holder must create per-VM cgroup for golden-restore workload");
+    assert!(real_holder_cg_dir.starts_with(&fx.holder_cgroup_root));
+    assert_holder_cgroup_limits(&real_holder_cg_dir, target);
+
+    // 2. Drive `resize_standby_for_claim` (the exact post-restore resize path
+    //    in `try_restore_golden_snapshot`) from `UNIVERSAL_WARM_POOL_BASE_SHAPE`
+    //    (1c/1G/32G) up to `target` (4c/8G/120G) against a mock CH API socket,
+    //    asserting holder cgroupfs ALREADY holds target limits on both
+    //    `vm.resize` and `vm.resize-disk`.
+    let ch_sock = fx.dir.path().join("ch-golden-e.sock");
+    let listener = UnixListener::bind(&ch_sock).expect("bind mock CH socket");
+    let compute_resized = Arc::new(AtomicBool::new(false));
+    let disk_resized = Arc::new(AtomicBool::new(false));
+    let real_cg_srv = real_holder_cg_dir.clone();
+    let compute_srv = Arc::clone(&compute_resized);
+    let disk_srv = Arc::clone(&disk_resized);
+
+    let ch_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let real_cg = real_cg_srv.clone();
+            let compute = Arc::clone(&compute_srv);
+            let disk = Arc::clone(&disk_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 4096];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("PUT /api/v1/vm.resize ") {
+                        assert_holder_cgroup_limits(&real_cg, target);
+                        compute.store(true, Ordering::Release);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    } else if req.starts_with("PUT /api/v1/vm.resize-disk ") {
+                        assert_holder_cgroup_limits(&real_cg, target);
+                        disk.store(true, Ordering::Release);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    } else if req.starts_with("GET /api/v1/vm.info ") {
+                        let target_bytes = u64::from(target.memory_mib) * 1024 * 1024;
+                        let payload =
+                            format!(r#"{{"state":"Running","memory_actual_size":{target_bytes}}}"#);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                }
+            });
+        }
+    });
+
+    crate::hosted_guest_warm_pool::resize_standby_for_claim(
+        &ch_sock,
+        UNIVERSAL_WARM_POOL_BASE_SHAPE,
+        target,
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("golden-restore compute + disk resize must succeed under holder cgroup");
+
+    assert!(
+        compute_resized.load(Ordering::Acquire),
+        "golden restore to 4c/8G must invoke PUT /api/v1/vm.resize"
+    );
+    assert!(
+        disk_resized.load(Ordering::Acquire),
+        "golden restore to 120G must invoke PUT /api/v1/vm.resize-disk"
+    );
+    fx.assert_worker_cgroup_root_untouched();
+
+    ch_server.abort();
+
+    // 3. Simulate rollback teardown after a failed golden restore: holder
+    //    teardown must complete cleanly and leave zero leaked VMs so fallback
+    //    ColdBoot can immediately reuse `vm_id`.
+    fx.bridge
+        .teardown_vm_async(vm_id.to_owned(), Some(1_000))
+        .await
+        .expect("holder teardown on golden-restore rollback");
+    assert!(
+        fx.bridge
+            .adopt_inventory()
+            .expect("adopt_inventory")
+            .vms
+            .is_empty(),
+        "holder must have zero leaked VMs after golden-restore rollback"
+    );
+    let cold_fallback = fx
+        .bridge
+        .spawn_vm(SpawnVmRequest {
+            vm_id: vm_id.to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["30".to_owned()],
+                env: Vec::new(),
+                working_dir: fx.dir.path().to_path_buf(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: Some(CgroupLimits {
+                cpu_quota_us: u64::from(target.vcpus) * DEFAULT_CPU_PERIOD_US,
+                cpu_period_us: DEFAULT_CPU_PERIOD_US,
+                memory_max_bytes: cgroup_memory_max_bytes(target.memory_mib),
+                memory_high_bytes: Some(cgroup_memory_high_bytes(target.memory_mib)),
+                pids_max: DEFAULT_VMM_PIDS_MAX,
+                io_weight: None,
+            }),
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("fallback ColdBoot must cleanly reuse vm_id after golden-restore teardown");
+    assert!(cold_fallback.supervisor_pid > 0);
+    fx.bridge
+        .teardown_vm(vm_id, Some(1_000))
+        .expect("teardown fallback cold boot");
+}
