@@ -41,6 +41,7 @@ fn sample_manifest(
         nested_kvm: false,
         migration_epoch: 1,
         created_at: OffsetDateTime::now_utc(),
+        holder_vm_id: None,
         holder_vm_token: Some("holder-tok-1".to_owned()),
         supervisor_pid: Some(1234),
         supervisor_start_ticks: Some(111_222),

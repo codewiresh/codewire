@@ -49,6 +49,7 @@ fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
         runtime_logs: Arc::new(RuntimeLogStore::default()),
         vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
         warm_pool: None,
+        raw_warm_pool_targets: Vec::new(),
         warm_pool_metrics: Mutex::new(None),
         memory_budget: Mutex::new(None),
         golden_snapshots: None,
@@ -722,9 +723,9 @@ fn holder_mode_disables_local_warm_pool_readiness_gate_while_preserving_direct_m
         WarmPoolReadinessReason::WarmPoolAwaitingFirstBoot
     );
 
-    // Holder mode (holder: Some): local non-holder warm-pool standbys are
-    // disabled so set_warm_pool_metrics must advertise target_total = 0 and
-    // keep /v1/readyz ready (200 OK) instead of deadlocking at 503 forever.
+    // Holder mode (holder: Some): holder-supervised warm-pool standbys are
+    // enabled so set_warm_pool_metrics advertises target_total = 4 and
+    // /v1/readyz waits for the first standby boot just like direct mode.
     let holder = Arc::new(crate::holder_client::HolderBridge::for_test(
         tmp.path().join("holder.sock"),
     ));
@@ -733,10 +734,10 @@ fn holder_mode_disables_local_warm_pool_readiness_gate_while_preserving_direct_m
     let holder_metrics = Arc::new(WarmPoolMetrics::new().expect("holder metrics"));
     holder_backend.set_warm_pool_metrics(Arc::clone(&holder_metrics));
     let holder_readiness = holder_metrics.readiness();
-    assert_eq!(holder_readiness.target_total, 0);
-    assert!(holder_readiness.ready);
+    assert_eq!(holder_readiness.target_total, 4);
+    assert!(!holder_readiness.ready);
     assert_eq!(
         holder_readiness.reason,
-        WarmPoolReadinessReason::WarmPoolDisabled
+        WarmPoolReadinessReason::WarmPoolAwaitingFirstBoot
     );
 }

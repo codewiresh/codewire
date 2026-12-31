@@ -78,12 +78,24 @@ impl CachedMemoryTelemetry {
 /// in `control/vms/<vm_id>.json` for anti-PID-reuse verification on re-adoption.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HolderVmMetadata {
+    /// Underlying `vm_id` registered inside `cw-metal-holder` when it differs
+    /// from the workload `vm_id` (e.g. a claimed warm standby spawned under
+    /// `standby-<uuid>`). `None` means the holder uses the workload `vm_id`.
+    pub holder_vm_id: Option<String>,
     pub holder_vm_token: String,
     pub supervisor_pid: u32,
     pub supervisor_start_ticks: u64,
     pub launcher_pid: Option<u32>,
     pub launcher_start_ticks: Option<u64>,
     pub cgroup_path: Option<PathBuf>,
+}
+
+impl HolderVmMetadata {
+    /// Effective `vm_id` to pass to `cw-metal-holder` RPCs (`BindVsockApi`,
+    /// `ReattachFds`, `VmStatus`, `TeardownVm`).
+    pub fn effective_holder_vm_id<'a>(&'a self, vm_id: &'a str) -> &'a str {
+        self.holder_vm_id.as_deref().unwrap_or(vm_id)
+    }
 }
 
 /// Live file descriptors re-attached from `cw-metal-holder` via `ReattachFds`
@@ -820,6 +832,7 @@ impl VmmBackend for HolderVmmBackend {
             armed: true,
         };
         let metadata = HolderVmMetadata {
+            holder_vm_id: None,
             holder_vm_token: resp.holder_vm_token,
             supervisor_pid: resp.supervisor_pid,
             supervisor_start_ticks: resp.supervisor_start_ticks,

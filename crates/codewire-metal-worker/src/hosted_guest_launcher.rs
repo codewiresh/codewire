@@ -155,6 +155,14 @@ impl SupervisorChild {
         }
     }
 
+    pub(crate) fn holder_uid_socket_base(&self) -> Option<PathBuf> {
+        match &self.process {
+            SupervisorProcess::Direct { .. } => None,
+            #[cfg(target_os = "linux")]
+            SupervisorProcess::Holder { holder, .. } => holder.shared_uid_socket_base_dir(),
+        }
+    }
+
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         match &mut self.process {
             SupervisorProcess::Direct {
@@ -426,6 +434,7 @@ pub(crate) fn spawn_holder_supervisor(
         .and_then(|fd| crate::vm_logs::spawn_owned_fd_drain(fd, Arc::clone(&log_buffer)));
 
     let metadata = HolderVmMetadata {
+        holder_vm_id: Some(spec.holder_vm_id.to_owned()),
         holder_vm_token: resp.holder_vm_token,
         supervisor_pid: resp.supervisor_pid,
         supervisor_start_ticks: resp.supervisor_start_ticks,
@@ -630,7 +639,7 @@ pub(crate) fn spawn_unprivileged_supervisor(
 pub(crate) async fn stop_supervisor_child_with_timeout(
     mut child: SupervisorChild,
     timeout: Duration,
-) {
+) -> bool {
     child.disarm_drop_teardown();
     match &mut child.process {
         SupervisorProcess::Direct {
@@ -652,6 +661,7 @@ pub(crate) async fn stop_supervisor_child_with_timeout(
                 }
             }
             reap_launcher(vmm_launcher).await;
+            true
         }
         #[cfg(target_os = "linux")]
         SupervisorProcess::Holder {
@@ -660,15 +670,19 @@ pub(crate) async fn stop_supervisor_child_with_timeout(
             ..
         } => {
             let grace_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-            if let Err(err) = holder
+            match holder
                 .teardown_vm_async(holder_vm_id.clone(), Some(grace_ms))
                 .await
             {
-                tracing::warn!(
-                    vm_id = %holder_vm_id,
-                    error = %err,
-                    "holder TeardownVm failed while stopping hosted supervisor"
-                );
+                Ok(_) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        vm_id = %holder_vm_id,
+                        error = %err,
+                        "holder TeardownVm failed while stopping hosted supervisor"
+                    );
+                    false
+                }
             }
         }
     }
@@ -952,6 +966,7 @@ mod tests {
                 holder: Arc::clone(&holder),
                 holder_vm_id: vm_id.to_owned(),
                 metadata: HolderVmMetadata {
+                    holder_vm_id: Some(vm_id.to_owned()),
                     holder_vm_token: resp.holder_vm_token,
                     supervisor_pid: resp.supervisor_pid,
                     supervisor_start_ticks: resp.supervisor_start_ticks,
@@ -989,6 +1004,7 @@ mod tests {
                 holder: Arc::clone(&holder),
                 holder_vm_id: vm_id.to_owned(),
                 metadata: HolderVmMetadata {
+                    holder_vm_id: Some(vm_id.to_owned()),
                     holder_vm_token: retry_resp.holder_vm_token,
                     supervisor_pid: retry_resp.supervisor_pid,
                     supervisor_start_ticks: retry_resp.supervisor_start_ticks,
@@ -1078,6 +1094,7 @@ mod tests {
                 holder: Arc::clone(&holder),
                 holder_vm_id: vm_id.to_owned(),
                 metadata: HolderVmMetadata {
+                    holder_vm_id: Some(vm_id.to_owned()),
                     holder_vm_token: resp.holder_vm_token,
                     supervisor_pid: resp.supervisor_pid,
                     supervisor_start_ticks: resp.supervisor_start_ticks,

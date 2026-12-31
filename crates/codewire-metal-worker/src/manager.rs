@@ -248,6 +248,9 @@ pub(crate) struct ManagedVm {
     /// Previous `(timestamp, block_write_bytes)` virtio-blk counter sample
     /// used to skip active-I/O VMs during periodic idle `fstrim` (#9109).
     pub(crate) last_fstrim_io_sample: Option<(std::time::Instant, u64)>,
+    /// Underlying `vm_id` registered in `cw-metal-holder` when it differs from
+    /// `record.vm_id` (e.g. a claimed warm standby spawned under `standby-<uuid>`).
+    pub(crate) holder_vm_id: Option<String>,
     /// Opaque token assigned by `cw-metal-holder` when this VM is holder-owned.
     pub(crate) holder_vm_token: Option<String>,
     /// Supervisor PID reported by `cw-metal-holder` or `VmmBackend`.
@@ -266,6 +269,12 @@ pub(crate) struct ManagedVm {
     /// blocks the VMM on a full kernel pipe buffer.
     #[cfg(target_os = "linux")]
     pub(crate) adopted_log_fds: Option<crate::vm_logs::AdoptedLogDrains>,
+}
+
+impl ManagedVm {
+    pub(crate) fn effective_holder_vm_id(&self) -> &str {
+        self.holder_vm_id.as_deref().unwrap_or(&self.record.vm_id)
+    }
 }
 
 pub(crate) struct LaunchingVm {
@@ -1167,29 +1176,36 @@ impl MetalVmManager {
         // reattach without unlinking the live socket.
         #[cfg(target_os = "linux")]
         if let Some(holder) = self.holder.as_ref()
-            && self.vmm.holder_vm_metadata(vm_id).is_some()
+            && let Some(holder_meta) = self.vmm.holder_vm_metadata(vm_id)
         {
+            let holder_id = holder_meta.effective_holder_vm_id(vm_id);
+            let owner_gid = if owner_uid == uid_slot.uid {
+                uid_slot.gid
+            } else {
+                owner_uid
+            };
             let socket_path = crate::api_proxy::host_api_proxy_socket_path(&vsock_socket);
             let mut listener_fd = holder
-                .reattach_fds(vm_id)
+                .reattach_fds(holder_id)
                 .ok()
                 .and_then(|r| r.vsock_api_listener);
             if listener_fd.is_none() {
                 match holder.bind_vsock_api(codewire_metal_holder::protocol::BindVsockApiRequest {
-                    vm_id: vm_id.to_owned(),
+                    vm_id: holder_id.to_owned(),
                     vsock_api_socket_path: socket_path.clone(),
                     uid: Some(owner_uid),
-                    gid: Some(uid_slot.gid),
+                    gid: Some(owner_gid),
                 }) {
                     Ok(_) => {
                         listener_fd = holder
-                            .reattach_fds(vm_id)
+                            .reattach_fds(holder_id)
                             .ok()
                             .and_then(|r| r.vsock_api_listener);
                     }
                     Err(err) => {
                         tracing::warn!(
                             vm_id = %vm_id,
+                            holder_vm_id = %holder_id,
                             vsock_api_socket = %socket_path.display(),
                             error = %err,
                             "holder BindVsockApi failed; falling back to worker-owned vsock:7785 listener"
@@ -3195,11 +3211,16 @@ impl MetalVmManager {
         let refreshed_launcher_pid = holder_meta.as_ref().and_then(|m| m.launcher_pid);
         let refreshed_launcher_start_ticks =
             holder_meta.as_ref().and_then(|m| m.launcher_start_ticks);
+        let refreshed_holder_vm_id = holder_meta
+            .as_ref()
+            .and_then(|m| m.holder_vm_id.clone())
+            .filter(|id| id != vm_id);
         let refreshed_holder_vm_token = holder_meta.as_ref().map(|m| m.holder_vm_token.clone());
         let refreshed_ch_start_ticks = if let Some(meta) = holder_meta.as_ref() {
             if meta.launcher_pid.is_some() {
                 if let Some(holder) = self.holder.as_ref() {
-                    match holder.vm_status_async(vm_id.to_owned()).await {
+                    let holder_id = meta.effective_holder_vm_id(vm_id).to_owned();
+                    match holder.vm_status_async(holder_id).await {
                         Ok(status) if status.ch_pid == Some(handle.pid) => status.ch_start_ticks,
                         _ => None,
                     }
@@ -3268,6 +3289,7 @@ impl MetalVmManager {
                     } else {
                         vm.uffd_session = uffd_session.take();
                         vm.vmm = Some(handle.clone());
+                        vm.holder_vm_id = refreshed_holder_vm_id;
                         vm.holder_vm_token = refreshed_holder_vm_token;
                         vm.supervisor_pid = refreshed_supervisor_pid;
                         vm.supervisor_start_ticks = refreshed_supervisor_start_ticks;
@@ -3939,6 +3961,7 @@ impl MetalVmManager {
         };
         let is_confidential = managed.record.confidential || managed.confidential.is_some();
         let holder_owned = managed.holder_vm_token.is_some();
+        let holder_teardown_id = managed.effective_holder_vm_id().to_owned();
         self.disarm_vm_in_memory(vm_id, &mut managed);
         managed.credentials.wipe();
         let vmm_destroyed = if let Some(handle) = managed.vmm.take() {
@@ -3955,11 +3978,15 @@ impl MetalVmManager {
                 }
             };
             let holder_ok = if holder_owned && let Some(holder) = self.holder.as_ref() {
-                match holder.teardown_vm_async(vm_id.to_owned(), None).await {
+                match holder
+                    .teardown_vm_async(holder_teardown_id.clone(), None)
+                    .await
+                {
                     Ok(_) => true,
                     Err(err) => {
                         tracing::error!(
                             vm_id = %vm_id,
+                            holder_vm_id = %holder_teardown_id,
                             uid = managed.uid_slot.uid,
                             error = %err,
                             "holder TeardownVm failed during destroy_vm; quarantining UID slot"
@@ -3973,7 +4000,7 @@ impl MetalVmManager {
             backend_ok && holder_ok
         } else if holder_owned && let Some(holder) = self.holder.as_ref() {
             holder
-                .teardown_vm_async(vm_id.to_owned(), None)
+                .teardown_vm_async(holder_teardown_id, None)
                 .await
                 .is_ok()
         } else {

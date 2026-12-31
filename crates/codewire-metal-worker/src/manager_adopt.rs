@@ -91,14 +91,14 @@ impl MetalVmManager {
 
         let inventory = holder.adopt_inventory_async().await?;
         let mut workload_inventory: HashMap<String, AdoptedVmEntry> = HashMap::new();
-        let mut standby_entries: Vec<AdoptedVmEntry> = Vec::new();
+        let mut standby_inventory: HashMap<String, AdoptedVmEntry> = HashMap::new();
         for entry in inventory.vms {
             match entry.role {
                 VmRole::Workload => {
                     workload_inventory.insert(entry.vm_id.clone(), entry);
                 }
                 VmRole::Standby => {
-                    standby_entries.push(entry);
+                    standby_inventory.insert(entry.vm_id.clone(), entry);
                 }
             }
         }
@@ -122,7 +122,11 @@ impl MetalVmManager {
                 ));
                 continue;
             }
-            let Some(entry) = workload_inventory.remove(&manifest.vm_id) else {
+            let holder_id = manifest.effective_holder_vm_id().to_owned();
+            let Some(entry) = workload_inventory
+                .remove(&holder_id)
+                .or_else(|| standby_inventory.remove(&holder_id))
+            else {
                 if let Err(err) = self.control_manifests.remove(&manifest.vm_id) {
                     tracing::warn!(
                         vm_id = %manifest.vm_id,
@@ -146,17 +150,19 @@ impl MetalVmManager {
             .map(|(manifest, entry)| {
                 let holder = Arc::clone(&holder);
                 async move {
+                    let holder_vm_id = entry.vm_id.clone();
+                    let entry_uid = entry.uid;
                     let result = self
                         .adopt_single_workload(&holder, &manifest, &entry, vm_info_timeout)
                         .await;
-                    (manifest, result)
+                    (manifest, holder_vm_id, entry_uid, result)
                 }
             })
             .buffer_unordered(ADOPT_MAX_CONCURRENCY)
             .collect()
             .await;
 
-        for (manifest, result) in outcomes {
+        for (manifest, holder_vm_id, entry_uid, result) in outcomes {
             match result {
                 Ok(()) => {
                     report.adopted_vms.push(manifest.vm_id);
@@ -164,12 +170,17 @@ impl MetalVmManager {
                 Err(reason) => {
                     tracing::warn!(
                         vm_id = %manifest.vm_id,
+                        holder_vm_id = %holder_vm_id,
                         reason = %reason,
                         "skipping unadoptable workload manifest; quarantining UID and cleaning up stale manifest + holder VM"
                     );
                     // Never release a live holder VM's UID back to UidPool;
                     // quarantine it so no new tenant can collide with it.
                     self.uid_pool.quarantine_uid_if_in_range(manifest.uid);
+                    if let Some(proc_uid) = entry_uid {
+                        self.uid_pool.quarantine_uid_if_in_range(proc_uid);
+                        self.vmm.quarantine_standby_uid(proc_uid);
+                    }
                     if let Err(err) = self.control_manifests.remove(&manifest.vm_id) {
                         tracing::warn!(
                             vm_id = %manifest.vm_id,
@@ -178,7 +189,7 @@ impl MetalVmManager {
                         );
                     }
                     let holder_for_cleanup = Arc::clone(&holder);
-                    let vm_id_for_cleanup = manifest.vm_id.clone();
+                    let vm_id_for_cleanup = holder_vm_id;
                     let netns_path_for_cleanup = manifest.netns_path.clone().unwrap_or_else(|| {
                         self.config
                             .state_root
@@ -214,11 +225,14 @@ impl MetalVmManager {
         // Adopt digest-matching warm standbys immediately and asynchronously
         // drain digest-mismatched standbys so the warm-pool refiller replaces
         // them cleanly without blocking worker startup. Always quarantine any
-        // live standby's UID in `uid_pool` if it falls in the workload pool
-        // range so no cross-tenant UID collision can occur.
+        // live standby's UID in `uid_pool` (and warm-pool UID pool) if it falls
+        // in range so no cross-tenant UID collision can occur.
+        let mut standby_entries: Vec<AdoptedVmEntry> = standby_inventory.into_values().collect();
+        standby_entries.sort_by(|a, b| a.vm_id.cmp(&b.vm_id));
         for standby in standby_entries {
             if let Some(proc_uid) = standby.uid {
                 self.uid_pool.quarantine_uid_if_in_range(proc_uid);
+                self.vmm.quarantine_standby_uid(proc_uid);
             }
             let digest_matches = match (
                 self.runtime_artifact_sha256.as_deref(),
@@ -271,6 +285,7 @@ impl MetalVmManager {
         for (orphan_id, orphan_uid) in orphans {
             if let Some(proc_uid) = orphan_uid {
                 self.uid_pool.quarantine_uid_if_in_range(proc_uid);
+                self.vmm.quarantine_standby_uid(proc_uid);
             }
             tracing::warn!(
                 vm_id = %orphan_id,
@@ -419,10 +434,25 @@ impl MetalVmManager {
         let credentials =
             ScopedVmCredentials::from_persisted_hashes(&vm_state_dir, manifest.credentials.clone());
 
+        let holder_vm_id_effective = entry.vm_id.clone();
+        let owner_uid = if entry.vm_id != manifest.vm_id {
+            entry
+                .uid
+                .filter(|&uid| uid >= self.config.uid_base)
+                .unwrap_or(uid_slot.uid)
+        } else {
+            uid_slot.uid
+        };
+        let owner_gid = if owner_uid == uid_slot.uid {
+            uid_slot.gid
+        } else {
+            owner_uid
+        };
+
         // Re-attach live holder-owned FDs (log pipes + vsock.sock_7785) via
         // SCM_RIGHTS without disrupting guest connections.
         let reattached = holder
-            .reattach_fds_async(manifest.vm_id.clone())
+            .reattach_fds_async(holder_vm_id_effective.clone())
             .await
             .map_err(|err| {
                 self.uid_pool.quarantine(uid_slot);
@@ -447,15 +477,17 @@ impl MetalVmManager {
                     if holder
                         .bind_vsock_api_async(
                             codewire_metal_holder::protocol::BindVsockApiRequest {
-                                vm_id: manifest.vm_id.clone(),
+                                vm_id: holder_vm_id_effective.clone(),
                                 vsock_api_socket_path: api_socket_path,
-                                uid: Some(uid_slot.uid),
-                                gid: Some(uid_slot.gid),
+                                uid: Some(owner_uid),
+                                gid: Some(owner_gid),
                             },
                         )
                         .await
                         .is_ok()
-                        && let Ok(rebound) = holder.reattach_fds_async(manifest.vm_id.clone()).await
+                        && let Ok(rebound) = holder
+                            .reattach_fds_async(holder_vm_id_effective.clone())
+                            .await
                     {
                         listener_fd = rebound.vsock_api_listener;
                     }
@@ -467,7 +499,7 @@ impl MetalVmManager {
                         &vsock_socket,
                         listener_fd,
                         &credentials,
-                        uid_slot.uid,
+                        owner_uid,
                     )
                 } else {
                     match credentials.read_sandbox_api_token() {
@@ -475,8 +507,8 @@ impl MetalVmManager {
                             proxy_cfg,
                             &manifest.vm_id,
                             &vsock_socket,
-                            uid_slot.uid,
-                            uid_slot.gid,
+                            owner_uid,
+                            owner_gid,
                             token,
                         )
                         .ok(),
@@ -621,6 +653,7 @@ impl MetalVmManager {
             balloon_target_mib,
             last_fstrim_at: None,
             last_fstrim_io_sample: None,
+            holder_vm_id: (entry.vm_id != manifest.vm_id).then(|| entry.vm_id.clone()),
             holder_vm_token: Some(entry.holder_vm_token.clone()),
             supervisor_pid: Some(entry.supervisor_pid),
             supervisor_start_ticks: Some(entry.supervisor_start_ticks),
@@ -653,6 +686,7 @@ impl MetalVmManager {
             &manifest.vm_id,
             crate::vmm::AdoptedVmmRegistration {
                 metadata: crate::holder_client::HolderVmMetadata {
+                    holder_vm_id: (entry.vm_id != manifest.vm_id).then(|| entry.vm_id.clone()),
                     holder_vm_token: entry.holder_vm_token.clone(),
                     supervisor_pid: entry.supervisor_pid,
                     supervisor_start_ticks: entry.supervisor_start_ticks,
@@ -662,7 +696,7 @@ impl MetalVmManager {
                 },
                 vmm_pid: live_pid,
                 vsock_socket,
-                owner_uid: uid_slot.uid,
+                owner_uid,
                 engine_root: manifest
                     .runtime_dir_name
                     .as_deref()
@@ -706,30 +740,35 @@ impl MetalVmManager {
     }
 
     /// Consume any remaining [`AdoptedStandby`] entries that the warm pool
-    /// could not re-attach and tear them down asynchronously via
-    /// `cw-metal-holder` so standby processes never leak across restarts.
+    /// could not re-attach and tear them down via `cw-metal-holder` (bounded
+    /// concurrency, awaited to completion) so standby processes never leak
+    /// across worker restarts before `start_warm_pool()` refills fresh ones.
     pub async fn drain_unclaimed_adopted_standbys(&self) -> usize {
         let standbys = self.take_adopted_standbys();
         let count = standbys.len();
         let Some(holder) = self.holder.as_ref().map(Arc::clone) else {
             return count;
         };
-        for standby in standbys {
-            let holder_for_drain = Arc::clone(&holder);
-            let vm_id = standby.vm_id;
-            tokio::spawn(async move {
-                if let Err(err) = holder_for_drain
-                    .teardown_vm_async(vm_id.clone(), Some(2_000))
-                    .await
-                {
-                    tracing::warn!(
-                        vm_id = %vm_id,
-                        error = %err,
-                        "failed tearing down unclaimed adopted standby from holder"
-                    );
+        stream::iter(standbys)
+            .map(|standby| {
+                let holder_for_drain = Arc::clone(&holder);
+                async move {
+                    let vm_id = standby.vm_id;
+                    if let Err(err) = holder_for_drain
+                        .teardown_vm_async(vm_id.clone(), Some(2_000))
+                        .await
+                    {
+                        tracing::warn!(
+                            vm_id = %vm_id,
+                            error = %err,
+                            "failed tearing down unclaimed adopted standby from holder"
+                        );
+                    }
                 }
-            });
-        }
+            })
+            .buffer_unordered(ADOPT_MAX_CONCURRENCY)
+            .collect::<Vec<()>>()
+            .await;
         count
     }
 

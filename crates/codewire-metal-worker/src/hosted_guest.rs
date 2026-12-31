@@ -2044,6 +2044,10 @@ pub struct HostedGuestVmmBackend {
     runtime_logs: Arc<RuntimeLogStore>,
     vm_logs: Arc<crate::vm_logs::VmLogStore>,
     warm_pool: Option<Arc<WarmPoolState>>,
+    /// Uncollapsed warm-pool targets parsed from `CW_METAL_WARM_POOL_SHAPES`,
+    /// restored by [`Self::with_holder`] so holder-mode standbys boot with
+    /// exact shape cgroup limits matching each configured shape.
+    raw_warm_pool_targets: Vec<WarmPoolTarget>,
     warm_pool_metrics: Mutex<Option<Arc<crate::warm_pool_metrics::WarmPoolMetrics>>>,
     memory_budget: Mutex<Option<crate::memory_budget::WorkerMemoryBudget>>,
     golden_snapshots: Option<GoldenSnapshotState>,
@@ -2164,10 +2168,13 @@ impl HostedGuestVmmBackend {
         let oci_preseed =
             OciPreseedState::new(OciPreseedConfig::from_lookup(|key| std::env::var(key).ok()));
         let universal_enabled = dm_thin.is_none();
+        let mut raw_warm_pool_targets = Vec::new();
         let warm_pool = match std::env::var(CW_METAL_WARM_POOL_SHAPES_ENV) {
             Ok(raw) if !raw.trim().is_empty() => {
+                let parsed = parse_warm_pool_shapes(raw.trim())?;
+                raw_warm_pool_targets = parsed.clone();
                 let targets = collapse_universal_warm_pool_targets(
-                    parse_warm_pool_shapes(raw.trim())?,
+                    parsed,
                     universal_enabled,
                     MAX_WARM_POOL_TOTAL,
                 );
@@ -2341,6 +2348,7 @@ impl HostedGuestVmmBackend {
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
             warm_pool,
+            raw_warm_pool_targets,
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(None),
             golden_snapshots,
@@ -2355,10 +2363,20 @@ impl HostedGuestVmmBackend {
     }
 
     /// Attach a [`HolderBridge`](crate::holder_client::HolderBridge) so hosted-guest
-    /// workload VMs spawn, adopt, and tear down through `cw-metal-holder` instead
-    /// of directly under `cw-metal-worker` (#8109).
+    /// workload and warm-standby VMs spawn, adopt, and tear down through
+    /// `cw-metal-holder` instead of directly under `cw-metal-worker` (#8109).
     pub fn with_holder(mut self, holder: Arc<crate::holder_client::HolderBridge>) -> Self {
         self.holder = Some(holder);
+        if let Some(pool) = self.warm_pool.as_mut().and_then(Arc::get_mut) {
+            // Holder-supervised standbys enforce exact per-VM cgroup limits
+            // inside `cw-metal-holder` at spawn time (the worker Pod cannot
+            // mutate holder's cgroupfs on claim), so use exact configured
+            // shapes instead of universal 1c/1G hotplug collapsing.
+            pool.universal_enabled = false;
+            if !self.raw_warm_pool_targets.is_empty() {
+                pool.targets = self.raw_warm_pool_targets.clone();
+            }
+        }
         self
     }
 
@@ -2559,21 +2577,16 @@ impl HostedGuestVmmBackend {
         }
     }
 
-    /// Whether the local in-process warm-pool standby loop is active.
-    ///
-    /// When `cw-metal-holder` is wired (`self.holder.is_some()`), workload VMs
-    /// must spawn inside `cw-metal-holder` so they survive `cw-metal-worker`
-    /// restarts (#8109), so local direct-child warm standbys are disabled while
-    /// automatic golden snapshots remain active for fast holder-supervised
-    /// warm forks.
-    fn local_warm_pool_enabled(&self) -> bool {
-        self.warm_pool.is_some() && self.holder.is_none()
+    /// Whether the warm-pool standby loop is active (both direct-spawn and
+    /// `cw-metal-holder` supervised modes).
+    fn warm_pool_enabled(&self) -> bool {
+        self.warm_pool.is_some()
     }
 
     /// Attach the worker's warm-pool Prometheus/readiness metrics so `:9461`
     /// and `/v1/readyz` reflect live standby boot outcomes (#8109).
     pub fn set_warm_pool_metrics(&self, metrics: Arc<crate::warm_pool_metrics::WarmPoolMetrics>) {
-        let target_total = if self.local_warm_pool_enabled() {
+        let target_total = if self.warm_pool_enabled() {
             self.warm_pool.as_ref().map_or(0_u64, |pool| {
                 pool.targets
                     .iter()
@@ -2584,7 +2597,7 @@ impl HostedGuestVmmBackend {
             0
         };
         metrics.set_target_total(target_total);
-        if self.local_warm_pool_enabled()
+        if self.warm_pool_enabled()
             && let Some(pool) = &self.warm_pool
         {
             let ready = pool.ready.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2606,17 +2619,39 @@ impl HostedGuestVmmBackend {
         guest_memory_mib: u32,
         cow_working_set_mib: u32,
     ) -> u32 {
-        let measured_rss_mib = standby.standby_cgroup.as_ref().and_then(|cg| {
-            if let Some(mib) = crate::memory_budget::read_cgroup_dir_memory_current_mib(&cg.path) {
-                return Some(mib);
-            }
-            let stats = self.cgroup_manager()?.read_stats(cg).ok()?;
-            if stats.memory_current_bytes == 0 {
-                return None;
-            }
-            let mib = stats.memory_current_bytes.div_ceil(1024 * 1024);
-            Some(u32::try_from(mib).unwrap_or(u32::MAX))
-        });
+        let measured_rss_mib = standby
+            .standby_cgroup
+            .as_ref()
+            .and_then(|cg| {
+                if let Some(mib) =
+                    crate::memory_budget::read_cgroup_dir_memory_current_mib(&cg.path)
+                {
+                    return Some(mib);
+                }
+                let stats = self.cgroup_manager()?.read_stats(cg).ok()?;
+                if stats.memory_current_bytes == 0 {
+                    return None;
+                }
+                let mib = stats.memory_current_bytes.div_ceil(1024 * 1024);
+                Some(u32::try_from(mib).unwrap_or(u32::MAX))
+            })
+            .or_else(|| {
+                let cg_path = standby.child.holder_metadata()?.cgroup_path?;
+                let cg_handle = crate::cgroup::CgroupHandle {
+                    path: cg_path,
+                    cpu_quota_us: u64::from(standby.base_shape.vcpus)
+                        .saturating_mul(crate::cgroup::DEFAULT_CPU_PERIOD_US),
+                    cpu_period_us: crate::cgroup::DEFAULT_CPU_PERIOD_US,
+                    memory_max_bytes: crate::cgroup::cgroup_memory_max_bytes(guest_memory_mib),
+                    pids_max: crate::cgroup::DEFAULT_VMM_PIDS_MAX,
+                };
+                let stats = self.cgroup_manager()?.read_stats(&cg_handle).ok()?;
+                if stats.memory_current_bytes == 0 {
+                    return None;
+                }
+                let mib = stats.memory_current_bytes.div_ceil(1024 * 1024);
+                Some(u32::try_from(mib).unwrap_or(u32::MAX))
+            });
         crate::memory_budget::idle_warm_slot_effective_footprint_mib(
             guest_memory_mib,
             crate::memory_budget::proportional_vmm_overhead_mib(guest_memory_mib),
@@ -2702,21 +2737,15 @@ impl HostedGuestVmmBackend {
     /// `CW_METAL_AUTO_GOLDEN_SNAPSHOT=true`).
     pub fn start_warm_pool(self: &Arc<Self>) {
         if let Some(pool) = &self.warm_pool {
-            if self.holder.is_none() {
-                tracing::info!(
-                    shapes = ?pool.targets,
-                    "cw-metal-worker local systemd warm pool enabled"
-                );
-                let backend = Arc::clone(self);
-                tokio::spawn(async move {
-                    backend.warm_pool_refill_loop().await;
-                });
-            } else {
-                tracing::info!(
-                    configured_shapes = ?pool.targets,
-                    "cw-metal-worker local systemd warm pool disabled while cw-metal-holder is active; using golden snapshot forks for holder-supervised warm boots"
-                );
-            }
+            tracing::info!(
+                shapes = ?pool.targets,
+                holder_supervised = self.holder.is_some(),
+                "cw-metal-worker warm pool enabled"
+            );
+            let backend = Arc::clone(self);
+            tokio::spawn(async move {
+                backend.warm_pool_refill_loop().await;
+            });
         }
         if let Some(golden) = &self.golden_snapshots {
             tracing::info!(
@@ -2831,6 +2860,12 @@ impl HostedGuestVmmBackend {
     /// `artifacts.lock`.
     async fn config_for_workload_supervisor(&self) -> MetalHostedGuestConfig {
         if self.holder.is_some() {
+            // Warm `<state_root>/pvh-kernel` once via `config_for_supervisor`
+            // so holder-spawned supervisors can read the shared PVH ELF64
+            // cache (~115ms saved per cold boot & standby preboot), while
+            // still stripping pod-local `pre_admitted_runtime` whose
+            // `(dev, ino)` FileIdentity differs across the Pod boundary.
+            let _ = self.config_for_supervisor().await;
             let mut config = self.config.clone();
             config.pre_admitted_runtime = None;
             config.hotplug_volumes_dir = None;
@@ -5092,6 +5127,45 @@ impl HostedGuestVmmBackend {
         self.spawn_unprivileged_supervisor(uid, gid, spec.cgroup_path.as_deref())
     }
 
+    fn spawn_standby_supervisor_process(
+        &self,
+        shape: WarmPoolShape,
+        uid: u32,
+        gid: u32,
+        working_dir: &Path,
+        cgroup_path: Option<&Path>,
+    ) -> Result<SupervisorChild, WorkerError> {
+        #[cfg(target_os = "linux")]
+        if let Some(holder) = self.holder.as_ref() {
+            let standby_holder_vm_id = format!("standby-{}", uuid::Uuid::new_v4().simple());
+            let cgroup_limits = codewire_metal_holder::protocol::CgroupLimits {
+                cpu_quota_us: u64::from(shape.vcpus)
+                    .saturating_mul(crate::cgroup::DEFAULT_CPU_PERIOD_US),
+                cpu_period_us: crate::cgroup::DEFAULT_CPU_PERIOD_US,
+                memory_max_bytes: crate::cgroup::cgroup_memory_max_bytes(shape.memory_mib),
+                memory_high_bytes: Some(crate::cgroup::cgroup_memory_high_bytes(shape.memory_mib)),
+                pids_max: crate::cgroup::DEFAULT_VMM_PIDS_MAX,
+                io_weight: None,
+            };
+            return crate::hosted_guest_launcher::spawn_holder_supervisor(
+                crate::hosted_guest_launcher::HolderSupervisorSpawnSpec {
+                    holder,
+                    holder_vm_id: &standby_holder_vm_id,
+                    role: codewire_metal_holder::protocol::VmRole::Standby,
+                    uid,
+                    gid,
+                    working_dir,
+                    cgroup_limits: Some(cgroup_limits),
+                    vsock_api_socket_path: None,
+                    runtime_artifact_sha256: None,
+                    image_disk_build_id: Some(self.config.image_disk_build_id.clone()),
+                },
+            );
+        }
+        let _ = (shape, working_dir);
+        self.spawn_unprivileged_supervisor(uid, gid, cgroup_path)
+    }
+
     fn try_stage_golden_for_standby(
         &self,
         shape: WarmPoolShape,
@@ -5211,7 +5285,9 @@ impl HostedGuestVmmBackend {
         let engine_root = self.state_root.join("r").join(format!("w{seq}"));
         let cgroups = self.cgroup_manager();
 
-        let standby_cgroup = if let Some(ref mgr) = cgroups {
+        let standby_cgroup = if self.holder.is_none()
+            && let Some(ref mgr) = cgroups
+        {
             let standby_cg_id = format!("warm-standby-{seq}");
             let standby_resources = crate::types::VmResources {
                 vcpus: shape.vcpus,
@@ -5279,9 +5355,11 @@ impl HostedGuestVmmBackend {
             None => None,
         };
 
-        let mut child = match self.spawn_unprivileged_supervisor(
+        let mut child = match self.spawn_standby_supervisor_process(
+            shape,
             uid,
             gid,
+            &engine_root,
             standby_cgroup.as_ref().map(|cg| cg.path.as_path()),
         ) {
             Ok(child) => child,
@@ -5346,12 +5424,12 @@ impl HostedGuestVmmBackend {
         };
         let command = match golden_manifest {
             Some(manifest) => HostedSupervisorCommand::StandbyFromGolden {
-                config: self.config_for_supervisor().await,
+                config: self.config_for_workload_supervisor().await,
                 standby: standby_spec,
                 manifest: Box::new(manifest),
             },
             None => HostedSupervisorCommand::Standby {
-                config: self.config_for_supervisor().await,
+                config: self.config_for_workload_supervisor().await,
                 standby: standby_spec,
             },
         };
@@ -5837,9 +5915,14 @@ async fn teardown_standby_resources(
     uid_pool: Arc<crate::uid_pool::UidPool>,
     cgroups: Option<Arc<dyn crate::cgroup::CgroupManager>>,
 ) {
-    if let Some(child) = child {
-        stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await;
-    }
+    let uid_socket_base = child
+        .as_ref()
+        .and_then(SupervisorChild::holder_uid_socket_base)
+        .unwrap_or_else(std::env::temp_dir);
+    let child_stopped = match child {
+        Some(child) => stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await,
+        None => true,
+    };
     let cgroup_destroyed = match (standby_cgroup, cgroups) {
         (Some(cg), Some(mgr)) => {
             let cg_path = cg.path.clone();
@@ -5863,10 +5946,10 @@ async fn teardown_standby_resources(
     let owner_uid = uid_slot.uid;
     let _ = tokio::task::spawn_blocking(move || {
         let _ = fs::remove_dir_all(&engine_root);
-        cleanup_uid_socket_root(&std::env::temp_dir(), owner_uid);
+        cleanup_uid_socket_root(&uid_socket_base, owner_uid);
     })
     .await;
-    if cgroup_destroyed {
+    if child_stopped && cgroup_destroyed {
         uid_pool.release(uid_slot);
     } else {
         uid_pool.quarantine(uid_slot);
@@ -6259,13 +6342,17 @@ impl VmmBackend for HostedGuestVmmBackend {
         // content-addressed golden snapshots work on BOTH file-backed
         // (`FICLONE`) and `dm-thin` (O(1) thin snapshot LV clone) nodes.
         if should_use_fresh_fast_paths(spec, allow_fresh_fast_paths) {
-            if self.dm_thin.is_none() && self.holder.is_none() {
+            if self.dm_thin.is_none() {
                 let requested_shape = WarmPoolShape {
                     vcpus: spec.resources.vcpus,
                     memory_mib: spec.resources.memory_mib,
                     disk_gib: spec.resources.disk_gib,
                 };
-                let shape = canonical_warm_pool_shape(requested_shape, true);
+                let universal_enabled = self
+                    .warm_pool
+                    .as_ref()
+                    .is_some_and(|pool| pool.universal_enabled);
+                let shape = canonical_warm_pool_shape(requested_shape, universal_enabled);
                 if cached_oci.is_some() || spec.nested_kvm {
                     self.record_dynamic_warm_target(shape, cached_oci.as_ref(), spec.nested_kvm);
                 }
@@ -6462,6 +6549,26 @@ impl VmmBackend for HostedGuestVmmBackend {
                                         effective_standby_cgroup
                                     {
                                         Some(adopted_cg)
+                                    } else if let Some(holder_meta) = child.holder_metadata() {
+                                        // Holder-backed standby already lives inside its
+                                        // holder-owned cgroup (`<holder_cgroup_root>/vm-<id>`);
+                                        // adopt its path for telemetry and skip worker-local
+                                        // PID migration.
+                                        holder_meta.cgroup_path.map(|path| {
+                                            crate::cgroup::CgroupHandle {
+                                                path,
+                                                cpu_quota_us: u64::from(spec.resources.vcpus)
+                                                    .saturating_mul(
+                                                        crate::cgroup::DEFAULT_CPU_PERIOD_US,
+                                                    ),
+                                                cpu_period_us: crate::cgroup::DEFAULT_CPU_PERIOD_US,
+                                                memory_max_bytes:
+                                                    crate::cgroup::cgroup_memory_max_bytes(
+                                                        spec.resources.memory_mib,
+                                                    ),
+                                                pids_max: crate::cgroup::DEFAULT_VMM_PIDS_MAX,
+                                            }
+                                        })
                                     } else {
                                         if let Some(target_cgroup_path) =
                                             spec.cgroup_path.as_deref()
@@ -7102,8 +7209,9 @@ impl VmmBackend for HostedGuestVmmBackend {
             if let Some(holder) = self.holder.as_ref() {
                 let timeout_ms =
                     u64::try_from(SUPERVISOR_STOP_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+                let holder_id = adopted.metadata.effective_holder_vm_id(vm_id).to_owned();
                 holder
-                    .teardown_vm_async(vm_id.to_owned(), Some(timeout_ms))
+                    .teardown_vm_async(holder_id, Some(timeout_ms))
                     .await?;
             }
             self.cleanup_uid_socket_root_for_vm(adopted.owner_uid, Some(true));
@@ -7160,7 +7268,7 @@ impl VmmBackend for HostedGuestVmmBackend {
             .await;
             stop_supervisor_child_with_timeout(active.child, SUPERVISOR_DESTROY_TIMEOUT).await;
             active.live.finish_reader().await;
-        } else if adopted.is_some()
+        } else if let Some(adopted) = adopted
             && let Some(holder) = self.holder.as_ref()
         {
             crate::vmm_teardown::shutdown_ch_api_cleanly(
@@ -7170,8 +7278,9 @@ impl VmmBackend for HostedGuestVmmBackend {
             .await;
             let timeout_ms =
                 u64::try_from(SUPERVISOR_DESTROY_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+            let holder_id = adopted.metadata.effective_holder_vm_id(vm_id).to_owned();
             holder
-                .teardown_vm_async(vm_id.to_owned(), Some(timeout_ms))
+                .teardown_vm_async(holder_id, Some(timeout_ms))
                 .await?;
         }
         // Remove the per-UID socket root synchronously after the supervisor
@@ -7270,10 +7379,11 @@ impl VmmBackend for HostedGuestVmmBackend {
                     return false;
                 }
                 let has_launcher = entry.metadata.launcher_pid.is_some();
+                let holder_id = entry.metadata.effective_holder_vm_id(vm_id).to_owned();
                 drop(adopted);
                 #[cfg(target_os = "linux")]
                 if let Some(holder) = self.holder.as_ref() {
-                    return match holder.vm_status(vm_id) {
+                    return match holder.vm_status(&holder_id) {
                         Ok(status) => {
                             !status.alive || (has_launcher && status.ch_pid != Some(handle.pid))
                         }
@@ -7388,6 +7498,16 @@ impl VmmBackend for HostedGuestVmmBackend {
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(vm_id.to_owned(), (engine_root, adopted.owner_uid));
         }
+        if let Some(pool) = self.warm_pool.as_ref() {
+            if let Some(slot) = pool.uid_pool.reserve_uid_if_in_range(adopted.owner_uid) {
+                self.standby_uid_slots
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(vm_id.to_owned(), slot);
+            } else {
+                pool.uid_pool.quarantine_uid_if_in_range(adopted.owner_uid);
+            }
+        }
         self.adopted_vms
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -7401,6 +7521,12 @@ impl VmmBackend for HostedGuestVmmBackend {
                     owner_uid: adopted.owner_uid,
                 },
             );
+    }
+
+    fn quarantine_standby_uid(&self, uid: u32) {
+        if let Some(pool) = self.warm_pool.as_ref() {
+            pool.uid_pool.quarantine_uid_if_in_range(uid);
+        }
     }
 
     async fn start_supervisor_direct_udp(
@@ -8318,6 +8444,7 @@ mod tests {
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
             warm_pool: None,
+            raw_warm_pool_targets: Vec::new(),
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(None),
             golden_snapshots: Some(GoldenSnapshotState::new(
@@ -8531,6 +8658,7 @@ mod tests {
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
             warm_pool: None,
+            raw_warm_pool_targets: Vec::new(),
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(None),
             golden_snapshots: None,
@@ -9556,6 +9684,7 @@ mod tests {
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
             warm_pool: None,
+            raw_warm_pool_targets: Vec::new(),
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(None),
             golden_snapshots: Some(GoldenSnapshotState::new(
@@ -10141,6 +10270,7 @@ mod tests {
             runtime_logs: Arc::new(RuntimeLogStore::default()),
             vm_logs: Arc::new(crate::vm_logs::VmLogStore::default()),
             warm_pool: warm_pool.map(Arc::new),
+            raw_warm_pool_targets: Vec::new(),
             warm_pool_metrics: Mutex::new(None),
             memory_budget: Mutex::new(budget),
             golden_snapshots: Some(golden),

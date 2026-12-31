@@ -1519,8 +1519,14 @@ impl MetalVmManager {
             }
         }
 
+        // Holder-backed VMs run in `cw-metal-holder`'s PID and cgroup
+        // namespaces, where the holder already enforced UID/GID privilege drop
+        // and bounded per-VM cgroup v2 attachment in `pre_exec`.
+        let is_holder_backed = self.vmm.holder_vm_metadata(&vm_id).is_some();
+
         let (cgroup, adopted_standby_cgroup) = if let Some(adopted) = adopted_cgroup {
-            if let Some(burst_vcpus) = record.burst_vcpus
+            if !is_holder_backed
+                && let Some(burst_vcpus) = record.burst_vcpus
                 && burst_vcpus > record.resources.vcpus
             {
                 let weight = record.resources.vcpus.saturating_mul(100).clamp(1, 10_000);
@@ -1545,11 +1551,6 @@ impl MetalVmManager {
         } else {
             (cgroup, false)
         };
-
-        // Holder-backed VMs run in `cw-metal-holder`'s PID and cgroup
-        // namespaces, where the holder already enforced UID/GID privilege drop
-        // and bounded per-VM cgroup v2 attachment in `pre_exec`.
-        let is_holder_backed = self.vmm.holder_vm_metadata(&vm_id).is_some();
 
         #[cfg(target_os = "linux")]
         if !is_holder_backed
@@ -1643,6 +1644,10 @@ impl MetalVmManager {
         let supervisor_start_ticks = holder_meta.as_ref().map(|m| m.supervisor_start_ticks);
         let launcher_pid = holder_meta.as_ref().and_then(|m| m.launcher_pid);
         let launcher_start_ticks = holder_meta.as_ref().and_then(|m| m.launcher_start_ticks);
+        let holder_vm_id = holder_meta
+            .as_ref()
+            .and_then(|m| m.holder_vm_id.clone())
+            .filter(|id| id != &vm_id);
         let holder_vm_token = holder_meta.as_ref().map(|m| m.holder_vm_token.clone());
         let ch_start_ticks = if let Some(meta) = holder_meta.as_ref() {
             if meta.launcher_pid.is_some() {
@@ -1651,7 +1656,8 @@ impl MetalVmManager {
                 // holder for CH's actual `starttime` rather than storing
                 // `supervisor_start_ticks` (which belongs to the supervisor).
                 if let Some(holder) = self.holder.as_ref() {
-                    match holder.vm_status_async(vm_id.clone()).await {
+                    let holder_id = meta.effective_holder_vm_id(&vm_id).to_owned();
+                    match holder.vm_status_async(holder_id).await {
                         Ok(status) if status.ch_pid == Some(vmm_handle.pid) => {
                             status.ch_start_ticks
                         }
@@ -1692,6 +1698,7 @@ impl MetalVmManager {
             balloon_target_mib: 0,
             last_fstrim_at: None,
             last_fstrim_io_sample: None,
+            holder_vm_id,
             holder_vm_token,
             supervisor_pid,
             supervisor_start_ticks,

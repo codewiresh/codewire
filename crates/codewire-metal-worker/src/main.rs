@@ -992,7 +992,6 @@ async fn run_worker() -> anyhow::Result<()> {
         hosted.set_warm_pool_metrics(manager.warm_pool_metrics());
         hosted.set_nvme_evictor(Arc::clone(&nvme_evictor));
         hosted.register_nvme_eviction_tiers(&nvme_evictor);
-        hosted.start_warm_pool();
     }
     if let Some(holder) = holder_bridge.as_ref() {
         manager = manager.with_holder(Arc::clone(holder));
@@ -1013,6 +1012,13 @@ async fn run_worker() -> anyhow::Result<()> {
             orphan_holder_vms = report.orphan_holder_vms.len(),
             "completed cw-metal-holder startup adoption"
         );
+    }
+    // Start warm-pool refill strictly AFTER holder startup adoption & standby
+    // drain so adopted claimed-standby UIDs are reserved in `warm_pool.uid_pool`
+    // and unclaimed old standbys are torn down before new standbys spawn.
+    #[cfg(feature = "hosted-guest")]
+    if let Some(hosted) = hosted_backend.as_ref() {
+        hosted.start_warm_pool();
     }
     {
         let periodic_evictor = Arc::clone(&nvme_evictor);

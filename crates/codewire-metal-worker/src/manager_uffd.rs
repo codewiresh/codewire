@@ -448,6 +448,7 @@ impl MetalVmManager {
                 };
 
                 let holder_owned = managed.holder_vm_token.is_some();
+                let holder_teardown_id = managed.effective_holder_vm_id().to_owned();
                 if let Some(proxy) = managed.api_proxy.take() {
                     proxy.shutdown();
                 }
@@ -490,7 +491,10 @@ impl MetalVmManager {
                     }
                 };
                 let holder_ok = if holder_owned && let Some(holder) = holder.as_ref() {
-                    holder.teardown_vm_async(vm_id.clone(), None).await.is_ok()
+                    holder
+                        .teardown_vm_async(holder_teardown_id, None)
+                        .await
+                        .is_ok()
                 } else {
                     true
                 };

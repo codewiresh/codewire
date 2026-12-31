@@ -992,6 +992,10 @@ pub trait VmmBackend: Send + Sync {
     /// so subsequent `vsock_socket`, `holder_vm_metadata`, `stop`, and `destroy`
     /// calls resolve the adopted process cleanly.
     fn register_adopted_vm(&self, _vm_id: &str, _adopted: AdoptedVmmRegistration) {}
+    /// Quarantine a warm-pool standby UID (if it belongs to the backend's
+    /// warm-pool UID range) during holder adoption so newly spawned standbys
+    /// never collide with live or draining holder processes.
+    fn quarantine_standby_uid(&self, _uid: u32) {}
     /// Delegate a non-confidential VM's Direct-UDP WireGuard peer into its
     /// `__metal-hosted-supervisor` process so active `cw shell` sessions
     /// survive `cw-metal-worker` restarts (#8109). Returns `Ok(true)` if the

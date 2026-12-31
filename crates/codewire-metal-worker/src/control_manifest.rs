@@ -59,6 +59,8 @@ pub struct VmControlManifest {
     pub created_at: OffsetDateTime,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_vm_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder_vm_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_pid: Option<u32>,
@@ -156,6 +158,7 @@ impl VmControlManifest {
             nested_kvm: vm.record.nested_kvm,
             migration_epoch: vm.record.migration_epoch,
             created_at: vm.record.created_at,
+            holder_vm_id: vm.holder_vm_id.clone(),
             holder_vm_token: vm.holder_vm_token.clone(),
             supervisor_pid: vm.supervisor_pid,
             supervisor_start_ticks: vm.supervisor_start_ticks,
@@ -205,6 +208,12 @@ impl VmControlManifest {
     /// `<state_root>/vms/<vm_id>` must be preserved on startup scrub.
     pub const fn retains_vm_state_dir(&self) -> bool {
         !matches!(self.phase, VmPhase::Terminated)
+    }
+
+    /// Effective `vm_id` under which this VM is registered in `cw-metal-holder`
+    /// (`holder_vm_id` for claimed warm standbys, `vm_id` otherwise).
+    pub fn effective_holder_vm_id(&self) -> &str {
+        self.holder_vm_id.as_deref().unwrap_or(&self.vm_id)
     }
 }
 

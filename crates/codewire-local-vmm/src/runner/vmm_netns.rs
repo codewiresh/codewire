@@ -92,6 +92,28 @@ impl CloudHypervisorRunner {
         {
             return Some(path.clone());
         }
+        // Check the worker's shared read-only `<state_root>/pvh-kernel` cache
+        // (and the default `/var/lib/cw-metal-worker/pvh-kernel` path when
+        // running inside `cw-metal-vmm-holder`) before falling back to per-VM
+        // bzImage decompression (~115ms saved per cold boot & standby preboot).
+        if let Some(shared_parent) = self
+            .state_root
+            .path()
+            .parent()
+            .and_then(std::path::Path::parent)
+        {
+            let shared_cache_dir = shared_parent.join("pvh-kernel");
+            if let Some(path) = crate::pvh_vmlinux::probe_cached_pvh_vmlinux(&shared_cache_dir, sha)
+            {
+                return Some(path);
+            }
+        }
+        if let Some(path) = crate::pvh_vmlinux::probe_cached_pvh_vmlinux(
+            std::path::Path::new("/var/lib/cw-metal-worker/pvh-kernel"),
+            sha,
+        ) {
+            return Some(path);
+        }
         let cache_dir = self.state_root.path().join("pvh-kernel");
         crate::pvh_vmlinux::ensure_cached_pvh_vmlinux(
             self.artifacts.kernel.path(),

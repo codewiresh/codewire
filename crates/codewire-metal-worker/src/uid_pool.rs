@@ -196,6 +196,22 @@ impl UidPool {
         true
     }
 
+    /// Reserve the slot corresponding to `uid` if it falls within this pool's
+    /// `[base, base + capacity)` range. Returns `Some(slot)` if reserved, or
+    /// `None` when out of range or already allocated/quarantined.
+    pub fn reserve_uid_if_in_range(&self, uid: u32) -> Option<UidSlot> {
+        let slot_index = uid.checked_sub(self.base)?;
+        if slot_index >= self.capacity {
+            return None;
+        }
+        let slot = UidSlot {
+            slot_index,
+            uid,
+            gid: uid,
+        };
+        self.reserve_slot(slot).ok()
+    }
+
     pub fn active_count(&self) -> u32 {
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         u32::try_from(guard.in_use.len()).unwrap_or(u32::MAX)

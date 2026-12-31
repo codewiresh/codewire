@@ -395,6 +395,19 @@ pub fn validate_cached_pvh_vmlinux(
     validate_cached_file_contents(path)
 }
 
+/// Probe an existing read-only PVH `vmlinux` cache directory for a validated
+/// kernel matching `expected_bzimage_sha256` without creating or writing files.
+pub fn probe_cached_pvh_vmlinux(
+    cache_dir: &Path,
+    expected_bzimage_sha256: &str,
+) -> Option<PathBuf> {
+    let filename = cache_filename(expected_bzimage_sha256).ok()?;
+    let candidate = cache_dir.join(filename);
+    validate_cached_pvh_vmlinux(&candidate, expected_bzimage_sha256)
+        .ok()
+        .map(|()| candidate)
+}
+
 /// Ensures an uncompressed PVH ELF64 `vmlinux` extracted from `bzimage_path`
 /// exists in `cache_dir` keyed by `sha256(bzimage)`. Returns the cached path.
 pub fn ensure_cached_pvh_vmlinux(
@@ -645,5 +658,25 @@ mod tests {
             validate_cached_pvh_vmlinux(&cached, &sha),
             Err(PvhVmlinuxError::UnsafeCachePath { .. })
         ));
+    }
+
+    #[test]
+    fn probe_cached_pvh_vmlinux_finds_readonly_shared_cache_without_creating_dir() {
+        let elf = build_minimal_pvh_elf(true);
+        let bz = wrap_in_bzimage(&elf);
+        let dir = tempfile::tempdir().unwrap();
+        let missing_dir = dir.path().join("missing-pvh-kernel");
+        let sha = format!("{:x}", Sha256::digest(&bz));
+
+        assert!(probe_cached_pvh_vmlinux(&missing_dir, &sha).is_none());
+        assert!(!missing_dir.exists());
+
+        let bz_path = dir.path().join("kernel");
+        fs::write(&bz_path, &bz).unwrap();
+        let shared_dir = dir.path().join("pvh-kernel");
+        let cached =
+            ensure_cached_pvh_vmlinux(&bz_path, Some(&sha), &shared_dir, 0o755, 0o444).unwrap();
+        assert_eq!(probe_cached_pvh_vmlinux(&shared_dir, &sha), Some(cached));
+        assert!(probe_cached_pvh_vmlinux(&shared_dir, &"0".repeat(64)).is_none());
     }
 }
