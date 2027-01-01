@@ -702,6 +702,44 @@ impl ConfidentialRunningVm {
         Ok(false)
     }
 
+    /// Event-driven, cancel-safe wait until Cloud Hypervisor, the network
+    /// worker, or the egress broker exits (zero idle wakeups).
+    pub async fn wait_exit(&mut self) -> Result<(), RunnerError> {
+        if self.try_wait_vmm()?.is_some() || self.network_worker_exited()? {
+            return Ok(());
+        }
+        let child = &mut self.child;
+        let network_worker = &mut self.network_worker;
+        tokio::select! {
+            res = child.wait() => {
+                let _ = res.map_err(|_| RunnerError::Wait)?;
+                Ok(())
+            }
+            res = async {
+                let Some(worker) = network_worker.as_mut() else {
+                    return std::future::pending::<Result<(), RunnerError>>().await;
+                };
+                let worker_child = &mut worker.child;
+                let broker = &mut worker.broker;
+                tokio::select! {
+                    res = worker_child.wait() => {
+                        let _ = res.map_err(|_| RunnerError::Wait)?;
+                        Ok(())
+                    }
+                    res = async {
+                        match broker.as_mut() {
+                            Some(b) => b.child.wait().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        let _ = res.map_err(|_| RunnerError::Wait)?;
+                        Ok(())
+                    }
+                }
+            } => res,
+        }
+    }
+
     /// Shuts down the confidential VM and exits the Cloud Hypervisor VMM
     /// process cleanly, then stops the host network worker and egress broker
     /// and unlinks stale runtime sockets.

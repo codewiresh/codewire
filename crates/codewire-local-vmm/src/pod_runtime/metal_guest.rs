@@ -458,6 +458,13 @@ impl MetalHostedStandbyVm {
     }
 }
 
+/// Event-driven wakeup emitted by [`MetalHostedVm::wait_exit_or_hibernate_arm`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum MetalHostedVmEvent {
+    HibernateArmed,
+    Exited(ExitClass),
+}
+
 /// Live hosted guest VM managed by `cw-metal-worker`.
 pub struct MetalHostedVm {
     running: RunningVm,
@@ -556,6 +563,25 @@ impl MetalHostedVm {
     /// Non-blocking check for VM exit.
     pub fn try_exit(&mut self) -> Result<ExitClass, PodRuntimeError> {
         Ok(self.running.try_exit()?)
+    }
+
+    /// Event-driven, cancel-safe wait for either VM/helper process exit or
+    /// guest hibernate arming (when `watch_hibernate` is `true`).
+    pub async fn wait_exit_or_hibernate_arm(
+        &mut self,
+        watch_hibernate: bool,
+    ) -> Result<MetalHostedVmEvent, PodRuntimeError> {
+        if watch_hibernate && self.sleep.is_hibernate_armed() {
+            return Ok(MetalHostedVmEvent::HibernateArmed);
+        }
+        let running = &mut self.running;
+        let sleep = &self.sleep;
+        tokio::select! {
+            _ = sleep.wait_for_hibernate_arm(), if watch_hibernate => {
+                Ok(MetalHostedVmEvent::HibernateArmed)
+            }
+            res = running.wait_exit() => Ok(MetalHostedVmEvent::Exited(res?)),
+        }
     }
 
     /// Gracefully stop (or hibernate if armed) the hosted guest VM and its

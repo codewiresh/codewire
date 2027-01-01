@@ -7,7 +7,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::anyhow;
 use codewire_local_vmm::artifact::ArtifactLock;
@@ -166,21 +165,12 @@ pub(crate) async fn run_confidential_supervisor(
         vsock_socket: vm.vsock_socket().to_path_buf(),
         tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
     })?;
+    crate::hosted_guest::trim_supervisor_heap();
 
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            _ = sigterm.recv() => break,
-            _ = sigint.recv() => break,
-            _ = tick.tick() => {
-                if vm.try_wait_vmm().ok().flatten().is_some()
-                    || vm.network_worker_exited().unwrap_or(false)
-                {
-                    break;
-                }
-            }
-        }
+    tokio::select! {
+        _ = sigterm.recv() => {}
+        _ = sigint.recv() => {}
+        _ = vm.wait_exit() => {}
     }
 
     let _ = vm.stop().await;

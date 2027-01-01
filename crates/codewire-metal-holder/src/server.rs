@@ -1440,12 +1440,12 @@ pub mod linux {
         }
 
         // SAFETY: Every call inside `pre_exec` (`write`, `unshare`, `getegid`,
-        // `geteuid`, `setgroups`, `setgid`, `setuid`, `prctl`, `getppid`,
+        // `geteuid`, `setgroups`, `setresgid`, `setresuid`, `prctl`, `getppid`,
         // `syscall`, `fcntl`, `umask`) is async-signal-safe and touches no Rust
         // allocator or shared state. `PR_SET_PDEATHSIG(SIGKILL)` runs AFTER
-        // `setgid`/`setuid` because Linux `commit_creds()` clears `pdeath_signal`
-        // to 0 on credential transitions; it binds strictly to `holder_pid`,
-        // never to `cw-metal-worker`.
+        // `setresgid`/`setresuid` because Linux `commit_creds()` clears
+        // `pdeath_signal` to 0 on credential transitions; it binds strictly to
+        // `holder_pid`, never to `cw-metal-worker`.
         unsafe {
             command.pre_exec(move || {
                 if let Some(cg_fd) = cgroup_procs_raw_fd {
@@ -1475,23 +1475,61 @@ pub mod linux {
                 if isolate_netns && libc::geteuid() == 0 && libc::unshare(libc::CLONE_NEWNET) != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                if libc::geteuid() == 0
-                    && (target_gid.is_some() || target_uid.is_some())
-                    && libc::setgroups(0, std::ptr::null()) != 0
-                {
-                    return Err(io::Error::last_os_error());
+                let dropping_from_root =
+                    libc::geteuid() == 0 && (target_gid.is_some() || target_uid.is_some());
+                if dropping_from_root {
+                    // Drop the capability bounding set while `CAP_SETPCAP` is
+                    // still held (before `setresuid` clears effective/permitted
+                    // capabilities), and clear ambient capabilities.
+                    for capability in 0..=63_u64 {
+                        match libc::prctl(libc::PR_CAPBSET_READ, capability, 0, 0, 0) {
+                            0 => {}
+                            1 => {
+                                if libc::prctl(libc::PR_CAPBSET_DROP, capability, 0, 0, 0) == -1 {
+                                    let err = io::Error::last_os_error();
+                                    if err.raw_os_error() == Some(libc::EPERM) {
+                                        break;
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    if libc::prctl(
+                        libc::PR_CAP_AMBIENT,
+                        libc::PR_CAP_AMBIENT_CLEAR_ALL,
+                        0,
+                        0,
+                        0,
+                    ) == -1
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::setgroups(0, std::ptr::null()) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
                 if let Some(gid) = target_gid
                     && libc::getegid() != gid
-                    && libc::setgid(gid) != 0
+                    && libc::setresgid(gid, gid, gid) != 0
                 {
                     return Err(io::Error::last_os_error());
                 }
                 if let Some(uid) = target_uid
                     && libc::geteuid() != uid
-                    && libc::setuid(uid) != 0
+                    && libc::setresuid(uid, uid, uid) != 0
                 {
                     return Err(io::Error::last_os_error());
+                }
+                if dropping_from_root {
+                    // Dropping from root resets `dumpable` to
+                    // `/proc/sys/fs/suid_dumpable` (0 on hardened kernels),
+                    // which would block Cloud Hypervisor from reading its own
+                    // `/proc/self/pagemap` for `shared=off` sparse migration.
+                    if libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
                 if (target_uid.is_some() || target_gid.is_some())
                     && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
@@ -1853,6 +1891,54 @@ pub mod linux {
             if let Some(mut held) = server.vms.remove("vm-no-cgroup") {
                 let _ = held.supervisor.child.kill();
                 let _ = held.supervisor.child.wait();
+            }
+        }
+
+        #[test]
+        fn spawn_holder_child_locks_no_new_privs_and_clears_capabilities_when_identity_requested() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let uid = rustix::process::geteuid().as_raw();
+            let gid = rustix::process::getegid().as_raw();
+            let spec = ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["30".to_owned()],
+                env: Vec::new(),
+                working_dir: dir.path().to_path_buf(),
+                uid: Some(uid),
+                gid: Some(gid),
+            };
+            let mut child =
+                spawn_holder_child(&spec, None, None, None, None, None, false).expect("spawn");
+            let status =
+                fs::read_to_string(format!("/proc/{}/status", child.id())).expect("read status");
+            let _ = child.kill();
+            let _ = child.wait();
+
+            let field = |name: &str| -> String {
+                status
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix(name)
+                            .map(|rest| rest.trim_start_matches(':').trim().to_owned())
+                    })
+                    .unwrap_or_else(|| panic!("missing {name} in /proc/status"))
+            };
+            assert_eq!(
+                field("NoNewPrivs"),
+                "1",
+                "holder child with explicit uid/gid must lock NoNewPrivs=1"
+            );
+            assert_eq!(
+                field("CapAmb"),
+                "0000000000000000",
+                "holder child must have empty CapAmb"
+            );
+            if uid != 0 {
+                assert_eq!(
+                    field("CapEff"),
+                    "0000000000000000",
+                    "unprivileged holder child must have empty CapEff"
+                );
             }
         }
     }

@@ -105,6 +105,12 @@ impl MetalHostedConfidentialVm {
         Ok(self.running.network_worker_exited()?)
     }
 
+    /// Event-driven, cancel-safe wait until the confidential VMM, network
+    /// worker, or egress broker exits (zero idle wakeups).
+    pub async fn wait_exit(&mut self) -> Result<(), PodRuntimeError> {
+        Ok(self.running.wait_exit().await?)
+    }
+
     /// Gracefully shut down the confidential SEV-SNP VM and its L4 network
     /// worker without taking any memory snapshot or hibernate checkpoint.
     pub async fn stop(self) -> Result<(), PodRuntimeError> {

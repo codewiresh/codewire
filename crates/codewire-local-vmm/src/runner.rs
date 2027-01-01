@@ -2168,6 +2168,57 @@ impl RunningVm {
         Ok(ExitClass::StillRunning)
     }
 
+    /// Event-driven, cancel-safe wait until Cloud Hypervisor or any supervised
+    /// helper process (`network_worker`, `egress-broker`, `mesh-transport`)
+    /// exits, avoiding periodic polling loops across hundreds of idle VMs.
+    pub async fn wait_exit(&mut self) -> Result<ExitClass, RunnerError> {
+        let initial = self.try_exit()?;
+        if initial != ExitClass::StillRunning {
+            return Ok(initial);
+        }
+        let child = &mut self.child;
+        let network_worker = &mut self.network_worker;
+        tokio::select! {
+            res = child.wait() => match res {
+                Ok(status) if status.success() => Ok(ExitClass::GuestShutdown),
+                Ok(status) => Ok(ExitClass::VmmFailure(status.into())),
+                Err(_) => Err(RunnerError::Wait),
+            },
+            res = async {
+                let Some(worker) = network_worker.as_mut() else {
+                    return std::future::pending::<Result<ExitClass, RunnerError>>().await;
+                };
+                let worker_child = &mut worker.child;
+                let broker = &mut worker.broker;
+                let mesh = &mut worker.mesh_transport;
+                tokio::select! {
+                    res = worker_child.wait() => match res {
+                        Ok(status) => Ok(ExitClass::NetworkWorkerFailure(status.into())),
+                        Err(_) => Err(RunnerError::NetworkWorkerWait),
+                    },
+                    res = async {
+                        match broker.as_mut() {
+                            Some(b) => b.child.wait().await,
+                            None => std::future::pending().await,
+                        }
+                    } => match res {
+                        Ok(status) => Ok(ExitClass::EgressBrokerFailure(status.into())),
+                        Err(_) => Err(RunnerError::EgressBrokerWait),
+                    },
+                    res = async {
+                        match mesh.as_mut() {
+                            Some(m) => m.child.wait().await,
+                            None => std::future::pending().await,
+                        }
+                    } => match res {
+                        Ok(status) => Ok(ExitClass::MeshTransportFailure(status.into())),
+                        Err(_) => Err(RunnerError::MeshProcessWait),
+                    },
+                }
+            } => res,
+        }
+    }
+
     pub fn mesh_ingress_publisher(&self) -> Option<MeshIngressPublisher> {
         self.network_worker
             .as_ref()

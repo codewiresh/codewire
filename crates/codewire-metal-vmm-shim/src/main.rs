@@ -1,19 +1,22 @@
-//! Standalone lean (<1 MB), zero-Tokio per-VM VMM netns launcher shim for
-//! `cw-metal-worker` (#8841, #8109).
+//! Standalone lean (<1 MB), zero-Tokio, single-threaded `epoll` per-VM VMM
+//! netns launcher shim for `cw-metal-worker` (#8841, #8109).
 //!
-//! `cw-metal-worker` spawns this small binary inside a fresh empty per-VM
-//! network namespace (`unshare(CLONE_NEWNET)`) and per-VM cgroup v2 slice
-//! before dropping privileges to the VM's unique `(uid, gid)`. The shim speaks
-//! the exact `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` protocol expected by
-//! `codewire_local_vmm::VmmNetnsLauncherClient`, spawning Cloud Hypervisor
-//! inside the isolated netns without re-execing the ~100 MB `cw-metal-worker`
-//! binary or initializing Tokio.
+//! `cw-metal-worker` (or `cw-metal-holder`) spawns this small binary inside a
+//! fresh empty per-VM network namespace (`unshare(CLONE_NEWNET)`) and per-VM
+//! cgroup v2 slice before dropping privileges to the VM's unique `(uid, gid)`.
+//! The shim installs the inherited `pod-runtime` seccomp syscall floor while
+//! single-threaded, then runs a single-threaded `epoll` loop speaking the exact
+//! `AF_UNIX` `SOCK_SEQPACKET` + `SCM_RIGHTS` protocol expected by
+//! `codewire_local_vmm::VmmNetnsLauncherClient` — spawning and reaping Cloud
+//! Hypervisor via `pidfd_open` / `pidfd_send_signal` with zero extra threads
+//! and zero Tokio runtime overhead.
 
 #[cfg(target_os = "linux")]
 mod linux_shim {
+    use std::collections::HashMap;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, OpenOptions};
-    use std::io::{self, IoSliceMut, Read as _, Write as _};
+    use std::io::{self, IoSliceMut, Read as _};
     use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStringExt as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -21,13 +24,20 @@ mod linux_shim {
     use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::Arc;
 
-    use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, recvmsg};
+    use rustix::event::epoll::{self, CreateFlags, Event, EventData, EventFlags};
+    use rustix::net::{
+        RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendFlags, recvmsg, send,
+    };
 
     const MAX_SPAWN_REQUEST_BYTES: usize = 64 * 1024;
     const KILL_COMMAND_BYTE: u8 = b'K';
     const LAUNCHER_ARG_SENTINEL: &str = "__metal-vmm-launcher";
+
+    const TOKEN_CONTROL: u64 = 1;
+    const TOKEN_CHILD_SERVER_BASE: u64 = 1 << 20;
+    const TOKEN_CHILD_PIDFD_BASE: u64 = 1 << 40;
+    const EPOLL_BATCH_SIZE: usize = 16;
 
     #[derive(serde::Serialize, serde::Deserialize)]
     struct SpawnRequest {
@@ -48,7 +58,46 @@ mod linux_shim {
         },
     }
 
+    struct TrackedChild {
+        child: std::process::Child,
+        child_server: StdUnixStream,
+        pidfd: OwnedFd,
+    }
+
+    enum ControlAction {
+        Continue,
+        Shutdown,
+        Error(io::Error),
+    }
+
+    /// Cap glibc to a single heap arena before entering the event loop so
+    /// per-VM shims never retain multi-arena virtual/dirty overhead at 500+
+    /// VMs/node.
+    #[cfg(target_env = "gnu")]
+    fn configure_lean_allocator() {
+        // SAFETY: `mallopt(M_ARENA_MAX, 1)` takes scalar integer parameters
+        // and is safe at single-threaded process startup before allocations.
+        let _ = unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
+    }
+
+    #[cfg(not(target_env = "gnu"))]
+    fn configure_lean_allocator() {}
+
+    /// Return freed transient spawn-request buffers back to the kernel so idle
+    /// per-VM shims keep minimal private dirty RSS across hundreds of VMs.
+    #[cfg(target_env = "gnu")]
+    fn trim_allocator_heap() {
+        // SAFETY: `malloc_trim(0)` is safe to invoke on glibc Linux at any
+        // point outside signal handlers and returns free top-of-heap pages.
+        let _ = unsafe { libc::malloc_trim(0) };
+    }
+
+    #[cfg(not(target_env = "gnu"))]
+    fn trim_allocator_heap() {}
+
     pub(crate) fn run() -> io::Result<()> {
+        configure_lean_allocator();
+
         let mut args = std::env::args().skip(1);
         let first = args.next().ok_or_else(|| {
             io::Error::new(
@@ -72,6 +121,12 @@ mod linux_shim {
                 format!("invalid VMM netns shim control fd {raw_fd:?}: {err}"),
             )
         })?;
+
+        // Lock `umask(0o077)`, `PR_SET_NO_NEW_PRIVS=1`, and the inherited
+        // `pod-runtime` seccomp deny list while strictly single-threaded before
+        // accepting any launch requests.
+        codewire_confinement::linux::install_pod_runtime_syscall_floor()?;
+
         run_from_fd(control_fd)
     }
 
@@ -91,128 +146,330 @@ mod linux_shim {
         // `control_fd` exclusively for this process.
         let control = unsafe { OwnedFd::from_raw_fd(control_fd) };
 
-        let (shutdown_read, shutdown_write) = os_pipe_cloexec()?;
-        let shutdown_read = Arc::new(shutdown_read);
-        let mut monitors: Vec<std::thread::JoinHandle<()>> = Vec::new();
-        let mut recv_buf = vec![0_u8; MAX_SPAWN_REQUEST_BYTES + 1];
+        let epoll_fd = epoll::create(CreateFlags::CLOEXEC).map_err(io::Error::from)?;
+        epoll::add(
+            epoll_fd.as_fd(),
+            control.as_fd(),
+            EventData::new_u64(TOKEN_CONTROL),
+            EventFlags::IN | EventFlags::RDHUP | EventFlags::HUP | EventFlags::ERR,
+        )
+        .map_err(io::Error::from)?;
 
-        loop {
-            monitors.retain(|handle| !handle.is_finished());
+        let mut children: HashMap<u64, TrackedChild> = HashMap::new();
+        let mut next_child_id: u64 = 1;
+        let mut events = [Event {
+            flags: EventFlags::empty(),
+            data: EventData::new_u64(0),
+        }; EPOLL_BATCH_SIZE];
 
-            let (bytes, mut fds, flags) =
-                match recv_seqpacket_with_fds(control.as_fd(), &mut recv_buf) {
-                    Ok(result) => result,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) => {
-                        drop(shutdown_write);
-                        for handle in monitors {
-                            // Best-effort join while exiting on control error.
-                            let _ = handle.join();
-                        }
-                        return Err(err);
+        let exit_result = loop {
+            let ready = match epoll::wait(epoll_fd.as_fd(), &mut events, None) {
+                Ok(n) => n,
+                Err(err) => {
+                    let io_err = io::Error::from(err);
+                    if io_err.kind() == io::ErrorKind::Interrupted {
+                        continue;
                     }
-                };
-            if bytes == 0 {
-                break;
+                    break Err(io_err);
+                }
+            };
+
+            let mut control_ready = false;
+            let mut server_ids = [0_u64; EPOLL_BATCH_SIZE];
+            let mut server_count = 0_usize;
+
+            // Process child pidfd exits first so an exited child's status is
+            // reported before any concurrent peer-close HUP in the same batch.
+            for event in &events[..ready] {
+                let token = event.data.u64();
+                if token >= TOKEN_CHILD_PIDFD_BASE {
+                    reap_exited_child(
+                        epoll_fd.as_fd(),
+                        &mut children,
+                        token - TOKEN_CHILD_PIDFD_BASE,
+                    );
+                } else if token >= TOKEN_CHILD_SERVER_BASE {
+                    server_ids[server_count] = token - TOKEN_CHILD_SERVER_BASE;
+                    server_count += 1;
+                } else if token == TOKEN_CONTROL {
+                    control_ready = true;
+                }
             }
 
-            if fds.is_empty() {
-                continue;
+            for &child_id in &server_ids[..server_count] {
+                handle_child_server_event(epoll_fd.as_fd(), &mut children, child_id);
             }
-            let child_server = StdUnixStream::from(fds.remove(0));
 
-            if flags.contains(ReturnFlags::TRUNC) || flags.contains(ReturnFlags::CTRUNC) {
+            if control_ready {
+                match handle_control_event(
+                    epoll_fd.as_fd(),
+                    control.as_fd(),
+                    &mut children,
+                    &mut next_child_id,
+                ) {
+                    ControlAction::Continue => {}
+                    ControlAction::Shutdown => break Ok(()),
+                    ControlAction::Error(err) => break Err(err),
+                }
+            }
+        };
+
+        kill_and_reap_all(epoll_fd.as_fd(), &mut children);
+        exit_result
+    }
+
+    fn handle_control_event(
+        epoll_fd: BorrowedFd<'_>,
+        control: BorrowedFd<'_>,
+        children: &mut HashMap<u64, TrackedChild>,
+        next_child_id: &mut u64,
+    ) -> ControlAction {
+        let mut recv_buf = vec![0_u8; MAX_SPAWN_REQUEST_BYTES + 1];
+        let (bytes, mut fds, flags) = match recv_seqpacket_with_fds(control, &mut recv_buf) {
+            Ok(result) => result,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                return ControlAction::Continue;
+            }
+            Err(err) => return ControlAction::Error(err),
+        };
+        if bytes == 0 {
+            return ControlAction::Shutdown;
+        }
+        if fds.is_empty() {
+            return ControlAction::Continue;
+        }
+        let child_server = StdUnixStream::from(fds.remove(0));
+
+        if flags.contains(ReturnFlags::TRUNC) || flags.contains(ReturnFlags::CTRUNC) {
+            // Best-effort error reply; client may have closed already.
+            let _ = write_spawn_reply(
+                &child_server,
+                &SpawnReply::Err {
+                    raw_os_error: Some(libc::EMSGSIZE),
+                    message: "truncated VMM launch request or ancillary descriptors".to_owned(),
+                },
+            );
+            drop(recv_buf);
+            trim_allocator_heap();
+            return ControlAction::Continue;
+        }
+
+        let request: SpawnRequest = match serde_json::from_slice(&recv_buf[..bytes]) {
+            Ok(req) => req,
+            Err(err) => {
                 // Best-effort error reply; client may have closed already.
                 let _ = write_spawn_reply(
                     &child_server,
                     &SpawnReply::Err {
-                        raw_os_error: Some(libc::EMSGSIZE),
-                        message: "truncated VMM launch request or ancillary descriptors".to_owned(),
+                        raw_os_error: Some(libc::EINVAL),
+                        message: format!("invalid VMM launch request: {err}"),
                     },
                 );
-                continue;
+                drop(recv_buf);
+                trim_allocator_heap();
+                return ControlAction::Continue;
             }
+        };
+        drop(recv_buf);
 
-            let request: SpawnRequest = match serde_json::from_slice(&recv_buf[..bytes]) {
-                Ok(req) => req,
-                Err(err) => {
-                    // Best-effort error reply; client may have closed already.
-                    let _ = write_spawn_reply(
-                        &child_server,
-                        &SpawnReply::Err {
-                            raw_os_error: Some(libc::EINVAL),
-                            message: format!("invalid VMM launch request: {err}"),
-                        },
-                    );
-                    continue;
-                }
-            };
+        let stdio_fds = if request.piped_stdio {
+            if fds.len() < 2 {
+                // Best-effort error reply; client may have closed already.
+                let _ = write_spawn_reply(
+                    &child_server,
+                    &SpawnReply::Err {
+                        raw_os_error: Some(libc::EINVAL),
+                        message: "piped VMM launch request missing stdout/stderr descriptors"
+                            .to_owned(),
+                    },
+                );
+                trim_allocator_heap();
+                return ControlAction::Continue;
+            }
+            let stdout_w = fds.remove(0);
+            let stderr_w = fds.remove(0);
+            Some((stdout_w, stderr_w))
+        } else {
+            None
+        };
+        drop(fds);
 
-            let stdio_fds = if request.piped_stdio {
-                if fds.len() < 2 {
-                    // Best-effort error reply; client may have closed already.
-                    let _ = write_spawn_reply(
-                        &child_server,
-                        &SpawnReply::Err {
-                            raw_os_error: Some(libc::EINVAL),
-                            message: "piped VMM launch request missing stdout/stderr descriptors"
-                                .to_owned(),
-                        },
-                    );
-                    continue;
-                }
-                let stdout_w = fds.remove(0);
-                let stderr_w = fds.remove(0);
-                Some((stdout_w, stderr_w))
-            } else {
-                None
-            };
-            drop(fds);
+        register_spawned_child(
+            epoll_fd,
+            children,
+            next_child_id,
+            &request,
+            stdio_fds,
+            child_server,
+        );
+        trim_allocator_heap();
+        ControlAction::Continue
+    }
 
-            match spawn_vmm_in_current_netns(&request, stdio_fds) {
-                Ok(child) => {
-                    let pid = child.id();
-                    if write_spawn_reply(&child_server, &SpawnReply::Ok { pid }).is_err() {
-                        let mut child = child;
-                        // Kill and reap immediately if reply delivery failed.
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        continue;
+    fn register_spawned_child(
+        epoll_fd: BorrowedFd<'_>,
+        children: &mut HashMap<u64, TrackedChild>,
+        next_child_id: &mut u64,
+        request: &SpawnRequest,
+        stdio_fds: Option<(OwnedFd, OwnedFd)>,
+        child_server: StdUnixStream,
+    ) {
+        let mut child = match spawn_vmm_in_current_netns(request, stdio_fds) {
+            Ok(child) => child,
+            Err(err) => {
+                // Best-effort error reply; client may have closed already.
+                let _ = write_spawn_reply(
+                    &child_server,
+                    &SpawnReply::Err {
+                        raw_os_error: err.raw_os_error(),
+                        message: err.to_string(),
+                    },
+                );
+                return;
+            }
+        };
+
+        let pid = child.id();
+        let pidfd = match open_pidfd(pid) {
+            Ok(fd) => fd,
+            Err(err) => {
+                // Direct child has not been reaped yet; kill and reap immediately.
+                let _ = child.kill();
+                let _ = child.wait();
+                // Best-effort error reply; client may have closed already.
+                let _ = write_spawn_reply(
+                    &child_server,
+                    &SpawnReply::Err {
+                        raw_os_error: err.raw_os_error(),
+                        message: format!("pidfd_open failed for child {pid}: {err}"),
+                    },
+                );
+                return;
+            }
+        };
+
+        if write_spawn_reply(&child_server, &SpawnReply::Ok { pid }).is_err() {
+            kill_and_reap_child(&mut child, &pidfd);
+            return;
+        }
+        if child_server.set_nonblocking(true).is_err() {
+            kill_and_reap_child(&mut child, &pidfd);
+            return;
+        }
+
+        let child_id = *next_child_id;
+        *next_child_id = next_child_id.saturating_add(1);
+
+        if epoll::add(
+            epoll_fd,
+            child_server.as_fd(),
+            EventData::new_u64(TOKEN_CHILD_SERVER_BASE + child_id),
+            EventFlags::IN | EventFlags::RDHUP | EventFlags::HUP | EventFlags::ERR,
+        )
+        .is_err()
+        {
+            kill_and_reap_child(&mut child, &pidfd);
+            return;
+        }
+
+        if epoll::add(
+            epoll_fd,
+            pidfd.as_fd(),
+            EventData::new_u64(TOKEN_CHILD_PIDFD_BASE + child_id),
+            EventFlags::IN | EventFlags::HUP | EventFlags::ERR,
+        )
+        .is_err()
+        {
+            // Best-effort cleanup of the just-registered child_server fd.
+            let _ = epoll::delete(epoll_fd, child_server.as_fd());
+            kill_and_reap_child(&mut child, &pidfd);
+            return;
+        }
+
+        children.insert(
+            child_id,
+            TrackedChild {
+                child,
+                child_server,
+                pidfd,
+            },
+        );
+    }
+
+    fn reap_exited_child(
+        epoll_fd: BorrowedFd<'_>,
+        children: &mut HashMap<u64, TrackedChild>,
+        child_id: u64,
+    ) {
+        let Some(mut tracked) = children.remove(&child_id) else {
+            return;
+        };
+        // Best-effort epoll cleanup before closing the descriptors.
+        let _ = epoll::delete(epoll_fd, tracked.pidfd.as_fd());
+        let _ = epoll::delete(epoll_fd, tracked.child_server.as_fd());
+        if let Ok(status) = tracked.child.wait() {
+            let bytes = status.into_raw().to_le_bytes();
+            // Best-effort non-blocking exit status delivery; supervisor may have closed.
+            let _ = send(
+                tracked.child_server.as_fd(),
+                &bytes,
+                SendFlags::NOSIGNAL | SendFlags::DONTWAIT,
+            );
+        }
+        drop(tracked);
+        trim_allocator_heap();
+    }
+
+    fn handle_child_server_event(
+        epoll_fd: BorrowedFd<'_>,
+        children: &mut HashMap<u64, TrackedChild>,
+        child_id: u64,
+    ) {
+        let mut peer_closed = false;
+        if let Some(tracked) = children.get_mut(&child_id) {
+            let mut cmd_buf = [0_u8; 16];
+            loop {
+                match tracked.child_server.read(&mut cmd_buf) {
+                    Ok(0) => {
+                        peer_closed = true;
+                        break;
                     }
-                    let shutdown_fd = Arc::clone(&shutdown_read);
-                    if let Ok(handle) = std::thread::Builder::new()
-                        .name("cw-vmm-monitor".to_owned())
-                        .spawn(move || monitor_spawned_child(child, child_server, shutdown_fd))
-                    {
-                        monitors.push(handle);
-                    } else if let Ok(raw_pid) = libc::pid_t::try_from(pid) {
-                        // SAFETY: `raw_pid` is our unreaped direct child process.
-                        unsafe {
-                            libc::kill(raw_pid, libc::SIGKILL);
-                            let mut status = 0;
-                            libc::waitpid(raw_pid, &mut status, 0);
+                    Ok(n) => {
+                        if cmd_buf[..n].contains(&KILL_COMMAND_BYTE) {
+                            send_sigkill(&tracked.pidfd);
                         }
                     }
-                }
-                Err(err) => {
-                    // Best-effort error reply; client may have closed already.
-                    let _ = write_spawn_reply(
-                        &child_server,
-                        &SpawnReply::Err {
-                            raw_os_error: err.raw_os_error(),
-                            message: err.to_string(),
-                        },
-                    );
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        peer_closed = true;
+                        break;
+                    }
                 }
             }
         }
-
-        drop(shutdown_write);
-        for handle in monitors {
-            // Wait for every monitor thread to kill and reap its child before exit.
-            let _ = handle.join();
+        if peer_closed && let Some(mut tracked) = children.remove(&child_id) {
+            // Best-effort epoll cleanup before terminating and reaping child.
+            let _ = epoll::delete(epoll_fd, tracked.pidfd.as_fd());
+            let _ = epoll::delete(epoll_fd, tracked.child_server.as_fd());
+            kill_and_reap_child(&mut tracked.child, &tracked.pidfd);
+            drop(tracked);
+            trim_allocator_heap();
         }
-        Ok(())
+    }
+
+    fn kill_and_reap_all(epoll_fd: BorrowedFd<'_>, children: &mut HashMap<u64, TrackedChild>) {
+        for (_, mut tracked) in children.drain() {
+            // Best-effort epoll cleanup while shutting down the shim.
+            let _ = epoll::delete(epoll_fd, tracked.pidfd.as_fd());
+            let _ = epoll::delete(epoll_fd, tracked.child_server.as_fd());
+            kill_and_reap_child(&mut tracked.child, &tracked.pidfd);
+        }
     }
 
     /// Mirrors `codewire_local_vmm::host::path::PrivateRoot::open` without
@@ -338,126 +595,39 @@ mod linux_shim {
         command.spawn()
     }
 
-    fn monitor_spawned_child(
-        mut child: std::process::Child,
-        mut child_server: StdUnixStream,
-        shutdown_read: Arc<OwnedFd>,
-    ) {
-        let pid = child.id();
-        let pidfd = libc::c_int::try_from(pid).ok().and_then(|raw_pid| {
-            // SAFETY: `pidfd_open` takes a scalar PID and flag 0, returning a
-            // fresh `O_CLOEXEC` file descriptor pinning this unreaped direct child.
-            let raw_pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, raw_pid, 0_u32) };
-            RawFd::try_from(raw_pidfd)
-                .ok()
-                .filter(|&fd| fd >= 0)
-                // SAFETY: `fd` is a valid newly opened descriptor.
-                .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
-        });
-
-        let Some(pidfd) = pidfd else {
-            if let Ok(status) = child.wait() {
-                // Best-effort exit code delivery; supervisor may have closed.
-                let _ = child_server.write_all(&status.into_raw().to_le_bytes());
-            }
-            return;
-        };
-
-        let mut poll_fds = [
-            libc::pollfd {
-                fd: child_server.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: pidfd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: shutdown_read.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-
-        loop {
-            for entry in &mut poll_fds {
-                entry.revents = 0;
-            }
-            // SAFETY: `poll_fds` is a valid stack array of 3 `pollfd` entries.
-            let ready = unsafe { libc::poll(poll_fds.as_mut_ptr(), 3, -1) };
-            if ready < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                kill_and_reap_child(&mut child, pidfd.as_raw_fd());
-                return;
-            }
-
-            if (poll_fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-                if let Ok(status) = child.wait() {
-                    // Best-effort exit code delivery; supervisor may have closed.
-                    let _ = child_server.write_all(&status.into_raw().to_le_bytes());
-                }
-                return;
-            }
-
-            if (poll_fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-                kill_and_reap_child(&mut child, pidfd.as_raw_fd());
-                return;
-            }
-
-            if (poll_fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-                let mut cmd_buf = [0_u8; 16];
-                match child_server.read(&mut cmd_buf) {
-                    Ok(0) | Err(_) => {
-                        kill_and_reap_child(&mut child, pidfd.as_raw_fd());
-                        return;
-                    }
-                    Ok(n) => {
-                        if cmd_buf[..n].contains(&KILL_COMMAND_BYTE) {
-                            send_sigkill(&mut child, pidfd.as_raw_fd());
-                        }
-                    }
-                }
-            }
-        }
+    fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {
+        let raw_pid = libc::c_int::try_from(pid)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "child pid overflow"))?;
+        // SAFETY: `pidfd_open` takes a scalar PID and flags=0, returning a
+        // fresh `O_CLOEXEC` descriptor pinning our unreaped direct child.
+        let raw_pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, raw_pid, 0_u32) };
+        let fd = RawFd::try_from(raw_pidfd)
+            .ok()
+            .filter(|&v| v >= 0)
+            .ok_or_else(io::Error::last_os_error)?;
+        // SAFETY: `fd` is a valid newly opened descriptor owned exclusively here.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    fn send_sigkill(child: &mut std::process::Child, pidfd: RawFd) {
+    fn send_sigkill(pidfd: &OwnedFd) {
         // SAFETY: `pidfd` pins our unreaped direct child; `siginfo` is null and
-        // `flags` is 0 per `pidfd_send_signal(2)`.
-        let rc = unsafe {
+        // `flags` is 0 per `pidfd_send_signal(2)`. Never fall back to raw
+        // `libc::kill(pid, SIGKILL)` on `ESRCH` to preserve anti-PID-reuse.
+        let _ = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
-                pidfd,
+                pidfd.as_raw_fd(),
                 libc::SIGKILL,
                 std::ptr::null::<libc::siginfo_t>(),
                 0_u32,
             )
         };
-        if rc != 0 {
-            // Fallback to std Child::kill if pidfd_send_signal fails.
-            let _ = child.kill();
-        }
     }
 
-    fn kill_and_reap_child(child: &mut std::process::Child, pidfd: RawFd) {
-        send_sigkill(child, pidfd);
+    fn kill_and_reap_child(child: &mut std::process::Child, pidfd: &OwnedFd) {
+        send_sigkill(pidfd);
         // Best-effort reap after SIGKILL.
         let _ = child.wait();
-    }
-
-    fn os_pipe_cloexec() -> io::Result<(OwnedFd, OwnedFd)> {
-        let mut fds = [-1_i32; 2];
-        // SAFETY: `fds` is a valid writable 2-element array for `pipe2`.
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `pipe2` returned 0, so both entries are fresh owned FDs.
-        unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
     }
 
     fn recv_seqpacket_with_fds(
@@ -468,8 +638,13 @@ mod linux_shim {
         let mut cmsg_space =
             [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(4))];
         let mut ancillary = RecvAncillaryBuffer::new(&mut cmsg_space);
-        let result = recvmsg(socket, &mut iov, &mut ancillary, RecvFlags::CMSG_CLOEXEC)
-            .map_err(io::Error::from)?;
+        let result = recvmsg(
+            socket,
+            &mut iov,
+            &mut ancillary,
+            RecvFlags::CMSG_CLOEXEC | RecvFlags::DONTWAIT,
+        )
+        .map_err(io::Error::from)?;
         let mut received_fds = Vec::new();
         for msg in ancillary.drain() {
             if let RecvAncillaryMessage::ScmRights(fds) = msg {
@@ -479,109 +654,39 @@ mod linux_shim {
         Ok((result.bytes, received_fds, result.flags))
     }
 
-    fn write_spawn_reply(mut stream: &StdUnixStream, reply: &SpawnReply) -> io::Result<()> {
+    fn send_all_nosignal(fd: BorrowedFd<'_>, mut buf: &[u8]) -> io::Result<()> {
+        while !buf.is_empty() {
+            match send(fd, buf, SendFlags::NOSIGNAL) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short write sending spawn reply",
+                    ));
+                }
+                Ok(n) => buf = &buf[n..],
+                Err(err) => {
+                    let io_err = io::Error::from(err);
+                    if io_err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(io_err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_spawn_reply(stream: &StdUnixStream, reply: &SpawnReply) -> io::Result<()> {
         let body = serde_json::to_vec(reply)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         let len = u32::try_from(body.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "spawn reply too large"))?;
-        stream.write_all(&len.to_be_bytes())?;
-        stream.write_all(&body)?;
-        stream.flush()
+        send_all_nosignal(stream.as_fd(), &len.to_be_bytes())?;
+        send_all_nosignal(stream.as_fd(), &body)
     }
 
     #[cfg(test)]
-    mod tests {
-        use std::io::IoSlice;
-        use std::os::unix::ffi::OsStrExt as _;
-        use std::os::unix::fs::PermissionsExt as _;
-
-        use rustix::net::{
-            AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags,
-            SocketType, sendmsg, socketpair,
-        };
-
-        use super::*;
-
-        #[test]
-        fn validate_private_working_dir_enforces_mode_and_no_symlinks() {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let private = dir.path().join("private");
-            fs::create_dir(&private).expect("mkdir");
-            fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).expect("chmod 700");
-            validate_private_working_dir(&private).expect("0700 owned dir must be admitted");
-
-            // Relative path is refused.
-            assert!(validate_private_working_dir(Path::new("relative/dir")).is_err());
-
-            // Group/world-accessible mode is refused.
-            fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).expect("chmod 755");
-            assert!(validate_private_working_dir(&private).is_err());
-            fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).expect("chmod 700");
-
-            // Symlink is refused.
-            let link = dir.path().join("link");
-            std::os::unix::fs::symlink(&private, &link).expect("symlink");
-            assert!(validate_private_working_dir(&link).is_err());
-        }
-
-        #[test]
-        fn shim_spawns_and_reaps_child_over_seqpacket_control_channel() {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let workdir = dir.path().join("vm");
-            fs::create_dir(&workdir).expect("mkdir");
-            fs::set_permissions(&workdir, fs::Permissions::from_mode(0o700)).expect("chmod");
-
-            let (client_fd, server_fd) = socketpair(
-                AddressFamily::UNIX,
-                SocketType::SEQPACKET,
-                SocketFlags::CLOEXEC,
-                None,
-            )
-            .expect("socketpair");
-
-            let raw_server_fd = std::os::fd::IntoRawFd::into_raw_fd(server_fd);
-            let server_thread = std::thread::spawn(move || run_from_fd(raw_server_fd));
-
-            let (mut child_client, child_server) = StdUnixStream::pair().expect("child pair");
-            let req = SpawnRequest {
-                program: b"/bin/sh".to_vec(),
-                args: vec![b"-c".to_vec(), b"exit 0".to_vec()],
-                working_dir: workdir.as_os_str().as_bytes().to_vec(),
-                piped_stdio: false,
-            };
-            let payload = serde_json::to_vec(&req).expect("encode req");
-            let iov = [IoSlice::new(&payload)];
-            let mut cmsg_space =
-                [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(1))];
-            let mut ancillary = SendAncillaryBuffer::new(&mut cmsg_space);
-            let fds = [child_server.as_fd()];
-            assert!(ancillary.push(SendAncillaryMessage::ScmRights(&fds)));
-            sendmsg(client_fd.as_fd(), &iov, &mut ancillary, SendFlags::NOSIGNAL)
-                .expect("send spawn request");
-            drop(child_server);
-
-            let mut len_buf = [0_u8; 4];
-            child_client.read_exact(&mut len_buf).expect("read len");
-            let len = usize::try_from(u32::from_be_bytes(len_buf)).expect("len");
-            let mut body = vec![0_u8; len];
-            child_client.read_exact(&mut body).expect("read body");
-            let reply: SpawnReply = serde_json::from_slice(&body).expect("decode reply");
-            assert!(matches!(reply, SpawnReply::Ok { pid } if pid > 0));
-
-            let mut exit_buf = [0_u8; 4];
-            child_client
-                .read_exact(&mut exit_buf)
-                .expect("read exit status");
-            assert_eq!(i32::from_le_bytes(exit_buf), 0);
-
-            drop(child_client);
-            drop(client_fd);
-            server_thread
-                .join()
-                .expect("join shim thread")
-                .expect("shim clean exit");
-        }
-    }
+    mod tests;
 }
 
 fn main() {

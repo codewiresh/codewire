@@ -25,9 +25,10 @@ use codewire_local_vmm::image_disk::CustomImageDiskRecord;
 use codewire_local_vmm::oci::RegistryReference;
 use codewire_local_vmm::pod_runtime::metal_guest::{
     GOLDEN_MANIFEST_FILE, GoldenPullVmManifest, GoldenSnapshotManifest, MetalCustomOciImage,
-    MetalHostedConfidentialSpec, MetalHostedGuestConfig, MetalHostedStandbySpec, MetalHostedVmSpec,
-    MetalOciPullSpec, MetalRecordSink, MetalWarmOciPullSpec, PreAdmittedMetalRuntime,
-    SealedGoldenSnapshotHandle, activate_metal_hosted_standby_with_records,
+    MetalHostedConfidentialSpec, MetalHostedGuestConfig, MetalHostedStandbySpec,
+    MetalHostedVmEvent, MetalHostedVmSpec, MetalOciPullSpec, MetalRecordSink, MetalWarmOciPullSpec,
+    PreAdmittedMetalRuntime, SealedGoldenSnapshotHandle,
+    activate_metal_hosted_standby_with_records,
     boot_metal_hosted_from_golden_snapshot_with_records, boot_metal_hosted_standby,
     boot_metal_hosted_standby_from_golden_snapshot, boot_metal_hosted_vm_with_records,
     capture_metal_golden_oci_pull_vm, capture_metal_hosted_golden_snapshot,
@@ -339,6 +340,18 @@ pub(crate) enum HostedSupervisorReply {
     },
 }
 
+/// Return freed transient boot/activate heap pages back to the host kernel on
+/// Linux glibc so idle per-VM supervisors keep minimal private dirty RSS across
+/// hundreds of VMs.
+pub(crate) fn trim_supervisor_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `malloc_trim(0)` is safe to call on Linux glibc outside
+        // signal handlers and releases unused heap pages back to the OS.
+        let _ = unsafe { libc::malloc_trim(0) };
+    }
+}
+
 pub(crate) fn write_supervisor_reply(reply: &HostedSupervisorReply) -> anyhow::Result<()> {
     let line = serde_json::to_string(reply)?;
     let mut stdout = std::io::stdout().lock();
@@ -559,6 +572,7 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
         vsock_socket: vm.vsock_socket().to_path_buf(),
         tokens_ack: vm.tokens_ack().clone(),
     })?;
+    trim_supervisor_heap();
 
     let mut armed_notified = false;
     let mut discard_guest_state = false;
@@ -568,7 +582,10 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
     let mut stdin_open = true;
     let mut live_line = String::new();
-    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    // Matches `egress_signal::INTERVAL` (10 s) while VMM/helper exits and
+    // hibernate arming are driven immediately by `wait_exit_or_hibernate_arm`.
+    let mut state_tick = tokio::time::interval(Duration::from_secs(10));
+    state_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             res = stdin.read_line(&mut live_line), if stdin_open => {
@@ -589,6 +606,7 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                                 HostedSupervisorLiveCommand::Wake => match vm.wake().await {
                                     Ok(()) => {
                                         let _ = write_supervisor_reply(&HostedSupervisorReply::Woke);
+                                        trim_supervisor_heap();
                                     }
                                     Err(err) => {
                                         let _ = write_supervisor_reply(&HostedSupervisorReply::Error {
@@ -621,6 +639,7 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                                             let _ = write_supervisor_reply(
                                                 &HostedSupervisorReply::FilesystemsTrimmed,
                                             );
+                                            trim_supervisor_heap();
                                         }
                                         Err(err) => {
                                             let _ = write_supervisor_reply(
@@ -638,6 +657,7 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                                         let _ = write_supervisor_reply(
                                             &HostedSupervisorReply::StateFilesystemResized,
                                         );
+                                        trim_supervisor_heap();
                                     }
                                     Err(err) => {
                                         let _ = write_supervisor_reply(
@@ -691,23 +711,17 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                     }
                 }
             }
-            _ = vm.wait_for_hibernate_arm(), if !armed_notified => {
-                armed_notified = true;
-                let _ = write_supervisor_reply(&HostedSupervisorReply::HibernateArmed);
-            }
-            _ = sigterm.recv() => break,
-            _ = sigint.recv() => break,
-            _ = tick.tick() => {
-                if !armed_notified && vm.is_hibernate_armed() {
+            event = vm.wait_exit_or_hibernate_arm(!armed_notified) => match event {
+                Ok(MetalHostedVmEvent::HibernateArmed) => {
                     armed_notified = true;
                     let _ = write_supervisor_reply(&HostedSupervisorReply::HibernateArmed);
                 }
+                Ok(MetalHostedVmEvent::Exited(_)) | Err(_) => break,
+            },
+            _ = sigterm.recv() => break,
+            _ = sigint.recv() => break,
+            _ = state_tick.tick() => {
                 vm.write_state_when_due().await;
-                if let Ok(exit) = vm.try_exit()
-                    && exit != codewire_local_vmm::runner::ExitClass::StillRunning
-                {
-                    break;
-                }
             }
         }
     }
@@ -736,6 +750,7 @@ async fn finish_supervisor_standby_activation(
         prebooted: standby_vm.is_prebooted(),
         api_socket: Some(standby_vm.api_socket().to_path_buf()),
     })?;
+    trim_supervisor_heap();
 
     let mut activate_line = String::new();
     let read_res = tokio::select! {

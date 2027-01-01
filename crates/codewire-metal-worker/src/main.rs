@@ -307,11 +307,25 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "hosted-guest")]
+fn configure_supervisor_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // Cap glibc to 1 heap arena so per-VM supervisor processes never create
+        // per-blocking-thread 64 MiB arenas on high-core-count bare-metal nodes.
+        // SAFETY: `mallopt(M_ARENA_MAX, 1)` takes scalar integers before Tokio
+        // spawns any threads.
+        let _ = unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
+    }
+}
+
+#[cfg(feature = "hosted-guest")]
 fn run_supervisor_runtime_and_detach<F, T>(fut: F) -> anyhow::Result<T>
 where
     F: std::future::Future<Output = T>,
 {
+    configure_supervisor_allocator();
     let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(4)
         .enable_all()
         .build()
         .context("build single-threaded supervisor Tokio runtime")?;

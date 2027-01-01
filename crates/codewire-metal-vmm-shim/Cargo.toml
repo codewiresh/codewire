@@ -16,8 +16,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+codewire-confinement = { workspace = true }
 libc = "0.2"
-rustix = { workspace = true, features = ["net"] }
+rustix = { workspace = true, features = ["event", "net"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
