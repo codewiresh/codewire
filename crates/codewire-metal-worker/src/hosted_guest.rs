@@ -4619,23 +4619,37 @@ impl HostedGuestVmmBackend {
     async fn cleanup_failed_golden_restore(
         &self,
         child: SupervisorChild,
-        vm_id: &str,
-        owner_uid: u32,
-        engine_root: &Path,
-        holder_backed: bool,
-        sync_stop: bool,
-    ) {
-        if sync_stop {
-            stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await;
+        ctx: &GoldenRestoreCleanupCtx<'_>,
+        staged_volumes_guard: Option<crate::hosted_guest_volumes::StagedWarmAttachVolumesGuard>,
+    ) -> bool {
+        let child_stopped = if ctx.sync_stop {
+            stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await
         } else {
             stop_supervisor_child(child).await;
+            true
+        };
+        if !child_stopped {
+            if let Some(guard) = staged_volumes_guard {
+                guard.disarm();
+            }
+            crate::hosted_guest_launcher::record_unconfirmed_aborted_teardown(
+                &self.aborted_launch_teardowns,
+                ctx.vm_id,
+                "golden-restore supervisor teardown did not confirm exit".to_owned(),
+            );
+            return false;
         }
-        self.cleanup_uid_socket_root_for_vm(owner_uid, Some(holder_backed));
-        crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(engine_root);
+        self.cleanup_uid_socket_root_for_vm(ctx.owner_uid, Some(ctx.holder_backed));
+        if let Some(guard) = staged_volumes_guard {
+            guard.rollback_now();
+        } else {
+            crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(ctx.engine_root);
+        }
         if let Some(pool) = &self.dm_thin {
-            let _ = pool.remove_vm_volume(vm_id);
+            let _ = pool.remove_vm_volume(ctx.vm_id);
         }
-        let _ = fs::remove_dir_all(engine_root);
+        let _ = fs::remove_dir_all(ctx.engine_root);
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4922,57 +4936,40 @@ impl HostedGuestVmmBackend {
             }
         };
         let holder_backed = child.holder_metadata().is_some();
+        let cleanup_ctx = GoldenRestoreCleanupCtx {
+            vm_id: &spec.vm_id,
+            owner_uid: spec.uid_slot.uid,
+            engine_root: &engine_root,
+            holder_backed,
+            sync_stop: warm_attach_volumes,
+        };
         let Some(mut stdin) = child.stdin.take() else {
-            self.cleanup_failed_golden_restore(
-                child,
-                &spec.vm_id,
-                spec.uid_slot.uid,
-                &engine_root,
-                holder_backed,
-                warm_attach_volumes,
-            )
-            .await;
+            let _ = self
+                .cleanup_failed_golden_restore(child, &cleanup_ctx, staged_volumes_guard.take())
+                .await;
             return Some(Err(WorkerError::Vmm("restore_golden stdin missing".into())));
         };
         if let Err(err) = stdin.write_all(req_line.as_bytes()).await {
-            self.cleanup_failed_golden_restore(
-                child,
-                &spec.vm_id,
-                spec.uid_slot.uid,
-                &engine_root,
-                holder_backed,
-                warm_attach_volumes,
-            )
-            .await;
+            let _ = self
+                .cleanup_failed_golden_restore(child, &cleanup_ctx, staged_volumes_guard.take())
+                .await;
             return Some(Err(WorkerError::Vmm(format!(
                 "write restore_golden stdin: {err}"
             ))));
         }
         if let Err(err) = stdin.flush().await {
-            self.cleanup_failed_golden_restore(
-                child,
-                &spec.vm_id,
-                spec.uid_slot.uid,
-                &engine_root,
-                holder_backed,
-                warm_attach_volumes,
-            )
-            .await;
+            let _ = self
+                .cleanup_failed_golden_restore(child, &cleanup_ctx, staged_volumes_guard.take())
+                .await;
             return Some(Err(WorkerError::Vmm(format!(
                 "flush restore_golden stdin: {err}"
             ))));
         }
 
         let Some(stdout) = child.stdout.take() else {
-            self.cleanup_failed_golden_restore(
-                child,
-                &spec.vm_id,
-                spec.uid_slot.uid,
-                &engine_root,
-                holder_backed,
-                warm_attach_volumes,
-            )
-            .await;
+            let _ = self
+                .cleanup_failed_golden_restore(child, &cleanup_ctx, staged_volumes_guard.take())
+                .await;
             return Some(Err(WorkerError::Vmm(
                 "restore_golden stdout missing".into(),
             )));
@@ -4986,11 +4983,30 @@ impl HostedGuestVmmBackend {
         .await
         {
             Ok(None) => {
-                let status = child.wait().await.ok();
-                self.cleanup_uid_socket_root_for_vm(spec.uid_slot.uid, Some(holder_backed));
-                crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(&engine_root);
-                cleanup_dm_thin_on_err(&self.dm_thin);
-                let _ = fs::remove_dir_all(&engine_root);
+                let wait_res = child.wait().await;
+                let child_stopped = wait_res.is_ok();
+                let status = wait_res.ok();
+                if child_stopped {
+                    self.cleanup_uid_socket_root_for_vm(spec.uid_slot.uid, Some(holder_backed));
+                    if let Some(guard) = staged_volumes_guard.take() {
+                        guard.rollback_now();
+                    } else {
+                        crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(
+                            &engine_root,
+                        );
+                    }
+                    cleanup_dm_thin_on_err(&self.dm_thin);
+                    let _ = fs::remove_dir_all(&engine_root);
+                } else {
+                    if let Some(guard) = staged_volumes_guard.take() {
+                        guard.disarm();
+                    }
+                    crate::hosted_guest_launcher::record_unconfirmed_aborted_teardown(
+                        &self.aborted_launch_teardowns,
+                        &spec.vm_id,
+                        "restore_golden supervisor wait failed after early EOF".to_owned(),
+                    );
+                }
                 return Some(Err(WorkerError::Vmm(format!(
                     "restore_golden supervisor for {} exited before ready (status: {status:?})",
                     spec.vm_id
@@ -4998,15 +5014,9 @@ impl HostedGuestVmmBackend {
             }
             Ok(Some(reply)) => reply,
             Err(err) => {
-                self.cleanup_failed_golden_restore(
-                    child,
-                    &spec.vm_id,
-                    spec.uid_slot.uid,
-                    &engine_root,
-                    holder_backed,
-                    warm_attach_volumes,
-                )
-                .await;
+                let _ = self
+                    .cleanup_failed_golden_restore(child, &cleanup_ctx, staged_volumes_guard.take())
+                    .await;
                 return Some(Err(err));
             }
         };
@@ -5019,26 +5029,37 @@ impl HostedGuestVmmBackend {
                 tokens_ack,
             } => (pid, api_socket, vsock_socket, tokens_ack),
             HostedSupervisorReply::Error { message } => {
-                let _ = child.wait().await;
-                self.cleanup_uid_socket_root_for_vm(spec.uid_slot.uid, Some(holder_backed));
-                crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(&engine_root);
-                cleanup_dm_thin_on_err(&self.dm_thin);
-                let _ = fs::remove_dir_all(&engine_root);
+                let child_stopped = child.wait().await.is_ok();
+                if child_stopped {
+                    self.cleanup_uid_socket_root_for_vm(spec.uid_slot.uid, Some(holder_backed));
+                    if let Some(guard) = staged_volumes_guard.take() {
+                        guard.rollback_now();
+                    } else {
+                        crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(
+                            &engine_root,
+                        );
+                    }
+                    cleanup_dm_thin_on_err(&self.dm_thin);
+                    let _ = fs::remove_dir_all(&engine_root);
+                } else {
+                    if let Some(guard) = staged_volumes_guard.take() {
+                        guard.disarm();
+                    }
+                    crate::hosted_guest_launcher::record_unconfirmed_aborted_teardown(
+                        &self.aborted_launch_teardowns,
+                        &spec.vm_id,
+                        "restore_golden supervisor wait failed after Error reply".to_owned(),
+                    );
+                }
                 return Some(Err(WorkerError::Vmm(format!(
                     "restore golden snapshot for {}: {message}",
                     spec.vm_id
                 ))));
             }
             _ => {
-                self.cleanup_failed_golden_restore(
-                    child,
-                    &spec.vm_id,
-                    spec.uid_slot.uid,
-                    &engine_root,
-                    holder_backed,
-                    warm_attach_volumes,
-                )
-                .await;
+                let _ = self
+                    .cleanup_failed_golden_restore(child, &cleanup_ctx, staged_volumes_guard.take())
+                    .await;
                 return Some(Err(WorkerError::Vmm(format!(
                     "unexpected reply restoring golden snapshot for {}",
                     spec.vm_id
@@ -5058,15 +5079,9 @@ impl HostedGuestVmmBackend {
         ) {
             Ok(paths) => paths,
             Err(err) => {
-                self.cleanup_failed_golden_restore(
-                    child,
-                    &spec.vm_id,
-                    spec.uid_slot.uid,
-                    &engine_root,
-                    holder_backed,
-                    warm_attach_volumes,
-                )
-                .await;
+                let _ = self
+                    .cleanup_failed_golden_restore(child, &cleanup_ctx, staged_volumes_guard.take())
+                    .await;
                 return Some(Err(err));
             }
         };
@@ -5085,15 +5100,13 @@ impl HostedGuestVmmBackend {
             {
                 Ok(pending) => pending,
                 Err(err) => {
-                    self.cleanup_failed_golden_restore(
-                        child,
-                        &spec.vm_id,
-                        spec.uid_slot.uid,
-                        &engine_root,
-                        holder_backed,
-                        warm_attach_volumes,
-                    )
-                    .await;
+                    let _ = self
+                        .cleanup_failed_golden_restore(
+                            child,
+                            &cleanup_ctx,
+                            staged_volumes_guard.take(),
+                        )
+                        .await;
                     return Some(Err(err));
                 }
             }
@@ -5130,16 +5143,15 @@ impl HostedGuestVmmBackend {
             Ok::<(), WorkerError>(())
         };
         if let Err(err) = tokio::try_join!(mem_wait_fut, post_golden_supervisor_fut) {
+            if warm_attach_volumes {
+                let _ = live
+                    .detach_volumes_best_effort(crate::hosted_guest_sleep::DETACH_VOLUMES_TIMEOUT)
+                    .await;
+            }
             drop(live);
-            self.cleanup_failed_golden_restore(
-                child,
-                &spec.vm_id,
-                spec.uid_slot.uid,
-                &engine_root,
-                holder_backed,
-                warm_attach_volumes,
-            )
-            .await;
+            let _ = self
+                .cleanup_failed_golden_restore(child, &cleanup_ctx, staged_volumes_guard.take())
+                .await;
             return Some(Err(err));
         }
         if prebooted_claim_uid.is_some() && !tokens_ack.inline_bound {
@@ -5148,16 +5160,21 @@ impl HostedGuestVmmBackend {
                 key = %&key[..12.min(key.len())],
                 "post-systemd golden snapshot restore did not complete inline binding; refusing shared prebooted claim_uid and falling back to cold boot"
             );
+            if warm_attach_volumes {
+                let _ = live
+                    .detach_volumes_best_effort(crate::hosted_guest_sleep::DETACH_VOLUMES_TIMEOUT)
+                    .await;
+            }
             drop(live);
-            self.cleanup_failed_golden_restore(
-                child,
-                &spec.vm_id,
-                spec.uid_slot.uid,
-                &engine_root,
-                holder_backed,
-                warm_attach_volumes,
-            )
-            .await;
+            let child_stopped = self
+                .cleanup_failed_golden_restore(child, &cleanup_ctx, staged_volumes_guard.take())
+                .await;
+            if warm_attach_volumes && !child_stopped {
+                return Some(Err(WorkerError::Vmm(format!(
+                    "refusing cold-boot fallback for {}: golden-restore VMM did not confirm exit",
+                    spec.vm_id
+                ))));
+            }
             return None;
         }
         let handle = VmmHandle { pid, api_socket };
@@ -6533,50 +6550,62 @@ impl HostedGuestVmmBackend {
         let mut line = match serde_json::to_string(&HostedSupervisorActivate { spec: vm_spec }) {
             Ok(line) => line,
             Err(err) => {
-                if let Some(pool) = uid_pool {
-                    teardown_standby_resources_with_volumes(
-                        Some(standby.child),
-                        standby.engine_root,
-                        standby.standby_cgroup,
-                        standby.uid_slot,
-                        pool,
-                        cgroups,
-                        staged_volumes_guard.take(),
-                    )
-                    .await;
-                }
+                let guard = staged_volumes_guard
+                    .take()
+                    .or_else(|| standby.child.take_standby_volumes_guard());
+                teardown_standby_for_launch(
+                    Some(standby.child),
+                    true,
+                    standby.engine_root,
+                    standby.standby_cgroup,
+                    standby.uid_slot,
+                    uid_pool,
+                    cgroups,
+                    guard,
+                    &self.aborted_launch_teardowns,
+                    &spec.vm_id,
+                )
+                .await;
                 return Err(WorkerError::Vmm(format!("encode activate command: {err}")));
             }
         };
         line.push('\n');
         if let Err(err) = standby.stdin.write_all(line.as_bytes()).await {
-            if let Some(pool) = uid_pool {
-                teardown_standby_resources_with_volumes(
-                    Some(standby.child),
-                    standby.engine_root,
-                    standby.standby_cgroup,
-                    standby.uid_slot,
-                    pool,
-                    cgroups,
-                    staged_volumes_guard.take(),
-                )
-                .await;
-            }
+            let guard = staged_volumes_guard
+                .take()
+                .or_else(|| standby.child.take_standby_volumes_guard());
+            teardown_standby_for_launch(
+                Some(standby.child),
+                true,
+                standby.engine_root,
+                standby.standby_cgroup,
+                standby.uid_slot,
+                uid_pool,
+                cgroups,
+                guard,
+                &self.aborted_launch_teardowns,
+                &spec.vm_id,
+            )
+            .await;
             return Err(WorkerError::Vmm(format!("write activate command: {err}")));
         }
         if let Err(err) = standby.stdin.flush().await {
-            if let Some(pool) = uid_pool {
-                teardown_standby_resources_with_volumes(
-                    Some(standby.child),
-                    standby.engine_root,
-                    standby.standby_cgroup,
-                    standby.uid_slot,
-                    pool,
-                    cgroups,
-                    staged_volumes_guard.take(),
-                )
-                .await;
-            }
+            let guard = staged_volumes_guard
+                .take()
+                .or_else(|| standby.child.take_standby_volumes_guard());
+            teardown_standby_for_launch(
+                Some(standby.child),
+                true,
+                standby.engine_root,
+                standby.standby_cgroup,
+                standby.uid_slot,
+                uid_pool,
+                cgroups,
+                guard,
+                &self.aborted_launch_teardowns,
+                &spec.vm_id,
+            )
+            .await;
             return Err(WorkerError::Vmm(format!("flush activate stdin: {err}")));
         }
 
@@ -6588,19 +6617,25 @@ impl HostedGuestVmmBackend {
         .await
         {
             Ok(None) => {
-                let status = standby.child.wait().await.ok();
-                if let Some(pool) = uid_pool {
-                    teardown_standby_resources_with_volumes(
-                        None,
-                        standby.engine_root,
-                        standby.standby_cgroup,
-                        standby.uid_slot,
-                        pool,
-                        cgroups,
-                        staged_volumes_guard.take(),
-                    )
-                    .await;
-                }
+                let guard = staged_volumes_guard
+                    .take()
+                    .or_else(|| standby.child.take_standby_volumes_guard());
+                let wait_res = standby.child.wait().await;
+                let child_stopped = wait_res.is_ok();
+                let status = wait_res.ok();
+                teardown_standby_for_launch(
+                    None,
+                    child_stopped,
+                    standby.engine_root,
+                    standby.standby_cgroup,
+                    standby.uid_slot,
+                    uid_pool,
+                    cgroups,
+                    guard,
+                    &self.aborted_launch_teardowns,
+                    &spec.vm_id,
+                )
+                .await;
                 return Err(WorkerError::Vmm(format!(
                     "warm standby for {} exited before ready (status: {status:?})",
                     spec.vm_id
@@ -6608,18 +6643,22 @@ impl HostedGuestVmmBackend {
             }
             Ok(Some(reply)) => reply,
             Err(err) => {
-                if let Some(pool) = uid_pool {
-                    teardown_standby_resources_with_volumes(
-                        Some(standby.child),
-                        standby.engine_root,
-                        standby.standby_cgroup,
-                        standby.uid_slot,
-                        pool,
-                        cgroups,
-                        staged_volumes_guard.take(),
-                    )
-                    .await;
-                }
+                let guard = staged_volumes_guard
+                    .take()
+                    .or_else(|| standby.child.take_standby_volumes_guard());
+                teardown_standby_for_launch(
+                    Some(standby.child),
+                    true,
+                    standby.engine_root,
+                    standby.standby_cgroup,
+                    standby.uid_slot,
+                    uid_pool,
+                    cgroups,
+                    guard,
+                    &self.aborted_launch_teardowns,
+                    &spec.vm_id,
+                )
+                .await;
                 return Err(err);
             }
         };
@@ -6644,37 +6683,45 @@ impl HostedGuestVmmBackend {
                 staged_volumes_guard,
             )),
             HostedSupervisorReply::Error { message } => {
-                let _ = standby.child.wait().await;
-                if let Some(pool) = uid_pool {
-                    teardown_standby_resources_with_volumes(
-                        None,
-                        standby.engine_root,
-                        standby.standby_cgroup,
-                        standby.uid_slot,
-                        pool,
-                        cgroups,
-                        staged_volumes_guard.take(),
-                    )
-                    .await;
-                }
+                let guard = staged_volumes_guard
+                    .take()
+                    .or_else(|| standby.child.take_standby_volumes_guard());
+                let child_stopped = standby.child.wait().await.is_ok();
+                teardown_standby_for_launch(
+                    None,
+                    child_stopped,
+                    standby.engine_root,
+                    standby.standby_cgroup,
+                    standby.uid_slot,
+                    uid_pool,
+                    cgroups,
+                    guard,
+                    &self.aborted_launch_teardowns,
+                    &spec.vm_id,
+                )
+                .await;
                 Err(WorkerError::Vmm(format!(
                     "activate warm standby for {}: {message}",
                     spec.vm_id
                 )))
             }
             _ => {
-                if let Some(pool) = uid_pool {
-                    teardown_standby_resources_with_volumes(
-                        Some(standby.child),
-                        standby.engine_root,
-                        standby.standby_cgroup,
-                        standby.uid_slot,
-                        pool,
-                        cgroups,
-                        staged_volumes_guard.take(),
-                    )
-                    .await;
-                }
+                let guard = staged_volumes_guard
+                    .take()
+                    .or_else(|| standby.child.take_standby_volumes_guard());
+                teardown_standby_for_launch(
+                    Some(standby.child),
+                    true,
+                    standby.engine_root,
+                    standby.standby_cgroup,
+                    standby.uid_slot,
+                    uid_pool,
+                    cgroups,
+                    guard,
+                    &self.aborted_launch_teardowns,
+                    &spec.vm_id,
+                )
+                .await;
                 Err(WorkerError::Vmm(format!(
                     "unexpected reply activating {}",
                     spec.vm_id
@@ -6786,14 +6833,43 @@ async fn teardown_standby_resources_with_volumes(
     uid_pool: Arc<crate::uid_pool::UidPool>,
     cgroups: Option<Arc<dyn crate::cgroup::CgroupManager>>,
     staged_volumes_guard: Option<crate::hosted_guest_volumes::StagedWarmAttachVolumesGuard>,
-) {
+) -> bool {
+    teardown_standby_resources_with_volumes_checked(
+        child,
+        true,
+        engine_root,
+        standby_cgroup,
+        uid_slot,
+        uid_pool,
+        cgroups,
+        staged_volumes_guard,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn teardown_standby_resources_with_volumes_checked(
+    mut child: Option<SupervisorChild>,
+    already_stopped: bool,
+    engine_root: PathBuf,
+    standby_cgroup: Option<crate::cgroup::CgroupHandle>,
+    uid_slot: crate::uid_pool::UidSlot,
+    uid_pool: Arc<crate::uid_pool::UidPool>,
+    cgroups: Option<Arc<dyn crate::cgroup::CgroupManager>>,
+    mut staged_volumes_guard: Option<crate::hosted_guest_volumes::StagedWarmAttachVolumesGuard>,
+) -> bool {
+    if staged_volumes_guard.is_none()
+        && let Some(c) = child.as_mut()
+    {
+        staged_volumes_guard = c.take_standby_volumes_guard();
+    }
     let uid_socket_base = child
         .as_ref()
         .and_then(SupervisorChild::holder_uid_socket_base)
         .unwrap_or_else(std::env::temp_dir);
     let child_stopped = match child {
         Some(child) => stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await,
-        None => true,
+        None => already_stopped,
     };
     let cgroup_destroyed = match (standby_cgroup, cgroups) {
         (Some(cg), Some(mgr)) => {
@@ -6816,22 +6892,84 @@ async fn teardown_standby_resources_with_volumes(
         _ => true,
     };
     // Unlink staged hard links and restore canonical volume ownership back
-    // away from `uid_slot.uid` strictly BEFORE returning `uid_slot` to the
-    // warm pool so a recycled standby UID never owns another tenant's volume.
-    if let Some(guard) = staged_volumes_guard {
-        guard.rollback_now();
+    // away from `uid_slot.uid` strictly AFTER confirmed VMM exit and strictly
+    // BEFORE returning `uid_slot` to the warm pool so a recycled standby UID
+    // never owns another tenant's volume. When `!child_stopped`, disarm without
+    // modifying a live VMM's inode (caller retains the `VolumeStore` lock).
+    if child_stopped {
+        if let Some(guard) = staged_volumes_guard {
+            guard.rollback_now();
+        }
+        let owner_uid = uid_slot.uid;
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = fs::remove_dir_all(&engine_root);
+            cleanup_uid_socket_root(&uid_socket_base, owner_uid);
+        })
+        .await;
+    } else if let Some(guard) = staged_volumes_guard {
+        guard.disarm();
     }
-    let owner_uid = uid_slot.uid;
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = fs::remove_dir_all(&engine_root);
-        cleanup_uid_socket_root(&uid_socket_base, owner_uid);
-    })
-    .await;
     if child_stopped && cgroup_destroyed {
         uid_pool.release(uid_slot);
     } else {
         uid_pool.quarantine(uid_slot);
     }
+    child_stopped
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn teardown_standby_for_launch(
+    mut child: Option<SupervisorChild>,
+    already_stopped: bool,
+    engine_root: PathBuf,
+    standby_cgroup: Option<crate::cgroup::CgroupHandle>,
+    uid_slot: crate::uid_pool::UidSlot,
+    uid_pool: Option<Arc<crate::uid_pool::UidPool>>,
+    cgroups: Option<Arc<dyn crate::cgroup::CgroupManager>>,
+    mut staged_volumes_guard: Option<crate::hosted_guest_volumes::StagedWarmAttachVolumesGuard>,
+    aborted_teardowns: &crate::hosted_guest_launcher::AbortedLaunchTeardownMap,
+    vm_id: &str,
+) -> bool {
+    if staged_volumes_guard.is_none()
+        && let Some(c) = child.as_mut()
+    {
+        staged_volumes_guard = c.take_standby_volumes_guard();
+    }
+    let child_stopped = if let Some(pool) = uid_pool {
+        teardown_standby_resources_with_volumes_checked(
+            child,
+            already_stopped,
+            engine_root,
+            standby_cgroup,
+            uid_slot,
+            pool,
+            cgroups,
+            staged_volumes_guard,
+        )
+        .await
+    } else {
+        let stopped = match child {
+            Some(child) => stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await,
+            None => already_stopped,
+        };
+        if stopped {
+            if let Some(guard) = staged_volumes_guard {
+                guard.rollback_now();
+            }
+            let _ = fs::remove_dir_all(&engine_root);
+        } else if let Some(guard) = staged_volumes_guard {
+            guard.disarm();
+        }
+        stopped
+    };
+    if !child_stopped {
+        crate::hosted_guest_launcher::record_unconfirmed_aborted_teardown(
+            aborted_teardowns,
+            vm_id,
+            "warm-standby supervisor teardown did not confirm exit".to_owned(),
+        );
+    }
+    child_stopped
 }
 
 struct MemoryConvergenceStandbyCleanup {
@@ -6849,15 +6987,23 @@ struct MemoryConvergenceStandbyCleanup {
     cgroups: Option<Arc<dyn crate::cgroup::CgroupManager>>,
 }
 
+struct GoldenRestoreCleanupCtx<'a> {
+    vm_id: &'a str,
+    owner_uid: u32,
+    engine_root: &'a Path,
+    holder_backed: bool,
+    sync_stop: bool,
+}
+
 /// Tear down an already-activated warm standby after `virtio-mem` convergence
-/// fails: cleanly unmount hot-attached guest volumes first (so fallback golden
-/// restore or cold boot never mounts a dirty ext4 volume), stop the standby
-/// supervisor, and consume `staged_volumes_guard` once before releasing
-/// `standby.uid_slot` (avoiding both double-rollback and UID reuse before reown).
+/// or a post-activation check fails: cleanly unmount hot-attached guest volumes
+/// first (so fallback golden restore or cold boot never mounts a dirty ext4
+/// volume), wait for confirmed standby exit (`child_stopped`), and consume
+/// `staged_volumes_guard` once before releasing `standby.uid_slot`.
 async fn cleanup_memory_convergence_standby(
-    cleanup: MemoryConvergenceStandbyCleanup,
+    mut cleanup: MemoryConvergenceStandbyCleanup,
     staged_volumes_guard: &mut Option<crate::hosted_guest_volumes::StagedWarmAttachVolumesGuard>,
-) {
+) -> bool {
     let live = if cleanup.warm_attach_volumes {
         let live = SupervisorLiveBridge::spawn(
             cleanup.vm_id,
@@ -6865,7 +7011,8 @@ async fn cleanup_memory_convergence_standby(
             cleanup.stdout,
             cleanup.runtime_logs,
         );
-        live.detach_volumes_best_effort(crate::hosted_guest_sleep::DETACH_VOLUMES_TIMEOUT)
+        let _ = live
+            .detach_volumes_best_effort(crate::hosted_guest_sleep::DETACH_VOLUMES_TIMEOUT)
             .await;
         Some(live)
     } else {
@@ -6873,7 +7020,10 @@ async fn cleanup_memory_convergence_standby(
         drop(cleanup.stdout);
         None
     };
-    if let Some(pool) = cleanup.warm_uid_pool {
+    let guard = staged_volumes_guard
+        .take()
+        .or_else(|| cleanup.child.take_standby_volumes_guard());
+    let child_stopped = if let Some(pool) = cleanup.warm_uid_pool {
         let teardown_cgroup = if cleanup.child.holder_metadata().is_some() {
             cleanup.standby_cgroup
         } else {
@@ -6886,20 +7036,66 @@ async fn cleanup_memory_convergence_standby(
             cleanup.uid_slot,
             pool,
             cleanup.cgroups,
-            staged_volumes_guard.take(),
+            guard,
         )
-        .await;
+        .await
     } else {
-        stop_supervisor_child_with_timeout(cleanup.child, SUPERVISOR_STOP_TIMEOUT).await;
-        if let Some(guard) = staged_volumes_guard.take() {
-            guard.rollback_now();
+        let stopped =
+            stop_supervisor_child_with_timeout(cleanup.child, SUPERVISOR_STOP_TIMEOUT).await;
+        if stopped {
+            if let Some(guard) = guard {
+                guard.rollback_now();
+            }
+            // Best-effort removal of ephemeral standby runtime directory on fallback.
+            let _ = fs::remove_dir_all(&cleanup.engine_root);
+        } else if let Some(guard) = guard {
+            guard.disarm();
         }
-        // Best-effort removal of ephemeral standby runtime directory on fallback.
-        let _ = fs::remove_dir_all(&cleanup.engine_root);
-    }
+        stopped
+    };
     if let Some(live) = live {
         live.finish_reader().await;
     }
+    child_stopped
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cleanup_live_standby_with_volumes(
+    mut child: SupervisorChild,
+    live: Arc<SupervisorLiveBridge>,
+    warm_attach_volumes: bool,
+    engine_root: PathBuf,
+    teardown_cgroup: Option<crate::cgroup::CgroupHandle>,
+    uid_slot: crate::uid_pool::UidSlot,
+    warm_uid_pool: Option<Arc<crate::uid_pool::UidPool>>,
+    cgroups: Option<Arc<dyn crate::cgroup::CgroupManager>>,
+    staged_volumes_guard: &mut Option<crate::hosted_guest_volumes::StagedWarmAttachVolumesGuard>,
+    aborted_teardowns: &crate::hosted_guest_launcher::AbortedLaunchTeardownMap,
+    vm_id: &str,
+) -> bool {
+    if warm_attach_volumes {
+        let _ = live
+            .detach_volumes_best_effort(crate::hosted_guest_sleep::DETACH_VOLUMES_TIMEOUT)
+            .await;
+    }
+    let guard = staged_volumes_guard
+        .take()
+        .or_else(|| child.take_standby_volumes_guard());
+    let child_stopped = teardown_standby_for_launch(
+        Some(child),
+        true,
+        engine_root,
+        teardown_cgroup,
+        uid_slot,
+        warm_uid_pool,
+        cgroups,
+        guard,
+        aborted_teardowns,
+        vm_id,
+    )
+    .await;
+    live.finish_reader().await;
+    child_stopped
 }
 
 /// Removes a freshly created `<state_root>/r/<slot>` directory when a
@@ -7363,6 +7559,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                                 uid_pool: Arc::clone(pool),
                                 standby_cgroup: standby.standby_cgroup.clone(),
                                 cgroups: self.cgroup_manager(),
+                                staged_volumes_guard: None,
                             }
                         }),
                     );
@@ -7383,7 +7580,17 @@ impl VmmBackend for HostedGuestVmmBackend {
                                     spec.uid_slot.uid,
                                     spec.uid_slot.gid,
                                 );
-                                Some((standby, staged, Some(guard)))
+                                // Keep the rollback guard inside `standby.child`'s
+                                // aborted-launch cleanup whenever warm_uid_pool is
+                                // active so mid-launch cancellation waits for
+                                // `child_stopped` before unlinking/re-owning.
+                                let outer_guard = if warm_uid_pool.is_some() {
+                                    standby.child.set_standby_volumes_guard(guard);
+                                    None
+                                } else {
+                                    Some(guard)
+                                };
+                                Some((standby, staged, outer_guard))
                             }
                             Err(err) => {
                                 tracing::warn!(
@@ -7398,25 +7605,24 @@ impl VmmBackend for HostedGuestVmmBackend {
                                     spec.uid_slot.uid,
                                     spec.uid_slot.gid,
                                 );
-                                if let Some(pool) = warm_uid_pool.clone() {
-                                    teardown_standby_resources_with_volumes(
-                                        Some(standby.child),
-                                        standby.engine_root,
-                                        standby.standby_cgroup,
-                                        standby.uid_slot,
-                                        pool,
-                                        self.cgroup_manager(),
-                                        Some(rollback_guard),
-                                    )
-                                    .await;
-                                } else {
-                                    stop_supervisor_child_with_timeout(
-                                        standby.child,
-                                        SUPERVISOR_STOP_TIMEOUT,
-                                    )
-                                    .await;
-                                    rollback_guard.rollback_now();
-                                    let _ = fs::remove_dir_all(&standby.engine_root);
+                                let child_stopped = teardown_standby_for_launch(
+                                    Some(standby.child),
+                                    true,
+                                    standby.engine_root,
+                                    standby.standby_cgroup,
+                                    standby.uid_slot,
+                                    warm_uid_pool.clone(),
+                                    self.cgroup_manager(),
+                                    Some(rollback_guard),
+                                    &self.aborted_launch_teardowns,
+                                    &spec.vm_id,
+                                )
+                                .await;
+                                if !child_stopped {
+                                    return Err(WorkerError::Vmm(format!(
+                                        "refusing fallback for {}: warm standby teardown did not confirm exit after volume staging error ({err})",
+                                        spec.vm_id
+                                    )));
                                 }
                                 None
                             }
@@ -7502,27 +7708,24 @@ impl VmmBackend for HostedGuestVmmBackend {
                                 if let Some(cb) = &on_claim_uid_selected {
                                     cb(&claim_uid);
                                 }
-                                if let Some(pool) = warm_uid_pool {
-                                    teardown_standby_resources_with_volumes(
-                                        Some(standby.child),
-                                        standby.engine_root,
-                                        standby.standby_cgroup,
-                                        standby.uid_slot,
-                                        pool,
-                                        self.cgroup_manager(),
-                                        volumes_guard,
-                                    )
-                                    .await;
-                                } else {
-                                    stop_supervisor_child_with_timeout(
-                                        standby.child,
-                                        SUPERVISOR_STOP_TIMEOUT,
-                                    )
-                                    .await;
-                                    if let Some(guard) = volumes_guard {
-                                        guard.rollback_now();
-                                    }
-                                    let _ = fs::remove_dir_all(&standby.engine_root);
+                                let child_stopped = teardown_standby_for_launch(
+                                    Some(standby.child),
+                                    true,
+                                    standby.engine_root,
+                                    standby.standby_cgroup,
+                                    standby.uid_slot,
+                                    warm_uid_pool,
+                                    self.cgroup_manager(),
+                                    volumes_guard,
+                                    &self.aborted_launch_teardowns,
+                                    &spec.vm_id,
+                                )
+                                .await;
+                                if warm_attach_volumes && !child_stopped {
+                                    return Err(WorkerError::Vmm(format!(
+                                        "refusing fallback for {}: warm standby teardown did not confirm exit after resize error ({err})",
+                                        spec.vm_id
+                                    )));
                                 }
                                 tracing::warn!(
                                     vm_id = %spec.vm_id,
@@ -7537,6 +7740,14 @@ impl VmmBackend for HostedGuestVmmBackend {
                             ) => {
                                 if let Some(cb) = &on_claim_uid_selected {
                                     cb(&claim_uid);
+                                }
+                                if warm_attach_volumes
+                                    && crate::hosted_guest_launcher::has_aborted_teardown(
+                                        &self.aborted_launch_teardowns,
+                                        &spec.vm_id,
+                                    )
+                                {
+                                    return Err(err);
                                 }
                                 tracing::warn!(
                                     vm_id = %spec.vm_id,
@@ -7567,7 +7778,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                                 if let Some(cb) = &on_claim_uid_selected {
                                     cb(&claim_uid);
                                 }
-                                cleanup_memory_convergence_standby(
+                                let child_stopped = cleanup_memory_convergence_standby(
                                     MemoryConvergenceStandbyCleanup {
                                         vm_id: spec.vm_id.clone(),
                                         child,
@@ -7585,6 +7796,21 @@ impl VmmBackend for HostedGuestVmmBackend {
                                     &mut volumes_guard,
                                 )
                                 .await;
+                                if !child_stopped {
+                                    crate::hosted_guest_launcher::record_unconfirmed_aborted_teardown(
+                                        &self.aborted_launch_teardowns,
+                                        &spec.vm_id,
+                                        format!(
+                                            "warm standby teardown did not confirm exit after MemoryConvergence ({err})"
+                                        ),
+                                    );
+                                    if warm_attach_volumes {
+                                        return Err(WorkerError::Vmm(format!(
+                                            "refusing fallback for {}: warm standby teardown did not confirm exit after virtio-mem convergence failure ({err})",
+                                            spec.vm_id
+                                        )));
+                                    }
+                                }
                                 tracing::warn!(
                                     vm_id = %spec.vm_id,
                                     error = %err,
@@ -7628,27 +7854,38 @@ impl VmmBackend for HostedGuestVmmBackend {
                                         if let Some(cb) = &on_claim_uid_selected {
                                             cb(&claim_uid);
                                         }
-                                        if let Some(pool) = warm_uid_pool {
-                                            teardown_standby_resources_with_volumes(
-                                                Some(child),
+                                        let child_stopped = cleanup_memory_convergence_standby(
+                                            MemoryConvergenceStandbyCleanup {
+                                                vm_id: spec.vm_id.clone(),
+                                                child,
+                                                stdin,
+                                                stdout,
+                                                runtime_logs: Arc::clone(&self.runtime_logs),
+                                                warm_attach_volumes,
                                                 engine_root,
+                                                updated_cgroup: None,
                                                 standby_cgroup,
                                                 uid_slot,
-                                                pool,
-                                                self.cgroup_manager(),
-                                                staged_volumes_guard.take(),
-                                            )
-                                            .await;
-                                        } else {
-                                            stop_supervisor_child_with_timeout(
-                                                child,
-                                                SUPERVISOR_STOP_TIMEOUT,
-                                            )
-                                            .await;
-                                            if let Some(guard) = staged_volumes_guard.take() {
-                                                guard.rollback_now();
+                                                warm_uid_pool,
+                                                cgroups: self.cgroup_manager(),
+                                            },
+                                            &mut staged_volumes_guard,
+                                        )
+                                        .await;
+                                        if !child_stopped {
+                                            crate::hosted_guest_launcher::record_unconfirmed_aborted_teardown(
+                                                &self.aborted_launch_teardowns,
+                                                &spec.vm_id,
+                                                format!(
+                                                    "warm standby teardown did not confirm exit after post-activate resize error ({err})"
+                                                ),
+                                            );
+                                            if warm_attach_volumes {
+                                                return Err(WorkerError::Vmm(format!(
+                                                    "refusing fallback for {}: warm standby teardown did not confirm exit after post-activate resize failure ({err})",
+                                                    spec.vm_id
+                                                )));
                                             }
-                                            let _ = fs::remove_dir_all(&engine_root);
                                         }
                                         tracing::warn!(
                                             vm_id = %spec.vm_id,
@@ -7674,35 +7911,41 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                     if let Some(cb) = &on_claim_uid_selected {
                                                         cb(&claim_uid);
                                                     }
-                                                    if let Some(pool) = warm_uid_pool {
-                                                        let teardown_cgroup =
-                                                            if child.holder_metadata().is_some() {
-                                                                standby_cgroup
-                                                            } else {
-                                                                effective_standby_cgroup
-                                                            };
-                                                        teardown_standby_resources_with_volumes(
-                                                            Some(child),
-                                                            engine_root,
-                                                            teardown_cgroup,
-                                                            uid_slot,
-                                                            pool,
-                                                            self.cgroup_manager(),
-                                                            staged_volumes_guard.take(),
+                                                    let teardown_cgroup =
+                                                        if child.holder_metadata().is_some() {
+                                                            standby_cgroup
+                                                        } else {
+                                                            effective_standby_cgroup
+                                                        };
+                                                    let child_stopped =
+                                                        cleanup_memory_convergence_standby(
+                                                            MemoryConvergenceStandbyCleanup {
+                                                                vm_id: spec.vm_id.clone(),
+                                                                child,
+                                                                stdin,
+                                                                stdout,
+                                                                runtime_logs: Arc::clone(
+                                                                    &self.runtime_logs,
+                                                                ),
+                                                                warm_attach_volumes,
+                                                                engine_root,
+                                                                updated_cgroup: None,
+                                                                standby_cgroup: teardown_cgroup,
+                                                                uid_slot,
+                                                                warm_uid_pool,
+                                                                cgroups: self.cgroup_manager(),
+                                                            },
+                                                            &mut staged_volumes_guard,
                                                         )
                                                         .await;
-                                                    } else {
-                                                        stop_supervisor_child_with_timeout(
-                                                            child,
-                                                            SUPERVISOR_STOP_TIMEOUT,
-                                                        )
-                                                        .await;
-                                                        if let Some(guard) =
-                                                            staged_volumes_guard.take()
-                                                        {
-                                                            guard.rollback_now();
-                                                        }
-                                                        let _ = fs::remove_dir_all(&engine_root);
+                                                    if !child_stopped {
+                                                        crate::hosted_guest_launcher::record_unconfirmed_aborted_teardown(
+                                                            &self.aborted_launch_teardowns,
+                                                            &spec.vm_id,
+                                                            format!(
+                                                                "warm standby teardown did not confirm exit after validate_supervisor_ready error ({err})"
+                                                            ),
+                                                        );
                                                     }
                                                     return Err(err);
                                                 }
@@ -7773,29 +8016,35 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                     if let Some(cb) = &on_claim_uid_selected {
                                                         cb(&claim_uid);
                                                     }
-                                                    if let Some(pool) = warm_uid_pool {
-                                                        teardown_standby_resources_with_volumes(
-                                                            Some(child),
-                                                            engine_root,
-                                                            None,
-                                                            uid_slot,
-                                                            pool,
-                                                            self.cgroup_manager(),
-                                                            staged_volumes_guard.take(),
+                                                    let child_stopped =
+                                                        cleanup_memory_convergence_standby(
+                                                            MemoryConvergenceStandbyCleanup {
+                                                                vm_id: spec.vm_id.clone(),
+                                                                child,
+                                                                stdin,
+                                                                stdout,
+                                                                runtime_logs: Arc::clone(
+                                                                    &self.runtime_logs,
+                                                                ),
+                                                                warm_attach_volumes,
+                                                                engine_root,
+                                                                updated_cgroup: None,
+                                                                standby_cgroup: None,
+                                                                uid_slot,
+                                                                warm_uid_pool,
+                                                                cgroups: self.cgroup_manager(),
+                                                            },
+                                                            &mut staged_volumes_guard,
                                                         )
                                                         .await;
-                                                    } else {
-                                                        stop_supervisor_child_with_timeout(
-                                                            child,
-                                                            SUPERVISOR_STOP_TIMEOUT,
-                                                        )
-                                                        .await;
-                                                        if let Some(guard) =
-                                                            staged_volumes_guard.take()
-                                                        {
-                                                            guard.rollback_now();
-                                                        }
-                                                        let _ = fs::remove_dir_all(&engine_root);
+                                                    if !child_stopped {
+                                                        crate::hosted_guest_launcher::record_unconfirmed_aborted_teardown(
+                                                            &self.aborted_launch_teardowns,
+                                                            &spec.vm_id,
+                                                            format!(
+                                                                "warm standby teardown did not confirm exit after cgroup migration error ({err})"
+                                                            ),
+                                                        );
                                                     }
                                                     return Err(err);
                                                 }
@@ -7822,34 +8071,32 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                 if let Some(cb) = &on_claim_uid_selected {
                                                     cb(&claim_uid);
                                                 }
-                                                if let Some(pool) = warm_uid_pool {
-                                                    let teardown_cgroup =
-                                                        if child.holder_metadata().is_some() {
-                                                            None
-                                                        } else {
-                                                            adopted_cgroup
-                                                        };
-                                                    teardown_standby_resources_with_volumes(
-                                                        Some(child),
+                                                let teardown_cgroup =
+                                                    if child.holder_metadata().is_some() {
+                                                        None
+                                                    } else {
+                                                        adopted_cgroup
+                                                    };
+                                                let child_stopped =
+                                                    cleanup_live_standby_with_volumes(
+                                                        child,
+                                                        live,
+                                                        warm_attach_volumes,
                                                         engine_root,
                                                         teardown_cgroup,
                                                         uid_slot,
-                                                        pool,
+                                                        warm_uid_pool,
                                                         self.cgroup_manager(),
-                                                        staged_volumes_guard.take(),
+                                                        &mut staged_volumes_guard,
+                                                        &self.aborted_launch_teardowns,
+                                                        &spec.vm_id,
                                                     )
                                                     .await;
-                                                } else {
-                                                    stop_supervisor_child_with_timeout(
-                                                        child,
-                                                        SUPERVISOR_STOP_TIMEOUT,
-                                                    )
-                                                    .await;
-                                                    if let Some(guard) = staged_volumes_guard.take()
-                                                    {
-                                                        guard.rollback_now();
-                                                    }
-                                                    let _ = fs::remove_dir_all(&engine_root);
+                                                if warm_attach_volumes && !child_stopped {
+                                                    return Err(WorkerError::Vmm(format!(
+                                                        "refusing fallback for {}: warm standby teardown did not confirm exit after guest resize2fs failure ({err})",
+                                                        spec.vm_id
+                                                    )));
                                                 }
                                                 tracing::warn!(
                                                     vm_id = %spec.vm_id,
@@ -7863,34 +8110,32 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                 if standby_claim_uid_shared
                                                     && !tokens_ack.inline_bound =>
                                             {
-                                                if let Some(pool) = warm_uid_pool {
-                                                    let teardown_cgroup =
-                                                        if child.holder_metadata().is_some() {
-                                                            None
-                                                        } else {
-                                                            adopted_cgroup
-                                                        };
-                                                    teardown_standby_resources_with_volumes(
-                                                        Some(child),
+                                                let teardown_cgroup =
+                                                    if child.holder_metadata().is_some() {
+                                                        None
+                                                    } else {
+                                                        adopted_cgroup
+                                                    };
+                                                let child_stopped =
+                                                    cleanup_live_standby_with_volumes(
+                                                        child,
+                                                        live,
+                                                        warm_attach_volumes,
                                                         engine_root,
                                                         teardown_cgroup,
                                                         uid_slot,
-                                                        pool,
+                                                        warm_uid_pool,
                                                         self.cgroup_manager(),
-                                                        staged_volumes_guard.take(),
+                                                        &mut staged_volumes_guard,
+                                                        &self.aborted_launch_teardowns,
+                                                        &spec.vm_id,
                                                     )
                                                     .await;
-                                                } else {
-                                                    stop_supervisor_child_with_timeout(
-                                                        child,
-                                                        SUPERVISOR_STOP_TIMEOUT,
-                                                    )
-                                                    .await;
-                                                    if let Some(guard) = staged_volumes_guard.take()
-                                                    {
-                                                        guard.rollback_now();
-                                                    }
-                                                    let _ = fs::remove_dir_all(&engine_root);
+                                                if warm_attach_volumes && !child_stopped {
+                                                    return Err(WorkerError::Vmm(format!(
+                                                        "refusing fallback for {}: warm standby teardown did not confirm exit after inline-binding fallback",
+                                                        spec.vm_id
+                                                    )));
                                                 }
                                                 tracing::warn!(
                                                     vm_id = %spec.vm_id,
@@ -7997,6 +8242,14 @@ impl VmmBackend for HostedGuestVmmBackend {
                     Err(err) => {
                         if let Some(cb) = &on_claim_uid_selected {
                             cb(&claim_uid);
+                        }
+                        if warm_attach_volumes
+                            && crate::hosted_guest_launcher::has_aborted_teardown(
+                                &self.aborted_launch_teardowns,
+                                &spec.vm_id,
+                            )
+                        {
+                            return Err(err);
                         }
                         tracing::warn!(
                             vm_id = %spec.vm_id,
@@ -8162,7 +8415,15 @@ impl VmmBackend for HostedGuestVmmBackend {
         .await
         {
             Ok(None) => {
-                let status = child.wait().await.ok();
+                let wait_res = child.wait().await;
+                if sync_stop_on_err && wait_res.is_err() {
+                    crate::hosted_guest_launcher::record_unconfirmed_aborted_teardown(
+                        &self.aborted_launch_teardowns,
+                        &spec.vm_id,
+                        "cold-boot supervisor wait failed after early EOF".to_owned(),
+                    );
+                }
+                let status = wait_res.ok();
                 return Err(WorkerError::Vmm(format!(
                     "hosted supervisor for {} exited before ready (status: {status:?})",
                     spec.vm_id
@@ -8171,7 +8432,15 @@ impl VmmBackend for HostedGuestVmmBackend {
             Ok(Some(reply)) => reply,
             Err(err) => {
                 if sync_stop_on_err {
-                    stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await;
+                    if !stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await {
+                        crate::hosted_guest_launcher::record_unconfirmed_aborted_teardown(
+                            &self.aborted_launch_teardowns,
+                            &spec.vm_id,
+                            format!(
+                                "cold-boot supervisor stop unconfirmed after read error: {err}"
+                            ),
+                        );
+                    }
                 } else {
                     stop_supervisor_child(child).await;
                 }
@@ -8187,7 +8456,15 @@ impl VmmBackend for HostedGuestVmmBackend {
                 tokens_ack,
             } => (pid, api_socket, vsock_socket, tokens_ack),
             HostedSupervisorReply::Error { message } => {
-                let _ = child.wait().await;
+                if sync_stop_on_err && child.wait().await.is_err() {
+                    crate::hosted_guest_launcher::record_unconfirmed_aborted_teardown(
+                        &self.aborted_launch_teardowns,
+                        &spec.vm_id,
+                        format!("cold-boot supervisor wait failed after boot error: {message}"),
+                    );
+                } else if !sync_stop_on_err {
+                    let _ = child.wait().await;
+                }
                 return Err(WorkerError::Vmm(format!(
                     "boot hosted guest {}: {message}",
                     spec.vm_id
@@ -8195,7 +8472,14 @@ impl VmmBackend for HostedGuestVmmBackend {
             }
             _ => {
                 if sync_stop_on_err {
-                    stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await;
+                    if !stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await {
+                        crate::hosted_guest_launcher::record_unconfirmed_aborted_teardown(
+                            &self.aborted_launch_teardowns,
+                            &spec.vm_id,
+                            "cold-boot supervisor stop unconfirmed after unexpected reply"
+                                .to_owned(),
+                        );
+                    }
                 } else {
                     stop_supervisor_child(child).await;
                 }
@@ -8219,7 +8503,15 @@ impl VmmBackend for HostedGuestVmmBackend {
             Ok(paths) => paths,
             Err(err) => {
                 if sync_stop_on_err {
-                    stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await;
+                    if !stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await {
+                        crate::hosted_guest_launcher::record_unconfirmed_aborted_teardown(
+                            &self.aborted_launch_teardowns,
+                            &spec.vm_id,
+                            format!(
+                                "cold-boot supervisor stop unconfirmed after validate_supervisor_ready error: {err}"
+                            ),
+                        );
+                    }
                 } else {
                     stop_supervisor_child(child).await;
                 }
@@ -8531,28 +8823,57 @@ impl VmmBackend for HostedGuestVmmBackend {
             .as_ref()
             .map(|a| a.child.holder_metadata().is_some())
             .or_else(|| adopted.as_ref().map(|_| true));
+        let mut teardown_ok = true;
         if let Some(active) = active {
             // If persistent volumes are attached, cleanly sync and unmount them
-            // inside the guest before issuing `vm.shutdown` so immediate
-            // reattach observes clean ext4 state (#8109).
-            if active.has_attached_volumes {
-                active
-                    .live
-                    .detach_volumes_best_effort(crate::hosted_guest_sleep::DETACH_VOLUMES_TIMEOUT)
+            // inside the guest before fast `vm.shutdown` so immediate reattach
+            // observes clean ext4 state (#8109). If guest detach fails or times
+            // out, skip `request_destroy` + immediate `vm.shutdown` and fall
+            // back to a graceful supervisor stop so guest ACPI poweroff flushes
+            // and unmounts every ext4 filesystem instead of dropping dirty RAM.
+            let fast_destroy = if active.has_attached_volumes {
+                matches!(
+                    active
+                        .live
+                        .detach_volumes_best_effort(
+                            crate::hosted_guest_sleep::DETACH_VOLUMES_TIMEOUT,
+                        )
+                        .await,
+                    crate::hosted_guest_sleep::DetachVolumesOutcome::Detached
+                )
+            } else {
+                true
+            };
+            if fast_destroy {
+                // Destroy permanently discards guest state: tell the supervisor
+                // to skip guest ACPI poweroff and hibernation, issue a clean
+                // Cloud Hypervisor vm.shutdown + vmm.shutdown so KVM fds close
+                // in userspace, and allow a bounded SIGTERM grace window before
+                // SIGKILL (and cgroup.kill immediately after).
+                active.live.request_destroy().await;
+                crate::vmm_teardown::shutdown_ch_api_cleanly(
+                    &handle.api_socket,
+                    crate::vmm_teardown::CH_SHUTDOWN_API_TIMEOUT,
+                )
+                .await;
+                teardown_ok =
+                    stop_supervisor_child_with_timeout(active.child, SUPERVISOR_DESTROY_TIMEOUT)
+                        .await;
+            } else {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    "guest detach_volumes did not confirm clean unmount; falling back to graceful supervisor stop to preserve persistent volume data"
+                );
+                teardown_ok =
+                    stop_supervisor_child_with_timeout(active.child, SUPERVISOR_STOP_TIMEOUT).await;
+                if !teardown_ok {
+                    crate::vmm_teardown::shutdown_ch_api_cleanly(
+                        &handle.api_socket,
+                        crate::vmm_teardown::CH_SHUTDOWN_API_TIMEOUT,
+                    )
                     .await;
+                }
             }
-            // Destroy permanently discards guest state: tell the supervisor to
-            // skip guest ACPI poweroff and hibernation, issue a clean Cloud
-            // Hypervisor vm.shutdown + vmm.shutdown so KVM fds close in
-            // userspace, and allow a bounded SIGTERM grace window before
-            // SIGKILL (and cgroup.kill immediately after).
-            active.live.request_destroy().await;
-            crate::vmm_teardown::shutdown_ch_api_cleanly(
-                &handle.api_socket,
-                crate::vmm_teardown::CH_SHUTDOWN_API_TIMEOUT,
-            )
-            .await;
-            stop_supervisor_child_with_timeout(active.child, SUPERVISOR_DESTROY_TIMEOUT).await;
             active.live.finish_reader().await;
         } else if let Some(adopted) = adopted
             && let Some(holder) = self.holder.as_ref()
@@ -8568,6 +8889,11 @@ impl VmmBackend for HostedGuestVmmBackend {
             holder
                 .teardown_vm_async(holder_id, Some(timeout_ms))
                 .await?;
+        }
+        if !teardown_ok {
+            return Err(WorkerError::Vmm(format!(
+                "failed to confirm hosted guest supervisor exit while destroying {vm_id}"
+            )));
         }
         // Remove the per-UID socket root synchronously after the supervisor
         // exits and before `destroy` returns so the UID slot is never recycled

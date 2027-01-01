@@ -1003,11 +1003,29 @@ fn extract_body_preview(raw: &[u8]) -> String {
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map_or(&[][..], |idx| &raw[idx + 4..]);
-    String::from_utf8_lossy(body)
-        .trim()
-        .chars()
-        .take(256)
-        .collect()
+    let prefix = &body[..body.len().min(256)];
+    let raw_str = String::from_utf8_lossy(prefix);
+    let mut out = String::with_capacity(raw_str.len());
+    let mut prev_space = true;
+    for ch in raw_str.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else if body.len() > 256 {
+        format!("{trimmed}...")
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -1529,6 +1547,47 @@ mod tests {
         assert!(
             err.to_string().contains("ready_fd"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ch_api_non_2xx_error_includes_sanitized_body_without_control_chars() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("ch-err-sanitize.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind mock ch.sock");
+
+        let payload =
+            b"Error adding disk:\n\tResource temporarily unavailable\x1b[31m (os error 11)";
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0_u8; 4096];
+            let _ = conn.read(&mut buf).await.expect("read request");
+            let resp = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            conn.write_all(resp.as_bytes())
+                .await
+                .expect("write headers");
+            conn.write_all(payload).await.expect("write body");
+            conn.flush().await.expect("flush body");
+        });
+
+        let err = vm_pause(&sock_path)
+            .await
+            .expect_err("HTTP 500 must fail with sanitized body");
+        server.await.expect("server");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("/api/v1/vm.pause returned HTTP 500:")
+                && rendered.contains(
+                    "Error adding disk: Resource temporarily unavailable [31m (os error 11)"
+                ),
+            "unexpected sanitized CH API error: {rendered}"
+        );
+        assert!(
+            !rendered.chars().any(char::is_control),
+            "sanitized error must contain no control characters: {rendered:?}"
         );
     }
 }

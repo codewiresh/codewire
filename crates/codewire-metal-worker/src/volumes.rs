@@ -509,11 +509,11 @@ impl VolumeStore {
 
         // Hold the attachment mutex across ensure, symlink validation, chmod,
         // chown, and attachment insertion so concurrent attaches or deletes
-        // cannot race on file existence or ownership.
+        // cannot race on file existence or ownership. Reject any volume that
+        // already has an active attachment — including a retry for the same
+        // `vm_id` while a previous launch's dying VMM still holds the lock.
         let mut attached = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(existing) = attached.get(volume_id)
-            && existing.vm_id != vm_id
-        {
+        if let Some(existing) = attached.get(volume_id) {
             return Err(WorkerError::Conflict(format!(
                 "volume {volume_id} is already attached to vm {}",
                 existing.vm_id
@@ -975,5 +975,66 @@ mod tests {
             .unwrap();
         assert_eq!(attached.volume_id, "vol-adopt-a");
         store.detach_all_for_vm("vm-other");
+    }
+
+    #[test]
+    fn attach_for_vm_rejects_duplicate_attach_for_same_vm_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VolumeStore::new(tmp.path(), None).unwrap();
+        let vm_dir = tmp.path().join("vm-same");
+        fs::create_dir_all(&vm_dir).unwrap();
+
+        store
+            .attach_for_vm(
+                "sandbox-retry",
+                &vm_dir,
+                0,
+                "vol-retry",
+                "org-1",
+                1,
+                "CWVOL0",
+                "/mnt/data",
+                false,
+                200_000,
+                200_000,
+            )
+            .expect("initial attach succeeds");
+
+        // A retry with the exact same vm_id while the previous launch's lock is
+        // still held (e.g. pending/failed async teardown) must be rejected.
+        assert!(matches!(
+            store.attach_for_vm(
+                "sandbox-retry",
+                &vm_dir,
+                0,
+                "vol-retry",
+                "org-1",
+                1,
+                "CWVOL0",
+                "/mnt/data",
+                false,
+                200_001,
+                200_001,
+            ),
+            Err(WorkerError::Conflict(_))
+        ));
+
+        store.detach_all_for_vm("sandbox-retry");
+        store
+            .attach_for_vm(
+                "sandbox-retry",
+                &vm_dir,
+                0,
+                "vol-retry",
+                "org-1",
+                1,
+                "CWVOL0",
+                "/mnt/data",
+                false,
+                200_001,
+                200_001,
+            )
+            .expect("re-attach succeeds once prior lock is explicitly released");
+        store.detach_all_for_vm("sandbox-retry");
     }
 }

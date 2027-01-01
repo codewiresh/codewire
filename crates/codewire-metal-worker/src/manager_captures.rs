@@ -1536,7 +1536,7 @@ impl MetalVmManager {
             {
                 let weight = record.resources.vcpus.saturating_mul(100).clamp(1, 10_000);
                 if let Err(err) = self.cgroups.set_cpu_weight(&adopted, weight) {
-                    let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
+                    guard.rollback_launched_vmm().await;
                     let _ = self.cgroups.destroy(&adopted);
                     return Err(err);
                 }
@@ -1591,7 +1591,7 @@ impl MetalVmManager {
                 .vsock_socket(&vm_id)
                 .map_or(uid_slot.uid, |(_, _, uid)| uid);
             if let Err(err) = crate::fs_guard::verify_pid_uid(vmm_handle.pid, expected_uid) {
-                let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
+                guard.rollback_launched_vmm().await;
                 return Err(err);
             }
         }
@@ -1601,18 +1601,18 @@ impl MetalVmManager {
             if let Some(supervisor_pid) = self.vmm.supervisor_pid(&vm_id)
                 && let Err(err) = self.cgroups.attach_process_tree(&cgroup, supervisor_pid)
             {
-                let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
+                guard.rollback_launched_vmm().await;
                 return Err(err);
             }
             for aux_pid in self.vmm.auxiliary_supervisor_pids(&vm_id) {
                 if let Err(err) = self.cgroups.attach_process_tree(&cgroup, aux_pid) {
-                    let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
+                    guard.rollback_launched_vmm().await;
                     return Err(err);
                 }
             }
 
             if let Err(err) = self.cgroups.attach_pid(&cgroup, vmm_handle.pid) {
-                let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
+                guard.rollback_launched_vmm().await;
                 return Err(err);
             }
         }
@@ -1660,7 +1660,7 @@ impl MetalVmManager {
         }
 
         if let Err(err) = self.attach_vm_net_egress_kernel_tap(&vm_id) {
-            let _ = self.vmm.destroy(&vm_id, &vmm_handle).await;
+            guard.rollback_launched_vmm().await;
             return Err(err);
         }
 

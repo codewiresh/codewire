@@ -3504,3 +3504,358 @@ async fn contract_l_adopted_warm_standby_preserves_standby_uid_reserves_verifies
         "legacy adopted regular uid_slot 12 must release cleanly on VM deletion"
     );
 }
+
+/// Contract (m): cancelling `create_vm` mid-launch with an attached volume MUST
+/// hold BOTH the per-`vm_id` provisioning slot AND the `VolumeStore` lock until
+/// the dying VMM's aborted-launch teardown confirms exit, blocking an immediate
+/// same-`vm_id` retry (such as a fallback from inline create to cold boot)
+/// from racing on the canonical volume file or flock.
+#[tokio::test]
+async fn contract_m_cancelled_launch_keeps_provisioning_slot_and_volume_lock_until_dying_vmm_exits()
+{
+    use crate::hosted_guest_launcher::AbortedLaunchTeardownMap;
+    use crate::vmm::AbortedLaunchTeardownResult;
+
+    struct BlockingAbortedLaunchVmm {
+        entered_launch: Arc<tokio::sync::Notify>,
+        teardown_tx: Mutex<Option<tokio::sync::oneshot::Sender<AbortedLaunchTeardownResult>>>,
+        teardowns: AbortedLaunchTeardownMap,
+        allow_second_launch: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl VmmBackend for BlockingAbortedLaunchVmm {
+        async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+            if self
+                .allow_second_launch
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Ok(VmmHandle {
+                    pid: 44_444,
+                    api_socket: spec.vm_state_dir.join("ch.sock"),
+                });
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *self.teardown_tx.lock().unwrap() = Some(tx);
+            self.teardowns
+                .lock()
+                .unwrap()
+                .entry(spec.vm_id.clone())
+                .or_default()
+                .push(rx);
+            self.entered_launch.notify_one();
+            std::future::pending::<Result<VmmHandle, WorkerError>>().await
+        }
+        async fn stop(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn destroy(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn pause(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn resume(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn snapshot(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _snapshot_dir: &Path,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn resize(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _desired_vcpus: Option<u32>,
+            _desired_memory_mib: Option<u32>,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn send_migration(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _destination: &MigrationTransportUrl,
+        ) -> Result<MigrationTransferStats, WorkerError> {
+            Ok(MigrationTransferStats {
+                bytes_transferred: 0,
+                transfer_duration_ms: 0,
+                sparse_pagemap_enabled: false,
+            })
+        }
+        async fn receive_migration(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _receiver_url: &MigrationTransportUrl,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+            Ok(false)
+        }
+        fn take_aborted_launch_teardown(
+            &self,
+            vm_id: &str,
+        ) -> Vec<tokio::sync::oneshot::Receiver<AbortedLaunchTeardownResult>> {
+            self.teardowns
+                .lock()
+                .unwrap()
+                .remove(vm_id)
+                .unwrap_or_default()
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kernel_path = dir.path().join("vmlinux");
+    std::fs::write(&kernel_path, b"fake-kernel").expect("write fake kernel");
+    let state_root = dir.path().join("state-m");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let vmm = Arc::new(BlockingAbortedLaunchVmm {
+        entered_launch: Arc::clone(&entered),
+        teardown_tx: Mutex::new(None),
+        teardowns: Arc::default(),
+        allow_second_launch: std::sync::atomic::AtomicBool::new(false),
+    });
+    let manager = Arc::new(
+        MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-contract-m".to_owned(),
+                state_root: state_root.clone(),
+                kernel_path,
+                snapshot_root: dir.path().join("snapshots-m"),
+                total_vcpus: 16,
+                total_memory_mib: 32_768,
+                max_vms: 4,
+                uid_base: 230_000,
+            },
+            Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::clone(&vmm) as Arc<dyn VmmBackend>,
+        )
+        .expect("manager m"),
+    );
+
+    let vm_id = "sandbox-contract-m";
+    let vol_id = "vol-contract-m";
+    let make_req = || crate::types::CreateVmRequest {
+        vm_id: vm_id.to_owned(),
+        environment_id: "env-contract-m".to_owned(),
+        organization_id: "org-test".to_owned(),
+        claim_uid: "33333333-3333-3333-3333-333333333333".to_owned(),
+        operation_generation: 1,
+        resources: VmResources {
+            vcpus: 1,
+            memory_mib: 1_024,
+            disk_gib: 32,
+        },
+        launch_mode: LaunchMode::ColdBoot,
+        daemon_token: "daemon-tok-m".to_owned(),
+        egress_token: "egress-tok-m".to_owned(),
+        sandbox_api_token: None,
+        image_digest: None,
+        image_ref: None,
+        virtual_ip: None,
+        tenant_vni: None,
+        migration_epoch: None,
+        inline_binding: None,
+        dedicated_cpu: false,
+        confidential: None,
+        nested_kvm: false,
+        volumes: vec![crate::types::VmVolumeAttachment {
+            volume_id: vol_id.to_owned(),
+            size_gib: 1,
+            mount_path: "/mnt/data".to_owned(),
+            serial: "CWVOL0".to_owned(),
+            read_only: false,
+        }],
+        vmm_backend: Default::default(),
+    };
+
+    let mgr_bg = Arc::clone(&manager);
+    let req_1 = make_req();
+    let mut handle = tokio::spawn(async move { mgr_bg.create_vm(req_1).await });
+    tokio::select! {
+        _ = entered.notified() => {}
+        res = &mut handle => {
+            panic!("attempt 1 exited before entering VMM launch: {res:?}");
+        }
+    }
+
+    // Cancel attempt 1 mid-launch while its dying VMM teardown is still pending.
+    handle.abort();
+    let _ = handle.await;
+    tokio::task::yield_now().await;
+
+    // While the dying VMM has not yet confirmed exit, an immediate same-vm_id
+    // retry MUST be rejected with AlreadyExists (provisioning slot held) AND a
+    // peer VM requesting the same volume MUST be rejected with Conflict
+    // (VolumeStore lock held).
+    assert!(
+        manager.volumes.has_attached_volumes_for_vm(vm_id),
+        "VolumeStore lock must remain held while aborted-launch teardown is pending"
+    );
+    vmm.allow_second_launch
+        .store(true, std::sync::atomic::Ordering::Release);
+    let retry_while_dying = manager.create_vm(make_req()).await;
+    assert!(
+        matches!(retry_while_dying, Err(WorkerError::AlreadyExists(_))),
+        "same-vm_id retry while dying VMM is still running must get AlreadyExists, got: {retry_while_dying:?}"
+    );
+    let mut peer_req = make_req();
+    peer_req.vm_id = "sandbox-contract-m-peer".to_owned();
+    let peer_while_dying = manager.create_vm(peer_req).await;
+    assert!(
+        matches!(peer_while_dying, Err(WorkerError::Conflict(_))),
+        "peer VM attaching same volume while dying VMM is still running must get Conflict, got: {peer_while_dying:?}"
+    );
+
+    // Confirm dying VMM exit -> deferred rollback releases VolumeStore lock and
+    // provisioning slot so the retry succeeds cleanly.
+    let tx = vmm
+        .teardown_tx
+        .lock()
+        .unwrap()
+        .take()
+        .expect("teardown sender");
+    tx.send(Ok(())).expect("signal teardown complete");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while manager.volumes.has_attached_volumes_for_vm(vm_id) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for VolumeStore lock release after dying VMM exited"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Retry with the exact same vm_id + volume_id now succeeds cleanly.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match manager.create_vm(make_req()).await {
+            Ok(rec) => {
+                assert_eq!(rec.vm_id, vm_id);
+                break;
+            }
+            Err(WorkerError::AlreadyExists(_) | WorkerError::Conflict(_))
+                if Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            other => panic!("expected retry after dying VMM exit to succeed, got: {other:?}"),
+        }
+    }
+    manager.destroy_vm(vm_id).await.expect("cleanup vm");
+}
+
+/// Contract (n): an explicit post-launch error in `create_vm` (e.g. fail-closed
+/// kernel TC attach after `vmm.launch()` succeeds) MUST synchronously tear down
+/// the VMM, remove `ShardSlot::Launching`, and release the `VolumeStore` lock
+/// before returning `Err`, so an immediate `get_vm` observes `NotFound` and an
+/// immediate retry with the same volume succeeds without racing background drop
+/// tasks.
+#[tokio::test]
+async fn contract_n_explicit_post_launch_error_rolls_back_slot_and_volume_synchronously() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kernel_path = dir.path().join("vmlinux");
+    std::fs::write(&kernel_path, b"fake-kernel").expect("write fake kernel");
+
+    let tc = Arc::new(crate::net_egress::InMemoryTcBackend::new());
+    tc.set_fail_install(Some("CAP_NET_ADMIN missing".to_owned()));
+    let shaper = Arc::new(
+        crate::net_egress::NetworkEgressShaper::new(
+            crate::net_egress::NetworkEgressConfig {
+                limits: crate::net_egress::NetworkEgressLimits::default(),
+                fail_closed: true,
+                enabled: true,
+            },
+            Arc::clone(&tc) as Arc<dyn crate::net_egress::TcQdiscBackend>,
+        )
+        .expect("shaper"),
+    );
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    vmm.set_tap_interface(
+        "sandbox-contract-n",
+        crate::vmm::VmTapInterface::IfIndex(99),
+    );
+    let manager = MetalVmManager::new(
+        WorkerConfig {
+            node_name: "metal-contract-n".to_owned(),
+            state_root: dir.path().join("state-n"),
+            snapshot_root: dir.path().join("snapshots-n"),
+            kernel_path,
+            total_vcpus: 16,
+            total_memory_mib: 32_768,
+            max_vms: 4,
+            uid_base: 231_000,
+        },
+        Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        vmm,
+    )
+    .expect("manager n")
+    .with_net_egress_shaper(shaper);
+
+    let vm_id = "sandbox-contract-n";
+    let vol_id = "vol-contract-n";
+    let make_req = || crate::types::CreateVmRequest {
+        vm_id: vm_id.to_owned(),
+        environment_id: "env-contract-n".to_owned(),
+        organization_id: "org-test".to_owned(),
+        claim_uid: "44444444-4444-4444-4444-444444444444".to_owned(),
+        operation_generation: 1,
+        resources: VmResources {
+            vcpus: 1,
+            memory_mib: 1_024,
+            disk_gib: 32,
+        },
+        launch_mode: LaunchMode::ColdBoot,
+        daemon_token: "daemon-tok-n".to_owned(),
+        egress_token: "egress-tok-n".to_owned(),
+        sandbox_api_token: None,
+        image_digest: None,
+        image_ref: None,
+        virtual_ip: None,
+        tenant_vni: None,
+        migration_epoch: None,
+        inline_binding: None,
+        dedicated_cpu: false,
+        confidential: None,
+        nested_kvm: false,
+        volumes: vec![crate::types::VmVolumeAttachment {
+            volume_id: vol_id.to_owned(),
+            size_gib: 1,
+            mount_path: "/mnt/data".to_owned(),
+            serial: "CWVOL0".to_owned(),
+            read_only: false,
+        }],
+        vmm_backend: Default::default(),
+    };
+
+    let err = manager.create_vm(make_req()).await.unwrap_err();
+    assert!(err.to_string().contains("CAP_NET_ADMIN"));
+    // Without yielding or sleeping: shard slot, volume lock, and capacity must
+    // already be released synchronously before create_vm returned Err.
+    assert!(
+        manager.get_vm(vm_id).is_err(),
+        "get_vm immediately after post-launch Err must return NotFound"
+    );
+    assert!(
+        !manager.volumes.has_attached_volumes_for_vm(vm_id),
+        "VolumeStore lock must be released synchronously on clean post-launch Err rollback"
+    );
+    assert_eq!(manager.capacity().active_vms, 0);
+
+    // Clear the fail-closed error and verify an immediate retry succeeds.
+    tc.set_fail_install(None);
+    let rec = manager
+        .create_vm(make_req())
+        .await
+        .expect("immediate retry after clean post-launch rollback must succeed");
+    assert_eq!(rec.vm_id, vm_id);
+    manager.destroy_vm(vm_id).await.expect("cleanup vm");
+}

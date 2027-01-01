@@ -31,6 +31,8 @@ const PROBE_BYTES: usize = 2048;
 
 /// Linux `BLKGETSIZE64` ioctl (`_IOR(0x12, 114, size_t)`).
 const BLKGETSIZE64: libc::Ioctl = 0x8008_1272u32 as libc::Ioctl;
+/// Linux `BLKFLSBUF` ioctl (`_IO(0x12, 97)`) to flush block device buffers.
+const BLKFLSBUF: libc::Ioctl = 0x0000_1261u32 as libc::Ioctl;
 /// Linux `open_tree(2)` flags for cloning an existing mount into a detached fd.
 const OPEN_TREE_CLONE: libc::c_uint = 1;
 const OPEN_TREE_CLOEXEC: libc::c_uint = libc::O_CLOEXEC as libc::c_uint;
@@ -274,6 +276,7 @@ pub(super) fn mount_hosted_volumes(mounts: &[HostedVolumeMount], uid: u32, gid: 
                 .with_context(|| format!("chown freshly formatted volume {} root", spec.serial))?;
             fs::set_permissions(target_path, fs::Permissions::from_mode(0o755))
                 .with_context(|| format!("chmod freshly formatted volume {} root", spec.serial))?;
+            let _ = sync_filesystem_path(target_path);
         }
 
         mounted.push(MountedVolume {
@@ -378,6 +381,7 @@ pub(super) fn hotplug_attach_volumes(
                 fs::set_permissions(target_path, fs::Permissions::from_mode(0o755)).with_context(
                     || format!("chmod freshly formatted volume {} root", spec.serial),
                 )?;
+                let _ = sync_filesystem_path(target_path);
             }
 
             if let Err(err) =
@@ -446,26 +450,72 @@ pub(super) fn hotplug_detach_volumes(serials: &[String]) -> Result<()> {
         return Ok(());
     }
 
-    // Flush dirty ext4 buffers before unmounting so immediate reattach observes
-    // every committed write without journal replay.
-    // SAFETY: `sync(2)` takes no arguments and is always safe to call.
-    unsafe {
-        libc::sync();
-    }
-
+    // Flush only each mounted persistent volume via `syncfs(2)` rather than
+    // global `sync(2)`, so volume teardown never stalls behind unrelated
+    // `/state` `resize2fs` or Docker background writeback, then unmount both
+    // container and host mountpoints and flush the underlying virtio-blk device.
     let init_pid = super::shutdown::container_init_pid();
     for vol in targets.into_iter().rev() {
+        let mount_fd = open_directory_fd(Path::new(&vol.source_path)).ok();
+        if let Some(ref fd) = mount_fd {
+            let _ = syncfs_fd(fd);
+        }
         if let Some(pid) = init_pid {
             let _ = invoke_unmount_volume_in_ns(pid, &vol.mount_path);
         }
+        if let Some(fd) = mount_fd {
+            let _ = syncfs_fd(&fd);
+            drop(fd);
+        }
         let _ = umount_path(&vol.source_path);
+        let _ = flush_block_device(&vol.device_path);
     }
+    Ok(())
+}
 
-    // Final sync after unmount so all block-layer writes are flushed.
-    // SAFETY: `sync(2)` takes no arguments and is always safe to call.
-    unsafe {
-        libc::sync();
+fn open_directory_fd(path: &Path) -> Result<OwnedFd> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("open mounted volume dir {} for syncfs", path.display()))?;
+    Ok(OwnedFd::from(file))
+}
+
+fn syncfs_fd(fd: &OwnedFd) -> Result<()> {
+    // SAFETY: `fd` is a valid open file descriptor for a mounted filesystem.
+    if unsafe { libc::syncfs(fd.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("syncfs on persistent volume");
     }
+    Ok(())
+}
+
+fn sync_filesystem_path(path: &Path) -> Result<()> {
+    let fd = open_directory_fd(path)?;
+    syncfs_fd(&fd)
+}
+
+fn flush_block_device(device_path: &Path) -> Result<()> {
+    let file = OpenOptions::new()
+        .read(true)
+        .open(device_path)
+        .with_context(|| {
+            format!(
+                "open volume block device {} for flush",
+                device_path.display()
+            )
+        })?;
+    // SAFETY: `BLKFLSBUF` takes no pointer argument and flushes kernel block
+    // buffers on a valid open block device descriptor.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKFLSBUF, 0) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = file.sync_all();
+        return Err(err).with_context(|| format!("BLKFLSBUF on {}", device_path.display()));
+    }
+    file.sync_all()
+        .with_context(|| format!("fsync volume block device {}", device_path.display()))?;
     Ok(())
 }
 
@@ -524,8 +574,21 @@ fn umount_path(path: &str) -> Result<()> {
     if err.raw_os_error() == Some(libc::EINVAL) || err.raw_os_error() == Some(libc::ENOENT) {
         return Ok(());
     }
-    // Fallback to lazy detach if a lingering process holds an open fd during
-    // teardown; `sync()` has already flushed dirty buffers.
+    // If a lingering process holds an open fd during teardown, remount
+    // read-only and syncfs first so ext4 commits a clean journal/superblock
+    // before detaching the mountpoint.
+    // SAFETY: `target` is a valid NUL-terminated C string; `MS_REMOUNT | MS_RDONLY`
+    // accepts NULL source, fstype, and data pointers on Linux.
+    let _ = unsafe {
+        libc::mount(
+            std::ptr::null(),
+            target.as_ptr(),
+            std::ptr::null(),
+            libc::MS_REMOUNT | libc::MS_RDONLY,
+            std::ptr::null(),
+        )
+    };
+    let _ = sync_filesystem_path(Path::new(path));
     // SAFETY: `target` is a valid NUL-terminated C string.
     let rc_detach = unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
     if rc_detach == 0 {
@@ -786,5 +849,15 @@ mod tests {
                 | MOUNT_ATTR_RDONLY
         );
         assert_eq!(ro.attr_clr, MOUNT_ATTR__ATIME);
+    }
+
+    #[test]
+    fn sync_filesystem_path_succeeds_on_real_directory_and_rejects_missing_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        sync_filesystem_path(dir.path()).expect("syncfs on real directory should succeed");
+        assert!(
+            sync_filesystem_path(&dir.path().join("does-not-exist")).is_err(),
+            "syncfs on missing path must fail"
+        );
     }
 }

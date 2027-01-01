@@ -360,6 +360,106 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
         }
     }
 
+    /// Synchronously tears down a launched VMM and its holder/cgroup state on
+    /// an explicit post-launch `Err` return before dropping the guard, so
+    /// callers immediately observe completed rollback (shard slot removed,
+    /// `VolumeStore` lock and UID slot released or quarantined) when
+    /// `create_vm` returns `Err`.
+    ///
+    /// Cancel-safe: fields on `self` are only cleared after every `.await`
+    /// completes, so async cancellation mid-rollback still falls through to
+    /// `ProvisioningGuard::drop`'s deferred fenced teardown.
+    pub(crate) async fn rollback_launched_vmm(&mut self) {
+        let Some(vmm_handle) = self.launched_vmm.clone() else {
+            return;
+        };
+        let (holder, vmm, cgroups, holder_teardown_id) = {
+            let manager = self.manager.borrow();
+            let holder_teardown_id = self
+                .holder_vm_id
+                .clone()
+                .or_else(|| {
+                    manager
+                        .vmm
+                        .holder_vm_metadata(&self.vm_id)
+                        .and_then(|m| m.holder_vm_id)
+                })
+                .unwrap_or_else(|| self.vm_id.clone());
+            (
+                manager.holder.as_ref().map(Arc::clone),
+                Arc::clone(&manager.vmm),
+                Arc::clone(&manager.cgroups),
+                holder_teardown_id,
+            )
+        };
+        let holder_teardown_ok = if let Some(holder) = holder {
+            match holder
+                .teardown_vm_async(holder_teardown_id.clone(), Some(0))
+                .await
+            {
+                Ok(_) => true,
+                Err(err) => {
+                    tracing::error!(
+                        vm_id = %self.vm_id,
+                        holder_vm_id = %holder_teardown_id,
+                        error = %err,
+                        "holder TeardownVm failed during post-launch rollback; quarantining UID slot and retaining volume lock"
+                    );
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        let vmm_destroy_ok = match vmm.destroy(&self.vm_id, &vmm_handle).await {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::error!(
+                    vm_id = %self.vm_id,
+                    error = %err,
+                    "vmm.destroy failed during post-launch rollback; quarantining UID slot and retaining volume lock"
+                );
+                false
+            }
+        };
+        let cgroup_destroyed = if let Some(cgroup) = self.cgroup.clone() {
+            let cg_path = cgroup.path.clone();
+            let vm_id_bg = self.vm_id.clone();
+            tokio::task::spawn_blocking(move || match cgroups.destroy(&cgroup) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::error!(
+                        vm_id = %vm_id_bg,
+                        cgroup = %cg_path.display(),
+                        error = %err,
+                        "cgroup teardown failed during post-launch rollback; quarantining UID slot and retaining volume lock"
+                    );
+                    false
+                }
+            })
+            .await
+            .unwrap_or(false)
+        } else {
+            true
+        };
+        self.launched_vmm = None;
+        self.holder_vm_id = None;
+        self.cgroup = None;
+        let teardown_clean = holder_teardown_ok && vmm_destroy_ok && cgroup_destroyed;
+        let manager = self.manager.borrow();
+        let volumes =
+            std::mem::take(&mut self.volumes_attached).then_some(manager.volumes.as_ref());
+        let uid_slot = self.uid_slot.take();
+        finalize_rollback_isolation_resources(
+            &self.vm_id,
+            teardown_clean,
+            volumes,
+            manager.vmm.as_ref(),
+            &manager.uid_pool,
+            uid_slot,
+        );
+    }
+
     pub(crate) fn defuse(mut self) {
         if let Some((key, credit_mib)) = self.warm_standby_credit.take() {
             self.manager
@@ -517,6 +617,12 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                 let cgroup = self.cgroup.take();
                 let uid_slot = self.uid_slot.take();
                 let vm_id = self.vm_id.clone();
+                let deferred_slot = std::mem::take(&mut self.slot_reserved).then(|| {
+                    (
+                        Arc::clone(manager.shard_for(&self.vm_id)),
+                        Arc::clone(&manager.control_manifests),
+                    )
+                });
                 rt.spawn(async move {
                     let holder_teardown_ok = if let Some(holder) = holder {
                         match holder
@@ -537,7 +643,17 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                     } else {
                         true
                     };
-                    let _ = vmm.destroy(&vm_id, &vmm_handle).await;
+                    let vmm_destroy_ok = match vmm.destroy(&vm_id, &vmm_handle).await {
+                        Ok(()) => true,
+                        Err(err) => {
+                            tracing::error!(
+                                vm_id = %vm_id,
+                                error = %err,
+                                "vmm.destroy failed during provisioning rollback; quarantining UID slot and retaining volume lock"
+                            );
+                            false
+                        }
+                    };
                     let cgroup_destroyed = if let Some(cgroup) = cgroup {
                         let cgroups_bg = Arc::clone(&cgroups);
                         let cg_path = cgroup.path.clone();
@@ -559,7 +675,7 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                     } else {
                         true
                     };
-                    let teardown_clean = holder_teardown_ok && cgroup_destroyed;
+                    let teardown_clean = holder_teardown_ok && vmm_destroy_ok && cgroup_destroyed;
                     finalize_rollback_isolation_resources(
                         &vm_id,
                         teardown_clean,
@@ -568,6 +684,16 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                         &uid_pool,
                         uid_slot,
                     );
+                    if let Some((shard, manifests)) = deferred_slot {
+                        let _ = manifests.remove(&vm_id);
+                        let mut guard = shard.lock().unwrap_or_else(PoisonError::into_inner);
+                        if matches!(
+                            guard.get(&vm_id),
+                            Some(ShardSlot::Provisioning | ShardSlot::Launching(_))
+                        ) {
+                            guard.remove(&vm_id);
+                        }
+                    }
                 });
             } else if let Some(holder) = manager.holder.as_ref()
                 && let Err(err) = holder.teardown_vm(&holder_teardown_id, Some(0))
@@ -593,6 +719,12 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                     let cgroup = self.cgroup.take();
                     let uid_slot = self.uid_slot.take();
                     let vm_id = self.vm_id.clone();
+                    let deferred_slot = std::mem::take(&mut self.slot_reserved).then(|| {
+                        (
+                            Arc::clone(manager.shard_for(&self.vm_id)),
+                            Arc::clone(&manager.control_manifests),
+                        )
+                    });
                     rt.spawn(async move {
                         let teardowns_confirmed = await_aborted_launch_teardowns(
                             &vm_id,
@@ -630,6 +762,16 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                             &uid_pool,
                             uid_slot,
                         );
+                        if let Some((shard, manifests)) = deferred_slot {
+                            let _ = manifests.remove(&vm_id);
+                            let mut guard = shard.lock().unwrap_or_else(PoisonError::into_inner);
+                            if matches!(
+                                guard.get(&vm_id),
+                                Some(ShardSlot::Provisioning | ShardSlot::Launching(_))
+                            ) {
+                                guard.remove(&vm_id);
+                            }
+                        }
                     });
                 } else {
                     sync_vmm_teardown_confirmed =
@@ -4327,10 +4469,18 @@ impl MetalVmManager {
         } else {
             true
         };
-        // Detach persistent volumes strictly AFTER VMM exit so Cloud
+        // Detach persistent volumes strictly AFTER confirmed VMM exit so Cloud
         // Hypervisor has released its `lock_granularity=full` file lock and
-        // flushed buffers before immediate reattach (#8109).
-        self.volumes.detach_all_for_vm(vm_id);
+        // flushed buffers before immediate reattach (#8109). Retain the lock if
+        // VMM teardown failed.
+        if vmm_destroyed {
+            self.volumes.detach_all_for_vm(vm_id);
+        } else {
+            tracing::error!(
+                vm_id = %vm_id,
+                "retaining VolumeStore lock after failed VMM teardown during destroy_vm"
+            );
+        }
         let cgroups = Arc::clone(&self.cgroups);
         let netns = Arc::clone(&self.netns);
         let dm_thin = self.dm_thin.clone();
@@ -4495,7 +4645,14 @@ impl MetalVmManager {
                 );
                 vmm_destroyed = false;
             }
-            self.volumes.detach_all_for_vm(vm_id);
+            if vmm_destroyed {
+                self.volumes.detach_all_for_vm(vm_id);
+            } else {
+                tracing::error!(
+                    vm_id = %vm_id,
+                    "retaining VolumeStore lock after failed VMM teardown during destroy_vm_async"
+                );
+            }
         }
 
         let manager = Arc::clone(self);
@@ -4512,7 +4669,14 @@ impl MetalVmManager {
                 );
                 vmm_destroyed = false;
             }
-            manager.volumes.detach_all_for_vm(&vm_id_owned);
+            if vmm_destroyed {
+                manager.volumes.detach_all_for_vm(&vm_id_owned);
+            } else {
+                tracing::error!(
+                    vm_id = %vm_id_owned,
+                    "retaining VolumeStore lock after failed async VMM teardown"
+                );
+            }
             let cgroups = Arc::clone(&manager.cgroups);
             let netns = Arc::clone(&manager.netns);
             let dm_thin = manager.dm_thin.clone();

@@ -77,6 +77,37 @@ const LAUNCHER_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) type AbortedLaunchTeardownMap =
     Arc<Mutex<HashMap<String, Vec<oneshot::Receiver<AbortedLaunchTeardownResult>>>>>;
 
+/// Record an unconfirmed synchronous teardown failure in `registry` so
+/// `ProvisioningGuard::drop` retains the `VolumeStore` lock and quarantines
+/// the VM's UID slot rather than assuming the dying VMM has exited.
+pub(crate) fn record_unconfirmed_aborted_teardown(
+    registry: &AbortedLaunchTeardownMap,
+    vm_id: &str,
+    reason: String,
+) {
+    let (tx, rx) = oneshot::channel();
+    let _ = tx.send(Err(AbortedLaunchTeardownError::HolderTeardownFailed {
+        holder_vm_id: vm_id.to_owned(),
+        reason,
+    }));
+    registry
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(vm_id.to_owned())
+        .or_default()
+        .push(rx);
+}
+
+/// Returns `true` when `registry` already contains an aborted/unconfirmed
+/// teardown entry for `vm_id`.
+pub(crate) fn has_aborted_teardown(registry: &AbortedLaunchTeardownMap, vm_id: &str) -> bool {
+    registry
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(vm_id)
+        .is_some_and(|list| !list.is_empty())
+}
+
 /// Standby resources that must be cleaned up if a claimed warm standby's
 /// `launch()` future is cancelled before commit or explicit teardown.
 pub(crate) struct StandbyAbortedCleanup {
@@ -85,6 +116,8 @@ pub(crate) struct StandbyAbortedCleanup {
     pub(crate) uid_pool: Arc<crate::uid_pool::UidPool>,
     pub(crate) standby_cgroup: Option<CgroupHandle>,
     pub(crate) cgroups: Option<Arc<dyn CgroupManager>>,
+    pub(crate) staged_volumes_guard:
+        Option<crate::hosted_guest_volumes::StagedWarmAttachVolumesGuard>,
 }
 
 pub(crate) struct AbortedLaunchBinding {
@@ -321,6 +354,13 @@ impl Drop for SupervisorChild {
                     {
                         teardown_result = Err(err);
                     }
+                    if child_stopped {
+                        if let Some(guard) = cleanup.staged_volumes_guard {
+                            guard.rollback_now();
+                        }
+                    } else if let Some(guard) = cleanup.staged_volumes_guard {
+                        guard.disarm();
+                    }
                     if child_stopped && cgroup_destroyed {
                         let owner_uid = cleanup.uid_slot.uid;
                         let engine_root = cleanup.engine_root;
@@ -364,6 +404,13 @@ impl Drop for SupervisorChild {
                     && let Err(err) = cgroup_result
                 {
                     teardown_result = Err(err);
+                }
+                if child_stopped {
+                    if let Some(guard) = cleanup.staged_volumes_guard {
+                        guard.rollback_now();
+                    }
+                } else if let Some(guard) = cleanup.staged_volumes_guard {
+                    guard.disarm();
                 }
                 if child_stopped && cgroup_destroyed {
                     // Best-effort cleanup of ephemeral standby runtime directory and UID socket root.
@@ -412,11 +459,41 @@ impl SupervisorChild {
         });
     }
 
+    /// Attach an armed warm-attach volume rollback guard to this uncommitted
+    /// standby so future cancellation unlinks/re-owns volumes strictly AFTER
+    /// the standby VMM has exited (`child_stopped`).
+    pub(crate) fn set_standby_volumes_guard(
+        &mut self,
+        guard: crate::hosted_guest_volumes::StagedWarmAttachVolumesGuard,
+    ) {
+        if let Some(cleanup) = self
+            .aborted_launch_binding
+            .as_mut()
+            .and_then(|binding| binding.standby_cleanup.as_mut())
+        {
+            cleanup.staged_volumes_guard = Some(guard);
+        }
+    }
+
+    /// Take the armed warm-attach volume rollback guard out of this standby's
+    /// aborted-launch cleanup (for explicit teardown or disarm on commit).
+    pub(crate) fn take_standby_volumes_guard(
+        &mut self,
+    ) -> Option<crate::hosted_guest_volumes::StagedWarmAttachVolumesGuard> {
+        self.aborted_launch_binding
+            .as_mut()
+            .and_then(|binding| binding.standby_cleanup.as_mut())
+            .and_then(|cleanup| cleanup.staged_volumes_guard.take())
+    }
+
     /// Disarm automatic drop teardown once this supervisor is committed into a
     /// live VM entry (which must survive graceful `cw-metal-worker` restart in
     /// holder mode) or explicitly stopped.
     pub(crate) fn disarm_drop_teardown(&mut self) {
         self.teardown_on_drop = false;
+        if let Some(guard) = self.take_standby_volumes_guard() {
+            guard.disarm();
+        }
         self.aborted_launch_binding = None;
     }
 
@@ -525,10 +602,16 @@ impl SupervisorChild {
             } => {
                 use std::os::unix::process::ExitStatusExt as _;
                 // Ensure the holder-owned process group is torn down when the
-                // caller awaits termination after an early boot failure.
-                let _ = holder
+                // caller awaits termination after an early boot failure, and
+                // propagate holder teardown errors so callers fail closed.
+                holder
                     .teardown_vm_async(holder_vm_id.clone(), Some(2_000))
-                    .await;
+                    .await
+                    .map_err(|err| {
+                        io::Error::other(format!(
+                            "holder TeardownVm failed for {holder_vm_id}: {err}"
+                        ))
+                    })?;
                 Ok(ExitStatus::from_raw(0))
             }
         }
@@ -1651,6 +1734,7 @@ mod tests {
                 uid_pool: Arc::clone(&uid_pool),
                 standby_cgroup: Some(standby_cgroup),
                 cgroups: Some(Arc::clone(&cgroups)),
+                staged_volumes_guard: None,
             }),
         );
 
@@ -1723,6 +1807,7 @@ mod tests {
                 uid_pool: Arc::clone(&uid_pool),
                 standby_cgroup: None,
                 cgroups: None,
+                staged_volumes_guard: None,
             }),
         );
 

@@ -124,8 +124,12 @@ pub enum ChApiError {
     Io,
     #[error("Cloud Hypervisor API returned a malformed or oversized response")]
     MalformedResponse,
-    #[error("Cloud Hypervisor API returned HTTP status {0}")]
-    HttpStatus(u16),
+    #[error("{}", format_http_status_error(.endpoint, *.status, .detail))]
+    HttpStatus {
+        endpoint: &'static str,
+        status: u16,
+        detail: String,
+    },
     #[error("Cloud Hypervisor API returned invalid JSON")]
     InvalidJson,
     #[error("Cloud Hypervisor unexpectedly accepted the forbidden disk probe")]
@@ -150,7 +154,7 @@ impl ChApiError {
             Self::RequestTimeout => "api_request_timeout",
             Self::Io => "api_io",
             Self::MalformedResponse => "api_malformed_response",
-            Self::HttpStatus(_) => "api_http_status",
+            Self::HttpStatus { .. } => "api_http_status",
             Self::InvalidJson => "api_invalid_json",
             Self::ForbiddenDiskAccepted => "api_forbidden_disk_accepted",
             Self::EncodeRequest => "api_encode_request",
@@ -247,7 +251,7 @@ impl ChApiClient {
             .request_within(Method::Put, Endpoint::VmSnapshot, &body, timeout)
             .await?;
         if !(200..300).contains(&response.status) {
-            return Err(ChApiError::HttpStatus(response.status));
+            return Err(http_status_error(Endpoint::VmSnapshot, &response));
         }
         Ok(())
     }
@@ -273,7 +277,7 @@ impl ChApiClient {
             .request_within(Method::Put, Endpoint::VmSendMigration, &body, timeout)
             .await?;
         if !(200..300).contains(&response.status) {
-            return Err(ChApiError::HttpStatus(response.status));
+            return Err(http_status_error(Endpoint::VmSendMigration, &response));
         }
         Ok(())
     }
@@ -296,7 +300,7 @@ impl ChApiClient {
             .request_within(Method::Put, Endpoint::VmReceiveMigration, &body, timeout)
             .await?;
         if !(200..300).contains(&response.status) {
-            return Err(ChApiError::HttpStatus(response.status));
+            return Err(http_status_error(Endpoint::VmReceiveMigration, &response));
         }
         Ok(())
     }
@@ -348,7 +352,11 @@ impl ChApiClient {
                 "ch-api: PUT /api/v1/vm.add-disk failed status={} id=cw-vol-{index} serial={} body={detail}",
                 response.status, volume.serial
             );
-            return Err(ChApiError::HttpStatus(response.status));
+            return Err(ChApiError::HttpStatus {
+                endpoint: Endpoint::VmAddDisk.path(),
+                status: response.status,
+                detail,
+            });
         }
         Ok(())
     }
@@ -371,7 +379,7 @@ impl ChApiClient {
             .request(Method::Put, Endpoint::VmRemoveDevice, &body)
             .await?;
         if !(200..300).contains(&response.status) {
-            return Err(ChApiError::HttpStatus(response.status));
+            return Err(http_status_error(Endpoint::VmRemoveDevice, &response));
         }
         Ok(())
     }
@@ -418,7 +426,7 @@ impl ChApiClient {
     ) -> Result<Vec<u8>, ChApiError> {
         let response = self.request(method, endpoint, body).await?;
         if !(200..300).contains(&response.status) {
-            return Err(ChApiError::HttpStatus(response.status));
+            return Err(http_status_error(endpoint, &response));
         }
         Ok(response.body)
     }
@@ -529,6 +537,22 @@ fn is_permission_denial(body: &[u8]) -> bool {
 }
 
 const MAX_LOGGED_ERROR_BODY_BYTES: usize = 256;
+
+fn http_status_error(endpoint: Endpoint, response: &HttpResponse) -> ChApiError {
+    ChApiError::HttpStatus {
+        endpoint: endpoint.path(),
+        status: response.status,
+        detail: sanitize_error_body(&response.body),
+    }
+}
+
+fn format_http_status_error(endpoint: &str, status: u16, detail: &str) -> String {
+    if detail.is_empty() || detail == "(empty)" {
+        format!("Cloud Hypervisor API {endpoint} returned HTTP status {status}")
+    } else {
+        format!("Cloud Hypervisor API {endpoint} returned HTTP status {status}: {detail}")
+    }
+}
 
 /// Produce a bounded, single-line, control-character-free summary of a Cloud
 /// Hypervisor HTTP error response body for operator diagnostics.
@@ -940,10 +964,20 @@ mod tests {
         }
         let (_temp, socket, _) =
             fake_api(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\n[]").await;
+        let err = ChApiClient::new(socket).unwrap().pause().await.unwrap_err();
         assert!(matches!(
-            ChApiClient::new(socket).unwrap().pause().await,
-            Err(ChApiError::HttpStatus(500))
+            err,
+            ChApiError::HttpStatus {
+                endpoint: "/api/v1/vm.pause",
+                status: 500,
+                ..
+            }
         ));
+        assert!(
+            err.to_string()
+                .contains("Cloud Hypervisor API /api/v1/vm.pause returned HTTP status 500: []"),
+            "unexpected pause error display: {err}"
+        );
         let (_temp, socket, _) =
             fake_api(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").await;
         assert!(matches!(
@@ -1003,12 +1037,18 @@ mod tests {
 
         let (_temp, socket, _) =
             fake_api(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\n[]").await;
+        let err = ChApiClient::new(socket)
+            .unwrap()
+            .send_migration(Path::new("/tmp/mig.sock"), Duration::from_secs(1))
+            .await
+            .unwrap_err();
         assert!(matches!(
-            ChApiClient::new(socket)
-                .unwrap()
-                .send_migration(Path::new("/tmp/mig.sock"), Duration::from_secs(1))
-                .await,
-            Err(ChApiError::HttpStatus(500))
+            err,
+            ChApiError::HttpStatus {
+                endpoint: "/api/v1/vm.send-migration",
+                status: 500,
+                ..
+            }
         ));
 
         let (_temp, socket, _) =
@@ -1380,6 +1420,46 @@ mod tests {
             .add_volume_disk(&volume, 0, &volumes_dir)
             .await
             .unwrap_err();
-        assert!(matches!(err, ChApiError::HttpStatus(500)));
+        assert!(matches!(
+            err,
+            ChApiError::HttpStatus {
+                endpoint: "/api/v1/vm.add-disk",
+                status: 500,
+                ..
+            }
+        ));
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("/api/v1/vm.add-disk")
+                && rendered.contains("HTTP status 500")
+                && rendered.contains("Failed to add disk: permission denied"),
+            "non-2xx Cloud Hypervisor error must include sanitized body, got: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_2xx_error_includes_sanitized_body_and_strips_controls() {
+        let body = b"Error booting VM:\n\tResource temporarily unavailable\x1b[31m (os error 11)";
+        let response = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut raw = response.into_bytes();
+        raw.extend_from_slice(body);
+        let (_dir, socket, _captured) = fake_api(raw.leak()).await;
+        let err = ChApiClient::new(socket).unwrap().ping().await.unwrap_err();
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("/api/v1/vmm.ping")
+                && rendered.contains("HTTP status 500")
+                && rendered.contains(
+                    "Error booting VM: Resource temporarily unavailable [31m (os error 11)"
+                ),
+            "expected sanitized error body in Display, got: {rendered}"
+        );
+        assert!(
+            !rendered.chars().any(char::is_control),
+            "sanitized error must not contain control chars: {rendered:?}"
+        );
     }
 }

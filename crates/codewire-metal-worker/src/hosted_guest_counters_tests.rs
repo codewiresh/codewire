@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddrV4;
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use codewire_local_vmm::pod_runtime::metal_guest::MetalHostedGuestConfig;
@@ -16,6 +17,7 @@ use super::{
     WarmPoolShape,
 };
 use crate::hosted_guest_launcher::SupervisorChild;
+use crate::hosted_guest_sleep::SupervisorLiveBridge;
 use crate::vmm::{VmmBackend as _, VmmHandle};
 
 fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
@@ -1399,4 +1401,380 @@ fn hosted_guest_vmm_backend_tap_interface_exposes_host_egress_uid_for_adopted_an
             owner_uid: 200_099,
         })
     );
+}
+
+#[tokio::test]
+async fn destroy_with_attached_volumes_falls_back_to_graceful_stop_when_detach_volumes_fails() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::UnixListener;
+    use tokio::process::Command;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_root = tmp.path().join("state");
+    let engine_root = state_root.join("r/0-vol-destroy-fallback");
+    std::fs::create_dir_all(&engine_root).expect("create engine_root");
+
+    let api_sock = tmp.path().join("ch-api.sock");
+    let listener = UnixListener::bind(&api_sock).expect("bind fake ch api");
+    let api_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let api_requests_srv = Arc::clone(&api_requests);
+    let api_task = tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            let mut buf = [0_u8; 1024];
+            let n = conn.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or_default().to_owned();
+            api_requests_srv.lock().unwrap().push(first_line);
+            let _ = conn
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+
+    // Fake supervisor: returns an Error for `detach_volumes` and records whether
+    // `destroy` was sent before graceful `SIGTERM` arrived.
+    let event_log = tmp.path().join("events.log");
+    let script = r#"
+LOG="$1"
+trap 'echo sigterm >> "$LOG"; exit 0' TERM
+while IFS= read -r line; do
+    echo "cmd:$line" >> "$LOG"
+    echo '{"status":"error","message":"guest detach failed"}'
+done
+sleep 30
+"#;
+    let sup = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .arg("sh")
+        .arg(&event_log)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn fake supervisor");
+    let launcher = Command::new("sh")
+        .arg("-c")
+        .arg("exit 0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn fake launcher");
+
+    let mut child = SupervisorChild::from_test_children(sup, launcher);
+    let stdin = child.stdin.take().expect("stdin");
+    let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    let pid = child.id().expect("pid");
+
+    let backend = test_hosted_backend(&state_root);
+    let live = SupervisorLiveBridge::spawn(
+        "vm-vol-destroy-fallback".to_owned(),
+        stdin,
+        stdout,
+        Arc::clone(&backend.runtime_logs),
+    );
+    backend
+        .engine_roots
+        .lock()
+        .unwrap()
+        .insert("vm-vol-destroy-fallback".to_owned(), (engine_root, 200_000));
+    backend.vms.lock().unwrap().insert(
+        "vm-vol-destroy-fallback".to_owned(),
+        super::ActiveHostedVm {
+            child,
+            vmm_pid: pid,
+            vsock_root: tmp.path().to_path_buf(),
+            vsock_socket: tmp.path().join("vsock.sock"),
+            owner_uid: 200_000,
+            live,
+            has_attached_volumes: true,
+        },
+    );
+
+    backend
+        .destroy(
+            "vm-vol-destroy-fallback",
+            &VmmHandle {
+                pid,
+                api_socket: api_sock,
+            },
+        )
+        .await
+        .expect("destroy must succeed via graceful supervisor stop fallback");
+    api_task.abort();
+
+    let log_text = std::fs::read_to_string(&event_log).expect("read event log");
+    let lines: Vec<&str> = log_text.lines().collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("\"cmd\":\"detach_volumes\"")),
+        "destroy must attempt detach_volumes first; events={lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("\"cmd\":\"destroy\"")),
+        "destroy must NOT send fast discard-guest-state command when detach_volumes failed; events={lines:?}"
+    );
+    assert!(
+        lines.contains(&"sigterm"),
+        "destroy must fall back to graceful SIGTERM supervisor stop; events={lines:?}"
+    );
+    assert!(
+        api_requests.lock().unwrap().is_empty(),
+        "destroy must NOT issue immediate vm.shutdown over CH API when detach_volumes failed; api={:?}",
+        *api_requests.lock().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn destroy_with_attached_volumes_uses_fast_shutdown_after_confirmed_detach() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::UnixListener;
+    use tokio::process::Command;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_root = tmp.path().join("state");
+    let engine_root = state_root.join("r/0-vol-destroy-fast");
+    std::fs::create_dir_all(&engine_root).expect("create engine_root");
+
+    let event_log = tmp.path().join("events-fast.log");
+    let event_log_srv = event_log.clone();
+    let api_sock = tmp.path().join("ch-api-fast.sock");
+    let listener = UnixListener::bind(&api_sock).expect("bind fake ch api");
+    let api_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let api_requests_srv = Arc::clone(&api_requests);
+    let api_task = tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            let mut buf = [0_u8; 1024];
+            let n = conn.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req.lines().next().unwrap_or_default().to_owned();
+            api_requests_srv.lock().unwrap().push(first_line);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                if std::fs::read_to_string(&event_log_srv)
+                    .map(|s| s.contains("\"cmd\":\"destroy\""))
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let _ = conn
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+
+    let script = r#"
+LOG="$1"
+trap 'echo sigterm >> "$LOG"; exit 0' TERM
+while IFS= read -r line; do
+    echo "cmd:$line" >> "$LOG"
+    case "$line" in
+        *detach_volumes*) echo '{"status":"volumes_detached"}' ;;
+        *destroy*) exit 0 ;;
+    esac
+done
+"#;
+    let sup = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .arg("sh")
+        .arg(&event_log)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn fake supervisor");
+    let launcher = Command::new("sh")
+        .arg("-c")
+        .arg("exit 0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn fake launcher");
+
+    let mut child = SupervisorChild::from_test_children(sup, launcher);
+    let stdin = child.stdin.take().expect("stdin");
+    let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    let pid = child.id().expect("pid");
+
+    let backend = test_hosted_backend(&state_root);
+    let live = SupervisorLiveBridge::spawn(
+        "vm-vol-destroy-fast".to_owned(),
+        stdin,
+        stdout,
+        Arc::clone(&backend.runtime_logs),
+    );
+    backend
+        .engine_roots
+        .lock()
+        .unwrap()
+        .insert("vm-vol-destroy-fast".to_owned(), (engine_root, 200_000));
+    backend.vms.lock().unwrap().insert(
+        "vm-vol-destroy-fast".to_owned(),
+        super::ActiveHostedVm {
+            child,
+            vmm_pid: pid,
+            vsock_root: tmp.path().to_path_buf(),
+            vsock_socket: tmp.path().join("vsock.sock"),
+            owner_uid: 200_000,
+            live,
+            has_attached_volumes: true,
+        },
+    );
+
+    backend
+        .destroy(
+            "vm-vol-destroy-fast",
+            &VmmHandle {
+                pid,
+                api_socket: api_sock,
+            },
+        )
+        .await
+        .expect("destroy must succeed via fast shutdown after confirmed detach");
+    api_task.abort();
+
+    let log_text = std::fs::read_to_string(&event_log).expect("read event log");
+    let lines: Vec<&str> = log_text.lines().collect();
+    let detach_idx = lines
+        .iter()
+        .position(|l| l.contains("\"cmd\":\"detach_volumes\""))
+        .expect("detach_volumes command");
+    let destroy_idx = lines
+        .iter()
+        .position(|l| l.contains("\"cmd\":\"destroy\""))
+        .expect("fast destroy command after confirmed detach");
+    assert!(detach_idx < destroy_idx);
+    let api = api_requests.lock().unwrap().clone();
+    assert!(
+        api.iter()
+            .any(|r| r.starts_with("PUT /api/v1/vm.shutdown ")),
+        "confirmed detach should proceed to fast vm.shutdown; api={api:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cleanup_memory_convergence_standby_returns_false_and_quarantines_when_holder_teardown_fails()
+ {
+    use tokio::io::BufReader;
+    use tokio::process::Command;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_root = tmp.path().join("state");
+    let volumes_dir = state_root.join("volumes");
+    let standby_engine_root = state_root.join("r/w0-conv-fail");
+    std::fs::create_dir_all(&volumes_dir).expect("create volumes_dir");
+    std::fs::create_dir_all(&standby_engine_root).expect("create standby_engine_root");
+
+    let canonical_vol = volumes_dir.join("vol-conv-fail.raw");
+    std::fs::write(&canonical_vol, b"live-vmm-data").expect("write canonical vol");
+    let uid = crate::fs_guard::current_euid();
+
+    crate::hosted_guest_volumes::prepare_vm_hotplug_volumes_dir(&standby_engine_root, uid, uid)
+        .expect("prepare hotplug dir");
+    let extra_volumes = vec![crate::vmm::VmmExtraVolume {
+        volume_id: "vol-conv-fail".to_owned(),
+        host_path: canonical_vol.clone(),
+        serial: "CWVOL0".to_owned(),
+        mount_path: "/mnt/data".to_owned(),
+        read_only: false,
+        direct_io: true,
+    }];
+    let _staged = crate::hosted_guest_volumes::stage_warm_attach_volumes(
+        &extra_volumes,
+        &volumes_dir,
+        &standby_engine_root,
+        uid,
+        uid,
+    )
+    .expect("stage volume hard link");
+
+    let mut staged_volumes_guard = Some(
+        crate::hosted_guest_volumes::StagedWarmAttachVolumesGuard::with_owner_rollback(
+            standby_engine_root.clone(),
+            extra_volumes,
+            volumes_dir,
+            uid,
+            uid,
+        ),
+    );
+
+    // Pipe endpoints from a short-lived helper so `SupervisorLiveBridge` can
+    // complete `detach_volumes` while holder `TeardownVm` fails on missing sock.
+    let mut pipe_child = Command::new("sh")
+        .arg("-c")
+        .arg("IFS= read -r _; echo '{\"status\":\"volumes_detached\"}'")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn pipe helper");
+    let stdin = pipe_child.stdin.take().expect("stdin");
+    let stdout = BufReader::new(pipe_child.stdout.take().expect("stdout"));
+
+    let unreachable_bridge = Arc::new(crate::holder_client::HolderBridge::for_test(
+        tmp.path().join("missing-holder.sock"),
+    ));
+    let child = SupervisorChild::from_holder_for_test(
+        unreachable_bridge,
+        "standby-conv-fail".to_owned(),
+        crate::holder_client::HolderVmMetadata {
+            holder_vm_id: Some("standby-conv-fail".to_owned()),
+            holder_vm_token: "tok-conv-fail".to_owned(),
+            supervisor_pid: 42_010,
+            supervisor_start_ticks: 1,
+            launcher_pid: None,
+            launcher_start_ticks: None,
+            cgroup_path: None,
+        },
+        None,
+        None,
+    );
+
+    let warm_uid_pool = Arc::new(crate::uid_pool::UidPool::new(uid, 1).expect("warm uid pool"));
+    let standby_uid_slot = warm_uid_pool.allocate().expect("allocate standby uid slot");
+
+    let child_stopped = super::cleanup_memory_convergence_standby(
+        super::MemoryConvergenceStandbyCleanup {
+            vm_id: "vm-conv-fail".to_owned(),
+            child,
+            stdin,
+            stdout,
+            runtime_logs: Arc::new(crate::hosted_guest_sleep::RuntimeLogStore::default()),
+            warm_attach_volumes: true,
+            engine_root: standby_engine_root.clone(),
+            updated_cgroup: None,
+            standby_cgroup: None,
+            uid_slot: standby_uid_slot,
+            warm_uid_pool: Some(Arc::clone(&warm_uid_pool)),
+            cgroups: None,
+        },
+        &mut staged_volumes_guard,
+    )
+    .await;
+    let _ = pipe_child.wait().await;
+
+    assert!(
+        !child_stopped,
+        "failed holder teardown must return child_stopped=false so caller refuses cold-boot fallback"
+    );
+    assert!(
+        staged_volumes_guard.is_none(),
+        "cleanup must consume staged_volumes_guard via take()"
+    );
+    assert!(
+        warm_uid_pool.allocate().is_err(),
+        "failed holder teardown must quarantine standby uid_slot"
+    );
+    assert!(
+        standby_engine_root.exists(),
+        "engine_root must not be removed while standby VMM exit is unconfirmed"
+    );
+    crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(&standby_engine_root);
 }

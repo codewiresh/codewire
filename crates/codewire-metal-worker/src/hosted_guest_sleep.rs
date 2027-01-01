@@ -62,7 +62,22 @@ pub(crate) enum HostedSupervisorLiveCommand {
 }
 
 /// Bounded timeout waiting for guest volume sync + unmount during destroy.
-pub(crate) const DETACH_VOLUMES_TIMEOUT: Duration = Duration::from_secs(2);
+/// Per-volume `syncfs` + unmount completes in <20 ms in the common case; the
+/// 10 s bound also covers older guest initramfs releases using global `sync(2)`
+/// under post-resize `/state` I/O so `vm.shutdown` never drops dirty volume data.
+pub(crate) const DETACH_VOLUMES_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Outcome of requesting clean guest-side persistent volume sync + unmount
+/// prior to VMM teardown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DetachVolumesOutcome {
+    /// Guest confirmed every persistent volume was synced and unmounted.
+    Detached,
+    /// Supervisor or guest failed to cleanly detach volumes.
+    Failed,
+    /// Guest did not acknowledge volume detach within the bounded timeout.
+    TimedOut,
+}
 /// Extra headroom added to a guest `TrimFilesystems` budget for local
 /// supervisor pipe round-trip latency.
 const TRIM_FILESYSTEMS_REPLY_SLACK: Duration = Duration::from_millis(500);
@@ -621,20 +636,53 @@ impl SupervisorLiveBridge {
 
     /// Best-effort bounded request for the guest to sync and cleanly unmount
     /// persistent volumes before VMM teardown (#8109).
-    pub(crate) async fn detach_volumes_best_effort(&self, timeout: Duration) {
-        let Ok(rx) = self
+    ///
+    /// Callers with attached persistent volumes should only issue fast
+    /// `request_destroy()` + `vm.shutdown` when this returns
+    /// [`DetachVolumesOutcome::Detached`]; otherwise they must fall back to a
+    /// graceful supervisor stop so guest ACPI poweroff flushes ext4 buffers.
+    pub(crate) async fn detach_volumes_best_effort(
+        &self,
+        timeout: Duration,
+    ) -> DetachVolumesOutcome {
+        let rx = match self
             .send_live_command(
                 LiveReplyKind::DetachVolumes,
                 "detach_volumes",
                 &HostedSupervisorLiveCommand::DetachVolumes,
             )
             .await
-        else {
-            return;
+        {
+            Ok(rx) => rx,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to send detach_volumes command to hosted supervisor"
+                );
+                return DetachVolumesOutcome::Failed;
+            }
         };
-        // Best-effort bounded wait: if the guest already exited or predates
-        // `DetachVolumes`, CH shutdown + host-side fsync/detach still run next.
-        let _ = tokio::time::timeout(timeout, rx).await;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(()))) => DetachVolumesOutcome::Detached,
+            Ok(Ok(Err(message))) => {
+                tracing::warn!(
+                    error = %message,
+                    "guest detach_volumes failed before VMM teardown"
+                );
+                DetachVolumesOutcome::Failed
+            }
+            Ok(Err(_)) => {
+                tracing::warn!("hosted supervisor exited before acknowledging detach_volumes");
+                DetachVolumesOutcome::Failed
+            }
+            Err(_) => {
+                tracing::warn!(
+                    timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    "timed out waiting for guest detach_volumes before VMM teardown"
+                );
+                DetachVolumesOutcome::TimedOut
+            }
+        }
     }
 
     /// Sends a bounded `TrimFilesystems` command to the supervisor child so the
@@ -999,5 +1047,78 @@ mod tests {
             .expect("wait");
         assert!(status.success());
         bridge.finish_reader().await;
+    }
+
+    #[tokio::test]
+    async fn detach_volumes_best_effort_reports_detached_failed_and_timed_out() {
+        // 1. Confirmed Detached.
+        let mut child_ok = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("read cmd; printf '{\"status\":\"volumes_detached\"}\\n'")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn ok");
+        let bridge_ok = SupervisorLiveBridge::spawn(
+            "vm-detach-ok".to_owned(),
+            child_ok.stdin.take().unwrap(),
+            BufReader::new(child_ok.stdout.take().unwrap()),
+            Arc::new(RuntimeLogStore::default()),
+        );
+        assert_eq!(
+            bridge_ok
+                .detach_volumes_best_effort(Duration::from_secs(2))
+                .await,
+            DetachVolumesOutcome::Detached
+        );
+        let _ = child_ok.wait().await;
+        bridge_ok.finish_reader().await;
+
+        // 2. Explicit guest error -> Failed.
+        let mut child_err = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("read cmd; printf '{\"status\":\"error\",\"message\":\"umount busy\"}\\n'")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn err");
+        let bridge_err = SupervisorLiveBridge::spawn(
+            "vm-detach-err".to_owned(),
+            child_err.stdin.take().unwrap(),
+            BufReader::new(child_err.stdout.take().unwrap()),
+            Arc::new(RuntimeLogStore::default()),
+        );
+        assert_eq!(
+            bridge_err
+                .detach_volumes_best_effort(Duration::from_secs(2))
+                .await,
+            DetachVolumesOutcome::Failed
+        );
+        let _ = child_err.wait().await;
+        bridge_err.finish_reader().await;
+
+        // 3. Stalled guest -> TimedOut.
+        let mut child_hang = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("read cmd; sleep 10")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn hang");
+        let bridge_hang = SupervisorLiveBridge::spawn(
+            "vm-detach-hang".to_owned(),
+            child_hang.stdin.take().unwrap(),
+            BufReader::new(child_hang.stdout.take().unwrap()),
+            Arc::new(RuntimeLogStore::default()),
+        );
+        assert_eq!(
+            bridge_hang
+                .detach_volumes_best_effort(Duration::from_millis(50))
+                .await,
+            DetachVolumesOutcome::TimedOut
+        );
+        let _ = child_hang.kill().await;
+        let _ = child_hang.wait().await;
+        bridge_hang.finish_reader().await;
     }
 }
