@@ -329,7 +329,7 @@ syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3.0.10", features = ["extra
 tower = { version = "0.5.3", default-features = false, features = ["timeout"] }
 tower-http = { version = "0.6.11", default-features = false, features = ["follow-redirect"] }
 winnow = { version = "1.0.3" }
-zbus_utils = { version = "6.2.1" }
+zbus_utils = { version = "6.3.0" }
 zerocopy = { version = "0.8.50", default-features = false, features = ["derive", "simd"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
@@ -348,7 +348,7 @@ syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3.0.10", default-features =
 tower = { version = "0.5.3", default-features = false, features = ["timeout"] }
 tower-http = { version = "0.6.11", default-features = false, features = ["follow-redirect"] }
 winnow = { version = "1.0.3" }
-zbus_utils = { version = "6.2.1" }
+zbus_utils = { version = "6.3.0" }
 zerocopy = { version = "0.8.50", default-features = false, features = ["derive", "simd"] }
 
 [target.aarch64-apple-darwin.dependencies]
