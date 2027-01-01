@@ -165,6 +165,7 @@ pub(super) fn read_tokens(
             ),
         },
         inline_binding: None,
+        target_state_disk_bytes: None,
     };
     tokens
         .validate()
@@ -198,6 +199,7 @@ pub(super) fn read_confidential_tokens(
             ),
         },
         inline_binding: None,
+        target_state_disk_bytes: None,
     };
     tokens
         .validate()

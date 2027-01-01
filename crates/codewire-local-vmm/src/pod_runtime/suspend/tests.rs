@@ -149,6 +149,7 @@ fn tokens(binding: &str) -> HostedTokens {
         credential: None,
         egress: None,
         inline_binding: None,
+        target_state_disk_bytes: None,
     }
 }
 

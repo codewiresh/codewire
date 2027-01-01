@@ -53,7 +53,7 @@ use crate::holder_client::{HolderBridge, HolderVmMetadata};
 use crate::hosted_guest::{HostedGuestVmmBackend, WarmPoolState};
 use crate::hosted_guest_warm_pool::{
     UNIVERSAL_WARM_POOL_BASE_SHAPE, standby_holder_cgroup_handle,
-    update_standby_cgroup_and_resize_for_claim,
+    trigger_standby_cgroup_and_resize_for_claim,
 };
 use crate::manager::{ManagedVm, MetalVmManager, ProvisioningGuard, ShardSlot, WorkerConfig};
 use crate::manager_sleep::DirectSleepTracker;
@@ -324,7 +324,7 @@ async fn contract_a_universal_warm_standby_claim_updates_holder_cgroup_before_vm
     });
 
     let cgroups: Arc<dyn CgroupManager> = fx.worker_cgroup_manager();
-    let updated_cg = update_standby_cgroup_and_resize_for_claim(
+    let triggered = trigger_standby_cgroup_and_resize_for_claim(
         Some(standby_cg),
         Some(cgroups),
         Some(&ch_sock),
@@ -333,8 +333,16 @@ async fn contract_a_universal_warm_standby_claim_updates_holder_cgroup_before_vm
         Duration::from_secs(2),
     )
     .await
-    .expect("universal standby claim cgroup update + vm.resize must succeed")
-    .expect("updated CgroupHandle must be returned");
+    .expect("universal standby claim cgroup update + vm.resize must succeed");
+    let target_ram = triggered
+        .pending_ram_bytes
+        .expect("RAM grow must return pending convergence target");
+    crate::ch_api::wait_for_memory_actual_size(&ch_sock, target_ram, Duration::from_secs(2))
+        .await
+        .expect("virtio-mem convergence must succeed");
+    let updated_cg = triggered
+        .updated_cgroup
+        .expect("updated CgroupHandle must be returned");
 
     assert_eq!(resize_calls.load(Ordering::Acquire), 1);
     assert!(

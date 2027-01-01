@@ -338,6 +338,7 @@ pub async fn boot_metal_hosted_confidential_vm(
         credential: Some(spec.daemon_token.clone()),
         egress: Some(spec.egress_token.clone()),
         inline_binding: None,
+        target_state_disk_bytes: None,
     };
     tokens
         .validate()

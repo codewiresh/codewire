@@ -416,7 +416,39 @@ pub struct MetalHostedStandbyVm {
     /// `CODEWIRE_POD_UID = uid` were already delivered and `systemd` + unbound
     /// `cw-daemon` booted to `DaemonStarted` with zero tokens on disk.
     prebooted_claim_uid: Option<String>,
+    /// True when the staged guest `cw` binary advertised
+    /// `inline_state_disk_resize = true` during standby boot, allowing
+    /// `activate_metal_hosted_standby_with_records` to carry
+    /// `HostedTokens::target_state_disk_bytes` so guest PID 1 runs
+    /// `EXT4_IOC_RESIZE_FS` concurrently with inline workspace binding.
+    supports_inline_state_disk_resize: bool,
     boot: sleep::MetalVmBootContext,
+}
+
+/// Probe `cw __hosted-capabilities` during background standby boot (off the
+/// claim hot path) to determine whether the staged `pod-runtime` guest
+/// supports inline `/state` filesystem expansion inside `HostedMessage::Tokens`.
+/// Always fails closed to `false` on error or timeout so older guest binaries
+/// never receive unknown `HostedTokens` fields.
+async fn probe_inline_state_disk_resize_capability(cw_binary: &Path) -> bool {
+    let mut cmd = tokio::process::Command::new(cw_binary);
+    cmd.arg("__hosted-capabilities")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let Ok(Ok(output)) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), cmd.output()).await
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    serde_json::from_slice::<codewire_vmm_guest_probe::hosted_control::HostedGuestCapabilities>(
+        &output.stdout,
+    )
+    .is_ok_and(|caps| caps.inline_state_disk_resize)
 }
 
 impl MetalHostedStandbyVm {
@@ -917,12 +949,16 @@ async fn boot_standby_with_runner(
         );
     }
 
+    let supports_inline_state_disk_resize =
+        probe_inline_state_disk_resize_capability(&cfg.cw_binary).await;
+
     Ok((
         runner,
         MetalHostedStandbyVm {
             running,
             log_forwarder,
             prebooted_claim_uid,
+            supports_inline_state_disk_resize,
             boot,
         },
     ))
@@ -1039,20 +1075,11 @@ pub async fn activate_metal_hosted_standby_with_records(
     record_sink: MetalRecordSink,
 ) -> Result<MetalHostedVm, PodRuntimeError> {
     let t_activate = Instant::now();
-    let tokens = HostedTokens {
-        binding: spec.daemon_token.clone(),
-        credential: Some(spec.daemon_token.clone()),
-        egress: Some(spec.egress_token.clone()),
-        inline_binding: spec.inline_binding.clone().map(Box::new),
-    };
-    tokens
-        .validate()
-        .map_err(|_| PodRuntimeError::Setting("metal hosted daemon tokens"))?;
-
     let MetalHostedStandbyVm {
         mut running,
         log_forwarder,
         prebooted_claim_uid,
+        supports_inline_state_disk_resize,
         mut boot,
     } = standby;
 
@@ -1063,7 +1090,30 @@ pub async fn activate_metal_hosted_standby_with_records(
     // instead of the standby's boot shape (#9041).
     let norm_vcpus = u8::try_from(spec.vcpus.clamp(1, 64)).unwrap_or(1);
     let norm_memory_mib = spec.memory_mib.max(512);
+    let base_state_disk_bytes = boot.settings.state_disk_bytes;
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
+    let target_state_disk_bytes = if disk_bytes > base_state_disk_bytes
+        && supports_inline_state_disk_resize
+        && spec.inline_binding.is_some()
+    {
+        Some(metal_unified_disk_bytes(spec.disk_gib))
+    } else {
+        None
+    };
+
+    let tokens = HostedTokens {
+        binding: spec.daemon_token.clone(),
+        credential: Some(spec.daemon_token.clone()),
+        egress: Some(spec.egress_token.clone()),
+        inline_binding: spec.inline_binding.clone().map(Box::new),
+        target_state_disk_bytes,
+    };
+    if tokens.validate().is_err() {
+        log_forwarder.abort();
+        let _ = running.stop().await;
+        return Err(PodRuntimeError::Setting("metal hosted daemon tokens"));
+    }
+
     boot.settings.vcpus = norm_vcpus;
     boot.settings.memory_mib = norm_memory_mib;
     boot.settings.state_disk_bytes = disk_bytes;
@@ -1190,6 +1240,7 @@ pub async fn boot_metal_hosted_vm_with_records(
         credential: Some(spec.daemon_token.clone()),
         egress: Some(spec.egress_token.clone()),
         inline_binding: spec.inline_binding.clone().map(Box::new),
+        target_state_disk_bytes: None,
     };
     tokens
         .validate()
@@ -2501,10 +2552,14 @@ pub async fn boot_metal_hosted_standby_from_golden_snapshot(
         t_boot.elapsed().as_millis(),
     );
 
+    let supports_inline_state_disk_resize =
+        probe_inline_state_disk_resize_capability(&cfg.cw_binary).await;
+
     Ok(MetalHostedStandbyVm {
         running,
         log_forwarder,
         prebooted_claim_uid: manifest.prebooted_claim_uid.clone(),
+        supports_inline_state_disk_resize,
         boot: sleep::MetalVmBootContext {
             runner: Some(runner),
             engine_root,
@@ -2592,6 +2647,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         credential: Some(spec.daemon_token.clone()),
         egress: Some(spec.egress_token.clone()),
         inline_binding: spec.inline_binding.clone().map(Box::new),
+        target_state_disk_bytes: None,
     };
     tokens
         .validate()
@@ -3668,5 +3724,33 @@ mod tests {
         let symlink_dir = engine_root.join("volumes-link");
         std::os::unix::fs::symlink(&shared_volumes, &symlink_dir).unwrap();
         assert!(validate_vm_hotplug_volumes_dir(&engine_root, Some(&symlink_dir)).is_err());
+    }
+
+    #[tokio::test]
+    async fn probe_inline_state_disk_resize_capability_gates_on_guest_advertisement() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let write_script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        let modern = write_script(
+            "cw-modern",
+            "#!/bin/sh\nif [ \"$1\" = \"__hosted-capabilities\" ]; then echo '{\"inline_bind_async_access\":true,\"inline_state_disk_resize\":true}'; exit 0; fi\nexit 1\n",
+        );
+        assert!(probe_inline_state_disk_resize_capability(&modern).await);
+
+        let legacy = write_script(
+            "cw-legacy",
+            "#!/bin/sh\nif [ \"$1\" = \"__hosted-capabilities\" ]; then echo '{\"inline_bind_async_access\":true}'; exit 0; fi\nexit 1\n",
+        );
+        assert!(!probe_inline_state_disk_resize_capability(&legacy).await);
+
+        let failing = write_script("cw-fail", "#!/bin/sh\nexit 1\n");
+        assert!(!probe_inline_state_disk_resize_capability(&failing).await);
     }
 }

@@ -1143,7 +1143,10 @@ where
         Command::HostedCapabilities => {
             println!(
                 "{}",
-                serde_json::json!({ "inline_bind_async_access": true })
+                serde_json::json!({
+                    "inline_bind_async_access": true,
+                    "inline_state_disk_resize": true,
+                })
             );
             Ok(())
         }

@@ -82,10 +82,11 @@ use crate::hosted_guest_warm_pool::{
     CW_METAL_WARM_POOL_REFILL_CONCURRENCY_ENV, STATE_DISK_CH_ID, UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
     UNIVERSAL_WARM_POOL_BASE_SHAPE, UNIVERSAL_WARM_POOL_MAX_DISK_GIB,
     UNIVERSAL_WARM_POOL_MAX_MEMORY_MIB, UNIVERSAL_WARM_POOL_MAX_VCPUS, canonical_warm_pool_shape,
-    collapse_universal_warm_pool_targets, is_universal_warm_pool_eligible,
-    parse_warm_pool_refill_concurrency, resize_standby_for_claim, standby_holder_cgroup_handle,
-    standby_shape_satisfies_request, unified_state_disk_bytes,
-    update_standby_cgroup_and_resize_for_claim,
+    claim_standby_trigger_then_overlap_activate, collapse_universal_warm_pool_targets,
+    is_universal_warm_pool_eligible, parse_warm_pool_refill_concurrency, resize_standby_for_claim,
+    standby_holder_cgroup_handle, standby_shape_satisfies_request,
+    trigger_standby_cgroup_and_resize_for_claim, trigger_standby_resize_for_claim,
+    unified_state_disk_bytes,
 };
 use crate::nvme_evictor::{
     NvmeCacheEvictionTier, NvmeEvictionTier, NvmePressureEvictor, TierEvictionOutcome,
@@ -4859,26 +4860,32 @@ impl HostedGuestVmmBackend {
         let resized_compute_after_golden =
             spec.resources.vcpus != shape.vcpus || spec.resources.memory_mib != shape.memory_mib;
         let grew_disk_after_golden = spec.resources.disk_gib > shape.disk_gib;
-        if (resized_compute_after_golden || grew_disk_after_golden)
-            && let Err(err) = resize_standby_for_claim(
+        let pending_ram_bytes = if resized_compute_after_golden || grew_disk_after_golden {
+            match trigger_standby_resize_for_claim(
                 &api_socket,
                 shape,
                 spec.resources,
                 UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
             )
             .await
-        {
-            self.cleanup_failed_golden_restore(
-                child,
-                &spec.vm_id,
-                spec.uid_slot.uid,
-                &engine_root,
-                holder_backed,
-                warm_attach_volumes,
-            )
-            .await;
-            return Some(Err(err));
-        }
+            {
+                Ok(pending) => pending,
+                Err(err) => {
+                    self.cleanup_failed_golden_restore(
+                        child,
+                        &spec.vm_id,
+                        spec.uid_slot.uid,
+                        &engine_root,
+                        holder_backed,
+                        warm_attach_volumes,
+                    )
+                    .await;
+                    return Some(Err(err));
+                }
+            }
+        } else {
+            None
+        };
 
         let live = SupervisorLiveBridge::spawn(
             spec.vm_id.clone(),
@@ -4886,27 +4893,29 @@ impl HostedGuestVmmBackend {
             reader,
             Arc::clone(&self.runtime_logs),
         );
-        if grew_disk_after_golden {
-            let target_disk_bytes = unified_state_disk_bytes(spec.resources.disk_gib);
-            if let Err(err) = live.resize_state_filesystem(target_disk_bytes).await {
-                drop(live);
-                self.cleanup_failed_golden_restore(
-                    child,
-                    &spec.vm_id,
-                    spec.uid_slot.uid,
-                    &engine_root,
-                    holder_backed,
-                    warm_attach_volumes,
+        let mem_wait_fut = async {
+            if let Some(target_ram_bytes) = pending_ram_bytes {
+                crate::ch_api::wait_for_memory_actual_size(
+                    &api_socket,
+                    target_ram_bytes,
+                    UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
                 )
-                .await;
-                return Some(Err(err));
+                .await?;
             }
-        }
-        if resized_compute_after_golden
-            && let Err(err) = live
-                .update_resources(Some(spec.resources.vcpus), Some(spec.resources.memory_mib))
-                .await
-        {
+            Ok::<(), WorkerError>(())
+        };
+        let post_golden_supervisor_fut = async {
+            if grew_disk_after_golden {
+                let target_disk_bytes = unified_state_disk_bytes(spec.resources.disk_gib);
+                live.resize_state_filesystem(target_disk_bytes).await?;
+            }
+            if resized_compute_after_golden {
+                live.update_resources(Some(spec.resources.vcpus), Some(spec.resources.memory_mib))
+                    .await?;
+            }
+            Ok::<(), WorkerError>(())
+        };
+        if let Err(err) = tokio::try_join!(mem_wait_fut, post_golden_supervisor_fut) {
             drop(live);
             self.cleanup_failed_golden_restore(
                 child,
@@ -7058,33 +7067,44 @@ impl VmmBackend for HostedGuestVmmBackend {
                             )
                         });
                         let cgroups_for_resize = self.cgroup_manager();
-                        let claim_res =
-                            crate::hosted_guest_warm_pool::claim_standby_resize_then_activate(
-                                standby,
-                                update_standby_cgroup_and_resize_for_claim(
-                                    pre_standby_cgroup,
-                                    cgroups_for_resize,
-                                    pre_resize_socket.as_deref(),
-                                    base_shape,
-                                    spec.resources,
-                                    UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
-                                ),
-                                |standby| {
-                                    self.activate_standby(
-                                        standby,
-                                        spec,
-                                        activate_claim_uid,
-                                        &daemon_token,
-                                        &egress_token,
-                                        effective_inline_binding.clone(),
-                                        staged_extra_volumes,
+                        let mem_wait_socket = pre_resize_socket.clone();
+                        let claim_res = claim_standby_trigger_then_overlap_activate(
+                            standby,
+                            trigger_standby_cgroup_and_resize_for_claim(
+                                pre_standby_cgroup,
+                                cgroups_for_resize,
+                                pre_resize_socket.as_deref(),
+                                base_shape,
+                                spec.resources,
+                                UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
+                            ),
+                            |standby| {
+                                self.activate_standby(
+                                    standby,
+                                    spec,
+                                    activate_claim_uid,
+                                    &daemon_token,
+                                    &egress_token,
+                                    effective_inline_binding.clone(),
+                                    staged_extra_volumes,
+                                )
+                            },
+                            |target_ram_bytes| async move {
+                                if let Some(socket) = mem_wait_socket.as_deref() {
+                                    crate::ch_api::wait_for_memory_actual_size(
+                                        socket,
+                                        target_ram_bytes,
+                                        UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
                                     )
-                                },
-                            )
-                            .await;
+                                    .await?;
+                                }
+                                Ok(())
+                            },
+                        )
+                        .await;
                         match claim_res {
                             Err(
-                                crate::hosted_guest_warm_pool::ClaimResizeOrActivateError::Resize {
+                                crate::hosted_guest_warm_pool::ClaimStandbyOverlapError::Resize {
                                     standby,
                                     err,
                                 },
@@ -7120,7 +7140,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                                 );
                             }
                             Err(
-                                crate::hosted_guest_warm_pool::ClaimResizeOrActivateError::Activate(
+                                crate::hosted_guest_warm_pool::ClaimStandbyOverlapError::Activate(
                                     err,
                                 ),
                             ) => {
@@ -7134,6 +7154,66 @@ impl VmmBackend for HostedGuestVmmBackend {
                                     vm_id = %spec.vm_id,
                                     error = %err,
                                     "warm-pool standby activation failed; falling back to golden/cold boot"
+                                );
+                            }
+                            Err(
+                                crate::hosted_guest_warm_pool::ClaimStandbyOverlapError::MemoryConvergence {
+                                    updated_cgroup,
+                                    activated:
+                                        (
+                                            child,
+                                            _stdin,
+                                            _stdout,
+                                            engine_root,
+                                            uid_slot,
+                                            standby_cgroup,
+                                            _pid,
+                                            _api_socket,
+                                            _vsock_socket,
+                                            _tokens_ack,
+                                        ),
+                                    err,
+                                },
+                            ) => {
+                                if let Some(cb) = &on_claim_uid_selected {
+                                    cb(&claim_uid);
+                                }
+                                if let Some(pool) = warm_uid_pool {
+                                    let teardown_cgroup = if child.holder_metadata().is_some() {
+                                        standby_cgroup
+                                    } else {
+                                        updated_cgroup.or(standby_cgroup)
+                                    };
+                                    teardown_standby_resources(
+                                        Some(child),
+                                        engine_root,
+                                        teardown_cgroup,
+                                        uid_slot,
+                                        pool,
+                                        self.cgroup_manager(),
+                                    )
+                                    .await;
+                                } else {
+                                    stop_supervisor_child_with_timeout(
+                                        child,
+                                        SUPERVISOR_STOP_TIMEOUT,
+                                    )
+                                    .await;
+                                    let _ = fs::remove_dir_all(&engine_root);
+                                }
+                                if warm_attach_volumes {
+                                    crate::hosted_guest_volumes::rollback_warm_attach_volumes(
+                                        &spec.extra_volumes,
+                                        &volumes_dir,
+                                        &standby_engine_root,
+                                        spec.uid_slot.uid,
+                                        spec.uid_slot.gid,
+                                    );
+                                }
+                                tracing::warn!(
+                                    vm_id = %spec.vm_id,
+                                    error = %err,
+                                    "warm-pool standby virtio-mem convergence failed after Activate; falling back to golden/cold boot"
                                 );
                             }
                             Ok((
@@ -7347,7 +7427,9 @@ impl VmmBackend for HostedGuestVmmBackend {
                                             stdout,
                                             Arc::clone(&self.runtime_logs),
                                         );
-                                        let disk_resize_res = if needs_disk_grow {
+                                        let disk_resize_res = if needs_disk_grow
+                                            && !tokens_ack.state_filesystem_resized
+                                        {
                                             let target_disk_bytes =
                                                 unified_state_disk_bytes(spec.resources.disk_gib);
                                             live.resize_state_filesystem(target_disk_bytes).await

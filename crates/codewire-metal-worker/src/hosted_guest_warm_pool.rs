@@ -165,17 +165,17 @@ pub const fn standby_shape_satisfies_request(
         && standby_shape.disk_gib == req_disk_gib
 }
 
-/// Hotplug vCPUs, `virtio-mem` RAM, and/or grow the sparse `cw-state` disk on
-/// a claimed universal standby (or canonical golden restore) via Cloud
-/// Hypervisor `PUT /api/v1/vm.resize` and `PUT /api/v1/vm.resize-disk`,
-/// polling `GET /api/v1/vm.info` until `memory_actual_size` reflects the
-/// requested guest RAM (#9041, #9109).
-pub(crate) async fn resize_standby_for_claim(
+/// Trigger live vCPU/RAM hotplug (`PUT /api/v1/vm.resize`) and/or sparse
+/// `cw-state` disk growth (`PUT /api/v1/vm.resize-disk`) on a claimed
+/// universal standby (or canonical golden restore), returning the target RAM
+/// bytes that still need `virtio-mem` convergence via
+/// [`ch_api::wait_for_memory_actual_size`] (if RAM grew).
+pub(crate) async fn trigger_standby_resize_for_claim(
     api_socket: &Path,
     base_shape: WarmPoolShape,
     target: VmResources,
     timeout: Duration,
-) -> Result<(), WorkerError> {
+) -> Result<Option<u64>, WorkerError> {
     let desired_vcpus = if target.vcpus != base_shape.vcpus {
         let vcpus_u8 = u8::try_from(target.vcpus).map_err(|_| {
             WorkerError::InvalidRequest(format!("vcpus {} exceeds u8 range", target.vcpus))
@@ -195,7 +195,7 @@ pub(crate) async fn resize_standby_for_claim(
         None
     };
     if desired_vcpus.is_none() && desired_ram_bytes.is_none() && desired_disk_bytes.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     if desired_vcpus.is_some() || desired_ram_bytes.is_some() {
         ch_api::vm_resize(api_socket, desired_vcpus, desired_ram_bytes, timeout).await?;
@@ -203,16 +203,38 @@ pub(crate) async fn resize_standby_for_claim(
     if let Some(target_disk_bytes) = desired_disk_bytes {
         ch_api::vm_resize_disk(api_socket, STATE_DISK_CH_ID, target_disk_bytes, timeout).await?;
     }
-    if let Some(target_ram_bytes) = desired_ram_bytes
-        && target.memory_mib > base_shape.memory_mib
+    Ok(desired_ram_bytes.filter(|_| target.memory_mib > base_shape.memory_mib))
+}
+
+/// Hotplug vCPUs, `virtio-mem` RAM, and/or grow the sparse `cw-state` disk on
+/// a claimed universal standby (or canonical golden restore) via Cloud
+/// Hypervisor `PUT /api/v1/vm.resize` and `PUT /api/v1/vm.resize-disk`,
+/// polling `GET /api/v1/vm.info` until `memory_actual_size` reflects the
+/// requested guest RAM (#9041, #9109).
+pub(crate) async fn resize_standby_for_claim(
+    api_socket: &Path,
+    base_shape: WarmPoolShape,
+    target: VmResources,
+    timeout: Duration,
+) -> Result<(), WorkerError> {
+    if let Some(target_ram_bytes) =
+        trigger_standby_resize_for_claim(api_socket, base_shape, target, timeout).await?
     {
         ch_api::wait_for_memory_actual_size(api_socket, target_ram_bytes, timeout).await?;
     }
     Ok(())
 }
 
+/// Outcome of raising a standby's cgroup limits and firing `vm.resize` /
+/// `vm.resize-disk` before `Activate` starts.
+#[derive(Debug)]
+pub(crate) struct TriggeredStandbyResize {
+    pub updated_cgroup: Option<CgroupHandle>,
+    pub pending_ram_bytes: Option<u64>,
+}
+
 /// Derive a [`CgroupHandle`] for a holder-backed warm-pool standby so
-/// [`update_standby_cgroup_and_resize_for_claim`] delegates `UpdateCgroup` to
+/// [`trigger_standby_cgroup_and_resize_for_claim`] delegates `UpdateCgroup` to
 /// `cw-metal-holder` strictly before `PUT /api/v1/vm.resize` hotplugs guest
 /// vCPUs and RAM (#9191).
 pub(crate) fn standby_holder_cgroup_handle(
@@ -231,18 +253,18 @@ pub(crate) fn standby_holder_cgroup_handle(
 }
 
 /// Update the standby's cgroup limits (off the Tokio reactor via
-/// `spawn_blocking`) and then hotplug vCPUs/`virtio-mem` RAM and/or grow the
-/// `cw-state` virtual disk via [`resize_standby_for_claim`], preserving the
-/// safety invariant that `memory.max`/`cpu.max` are raised strictly before
-/// `PUT /api/v1/vm.resize` hotplugs guest RAM (#9041, #9109).
-pub(crate) async fn update_standby_cgroup_and_resize_for_claim(
+/// `spawn_blocking`) and fire `PUT /api/v1/vm.resize` + optional
+/// `PUT /api/v1/vm.resize-disk` without yet blocking on guest `virtio-mem`
+/// convergence, preserving the invariant that `memory.max`/`cpu.max` are
+/// raised strictly before `vm.resize` hotplugs guest RAM (#9041, #9109).
+pub(crate) async fn trigger_standby_cgroup_and_resize_for_claim(
     standby_cgroup: Option<CgroupHandle>,
     cgroup_manager: Option<Arc<dyn CgroupManager>>,
     api_socket: Option<&Path>,
     base_shape: WarmPoolShape,
     target: VmResources,
     timeout: Duration,
-) -> Result<Option<CgroupHandle>, WorkerError> {
+) -> Result<TriggeredStandbyResize, WorkerError> {
     let needs_compute_resize =
         target.vcpus != base_shape.vcpus || target.memory_mib != base_shape.memory_mib;
     let needs_disk_grow = target.disk_gib > base_shape.disk_gib;
@@ -258,42 +280,109 @@ pub(crate) async fn update_standby_cgroup_and_resize_for_claim(
     } else {
         standby_cgroup
     };
-    if (needs_compute_resize || needs_disk_grow)
+    let pending_ram_bytes = if (needs_compute_resize || needs_disk_grow)
         && let Some(socket) = api_socket
     {
-        resize_standby_for_claim(socket, base_shape, target, timeout).await?;
-    }
-    Ok(updated_cgroup)
+        trigger_standby_resize_for_claim(socket, base_shape, target, timeout).await?
+    } else {
+        None
+    };
+    Ok(TriggeredStandbyResize {
+        updated_cgroup,
+        pending_ram_bytes,
+    })
 }
 
 #[derive(Debug)]
-pub(crate) enum ClaimResizeOrActivateError<S> {
-    Resize { standby: S, err: WorkerError },
+pub(crate) enum ClaimStandbyOverlapError<S, T> {
+    Resize {
+        standby: S,
+        err: WorkerError,
+    },
     Activate(WorkerError),
+    MemoryConvergence {
+        updated_cgroup: Option<CgroupHandle>,
+        activated: T,
+        err: WorkerError,
+    },
 }
 
-/// Sequence standby cgroup update + live `vm.resize` strictly before standby
-/// `Activate` so Cloud Hypervisor injects ACPI CPU hotplug events and
-/// `virtio-mem` converges before `Tokens` are delivered to guest PID 1.
+/// Raise cgroup limits and trigger `PUT /api/v1/vm.resize` (+ optional
+/// `PUT /api/v1/vm.resize-disk`) strictly before `Activate`, then overlap
+/// `Activate` with `wait_for_memory_actual_size` while awaiting full
+/// `virtio-mem` convergence before returning `Ready`.
+///
+/// Cancel-safety invariant:
+/// - If `activate` fails first, `wait_mem` is dropped immediately so we never
+///   wait out the 5 s convergence timeout after an activation error.
+/// - If `wait_mem` fails first, `activate` is still awaited to completion so
+///   its owned `standby` handle is never dropped without teardown; if
+///   `activate` returned `Ok(activated)`, it is returned via
+///   [`ClaimStandbyOverlapError::MemoryConvergence`] for caller teardown.
 #[tracing::instrument(name = "metal_worker.warm_claim", level = "debug", skip_all)]
-pub(crate) async fn claim_standby_resize_then_activate<S, R, F, A, T>(
+pub(crate) async fn claim_standby_trigger_then_overlap_activate<S, R, F, A, M, MFut, T>(
     standby: S,
-    resize_fut: R,
+    trigger_fut: R,
     activate: F,
-) -> Result<(Option<CgroupHandle>, T), ClaimResizeOrActivateError<S>>
+    wait_mem: M,
+) -> Result<(Option<CgroupHandle>, T), ClaimStandbyOverlapError<S, T>>
 where
-    R: std::future::Future<Output = Result<Option<CgroupHandle>, WorkerError>>,
+    R: std::future::Future<Output = Result<TriggeredStandbyResize, WorkerError>>,
     F: FnOnce(S) -> A,
     A: std::future::Future<Output = Result<T, WorkerError>>,
+    M: FnOnce(u64) -> MFut,
+    MFut: std::future::Future<Output = Result<(), WorkerError>>,
 {
-    let updated_cg = match resize_fut.await {
-        Ok(cg) => cg,
-        Err(err) => return Err(ClaimResizeOrActivateError::Resize { standby, err }),
+    let t_trigger = std::time::Instant::now();
+    let TriggeredStandbyResize {
+        updated_cgroup,
+        pending_ram_bytes,
+    } = match trigger_fut.await {
+        Ok(triggered) => triggered,
+        Err(err) => return Err(ClaimStandbyOverlapError::Resize { standby, err }),
     };
-    let activated = activate(standby)
-        .await
-        .map_err(ClaimResizeOrActivateError::Activate)?;
-    Ok((updated_cg, activated))
+    let trigger_ms = t_trigger.elapsed().as_millis();
+    let Some(target_ram_bytes) = pending_ram_bytes else {
+        let activated = activate(standby)
+            .await
+            .map_err(ClaimStandbyOverlapError::Activate)?;
+        return Ok((updated_cgroup, activated));
+    };
+
+    let t_overlap = std::time::Instant::now();
+    let activate_fut = activate(standby);
+    let mem_fut = wait_mem(target_ram_bytes);
+    tokio::pin!(activate_fut);
+    tokio::pin!(mem_fut);
+    let (activated_res, mem_res) = tokio::select! {
+        act = &mut activate_fut => {
+            match act {
+                Ok(activated) => (Ok(activated), mem_fut.await),
+                Err(err) => {
+                    return Err(ClaimStandbyOverlapError::Activate(err));
+                }
+            }
+        }
+        mem = &mut mem_fut => {
+            (activate_fut.await, mem)
+        }
+    };
+    let overlap_ms = t_overlap.elapsed().as_millis();
+    tracing::debug!(
+        trigger_ms,
+        overlap_ms,
+        target_ram_bytes,
+        "warm-pool standby overlapped Activate + virtio-mem convergence finished"
+    );
+    let activated = activated_res.map_err(ClaimStandbyOverlapError::Activate)?;
+    match mem_res {
+        Ok(()) => Ok((updated_cgroup, activated)),
+        Err(err) => Err(ClaimStandbyOverlapError::MemoryConvergence {
+            updated_cgroup,
+            activated,
+            err,
+        }),
+    }
 }
 
 /// Resize a running Cloud Hypervisor VM in place, wait for guest `virtio-mem`
@@ -1172,7 +1261,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
             events_act.lock().unwrap().push("activate_done");
         };
-        let resize_fut = update_standby_cgroup_and_resize_for_claim(
+        let resize_fut = trigger_standby_cgroup_and_resize_for_claim(
             Some(standby_cg.clone()),
             Some(Arc::clone(&cgroups) as Arc<dyn CgroupManager>),
             Some(sock_path.as_path()),
@@ -1186,8 +1275,10 @@ mod tests {
         );
 
         let ((), resize_res) = tokio::join!(activate_fut, resize_fut);
-        let adopted = resize_res
-            .expect("parallel cgroup update + vm_resize succeeds")
+        let triggered = resize_res.expect("parallel cgroup update + vm_resize succeeds");
+        assert_eq!(triggered.pending_ram_bytes, Some(8_192_u64 * 1024 * 1024));
+        let adopted = triggered
+            .updated_cgroup
             .expect("updated standby cgroup returned for adoption");
         assert_eq!(adopted.path, standby_cg.path);
         assert!(adopted.memory_max_bytes >= 8_192_u64 * 1024 * 1024);
@@ -1198,7 +1289,7 @@ mod tests {
         assert!(seen.contains(&"activate_done"));
 
         // No-op resize returns the existing standby cgroup unchanged without calling vm.resize.
-        let same = update_standby_cgroup_and_resize_for_claim(
+        let same = trigger_standby_cgroup_and_resize_for_claim(
             Some(standby_cg.clone()),
             Some(Arc::clone(&cgroups) as Arc<dyn CgroupManager>),
             Some(sock_path.as_path()),
@@ -1211,69 +1302,168 @@ mod tests {
             Duration::from_secs(2),
         )
         .await
-        .expect("no-op resize succeeds")
-        .expect("existing standby cgroup preserved for adoption");
-        assert_eq!(same, standby_cg);
+        .expect("no-op resize succeeds");
+        assert_eq!(same.pending_ram_bytes, None);
+        assert_eq!(
+            same.updated_cgroup
+                .expect("existing standby cgroup preserved for adoption"),
+            standby_cg
+        );
 
         server.abort();
     }
 
     #[tokio::test]
-    async fn claim_standby_resize_completes_strictly_before_activate_and_skips_on_error() {
-        let events = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
-
-        let ev_r = Arc::clone(&events);
-        let ev_a = Arc::clone(&events);
-        let (cg, token) = claim_standby_resize_then_activate(
-            "standby-handle",
-            async move {
-                // Even if resize takes longer than activate, activate must not
-                // start until resize finishes.
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                ev_r.lock().unwrap().push("resize_done");
-                Ok(None)
-            },
-            move |standby| async move {
-                ev_a.lock().unwrap().push("activate_start");
-                Ok(format!("{standby}-activated"))
-            },
-        )
-        .await
-        .expect("ordered claim succeeds");
-        assert!(cg.is_none());
-        assert_eq!(token, "standby-handle-activated");
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec!["resize_done", "activate_start"],
-            "vm.resize must finish strictly before Activate delivers Tokens to guest PID 1"
-        );
-
-        // When resize fails, activate must never be invoked and standby ownership
-        // must be returned for teardown.
+    async fn claim_standby_overlap_skips_activate_and_returns_standby_on_trigger_error() {
         let activate_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wait_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let act_flag = Arc::clone(&activate_called);
-        let err = claim_standby_resize_then_activate(
+        let wait_flag = Arc::clone(&wait_called);
+        let err = claim_standby_trigger_then_overlap_activate(
             "standby-to-teardown",
             async { Err(WorkerError::Vmm("vm.resize failed".into())) },
             move |_standby| async move {
                 act_flag.store(true, std::sync::atomic::Ordering::Release);
                 Ok(())
             },
+            move |_target_ram| async move {
+                wait_flag.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            },
         )
         .await
         .expect_err("resize failure must abort claim");
         match err {
-            ClaimResizeOrActivateError::Resize { standby, .. } => {
+            ClaimStandbyOverlapError::Resize { standby, err } => {
                 assert_eq!(standby, "standby-to-teardown");
+                assert!(err.to_string().contains("vm.resize failed"));
             }
-            ClaimResizeOrActivateError::Activate(_) => {
-                panic!("expected Resize error, got Activate error");
-            }
+            other => panic!("expected Resize error, got {other:?}"),
         }
         assert!(
             !activate_called.load(std::sync::atomic::Ordering::Acquire),
-            "activate must never run when resize fails"
+            "activate must never run when resize trigger fails"
         );
+        assert!(
+            !wait_called.load(std::sync::atomic::Ordering::Acquire),
+            "wait_mem must never run when resize trigger fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn claim_standby_overlap_triggers_before_activate_and_overlaps_memory_convergence() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        // A 2-party barrier only releases if `activate` and `wait_mem` execute
+        // concurrently; sequential execution would deadlock and hit the timeout.
+        let overlap_barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let ev_t = Arc::clone(&events);
+        let ev_a = Arc::clone(&events);
+        let ev_m = Arc::clone(&events);
+        let bar_a = Arc::clone(&overlap_barrier);
+        let bar_m = Arc::clone(&overlap_barrier);
+
+        let (cg, activated) = tokio::time::timeout(
+            Duration::from_secs(2),
+            claim_standby_trigger_then_overlap_activate(
+                "standby-overlap",
+                async move {
+                    ev_t.lock().unwrap().push("trigger_done");
+                    Ok(TriggeredStandbyResize {
+                        updated_cgroup: None,
+                        pending_ram_bytes: Some(16_384 * 1024 * 1024),
+                    })
+                },
+                move |standby| async move {
+                    assert_eq!(
+                        *ev_a.lock().unwrap(),
+                        vec!["trigger_done"],
+                        "cgroup update + vm.resize must finish before Activate starts"
+                    );
+                    bar_a.wait().await;
+                    Ok(format!("{standby}-ready"))
+                },
+                move |target_ram_bytes| async move {
+                    assert_eq!(target_ram_bytes, 16_384 * 1024 * 1024);
+                    bar_m.wait().await;
+                    ev_m.lock().unwrap().push("mem_converged");
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        .expect("Activate and wait_mem must overlap concurrently")
+        .expect("overlapped claim succeeds");
+
+        assert!(cg.is_none());
+        assert_eq!(activated, "standby-overlap-ready");
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["trigger_done", "mem_converged"]
+        );
+    }
+
+    #[tokio::test]
+    async fn claim_standby_overlap_cancels_mem_wait_immediately_on_activate_error() {
+        let started = tokio::time::Instant::now();
+        let err = claim_standby_trigger_then_overlap_activate(
+            "standby-act-fail",
+            async {
+                Ok(TriggeredStandbyResize {
+                    updated_cgroup: None,
+                    pending_ram_bytes: Some(16_384 * 1024 * 1024),
+                })
+            },
+            |_standby| async { Err::<String, _>(WorkerError::Vmm("activate failed".into())) },
+            |_target_ram_bytes| async {
+                // Would stall for 5s if not dropped immediately on Activate error.
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("Activate error must fail claim");
+        assert!(matches!(err, ClaimStandbyOverlapError::Activate(_)));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "wait_mem must be cancelled immediately when Activate fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn claim_standby_overlap_preserves_activated_standby_when_mem_convergence_fails_first() {
+        let err = claim_standby_trigger_then_overlap_activate(
+            "standby-mem-fail",
+            async {
+                Ok(TriggeredStandbyResize {
+                    updated_cgroup: None,
+                    pending_ram_bytes: Some(16_384 * 1024 * 1024),
+                })
+            },
+            |standby| async move {
+                // Finish slightly after wait_mem returns Err to prove activate_fut
+                // is awaited cleanly and never dropped while owning `standby`.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(format!("{standby}-owned-for-teardown"))
+            },
+            |_target_ram_bytes| async {
+                Err(WorkerError::Vmm("virtio-mem convergence timed out".into()))
+            },
+        )
+        .await
+        .expect_err("memory convergence failure must return MemoryConvergence");
+        match err {
+            ClaimStandbyOverlapError::MemoryConvergence {
+                updated_cgroup,
+                activated,
+                err,
+            } => {
+                assert!(updated_cgroup.is_none());
+                assert_eq!(activated, "standby-mem-fail-owned-for-teardown");
+                assert!(err.to_string().contains("virtio-mem convergence timed out"));
+            }
+            other => panic!("expected MemoryConvergence, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -1557,7 +1747,7 @@ mod tests {
             crate::cgroup::LinuxCgroupV2Manager::new(worker_cgroup_root)
                 .with_holder(Arc::clone(&bridge)),
         );
-        let updated = update_standby_cgroup_and_resize_for_claim(
+        let triggered = trigger_standby_cgroup_and_resize_for_claim(
             pre_standby_cgroup,
             Some(cgroups),
             Some(&sock_path),
@@ -1566,8 +1756,16 @@ mod tests {
             Duration::from_secs(2),
         )
         .await
-        .expect("holder-mode standby claim resize must succeed")
-        .expect("updated standby CgroupHandle must be returned");
+        .expect("holder-mode standby claim resize must succeed");
+        let target_ram = triggered
+            .pending_ram_bytes
+            .expect("RAM grow must return pending convergence target");
+        ch_api::wait_for_memory_actual_size(&sock_path, target_ram, Duration::from_secs(2))
+            .await
+            .expect("virtio-mem convergence must succeed");
+        let updated = triggered
+            .updated_cgroup
+            .expect("updated standby CgroupHandle must be returned");
 
         assert!(
             vm_resize_saw_updated_holder_cgroup.load(Ordering::Acquire),

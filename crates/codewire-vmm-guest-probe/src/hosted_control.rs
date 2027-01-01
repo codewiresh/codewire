@@ -1282,6 +1282,12 @@ pub struct HostedGuestCapabilities {
     /// would otherwise enter SSH-only mode with no tailnet peer.
     #[serde(default)]
     pub inline_bind_async_access: bool,
+    /// True when guest PID 1 accepts `HostedTokens::target_state_disk_bytes`
+    /// and expands `/state` online via `EXT4_IOC_RESIZE_FS` concurrently with
+    /// inline workspace binding during `HostedMessage::Tokens`, reporting
+    /// completion via `TokensAck::state_filesystem_resized`.
+    #[serde(default)]
+    pub inline_state_disk_resize: bool,
 }
 
 /// Guest acknowledgement returned in a v2 reply (`CWHCR2`) to
@@ -1319,6 +1325,13 @@ pub struct TokensAck {
     /// `WorkspaceAccess` grant asynchronously via `RefreshAccess` (#8707).
     #[serde(default)]
     pub async_access_supported: bool,
+    /// True when guest PID 1 completed the requested inline `/state`
+    /// filesystem expansion during `HostedMessage::Tokens`, allowing the
+    /// host to skip a separate post-activate `ResizeStateFilesystem` RPC.
+    /// Omitted on the wire when `false` for backward compatibility with
+    /// older `cw-metal-worker` binaries.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub state_filesystem_resized: bool,
 }
 
 impl TokensAck {
@@ -1413,6 +1426,13 @@ pub struct HostedTokens {
     /// compatibility with older guests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_binding: Option<Box<SignedInlineBinding>>,
+    /// Optional expected minimum `/state` (`CWSTATE1`) byte size after
+    /// host-side `vm.resize-disk` so guest PID 1 can run online
+    /// `EXT4_IOC_RESIZE_FS` concurrently with inline workspace binding during
+    /// `HostedMessage::Tokens`. Omitted on the wire when `None` for backward
+    /// compatibility with older guests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_state_disk_bytes: Option<u64>,
 }
 
 impl HostedSettings {
@@ -1471,6 +1491,9 @@ impl HostedTokens {
             if inline.binding_token_sha256 != binding_token_sha256_hex(&self.binding) {
                 return Err(HostedControlError::InvalidContent);
             }
+        }
+        if let Some(target_bytes) = self.target_state_disk_bytes {
+            HostedResizeStateFilesystem { target_bytes }.validate()?;
         }
         Ok(())
     }
@@ -1906,6 +1929,7 @@ mod tests {
             credential: None,
             egress: Some("eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJlZ3Jlc3MifQ.c2ln".to_owned()),
             inline_binding: None,
+            target_state_disk_bytes: None,
         }
     }
 
@@ -2468,6 +2492,7 @@ mod tests {
             defaults_generation: Some(1),
             daemon_ready: true,
             async_access_supported: true,
+            state_filesystem_resized: false,
         };
         let v2 = encode_reply_with_ack(&key(1), &challenge, true, &ack).unwrap();
         let payload_len = reply_ack_payload_len(&v2[..HOSTED_REPLY_ACK_HEADER_LEN])
@@ -2559,6 +2584,7 @@ mod tests {
                 defaults_generation: Some(2),
                 daemon_ready: true,
                 async_access_supported: true,
+                state_filesystem_resized: false,
             },
         };
         let encoded = encode_resume_and_bind_reply(&key(2), &challenge, true, &reply).unwrap();
@@ -2691,5 +2717,67 @@ mod tests {
             .encode(&key(1), &challenge),
             Err(HostedControlError::InvalidContent)
         );
+    }
+
+    #[test]
+    fn inline_state_disk_resize_tokens_and_ack_preserve_wire_compatibility() {
+        let challenge = [0x77_u8; HOSTED_CHALLENGE_LEN];
+
+        // Legacy compatibility: `target_state_disk_bytes: None` is omitted on the wire.
+        let plain_json = serde_json::to_string(&tokens()).unwrap();
+        assert!(!plain_json.contains("target_state_disk_bytes"));
+
+        // `target_state_disk_bytes: Some(...)` round-trips and validates bounds.
+        let mut with_resize = tokens();
+        with_resize.target_state_disk_bytes = Some(132 * 1024 * 1024 * 1024);
+        let frame = HostedMessage::Tokens(with_resize.clone())
+            .encode(&key(1), &challenge)
+            .unwrap();
+        assert_eq!(
+            HostedMessage::decode(&frame, &key(1), &challenge).unwrap(),
+            HostedMessage::Tokens(with_resize)
+        );
+
+        let mut too_small = tokens();
+        too_small.target_state_disk_bytes = Some(MIN_RESIZE_STATE_FILESYSTEM_BYTES - 1);
+        assert_eq!(
+            HostedMessage::Tokens(too_small).encode(&key(1), &challenge),
+            Err(HostedControlError::InvalidContent)
+        );
+
+        let mut too_large = tokens();
+        too_large.target_state_disk_bytes = Some(MAX_RESIZE_STATE_FILESYSTEM_BYTES + 1);
+        assert_eq!(
+            HostedMessage::Tokens(too_large).encode(&key(1), &challenge),
+            Err(HostedControlError::InvalidContent)
+        );
+
+        // Legacy compatibility: `TokensAck::state_filesystem_resized == false` is omitted on wire.
+        let ack_false = TokensAck::default();
+        let ack_false_json = serde_json::to_string(&ack_false).unwrap();
+        assert!(!ack_false_json.contains("state_filesystem_resized"));
+
+        // `state_filesystem_resized == true` round-trips in v2 reply.
+        let ack_true = TokensAck {
+            inline_bound: true,
+            state_filesystem_resized: true,
+            ..TokensAck::default()
+        };
+        let v2 = encode_reply_with_ack(&key(1), &challenge, true, &ack_true).unwrap();
+        assert_eq!(
+            decode_reply_with_ack(&v2, &key(1), &challenge).unwrap(),
+            (true, ack_true)
+        );
+
+        // Capabilities default `inline_state_disk_resize` to false on older JSON payloads.
+        let legacy_caps: HostedGuestCapabilities =
+            serde_json::from_str(r#"{"inline_bind_async_access":true}"#).unwrap();
+        assert!(legacy_caps.inline_bind_async_access);
+        assert!(!legacy_caps.inline_state_disk_resize);
+        let new_caps: HostedGuestCapabilities = serde_json::from_str(
+            r#"{"inline_bind_async_access":true,"inline_state_disk_resize":true}"#,
+        )
+        .unwrap();
+        assert!(new_caps.inline_state_disk_resize);
     }
 }

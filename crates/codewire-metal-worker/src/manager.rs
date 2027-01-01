@@ -5506,6 +5506,7 @@ mod tests {
                             defaults_generation: Some(1),
                             daemon_ready: true,
                             async_access_supported: true,
+                            state_filesystem_resized: false,
                         }
                     } else {
                         TokensAck::default()

@@ -469,6 +469,10 @@ impl HostedState {
                     received.settings.is_some(),
                     "hosted tokens arrived before the settings"
                 );
+                ensure!(
+                    !(tokens.target_state_disk_bytes.is_some() && self.is_confidential()),
+                    "inline state filesystem resize is forbidden in confidential SEV-SNP mode"
+                );
                 if self.attested_binding_token.is_some() {
                     // Confidential SEV-SNP guests never accept host-delivered
                     // binding or credential SA tokens, or inline bindings.
@@ -821,6 +825,10 @@ async fn serve(mut stream: VsockStream, state: &HostedState) -> Result<()> {
     let message = HostedMessage::decode(&frame, &key, &challenge)
         .context("authenticate the hosted message")?;
     let is_tokens = matches!(message, HostedMessage::Tokens(_));
+    let target_state_disk_bytes = match &message {
+        HostedMessage::Tokens(tokens) => tokens.target_state_disk_bytes,
+        _ => None,
+    };
     let inline_push = match &message {
         HostedMessage::Tokens(tokens) => tokens
             .inline_binding
@@ -835,17 +843,48 @@ async fn serve(mut stream: VsockStream, state: &HostedState) -> Result<()> {
             false
         }
     };
-    if applied && is_tokens {
-        let _ = tokio::task::spawn_blocking(|| {
-            let summary = super::cpu_hotplug::online_offline_cpus();
-            super::cpu_hotplug::log_scan_summary("tokens", &summary);
-        })
-        .await;
-    }
-    if let Some((inline, binding_token)) = inline_push {
+    let cpu_fut = async {
+        if applied && is_tokens {
+            let _ = tokio::task::spawn_blocking(|| {
+                let summary = super::cpu_hotplug::online_offline_cpus();
+                super::cpu_hotplug::log_scan_summary("tokens", &summary);
+            })
+            .await;
+        }
+    };
+    let disk_fut = async {
+        if applied
+            && !state.is_confidential()
+            && let Some(target_bytes) = target_state_disk_bytes
+        {
+            match tokio::task::spawn_blocking(move || {
+                super::disk_resize::resize_state_filesystem_online(target_bytes)
+            })
+            .await
+            {
+                Ok(Ok(())) => true,
+                Ok(Err(error)) => {
+                    eprintln!(
+                        "codewire guest: inline /state resize to {target_bytes} bytes failed (host may retry): {error:#}"
+                    );
+                    false
+                }
+                Err(error) => {
+                    eprintln!(
+                        "codewire guest: inline /state resize task panicked (host may retry): {error}"
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        }
+    };
+    let bind_fut = async {
+        let (inline, binding_token) = inline_push.as_ref()?;
         let ack = if applied && !state.is_confidential() {
             if state.has_owner() {
-                deliver_inline_binding_and_wait_ack(&state.layout.run_dir, &inline, &binding_token)
+                deliver_inline_binding_and_wait_ack(&state.layout.run_dir, inline, binding_token)
                     .await
             } else {
                 let generation = u64::try_from(inline.operation_generation).unwrap_or(0);
@@ -870,6 +909,11 @@ async fn serve(mut stream: VsockStream, state: &HostedState) -> Result<()> {
         } else {
             TokensAck::default()
         };
+        Some(ack)
+    };
+    let ((), state_filesystem_resized, ack_opt) = tokio::join!(cpu_fut, disk_fut, bind_fut);
+    if let Some(mut ack) = ack_opt {
+        ack.state_filesystem_resized = state_filesystem_resized;
         let reply = encode_reply_with_ack(&key, &challenge, applied, &ack)
             .context("encode the hosted v2 reply")?;
         tokio::io::AsyncWriteExt::write_all(&mut stream, &reply)
@@ -1197,6 +1241,7 @@ fn parse_inline_bind_ack(
         defaults_generation: parsed.defaults_generation,
         daemon_ready: parsed.daemon_ready,
         async_access_supported: parsed.async_access_supported,
+        state_filesystem_resized: false,
     };
     ack.validate().ok()?;
     Some(ack)
@@ -2455,6 +2500,7 @@ mod tests {
                 credential: Some("eyJh.eyJj.old".into()),
                 egress: Some("eyJh.eyJl.old".into()),
                 inline_binding: None,
+                target_state_disk_bytes: None,
             }))
             .unwrap();
         state.publish(uid, gid).unwrap();
@@ -2625,6 +2671,7 @@ mod tests {
                     credential: None,
                     egress: Some("eyJh.eyJl.early".into()),
                     inline_binding: None,
+                    target_state_disk_bytes: None,
                 }))
                 .is_err()
         );
@@ -2645,6 +2692,7 @@ mod tests {
                     credential: None,
                     egress: Some("eyJh.eyJl.early".into()),
                     inline_binding: None,
+                    target_state_disk_bytes: None,
                 }))
                 .is_err()
         );
@@ -2709,6 +2757,7 @@ mod tests {
                 credential: None,
                 egress: Some("eyJh.eyJl.new".into()),
                 inline_binding: None,
+                target_state_disk_bytes: None,
             }))
             .unwrap();
         assert_eq!(
@@ -2822,6 +2871,7 @@ mod tests {
                 credential: None,
                 egress: Some("eyJh.eyJl.new".into()),
                 inline_binding: None,
+                target_state_disk_bytes: None,
             }))
             .unwrap();
 
@@ -3060,6 +3110,7 @@ mod tests {
                 credential: Some("cred-tok".to_owned()),
                 egress: Some("egress-tok".to_owned()),
                 inline_binding: None,
+                target_state_disk_bytes: None,
             });
             state.changed.notify_all();
         }
@@ -3105,6 +3156,7 @@ mod tests {
                 credential: Some("tenant-cred-tok".to_owned()),
                 egress: Some("tenant-egress-tok".to_owned()),
                 inline_binding: None,
+                target_state_disk_bytes: None,
             }))
             .unwrap();
         assert!(!state.is_prebooted_standby());
@@ -3200,6 +3252,7 @@ mod tests {
                     credential: Some(binding_tok.to_owned()),
                     egress: Some("cwmv2.egress.sandbox-1.secret".to_owned()),
                     inline_binding: Some(Box::new(bad_inline)),
+                    target_state_disk_bytes: None,
                 }))
                 .is_err()
         );
@@ -3211,6 +3264,7 @@ mod tests {
                 credential: Some(binding_tok.to_owned()),
                 egress: Some("cwmv2.egress.sandbox-1.secret".to_owned()),
                 inline_binding: Some(Box::new(inline.clone())),
+                target_state_disk_bytes: None,
             }))
             .unwrap();
         let inline_path = layout
@@ -3232,6 +3286,7 @@ mod tests {
                     credential: Some(binding_tok.to_owned()),
                     egress: Some("cwmv2.egress.sandbox-1.secret".to_owned()),
                     inline_binding: Some(Box::new(inline.clone())),
+                    target_state_disk_bytes: None,
                 }))
                 .is_err(),
             "inline binding must be refused before RestoreSettings arrives"
@@ -3249,6 +3304,7 @@ mod tests {
                 credential: Some(binding_tok.to_owned()),
                 egress: Some("cwmv2.egress.sandbox-1.secret".to_owned()),
                 inline_binding: Some(Box::new(inline.clone())),
+                target_state_disk_bytes: None,
             }))
             .unwrap();
         assert!(inline_path.is_file());
@@ -3261,6 +3317,7 @@ mod tests {
                 credential: None,
                 egress: Some("cwmv2.egress.sandbox-1.rotated".to_owned()),
                 inline_binding: None,
+                target_state_disk_bytes: None,
             }))
             .unwrap();
         assert!(!inline_path.exists());
@@ -3375,6 +3432,7 @@ mod tests {
                 credential: Some(binding_tok.to_owned()),
                 egress: Some("cwmv2.egress.sandbox-cold.secret".to_owned()),
                 inline_binding: Some(Box::new(inline.clone())),
+                target_state_disk_bytes: None,
             }))
             .unwrap();
 
@@ -3417,6 +3475,7 @@ mod tests {
                 credential: Some(binding_tok.to_owned()),
                 egress: Some("cwmv2.egress.sandbox-cold.secret".to_owned()),
                 inline_binding: Some(Box::new(inline)),
+                target_state_disk_bytes: None,
             }))
             .unwrap_err();
         assert!(
@@ -3822,9 +3881,21 @@ mod tests {
                 credential: None,
                 egress: None,
                 inline_binding: Some(Box::new(inline)),
+                target_state_disk_bytes: None,
             }))
             .expect_err("confidential SEV-SNP must refuse inline_binding");
         assert!(err.to_string().contains("confidential SEV-SNP"));
+
+        let disk_err = state
+            .accept(HostedMessage::Tokens(HostedTokens {
+                binding: String::new(),
+                credential: None,
+                egress: None,
+                inline_binding: None,
+                target_state_disk_bytes: Some(132 * 1024 * 1024 * 1024),
+            }))
+            .expect_err("confidential SEV-SNP must refuse inline target_state_disk_bytes");
+        assert!(disk_err.to_string().contains("confidential SEV-SNP"));
     }
 
     #[test]

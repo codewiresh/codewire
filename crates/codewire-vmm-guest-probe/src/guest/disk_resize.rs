@@ -31,7 +31,7 @@ pub(crate) const BLKGETSIZE64: u32 = 0x8008_1272;
 /// Maximum time to wait for the guest kernel's `virtio_blk` driver to surface
 /// the enlarged device capacity after host-side `vm.resize-disk`.
 const BLOCK_SIZE_POLL_TIMEOUT: Duration = Duration::from_secs(2);
-const BLOCK_SIZE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const BLOCK_SIZE_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 /// Candidate paths for a trusted initramfs `resize2fs` binary inside the guest.
 /// Tenant-writable paths such as `/workload/*` or `/state/*` are strictly
@@ -80,23 +80,34 @@ pub(super) fn resize_state_filesystem_online(target_bytes: u64) -> Result<()> {
         return Ok(());
     }
 
-    if let Some(resize2fs_bin) = find_resize2fs_binary() {
-        let output = Command::new(resize2fs_bin)
-            .arg(&dev_path)
-            .output()
-            .with_context(|| format!("spawn {} {}", resize2fs_bin.display(), dev_path.display()))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!(
-                "{} {} failed with {}: {}",
-                resize2fs_bin.display(),
-                dev_path.display(),
-                output.status,
-                stderr.trim()
-            );
+    // Prefer the direct in-kernel `EXT4_IOC_RESIZE_FS` ioctl (no fork/exec,
+    // ~42ms for 44 GiB -> 132 GiB), falling back to `resize2fs` only if the
+    // ioctl is rejected by the kernel.
+    if let Err(ioctl_err) = ext4_ioc_resize_fs(state_dir.as_raw_fd(), target_blocks) {
+        if let Some(resize2fs_bin) = find_resize2fs_binary() {
+            let output = Command::new(resize2fs_bin)
+                .arg(&dev_path)
+                .output()
+                .with_context(|| {
+                    format!(
+                        "spawn {} {} after EXT4_IOC_RESIZE_FS failed ({ioctl_err:#})",
+                        resize2fs_bin.display(),
+                        dev_path.display()
+                    )
+                })?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                bail!(
+                    "{} {} failed with {} after EXT4_IOC_RESIZE_FS failed ({ioctl_err:#}): {}",
+                    resize2fs_bin.display(),
+                    dev_path.display(),
+                    output.status,
+                    stderr.trim()
+                );
+            }
+        } else {
+            return Err(ioctl_err);
         }
-    } else {
-        ext4_ioc_resize_fs(state_dir.as_raw_fd(), target_blocks)?;
     }
 
     let after = rustix::fs::fstatvfs(&state_dir)
