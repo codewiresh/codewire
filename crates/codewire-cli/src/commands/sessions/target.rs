@@ -109,13 +109,13 @@ async fn resolve_unplaced_session_target(
         });
     }
     // The selected local VM, named again, is answered without asking the
-    // cloud. A local supervisor that cannot be asked only skips this: the
-    // lookup below still finds a cloud environment (#3560).
+    // cloud. Guard against unrelated names so naming a cloud environment never
+    // starts or dials the local VM supervisor when a local VM is selected
+    // (#3560, #4156).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(requested) = environment.and_then(trimmed_str)
         && let Ok(target) = config::current_target(&paths.mesh_data_dir)
-        && target.kind == "local"
-        && target.target_ref != "local"
+        && selected_local_target_may_match(&target, requested)
         && let Ok(Some(environment)) = native_environment(&target.target_ref).await
         && native_session_request_matches(&environment, requested)
     {
@@ -144,6 +144,19 @@ async fn resolve_unplaced_session_target(
             environment_session_target_from_current(globals, paths, env, target).await
         }
     }
+}
+
+/// True only when a saved `local` selection could match `requested` (exact
+/// name/ref match, or a UUID lookup since `target_ref` may hold the name).
+/// Unrelated names skip `native_environment` so naming a cloud sandbox never
+/// starts or connects to the local VM supervisor.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn selected_local_target_may_match(target: &config::CurrentTargetConfig, requested: &str) -> bool {
+    target.kind == "local"
+        && target.target_ref != "local"
+        && (target.target_ref == requested
+            || target.name == requested
+            || uuid::Uuid::parse_str(requested).is_ok())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -210,6 +223,7 @@ async fn environment_session_target_from_resolved(
             environment_id: environment.id.clone(),
             host: environment.host.as_ref().map(|host| host.name.clone()),
             hibernated: environment.hibernated(),
+            setup: Some(setup::SetupSnapshot::from_presentation(&environment)),
             client,
         }),
     }
@@ -270,6 +284,7 @@ pub(super) async fn environment_session_target_from_current(
                     environment_id,
                     host: environment.host.as_ref().map(|host| host.name.clone()),
                     hibernated: environment.hibernated(),
+                    setup: Some(setup::SetupSnapshot::from_presentation(&environment)),
                     client: Box::new(client),
                 });
             }
@@ -285,6 +300,7 @@ pub(super) async fn environment_session_target_from_current(
                 environment_id,
                 host,
                 hibernated,
+                setup: None,
                 client: Box::new(client),
             })
         }
@@ -322,6 +338,7 @@ async fn resolve_sandbox_api_session_target(
         environment_id: env_record.id.clone(),
         host: env_record.host.as_ref().map(|host| host.name.clone()),
         hibernated: env_record.hibernated(),
+        setup: Some(setup::SetupSnapshot::from_presentation(&env_record)),
         client: Box::new(client),
     })
 }
@@ -764,5 +781,31 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn selected_local_target_skips_unrelated_cloud_names() {
+        let local = config::CurrentTargetConfig {
+            kind: "local".into(),
+            target_ref: "dev-vm".into(),
+            name: "dev-vm".into(),
+        };
+        assert!(selected_local_target_may_match(&local, "dev-vm"));
+        assert!(
+            !selected_local_target_may_match(&local, "testcw2"),
+            "unrelated cloud name must not start or dial the local VM supervisor"
+        );
+        assert!(selected_local_target_may_match(
+            &local,
+            "11111111-1111-4111-8111-111111111111"
+        ));
+
+        let cloud = config::CurrentTargetConfig {
+            kind: "env".into(),
+            target_ref: "testcw2".into(),
+            name: "testcw2".into(),
+        };
+        assert!(!selected_local_target_may_match(&cloud, "testcw2"));
     }
 }

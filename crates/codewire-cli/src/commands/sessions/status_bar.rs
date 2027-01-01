@@ -210,6 +210,18 @@ impl ScreenStatusBar {
     }
 }
 
+impl Drop for ScreenStatusBar {
+    fn drop(&mut self) {
+        // Best-effort cleanup when an attach future is cancelled (e.g. Ctrl-C
+        // before any PTY output sets SessionScreen::drawn) so DECSTBM never
+        // leaks onto the user's shell.
+        if self.terminal_size.is_some() {
+            let mut stdout = std::io::stdout();
+            self.clear(&mut stdout);
+        }
+    }
+}
+
 fn render_scroll_region_and_bar(
     (columns, rows): (u16, u16),
     state: &StatusBarState,
@@ -217,9 +229,16 @@ fn render_scroll_region_and_bar(
 ) -> String {
     let pty_rows = rows.saturating_sub(1);
     let bar = state.format(style, columns);
-    // Save cursor, set scroll region 1..=rows-1, jump to bottom row, clear and
-    // draw footer, then restore cursor so raw PTY output stays undisturbed.
-    format!("\x1b7\x1b[1;{pty_rows}r\x1b[{rows};1H\x1b[0m\x1b[2K{bar}\x1b[0m\x1b8")
+    // Reset any stale scroll region while keeping the cursor, then IND + CUU 1:
+    // if the cursor sits on the bottom row (the normal state after leaving the
+    // alternate-screen switcher or printing the connection line), IND scrolls
+    // that row up into `1..=rows-1` and CUU 1 moves the cursor to `rows-1`; on
+    // any row `< rows`, IND + CUU 1 is a no-op. DECSC/DECRC around DECSTBM is
+    // then guaranteed to restore the cursor inside the scrollable region rather
+    // than trapping it on the bottom footer row where newlines stop scrolling.
+    format!(
+        "\x1b7\x1b[r\x1b8\x1bD\x1b[1A\x1b7\x1b[1;{pty_rows}r\x1b[{rows};1H\x1b[0m\x1b[2K{bar}\x1b[0m\x1b8"
+    )
 }
 
 fn render_bar_only((columns, rows): (u16, u16), state: &StatusBarState, style: Style) -> String {
@@ -306,7 +325,7 @@ mod tests {
         let mut out = Vec::new();
         bar.on_resize(&mut out, (80, 24));
         let drawn = String::from_utf8(out).unwrap();
-        assert!(drawn.starts_with("\x1b7\x1b[1;23r\x1b[24;1H"));
+        assert!(drawn.starts_with("\x1b7\x1b[r\x1b8\x1bD\x1b[1A\x1b7\x1b[1;23r\x1b[24;1H"));
         assert!(drawn.contains("cw │ local: api / sh │ ^] w list"));
         assert!(drawn.ends_with("\x1b8"));
 
@@ -314,5 +333,95 @@ mod tests {
         bar.clear(&mut clear_out);
         let cleared = String::from_utf8(clear_out).unwrap();
         assert_eq!(cleared, "\x1b7\x1b[r\x1b[24;1H\x1b[0m\x1b[2K\x1b8");
+    }
+
+    #[test]
+    fn attaching_from_bottom_row_keeps_cursor_inside_scroll_region_so_output_renders() {
+        use super::super::vt::VtScreen;
+
+        // Simulate a 60x6 terminal where the user ran bare `cw` at the bottom
+        // row, picked a sandbox in the alternate-screen TUI, left alternate
+        // screen, and `cw` printed `  via direct UDP\r\n`.
+        let mut vt = VtScreen::new(60, 6);
+        vt.feed(b"line1\r\nline2\r\nline3\r\nline4\r\nline5\r\n$ cw\r\n");
+        vt.feed(b"\x1b[?1049h\x1b[H\x1b[2JCodewire picker\x1b[?1049l");
+        vt.feed(b"  via direct UDP\r\n");
+        assert_eq!(
+            vt.cursor_position(),
+            (0, 5),
+            "cursor sits on the bottom row before attaching"
+        );
+
+        let mut bar = ScreenStatusBar {
+            enabled: true,
+            style: Style::new(false, Charset::Unicode),
+            state: StatusBarState::new("cloud", "testcw2", "shell", NavPrefix::CtrlRightBracket),
+            terminal_size: None,
+        };
+        let mut out = Vec::new();
+        bar.on_resize(&mut out, (60, 6));
+        vt.feed(&out);
+
+        // Cursor must be moved inside rows 0..=4 (1-based 1..=5), never left
+        // trapped on row 5 (the status bar row) below the DECSTBM margin.
+        let (col, row) = vt.cursor_position();
+        assert_eq!(col, 0);
+        assert!(row < 5, "cursor trapped on status bar row: ({col}, {row})");
+        assert!(vt.row_text(5).starts_with("cw │ cloud: testcw2 / shell"));
+
+        // Running `ls -al` immediately without typing `clear` must render and
+        // scroll every line cleanly inside rows 0..=4 while keeping row 5.
+        vt.feed(
+            b"/workspace > ls -al\r\ntotal 12\r\ndrwx------ .\r\ndrwxr-xr-x ..\r\n/workspace > ",
+        );
+        assert_eq!(vt.row_text(0), "/workspace > ls -al");
+        assert_eq!(vt.row_text(1), "total 12");
+        assert_eq!(vt.row_text(2), "drwx------ .");
+        assert_eq!(vt.row_text(3), "drwxr-xr-x ..");
+        assert_eq!(vt.row_text(4), "/workspace >");
+        assert!(vt.row_text(5).starts_with("cw │ cloud: testcw2 / shell"));
+
+        let mut clear_out = Vec::new();
+        bar.clear(&mut clear_out);
+    }
+
+    #[test]
+    fn on_resize_preserves_mid_screen_cursor_and_recovers_after_height_shrink() {
+        use super::super::vt::VtScreen;
+
+        let mut vt = VtScreen::new(60, 8);
+        vt.feed(b"\x1b[3;5H");
+        assert_eq!(vt.cursor_position(), (4, 2));
+
+        let mut bar = ScreenStatusBar {
+            enabled: true,
+            style: Style::new(false, Charset::Unicode),
+            state: StatusBarState::new("cloud", "testcw2", "shell", NavPrefix::CtrlRightBracket),
+            terminal_size: None,
+        };
+        let mut out = Vec::new();
+        bar.on_resize(&mut out, (60, 8));
+        vt.feed(&out);
+        assert_eq!(
+            vt.cursor_position(),
+            (4, 2),
+            "mid-screen cursor stays at exact row/col with no spurious scroll"
+        );
+
+        // Shrink terminal height so cursor is clamped to the new bottom row.
+        vt.feed(b"\x1b[6;1Hbottom");
+        vt.resize(60, 6);
+        assert_eq!(vt.cursor_position().1, 5);
+        out.clear();
+        bar.on_resize(&mut out, (60, 6));
+        vt.feed(&out);
+        assert_eq!(
+            vt.cursor_position().1,
+            4,
+            "shrunk terminal moves cursor off the new footer row"
+        );
+
+        let mut clear_out = Vec::new();
+        bar.clear(&mut clear_out);
     }
 }

@@ -512,3 +512,30 @@ async fn connect_plain_resolved_disables_nagle() {
     );
     server.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn connect_racing_falls_back_past_stalled_ipv6_within_attempt_delay() {
+    let v6: std::net::SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+    let v4: std::net::SocketAddr = "198.51.100.1:443".parse().unwrap();
+    let started = tokio::time::Instant::now();
+    let winner = super::connect_racing_with(
+        &[v6, v4],
+        super::DERP_CONNECT_ATTEMPT_DELAY,
+        |addr| async move {
+            if addr.is_ipv6() {
+                // Simulates a blackholed IPv6 route that silently drops SYNs.
+                std::future::pending::<std::io::Result<std::net::SocketAddr>>().await
+            } else {
+                Ok(addr)
+            }
+        },
+    )
+    .await
+    .expect("IPv4 candidate must win despite stalled IPv6");
+    assert_eq!(winner, v4);
+    assert_eq!(
+        started.elapsed(),
+        super::DERP_CONNECT_ATTEMPT_DELAY,
+        "fallback must trigger after RFC 8305 attempt delay, not hang"
+    );
+}

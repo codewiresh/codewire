@@ -26,7 +26,7 @@ use codewire_client::{ClientError, CodewireClient, ErrorCode};
 use tokio::io::AsyncWriteExt as _;
 
 use super::platform_commands::display_client_error;
-use super::sessions::{login_shell_command, login_shell_env, via_line};
+use super::sessions::{login_shell_command, login_shell_env, via_line_with_elapsed};
 use crate::terminal_attach::{
     RawModeGuard, SessionScreen, TerminalInput, WindowSizeWatch, eprint_terminal_notice,
     terminal_input, terminal_size, write_terminal_notice,
@@ -118,9 +118,9 @@ enum PathTaken {
 }
 
 impl PathLine {
-    pub(crate) fn print(&mut self, via: &Via) {
+    pub(crate) fn print_with_elapsed(&mut self, via: &Via, elapsed: Option<Duration>) {
         let reattached = self.printed.is_some();
-        if let Some(line) = self.next(via) {
+        if let Some(line) = self.next_with_elapsed(via, elapsed) {
             if reattached {
                 eprint_terminal_notice(&line);
             } else {
@@ -130,14 +130,19 @@ impl PathLine {
     }
 
     /// The line to print for an attachment over `via`, if any.
+    #[cfg(test)]
     fn next(&mut self, via: &Via) -> Option<String> {
+        self.next_with_elapsed(via, None)
+    }
+
+    fn next_with_elapsed(&mut self, via: &Via, elapsed: Option<Duration>) -> Option<String> {
         let taken = match via {
             Via::Tailnet(report) => PathTaken::Tailnet(report.as_ref().map(|report| report.path)),
             Via::Api { .. } => PathTaken::Api,
         };
         (self.printed != Some(taken)).then(|| {
             self.printed = Some(taken);
-            via_line(via)
+            via_line_with_elapsed(via, elapsed)
         })
     }
 }
@@ -148,8 +153,10 @@ pub(crate) async fn run(
     client: &CodewireClient,
     org_id: &str,
     environment_id: &str,
+    setup: Option<&super::sessions::setup::SetupSnapshot>,
+    started: Instant,
 ) -> anyhow::Result<i32> {
-    super::sessions::setup::ready(client, org_id, environment_id).await?;
+    super::sessions::setup::ready_or_cached(client, org_id, environment_id, setup).await?;
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let (columns, rows) = interactive
         .then(terminal_size)
@@ -170,7 +177,8 @@ pub(crate) async fn run(
         interactive,
         std::io::stdout().is_terminal(),
         std::io::stderr().is_terminal(),
-    );
+    )
+    .with_connect_started(started);
     let result = tokio::select! {
         result = hosted_shell::run(client, org_id, environment_id, launch, &mut terminal) => {
             result.map_err(display_hosted_shell_error)
@@ -199,6 +207,7 @@ struct ProcessTerminal {
     interactive: bool,
     stderr_is_terminal: bool,
     path_line: PathLine,
+    connect_started: Option<Instant>,
     screen: Arc<Mutex<SessionScreen>>,
     raw: Option<RawModeGuard>,
 }
@@ -209,11 +218,17 @@ impl ProcessTerminal {
             interactive,
             stderr_is_terminal,
             path_line: PathLine::default(),
+            connect_started: None,
             screen: Arc::new(Mutex::new(SessionScreen::new(
                 interactive && stdout_is_terminal,
             ))),
             raw: None,
         }
+    }
+
+    fn with_connect_started(mut self, started: Instant) -> Self {
+        self.connect_started = Some(started);
+        self
     }
 
     fn release_screen(&mut self) {
@@ -240,7 +255,8 @@ impl ProcessTerminal {
             .drawn();
         match notice {
             ShellNotice::Attached(via) => {
-                if let Some(line) = self.path_line.next(&via) {
+                let elapsed = self.connect_started.take().map(|at| at.elapsed());
+                if let Some(line) = self.path_line.next_with_elapsed(&via, elapsed) {
                     if drawn {
                         write_terminal_notice(stderr, &line, self.stderr_is_terminal);
                     } else {
@@ -416,6 +432,47 @@ mod tests {
         assert_eq!(line.next(&api("refused")), None);
         assert!(line.next(&Via::Tailnet(None)).is_some());
         assert!(line.next(&direct).is_some());
+    }
+
+    #[test]
+    fn the_path_line_includes_elapsed_connect_duration_when_provided() {
+        use codewire_client::tailnet_session::TailnetPathReport;
+        let tailnet = |path, reason: Option<&str>| {
+            Via::Tailnet(Some(TailnetPathReport {
+                path,
+                reason: reason.map(str::to_owned),
+            }))
+        };
+        assert_eq!(
+            via_line_with_elapsed(
+                &tailnet(TailnetPath::DirectUdp, None),
+                Some(Duration::from_millis(42))
+            ),
+            "  via direct UDP (42ms)"
+        );
+        assert_eq!(
+            via_line_with_elapsed(
+                &tailnet(TailnetPath::PeerRelay, None),
+                Some(Duration::from_millis(185))
+            ),
+            "  via relay (185ms)"
+        );
+        assert_eq!(
+            via_line_with_elapsed(
+                &tailnet(TailnetPath::Derp, Some("UDP blocked")),
+                Some(Duration::from_millis(1250))
+            ),
+            "  via DERP (1.2s) · direct UDP unavailable: UDP blocked"
+        );
+        assert_eq!(
+            via_line_with_elapsed(
+                &Via::Api {
+                    tailnet_unavailable: "timed out".into()
+                },
+                Some(Duration::from_millis(2100))
+            ),
+            "  via API (2.1s) · tailnet unavailable: timed out"
+        );
     }
 
     #[test]

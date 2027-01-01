@@ -52,6 +52,10 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 /// blackholed tunnel must fail fast so the caller can rebuild or fall back.
 const TAILNET_ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Polling cadence while waiting for direct UDP upgrade. Short enough to
+/// notice a ~10 ms disco pong promptly without busy-spinning.
+const DIRECT_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(15);
+
 /// The stream under an SSH connection, with its shutdown bounded by
 /// [`SHUTDOWN_GRACE`]. russh shuts its stream down whenever the connection
 /// ends, including after giving it up as dead, and keeps the connection's
@@ -480,24 +484,37 @@ impl EnvironmentTailnet {
         let environment_uuid = dialed.environment_uuid;
         let dial_timeout = dialed.dial_timeout;
         let ssh_started = std::time::Instant::now();
-        let ssh = match connect_ssh_refreshing_rotated_host_key(
-            dialed.stream,
-            &recorded_host_key,
-            fetch_host_key,
-            || {
-                let conn = Arc::clone(&conn);
-                async move {
-                    crate::tailnet::dial_tailnet_ssh_tcp(&conn, environment_uuid, dial_timeout)
-                        .await
-                }
-            },
+        // `codewire-netstack`'s TCP connect resolves before SYN-ACK completes,
+        // so bound the initial SSH handshake by `dial_timeout` instead of
+        // waiting for the 45 s inactivity timeout on a blackholed tunnel.
+        let ssh = match tokio::time::timeout(
+            dial_timeout,
+            connect_ssh_refreshing_rotated_host_key(
+                dialed.stream,
+                &recorded_host_key,
+                fetch_host_key,
+                || {
+                    let conn = Arc::clone(&conn);
+                    async move {
+                        crate::tailnet::dial_tailnet_ssh_tcp(&conn, environment_uuid, dial_timeout)
+                            .await
+                    }
+                },
+            ),
         )
         .await
         {
-            Ok(ssh) => Arc::new(ssh),
-            Err(error) => {
+            Ok(Ok(ssh)) => Arc::new(ssh),
+            Ok(Err(error)) => {
                 coordinator.abort();
                 return Err(error);
+            }
+            Err(_) => {
+                coordinator.abort();
+                return Err(anyhow!(
+                    "SSH handshake with the environment timed out after {}",
+                    crate::tailnet::humantime(dial_timeout)
+                ));
             }
         };
         crate::tailnet::debug_phase("ssh_connect", ssh_started);
@@ -575,19 +592,15 @@ impl EnvironmentTailnet {
     }
 
     /// Wait up to `limit` for direct UDP, so a first report of the path is
-    /// not the DERP every connection starts on. Returns the path then.
+    /// not the DERP every connection starts on. Returns at once when direct
+    /// UDP is forced off or when the environment published no direct UDP
+    /// endpoint.
     pub async fn wait_for_direct(&self, limit: Duration) -> anyhow::Result<TailnetPathReport> {
-        let deadline = tokio::time::Instant::now() + limit;
-        loop {
-            let report = self.path()?;
-            if report.path == TailnetPath::DirectUdp
-                || self.derp_forced
-                || tokio::time::Instant::now() >= deadline
-            {
-                return Ok(report);
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        let can_attempt_direct = !self.derp_forced && !self.peer.endpoints.is_empty();
+        wait_for_direct_with(limit, DIRECT_WAIT_POLL_INTERVAL, can_attempt_direct, || {
+            self.path()
+        })
+        .await
     }
 
     /// The path carrying the connection now.
@@ -678,6 +691,32 @@ async fn attach_over_with_timeout(
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     attachment.wait_for_answer(remaining).await?;
     Ok(attachment)
+}
+
+/// Polls `probe` at `poll_interval` up to `limit` until `DirectUdp` is active,
+/// returning immediately when `can_attempt_direct` is false (forced DERP or the
+/// peer published no direct UDP endpoint).
+async fn wait_for_direct_with<F>(
+    limit: Duration,
+    poll_interval: Duration,
+    can_attempt_direct: bool,
+    mut probe: F,
+) -> anyhow::Result<TailnetPathReport>
+where
+    F: FnMut() -> anyhow::Result<TailnetPathReport>,
+{
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let report = probe()?;
+        if report.path == TailnetPath::DirectUdp
+            || !can_attempt_direct
+            || tokio::time::Instant::now() >= deadline
+        {
+            return Ok(report);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(poll_interval.min(remaining)).await;
+    }
 }
 
 /// Why the connection is not on direct UDP, from what the environment
@@ -1090,5 +1129,61 @@ mod tests {
         assert!(is_unknown_server_key(&error), "unexpected error: {error:#}");
         assert_eq!(redials.load(Ordering::SeqCst), 0);
         server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_direct_returns_immediately_when_peer_has_no_direct_endpoints() {
+        let started = tokio::time::Instant::now();
+        let mut polls = 0;
+        let report = wait_for_direct_with(
+            Duration::from_secs(2),
+            DIRECT_WAIT_POLL_INTERVAL,
+            false,
+            || {
+                polls += 1;
+                Ok(TailnetPathReport {
+                    path: TailnetPath::Derp,
+                    reason: Some("the environment published no direct UDP endpoint".into()),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.path, TailnetPath::Derp);
+        assert_eq!(polls, 1);
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "must not burn 2 s when no direct UDP endpoint can ever answer"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_direct_notices_upgrade_on_tight_poll_cadence() {
+        let started = tokio::time::Instant::now();
+        let mut polls = 0;
+        let report = wait_for_direct_with(
+            Duration::from_secs(2),
+            DIRECT_WAIT_POLL_INTERVAL,
+            true,
+            || {
+                polls += 1;
+                if polls >= 2 {
+                    Ok(TailnetPathReport {
+                        path: TailnetPath::DirectUdp,
+                        reason: None,
+                    })
+                } else {
+                    Ok(TailnetPathReport {
+                        path: TailnetPath::Derp,
+                        reason: Some("probing".into()),
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.path, TailnetPath::DirectUdp);
+        assert_eq!(started.elapsed(), DIRECT_WAIT_POLL_INTERVAL);
     }
 }

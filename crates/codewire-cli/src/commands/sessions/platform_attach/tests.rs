@@ -393,6 +393,7 @@ async fn spawn_mock_target(
         environment_id: "env".into(),
         host: None,
         hibernated: false,
+        setup: None,
         client: Box::new(client),
     };
     (target, server)

@@ -75,16 +75,22 @@ async fn shell(
         // A plain shell everywhere: a hosted environment's over its tailnet,
         // a local VM's or trusted host's on its own path, each a session
         // that ends with the shell or 10 minutes after the last client left.
+        let started = std::time::Instant::now();
         let target = resolve_environment_session_target(globals, environment.as_deref()).await?;
         super::wake_hibernated_session_target(globals, &target).await?;
         let status = if let EnvironmentSessionTarget::Platform {
             org_id,
             environment_id,
+            hibernated,
+            setup,
             client,
             ..
         } = &target
         {
-            super::super::tailnet_shell::run(client, org_id, environment_id).await?
+            // If we just woke a hibernated sandbox, re-check setup live rather
+            // than trusting the pre-wake snapshot.
+            let setup = (!hibernated).then_some(setup.as_ref()).flatten();
+            super::super::tailnet_shell::run(client, org_id, environment_id, setup, started).await?
         } else {
             match plain_shell(globals, target).await? {
                 Some(status) => status,

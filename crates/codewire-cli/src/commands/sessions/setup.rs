@@ -27,6 +27,47 @@ enum Setup {
     Running,
 }
 
+/// Setup state captured from an environment lookup that already ran (e.g.
+/// `list_environments` or `get_environment`), avoiding a redundant serial
+/// `GetEnvironment` RPC before `cw shell` or `cw run`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SetupSnapshot {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) running: bool,
+    pub(crate) setup_complete: bool,
+    pub(crate) setup_error: String,
+}
+
+impl SetupSnapshot {
+    pub(crate) fn from_presentation(environment: &crate::presentation::Environment) -> Self {
+        Self {
+            id: environment.id.clone(),
+            name: environment.name.clone().unwrap_or_default(),
+            running: environment.state == "running",
+            setup_complete: environment.setup_complete,
+            setup_error: environment.setup_error.clone().unwrap_or_default(),
+        }
+    }
+
+    fn setup(&self) -> Setup {
+        if self.setup_complete || !self.running {
+            return Setup::Ready;
+        }
+        match failed_line(&self.setup_error) {
+            Some(line) => Setup::Failed(line),
+            None => Setup::Running,
+        }
+    }
+
+    fn display_name(&self) -> String {
+        match terminal_text(&self.name) {
+            name if name.is_empty() => self.id.clone(),
+            name => name,
+        }
+    }
+}
+
 fn setup_of(environment: &codewire_client::Environment) -> Setup {
     if environment.setup_complete
         || environment.state.as_known() != Some(codewire_client::EnvironmentState::Running)
@@ -112,13 +153,41 @@ pub(super) async fn ready_for_run(target: &EnvironmentSessionTarget) -> anyhow::
     let EnvironmentSessionTarget::Platform {
         org_id,
         environment_id,
+        setup,
         client,
         ..
     } = target
     else {
         return Ok(());
     };
+    ready_or_cached(client, org_id, environment_id, setup.as_ref()).await
+}
+
+/// Uses an already-fetched [`SetupSnapshot`] when present, falling back to a
+/// live `GetEnvironment` RPC only when the lookup did not carry setup state.
+pub(crate) async fn ready_or_cached(
+    client: &codewire_client::CodewireClient,
+    org_id: &str,
+    environment_id: &str,
+    snapshot: Option<&SetupSnapshot>,
+) -> anyhow::Result<()> {
+    if let Some(snapshot) = snapshot {
+        return check_setup(snapshot.setup(), &snapshot.display_name());
+    }
     ready(client, org_id, environment_id).await
+}
+
+fn check_setup(setup: Setup, name: &str) -> anyhow::Result<()> {
+    match setup {
+        Setup::Ready => Ok(()),
+        Setup::Failed(line) => {
+            let style = crate::output::Capabilities::from_process(crate::output::OutputMode::Text)
+                .stderr_style();
+            eprint!("{}", failed_warning(&line, name, style));
+            Ok(())
+        }
+        Setup::Running => anyhow::bail!(setup_running(name)),
+    }
 }
 
 /// Before a session launch in a hosted environment: a warning under a failed
@@ -137,16 +206,7 @@ pub(crate) async fn ready(
         name if name.is_empty() => environment.id.clone(),
         name => name,
     };
-    match setup_of(&environment) {
-        Setup::Ready => Ok(()),
-        Setup::Failed(line) => {
-            let style = crate::output::Capabilities::from_process(crate::output::OutputMode::Text)
-                .stderr_style();
-            eprint!("{}", failed_warning(&line, &name, style));
-            Ok(())
-        }
-        Setup::Running => anyhow::bail!(setup_running(&name)),
-    }
+    check_setup(setup_of(&environment), &name)
 }
 
 #[cfg(test)]
@@ -225,6 +285,36 @@ mod tests {
         assert_eq!(
             setup_running("app"),
             "The setup of app is running; wait for it, or follow it with `cw logs app --setup --follow`"
+        );
+    }
+
+    #[test]
+    fn setup_snapshot_matches_live_setup_classification() {
+        let mut env = crate::presentation::Environment {
+            id: "env_demo".into(),
+            name: Some("testcw2".into()),
+            state: "running".into(),
+            setup_complete: true,
+            setup_error: None,
+            ..Default::default()
+        };
+        let ready = SetupSnapshot::from_presentation(&env);
+        assert_eq!(ready.setup(), Setup::Ready);
+        assert!(check_setup(ready.setup(), &ready.display_name()).is_ok());
+
+        env.setup_complete = false;
+        let running = SetupSnapshot::from_presentation(&env);
+        assert_eq!(running.setup(), Setup::Running);
+        let err = check_setup(running.setup(), &running.display_name())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("setup of testcw2 is running"), "{err}");
+
+        env.setup_error = Some("install: exited 1".into());
+        let failed = SetupSnapshot::from_presentation(&env);
+        assert_eq!(
+            failed.setup(),
+            Setup::Failed("Setup failed at Running install command: exited 1".into())
         );
     }
 }

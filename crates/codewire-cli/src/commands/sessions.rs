@@ -115,6 +115,9 @@ enum EnvironmentSessionTarget {
         host: Option<String>,
         /// Whether the lookup observed it stopped with a hibernate image (#6647).
         hibernated: bool,
+        /// Setup state already read during environment resolution, avoiding a
+        /// redundant `GetEnvironment` RPC before `cw shell` / `cw run`.
+        setup: Option<setup::SetupSnapshot>,
         client: Box<codewire_client::CodewireClient>,
     },
 }
@@ -2262,10 +2265,11 @@ pub(crate) async fn attach_platform_session(
     tailnet: &mut Option<codewire_client::tailnet_session::EnvironmentTailnet>,
     path_line: &mut super::tailnet_shell::PathLine,
 ) -> anyhow::Result<codewire_client::EnvironmentSessionAttachment> {
+    let started = std::time::Instant::now();
     let (attachment, via) = codewire_client::hosted_shell::attach(client, open, tailnet)
         .await
         .map_err(super::tailnet_shell::display_hosted_shell_error)?;
-    path_line.print(&via);
+    path_line.print_with_elapsed(&via, Some(started.elapsed()));
     Ok(attachment)
 }
 
@@ -2280,28 +2284,38 @@ async fn attach_over_api(
         .map_err(display_client_error)
 }
 
-/// The line before a hosted session that says which path it took.
-pub(crate) fn via_line(via: &codewire_client::hosted_shell::Via) -> String {
+/// The line before a hosted session that says which path it took, optionally
+/// followed by the connection duration (e.g. `  via direct UDP (42ms)`).
+pub(crate) fn via_line_with_elapsed(
+    via: &codewire_client::hosted_shell::Via,
+    elapsed: Option<std::time::Duration>,
+) -> String {
+    let timing = elapsed
+        .map(|duration| format!(" ({})", progress::format_duration(duration, true)))
+        .unwrap_or_default();
     match via {
-        codewire_client::hosted_shell::Via::Tailnet(report) => tailnet_path_line(report.clone()),
+        codewire_client::hosted_shell::Via::Tailnet(report) => {
+            tailnet_path_line_with_timing(report.clone(), &timing)
+        }
         codewire_client::hosted_shell::Via::Api {
             tailnet_unavailable,
-        } => format!("  via API · tailnet unavailable: {tailnet_unavailable}"),
+        } => format!("  via API{timing} · tailnet unavailable: {tailnet_unavailable}"),
     }
 }
 
-pub(crate) fn tailnet_path_line(
+fn tailnet_path_line_with_timing(
     report: Option<codewire_client::tailnet_session::TailnetPathReport>,
+    timing: &str,
 ) -> String {
     match report {
         Some(report) => match report.reason {
-            None => format!("  via {}", report.path.label()),
+            None => format!("  via {}{timing}", report.path.label()),
             Some(reason) => format!(
-                "  via {} · direct UDP unavailable: {reason}",
+                "  via {}{timing} · direct UDP unavailable: {reason}",
                 report.path.label()
             ),
         },
-        None => "  via the tailnet".into(),
+        None => format!("  via the tailnet{timing}"),
     }
 }
 
@@ -3556,6 +3570,7 @@ mod attach_offset_tests {
             environment_id: "env".into(),
             host: None,
             hibernated: false,
+            setup: None,
             client: Box::new(client),
         }
     }

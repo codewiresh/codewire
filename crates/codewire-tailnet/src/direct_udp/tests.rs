@@ -1059,3 +1059,70 @@ async fn bound_socket_reuses_port_and_drops_unauthenticated_udp_without_reply() 
         PeerTransport::DirectUdp
     );
 }
+
+#[test]
+fn apply_peer_update_keeps_verified_endpoint_when_initial_stun_endpoint_arrives() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let local_secret = StaticSecret::random_from_rng(OsRng);
+    let local_node = NodePublic::from_raw(*PublicKey::from(&local_secret).as_bytes());
+    let local_disco = DiscoPrivate::generate(&mut OsRng);
+    let options = Options::new(
+        "127.0.0.1:0".parse().unwrap(),
+        Vec::new(),
+        local_node,
+        local_disco,
+    );
+    let shared = super::state::Shared::new(&options, tx);
+
+    let peer_secret = StaticSecret::random_from_rng(OsRng);
+    let peer_node = NodePublic::from_raw(*PublicKey::from(&peer_secret).as_bytes());
+    let peer_disco = DiscoPrivate::generate(&mut OsRng).public();
+    let peer_ip = "fd7a:115c:a1e0::2".parse().unwrap();
+    let verified_addr: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+
+    // 1. Peer initially joins before STUN finishes (endpoints = []).
+    let mut peer = node(peer_node, peer_disco, verified_addr, peer_ip);
+    peer.endpoints.clear();
+    let actions =
+        super::discovery::apply_peer_update(&shared, std::slice::from_ref(&peer).to_vec());
+    assert!(actions.is_empty());
+
+    // 2. Peer sends an authenticated UDP disco ping, verifying verified_addr.
+    shared.state.lock().unwrap().verify_endpoint(
+        *peer_node.as_bytes(),
+        verified_addr,
+        std::time::Instant::now(),
+    );
+    assert_eq!(
+        super::state::verified_peer_for_endpoint(&shared, verified_addr),
+        Some(peer_node)
+    );
+
+    // 3. Peer's STUN completes and coordinator pushes the newly discovered
+    //    endpoint. The verified endpoint must stay intact instead of dropping
+    //    in-flight WireGuard packets mid-handshake.
+    let mut updated = peer.clone();
+    updated.endpoints = vec![AddrPort(verified_addr)];
+    let actions = super::discovery::apply_peer_update(&shared, vec![updated]);
+    assert!(
+        actions.is_empty(),
+        "must not re-trigger CallMeMaybe/probes when already verified"
+    );
+    assert_eq!(
+        super::state::verified_peer_for_endpoint(&shared, verified_addr),
+        Some(peer_node),
+        "verified endpoint must survive initial STUN advertisement"
+    );
+
+    // 4. Genuine roam away from previously advertised endpoints still clears
+    //    the old verified endpoint so the new address is probed.
+    let roamed_addr: SocketAddr = "127.0.0.1:49999".parse().unwrap();
+    let mut roamed = peer;
+    roamed.endpoints = vec![AddrPort(roamed_addr)];
+    let _ = super::discovery::apply_peer_update(&shared, vec![roamed]);
+    assert_eq!(
+        super::state::verified_peer_for_endpoint(&shared, verified_addr),
+        None,
+        "roaming away from advertised endpoint must still clear old verification"
+    );
+}

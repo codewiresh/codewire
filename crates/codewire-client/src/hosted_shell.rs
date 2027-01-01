@@ -149,6 +149,12 @@ struct LiveTransport<'a> {
     org_id: &'a str,
     environment_id: &'a str,
     tailnet: Option<EnvironmentTailnet>,
+    /// Speculative tailnet connection started concurrently with
+    /// `launch_session`, consumed by the first attach.
+    preconnect: Option<(
+        Result<EnvironmentTailnet, anyhow::Error>,
+        tokio::time::Instant,
+    )>,
 }
 
 impl ShellTransport for LiveTransport<'_> {
@@ -158,7 +164,8 @@ impl ShellTransport for LiveTransport<'_> {
         &mut self,
         open: AttachSessionOpen,
     ) -> impl Future<Output = Result<(EnvironmentSessionAttachment, Via), HostedShellError>> {
-        attach(self.client, open, &mut self.tailnet)
+        let preconnect = self.preconnect.take();
+        attach_with_preconnect(self.client, open, &mut self.tailnet, preconnect)
     }
 
     fn on_api_fallback(&self) -> anyhow::Result<bool> {
@@ -298,18 +305,41 @@ pub async fn run(
         end_after_detached_seconds: SHELL_GRACE.as_secs() as u32,
         ..Default::default()
     };
-    // Started while the environment restarts, the shell waits for it (#4342).
-    let launched = restart::through_restart(
+    // Overlap tailnet setup (coordinator, DERP, WireGuard, SSH, direct UDP)
+    // with `launch_session` so they pay max(launch, tailnet) instead of the
+    // sum, and direct UDP gets a head start before attaching. If `launch` fails
+    // or has to wait through an environment restart, the speculative tailnet
+    // attempt is discarded immediately.
+    let mode = SshTransportMode::from_env()?;
+    let connect_started = tokio::time::Instant::now();
+    let restarted = std::cell::Cell::new(false);
+    let launch_fut = restart::through_restart(
         &ask,
-        || terminal.notice(ShellNotice::Restarting),
+        || {
+            restarted.set(true);
+            terminal.notice(ShellNotice::Restarting);
+        },
         || async {
             client
                 .launch_session(request.clone())
                 .await
                 .map_err(HostedShellError::Client)
         },
-    )
-    .await?;
+    );
+    let (launched, preconnect) = if mode == SshTransportMode::WebSocket {
+        (launch_fut.await?, None)
+    } else {
+        let (launched, preconnected) = launch_and_preconnect(
+            launch_fut,
+            || restarted.get(),
+            EnvironmentTailnet::connect(client, org_id, environment_id),
+        )
+        .await?;
+        (
+            launched,
+            preconnected.map(|result| (result, connect_started)),
+        )
+    };
     let session_id = launched
         .session
         .as_option()
@@ -321,6 +351,7 @@ pub async fn run(
         org_id,
         environment_id,
         tailnet: None,
+        preconnect,
     };
     run_session_loop(
         org_id,
@@ -331,6 +362,45 @@ pub async fn run(
         &ask,
     )
     .await
+}
+
+/// Runs `launch` and `preconnect` concurrently:
+/// - If `launch` fails first, cancels `preconnect` immediately and returns the
+///   launch error.
+/// - If `launch` succeeds after waiting through a restart (`restarted()` is
+///   true), discards any pre-restart `preconnect` result so the caller dials
+///   the restarted Pod fresh.
+/// - Otherwise returns both once complete.
+async fn launch_and_preconnect<L, E, P, FLaunch, FPre>(
+    launch: FLaunch,
+    restarted: impl Fn() -> bool,
+    preconnect: FPre,
+) -> Result<(L, Option<P>), E>
+where
+    FLaunch: Future<Output = Result<L, E>>,
+    FPre: Future<Output = P>,
+{
+    tokio::pin!(launch);
+    tokio::pin!(preconnect);
+    let mut preconnected: Option<P> = None;
+    loop {
+        tokio::select! {
+            launched = &mut launch => {
+                let launched = launched?;
+                if restarted() {
+                    return Ok((launched, None));
+                }
+                let ready = match preconnected {
+                    Some(value) => value,
+                    None => preconnect.await,
+                };
+                return Ok((launched, Some(ready)));
+            }
+            ready = &mut preconnect, if preconnected.is_none() => {
+                preconnected = Some(ready);
+            }
+        }
+    }
 }
 
 async fn run_session_loop<T, Ask, Asked>(
@@ -455,6 +525,18 @@ pub async fn attach(
     open: AttachSessionOpen,
     tailnet: &mut Option<EnvironmentTailnet>,
 ) -> Result<(EnvironmentSessionAttachment, Via), HostedShellError> {
+    attach_with_preconnect(client, open, tailnet, None).await
+}
+
+async fn attach_with_preconnect(
+    client: &CodewireClient,
+    open: AttachSessionOpen,
+    tailnet: &mut Option<EnvironmentTailnet>,
+    preconnect: Option<(
+        Result<EnvironmentTailnet, anyhow::Error>,
+        tokio::time::Instant,
+    )>,
+) -> Result<(EnvironmentSessionAttachment, Via), HostedShellError> {
     let mode = SshTransportMode::from_env()?;
     let fallback = if mode == SshTransportMode::WebSocket {
         "CW_SSH_TRANSPORT=websocket".to_owned()
@@ -466,10 +548,22 @@ pub async fn attach(
             *tailnet = None;
         }
         let mut reason = None;
+        let mut fresh_connect_started = None;
         if tailnet.is_none() {
-            match EnvironmentTailnet::connect(client, &open.org_id, &open.environment_id).await {
+            let (connect_result, started) = match preconnect {
+                Some((result, started)) => (result, started),
+                None => {
+                    let started = tokio::time::Instant::now();
+                    (
+                        EnvironmentTailnet::connect(client, &open.org_id, &open.environment_id)
+                            .await,
+                        started,
+                    )
+                }
+            };
+            match connect_result {
                 Ok(connected) => {
-                    connected.wait_for_direct(TAILNET_DIRECT_WAIT).await.ok();
+                    fresh_connect_started = Some(started);
                     *tailnet = Some(connected);
                 }
                 Err(error) if mode == SshTransportMode::Tailnet => {
@@ -481,8 +575,17 @@ pub async fn attach(
             }
         }
         if let Some(connected) = tailnet.as_ref() {
+            // Open the session attachment immediately without blocking on
+            // direct UDP first: WireGuard rides DERP and upgrades to direct
+            // UDP in parallel with the SSH channel open and daemon answer.
             match connected.attach(open.clone()).await {
                 Ok(attachment) => {
+                    if let Some(started) = fresh_connect_started {
+                        let remaining = TAILNET_DIRECT_WAIT.saturating_sub(started.elapsed());
+                        if !remaining.is_zero() {
+                            connected.wait_for_direct(remaining).await.ok();
+                        }
+                    }
                     return Ok((attachment, Via::Tailnet(connected.path().ok())));
                 }
                 Err(error) if mode == SshTransportMode::Tailnet => {
@@ -835,5 +938,71 @@ mod tests {
     fn a_failed_switch_waits_longer_before_the_next() {
         assert_eq!(next_retry(TAILNET_RETRY_FIRST), Duration::from_secs(10));
         assert_eq!(next_retry(TAILNET_RETRY_LIMIT), TAILNET_RETRY_LIMIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn launch_and_preconnect_overlap_instead_of_running_serially() {
+        let started = tokio::time::Instant::now();
+        let (launched, preconnected) = launch_and_preconnect(
+            async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                Ok::<_, &'static str>("session-1")
+            },
+            || false,
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                "tailnet-ready"
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(launched, "session-1");
+        assert_eq!(preconnected, Some("tailnet-ready"));
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_millis(300),
+            "launch and tailnet connect must overlap (max, not sum)"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn launch_and_preconnect_cancels_slow_tailnet_when_launch_fails_fast() {
+        let started = tokio::time::Instant::now();
+        let err = launch_and_preconnect(
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Err::<&'static str, _>("permission denied")
+            },
+            || false,
+            async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                "never"
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "permission denied");
+        assert_eq!(started.elapsed(), Duration::from_millis(20));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn launch_and_preconnect_discards_pre_restart_tailnet() {
+        let restarted = std::cell::Cell::new(false);
+        let (launched, preconnected) = launch_and_preconnect(
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                restarted.set(true);
+                Ok::<_, &'static str>("session-after-restart")
+            },
+            || restarted.get(),
+            async { "stale-tailnet" },
+        )
+        .await
+        .unwrap();
+        assert_eq!(launched, "session-after-restart");
+        assert_eq!(
+            preconnected, None,
+            "pre-restart tailnet handle must be discarded after a restart"
+        );
     }
 }

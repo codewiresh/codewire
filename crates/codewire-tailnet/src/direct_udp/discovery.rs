@@ -137,16 +137,26 @@ pub(super) fn apply_peer_update(shared: &Shared, nodes: Vec<Node>) -> Vec<DiscoA
         endpoints.sort_unstable();
         endpoints.dedup();
         let previous_peer = previous.get(&raw);
+        let disco_unchanged = previous_peer
+            .map(|peer| peer.disco_key == node.disco_key)
+            .unwrap_or(false);
         let candidates_unchanged = previous_peer
             .map(|peer| peer.disco_key == node.disco_key && peer.endpoints == endpoints)
             .unwrap_or(false);
-        let verified_endpoint = if shared.peer_direct_udp_enabled && candidates_unchanged {
-            previous_peer
-                .and_then(|peer| peer.active_verified_endpoint(now))
-                .map(|addr| VerifiedEndpoint {
-                    addr,
-                    verified_at: now,
-                })
+        let verified_endpoint = if shared.peer_direct_udp_enabled && disco_unchanged {
+            previous_peer.and_then(|peer| {
+                let addr = peer.active_verified_endpoint(now)?;
+                let verified_at = peer.verified_endpoint?.verified_at;
+                // Keep a live direct UDP endpoint when a peer's first STUN
+                // report arrives after we already verified it via incoming
+                // disco ping, or when the updated candidate list still
+                // includes that endpoint. Dropping it mid-handshake drops
+                // in-flight WireGuard packets and triggers a 1 s TCP RTO.
+                let still_valid = peer.endpoints == endpoints
+                    || peer.endpoints.is_empty()
+                    || endpoints.contains(&addr);
+                still_valid.then_some(VerifiedEndpoint { addr, verified_at })
+            })
         } else {
             None
         };

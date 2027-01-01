@@ -32,10 +32,110 @@ pub mod key;
 pub use client::{BoxedStream, Client, ReceivedMessage};
 pub use key::{NodePrivate, NodePublic};
 
+use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::task::JoinSet;
+
+/// RFC 8305 Happy Eyeballs connection attempt delay when racing resolved DERP
+/// addresses, preventing a blackholed IPv6 or secondary address from stalling
+/// the whole connect timeout.
+const DERP_CONNECT_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
+/// Interleave address families (RFC 8305 section 4) while keeping resolver
+/// order within each family.
+fn interleaved(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
+    let Some(first) = addresses.first() else {
+        return Vec::new();
+    };
+    let (mut preferred, mut other): (Vec<_>, Vec<_>) = addresses
+        .iter()
+        .partition(|address| address.is_ipv6() == first.is_ipv6());
+    preferred.reverse();
+    other.reverse();
+    let mut order = Vec::with_capacity(addresses.len());
+    while let Some(address) = preferred.pop() {
+        order.push(address);
+        if let Some(address) = other.pop() {
+            order.push(address);
+        }
+    }
+    order.extend(other.into_iter().rev());
+    order
+}
+
+/// Resolve `addr` and race candidate socket addresses with RFC 8305 Happy
+/// Eyeballs so a blackholed address family costs at most 250 ms instead of the
+/// full connect timeout.
+async fn connect_tcp_racing(addr: &str) -> io::Result<TcpStream> {
+    let addresses: Vec<SocketAddr> = tokio::net::lookup_host(addr).await?.collect();
+    connect_racing_with(&addresses, DERP_CONNECT_ATTEMPT_DELAY, TcpStream::connect).await
+}
+
+async fn connect_racing_with<S, F, Fut>(
+    addresses: &[SocketAddr],
+    attempt_delay: Duration,
+    connect: F,
+) -> io::Result<S>
+where
+    S: Send + 'static,
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = io::Result<S>> + Send + 'static,
+{
+    let mut waiting = interleaved(addresses).into_iter();
+    let mut attempts = JoinSet::new();
+    let mut last_error = None;
+    let Some(first) = waiting.next() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "DERP host resolved to no addresses",
+        ));
+    };
+    attempts.spawn(connect(first));
+    loop {
+        let next_due = tokio::time::sleep(attempt_delay);
+        tokio::select! {
+            result = attempts.join_next() => match result {
+                Some(Ok(Ok(stream))) => {
+                    attempts.abort_all();
+                    return Ok(stream);
+                }
+                Some(Ok(Err(error))) => {
+                    last_error = Some(error);
+                    match waiting.next() {
+                        Some(address) => {
+                            attempts.spawn(connect(address));
+                        }
+                        None if attempts.is_empty() => break,
+                        None => {}
+                    }
+                }
+                Some(Err(join_error)) => {
+                    last_error = Some(io::Error::other(join_error.to_string()));
+                    if attempts.is_empty() && waiting.len() == 0 {
+                        break;
+                    }
+                }
+                None => break,
+            },
+            () = next_due, if waiting.len() > 0 => {
+                if let Some(address) = waiting.next() {
+                    attempts.spawn(connect(address));
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "DERP host resolved to no addresses",
+        )
+    }))
+}
 
 /// Errors from the DERP client.
 #[derive(Debug, thiserror::Error)]
@@ -110,7 +210,7 @@ pub async fn connect_plain<R>(
 where
     R: rand_core::RngCore + rand_core::CryptoRng,
 {
-    let tcp = TcpStream::connect(addr).await?;
+    let tcp = connect_tcp_racing(addr).await?;
     finish_plain(tcp, host, private, rng).await
 }
 
@@ -177,7 +277,7 @@ pub async fn connect_tls<R>(
 where
     R: rand_core::RngCore + rand_core::CryptoRng,
 {
-    let tcp = TcpStream::connect(addr).await?;
+    let tcp = connect_tcp_racing(addr).await?;
     finish_tls(tcp, host, config, private, rng).await
 }
 
