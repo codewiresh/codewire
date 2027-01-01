@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .environment_pb2 import CancelEnvironmentDeletionRequest, CancelEnvironmentDeletionResponse, CreateEnvironmentRequest, CreateEnvironmentResponse, DeleteEnvironmentRequest, DeleteEnvironmentResponse, ExtendEnvironmentTtlRequest, ExtendEnvironmentTtlResponse, ForkEnvironmentRequest, ForkEnvironmentResponse, GetEnvironmentDaemonStatusRequest, GetEnvironmentDaemonStatusResponse, GetEnvironmentHostKeyRequest, GetEnvironmentHostKeyResponse, GetEnvironmentProjectSpecRequest, GetEnvironmentProjectSpecResponse, GetEnvironmentRequest, GetEnvironmentResizeOperationRequest, GetEnvironmentResizeOperationResponse, GetEnvironmentResponse, GetEnvironmentTrustReportRequest, GetEnvironmentTrustReportResponse, GrantEnvironmentAccessRequest, GrantEnvironmentAccessResponse, HibernateEnvironmentRequest, HibernateEnvironmentResponse, ListEnvironmentAccessRequest, ListEnvironmentAccessResponse, ListEnvironmentsRequest, ListEnvironmentsResponse, PlanEnvironmentResizeRequest, PlanEnvironmentResizeResponse, ProtectEnvironmentRequest, ProtectEnvironmentResponse, RepairEnvironmentDaemonRequest, RepairEnvironmentDaemonResponse, ResizeEnvironmentRequest, ResizeEnvironmentResponse, ResumeEnvironmentRequest, ResumeEnvironmentResponse, RetryEnvironmentSetupRequest, RetryEnvironmentSetupResponse, RevokeEnvironmentAccessRequest, RevokeEnvironmentAccessResponse, SetEnvironmentDesktopWallpaperRequest, SetEnvironmentDesktopWallpaperResponse, SetEnvironmentIdleHibernateRequest, SetEnvironmentIdleHibernateResponse, SetEnvironmentIdleStopRequest, SetEnvironmentIdleStopResponse, SetEnvironmentIdleSuspendRequest, SetEnvironmentIdleSuspendResponse, SetEnvironmentStartupScriptRequest, SetEnvironmentStartupScriptResponse, SetEnvironmentVisibilityRequest, SetEnvironmentVisibilityResponse, StartEnvironmentRequest, StartEnvironmentResponse, StopEnvironmentRequest, StopEnvironmentResponse, StreamEnvironmentDaemonLogsRequest, StreamEnvironmentDaemonLogsResponse, StreamEnvironmentMetricsRequest, StreamEnvironmentMetricsResponse, StreamLogsRequest, StreamLogsResponse, SuspendEnvironmentRequest, SuspendEnvironmentResponse, UnprotectEnvironmentRequest, UnprotectEnvironmentResponse, UpdateEnvironmentLabelsRequest, UpdateEnvironmentLabelsResponse, UpdateEnvironmentSourcesRequest, UpdateEnvironmentSourcesResponse, WatchEnvironmentCreateRequest, WatchEnvironmentCreateResponse
+from .environment_pb2 import CancelEnvironmentDeletionRequest, CancelEnvironmentDeletionResponse, CreateAndExecRequest, CreateAndExecResponse, CreateEnvironmentRequest, CreateEnvironmentResponse, DeleteEnvironmentRequest, DeleteEnvironmentResponse, ExtendEnvironmentTtlRequest, ExtendEnvironmentTtlResponse, ForkEnvironmentRequest, ForkEnvironmentResponse, GetEnvironmentDaemonStatusRequest, GetEnvironmentDaemonStatusResponse, GetEnvironmentHostKeyRequest, GetEnvironmentHostKeyResponse, GetEnvironmentProjectSpecRequest, GetEnvironmentProjectSpecResponse, GetEnvironmentRequest, GetEnvironmentResizeOperationRequest, GetEnvironmentResizeOperationResponse, GetEnvironmentResponse, GetEnvironmentTrustReportRequest, GetEnvironmentTrustReportResponse, GrantEnvironmentAccessRequest, GrantEnvironmentAccessResponse, HibernateEnvironmentRequest, HibernateEnvironmentResponse, ListEnvironmentAccessRequest, ListEnvironmentAccessResponse, ListEnvironmentsRequest, ListEnvironmentsResponse, PlanEnvironmentResizeRequest, PlanEnvironmentResizeResponse, ProtectEnvironmentRequest, ProtectEnvironmentResponse, RepairEnvironmentDaemonRequest, RepairEnvironmentDaemonResponse, ResizeEnvironmentRequest, ResizeEnvironmentResponse, ResumeEnvironmentRequest, ResumeEnvironmentResponse, RetryEnvironmentSetupRequest, RetryEnvironmentSetupResponse, RevokeEnvironmentAccessRequest, RevokeEnvironmentAccessResponse, SetEnvironmentDesktopWallpaperRequest, SetEnvironmentDesktopWallpaperResponse, SetEnvironmentIdleHibernateRequest, SetEnvironmentIdleHibernateResponse, SetEnvironmentIdleStopRequest, SetEnvironmentIdleStopResponse, SetEnvironmentIdleSuspendRequest, SetEnvironmentIdleSuspendResponse, SetEnvironmentStartupScriptRequest, SetEnvironmentStartupScriptResponse, SetEnvironmentVisibilityRequest, SetEnvironmentVisibilityResponse, StartEnvironmentRequest, StartEnvironmentResponse, StopEnvironmentRequest, StopEnvironmentResponse, StreamEnvironmentDaemonLogsRequest, StreamEnvironmentDaemonLogsResponse, StreamEnvironmentMetricsRequest, StreamEnvironmentMetricsResponse, StreamLogsRequest, StreamLogsResponse, SuspendEnvironmentRequest, SuspendEnvironmentResponse, UnprotectEnvironmentRequest, UnprotectEnvironmentResponse, UpdateEnvironmentLabelsRequest, UpdateEnvironmentLabelsResponse, UpdateEnvironmentSourcesRequest, UpdateEnvironmentSourcesResponse, WatchEnvironmentCreateRequest, WatchEnvironmentCreateResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping
@@ -39,6 +39,9 @@ class EnvironmentService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def create_environment(self, request: CreateEnvironmentRequest, ctx: RequestContext[CreateEnvironmentRequest, CreateEnvironmentResponse]) -> CreateEnvironmentResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def create_and_exec(self, request: CreateAndExecRequest, ctx: RequestContext[CreateAndExecRequest, CreateAndExecResponse]) -> CreateAndExecResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def fork_environment(self, request: ForkEnvironmentRequest, ctx: RequestContext[ForkEnvironmentRequest, ForkEnvironmentResponse]) -> ForkEnvironmentResponse:
@@ -182,6 +185,16 @@ class EnvironmentServiceASGIApplication(ConnectASGIApplication[EnvironmentServic
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.create_environment,
+                ),
+                "/codewire.v1.EnvironmentService/CreateAndExec": Endpoint.unary(
+                    method=MethodInfo(
+                        name="CreateAndExec",
+                        service_name="codewire.v1.EnvironmentService",
+                        input=CreateAndExecRequest,
+                        output=CreateAndExecResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.create_and_exec,
                 ),
                 "/codewire.v1.EnvironmentService/ForkEnvironment": Endpoint.unary(
                     method=MethodInfo(
@@ -617,6 +630,26 @@ class EnvironmentServiceClient(ConnectClient):
                 service_name="codewire.v1.EnvironmentService",
                 input=CreateEnvironmentRequest,
                 output=CreateEnvironmentResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def create_and_exec(
+        self,
+        request: CreateAndExecRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> CreateAndExecResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CreateAndExec",
+                service_name="codewire.v1.EnvironmentService",
+                input=CreateAndExecRequest,
+                output=CreateAndExecResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,
@@ -1366,6 +1399,9 @@ class EnvironmentServiceSync(Protocol):
     def create_environment(self, request: CreateEnvironmentRequest, ctx: RequestContext[CreateEnvironmentRequest, CreateEnvironmentResponse]) -> CreateEnvironmentResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    def create_and_exec(self, request: CreateAndExecRequest, ctx: RequestContext[CreateAndExecRequest, CreateAndExecResponse]) -> CreateAndExecResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     def fork_environment(self, request: ForkEnvironmentRequest, ctx: RequestContext[ForkEnvironmentRequest, ForkEnvironmentResponse]) -> ForkEnvironmentResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -1505,6 +1541,16 @@ class EnvironmentServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.create_environment,
+                ),
+                "/codewire.v1.EnvironmentService/CreateAndExec": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="CreateAndExec",
+                        service_name="codewire.v1.EnvironmentService",
+                        input=CreateAndExecRequest,
+                        output=CreateAndExecResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.create_and_exec,
                 ),
                 "/codewire.v1.EnvironmentService/ForkEnvironment": EndpointSync.unary(
                     method=MethodInfo(
@@ -1939,6 +1985,25 @@ class EnvironmentServiceClientSync(ConnectClientSync):
                 service_name="codewire.v1.EnvironmentService",
                 input=CreateEnvironmentRequest,
                 output=CreateEnvironmentResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def create_and_exec(
+        self,
+        request: CreateAndExecRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> CreateAndExecResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CreateAndExec",
+                service_name="codewire.v1.EnvironmentService",
+                input=CreateAndExecRequest,
+                output=CreateAndExecResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

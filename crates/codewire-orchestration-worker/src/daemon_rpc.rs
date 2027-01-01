@@ -770,7 +770,7 @@ pub fn cluster_daemon_endpoint(namespace: &str, environment_id: &str) -> String 
     )
 }
 
-async fn resolve_daemon_credential(
+pub async fn resolve_daemon_credential(
     pool: &PgPool,
     runtime: Option<&dyn RuntimeDriver>,
     session_secret: &str,
@@ -1240,12 +1240,14 @@ impl DaemonChannelPool {
         entry.verified_capabilities.clone()
     }
 
-    fn invalidate_environment(&self, environment_id: &str) {
+    fn invalidate_environment(&self, environment_id: &str) -> bool {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = entries.len();
         entries.retain(|key, _| key.environment_id != environment_id);
+        entries.len() < before
     }
 }
 
@@ -1258,7 +1260,15 @@ fn daemon_channel_pool() -> &'static DaemonChannelPool {
 /// Called on environment delete, stop, or daemon transport error so terminated
 /// or recycled Pods never reuse a stale connection.
 pub fn invalidate_daemon_channels_for_environment(environment_id: &str) {
-    daemon_channel_pool().invalidate_environment(environment_id);
+    let _ = daemon_channel_pool().invalidate_environment(environment_id);
+}
+
+/// Evicts all pooled HTTP/2 daemon channels associated with `environment_id`
+/// and returns `true` if at least one cached channel was removed. Used by
+/// pre-output reconnect logic so only requests that actually observed a stale
+/// pooled channel perform a single reconnect retry.
+pub fn invalidate_daemon_channels_for_environment_reporting(environment_id: &str) -> bool {
+    daemon_channel_pool().invalidate_environment(environment_id)
 }
 
 /// Evicts all pooled HTTP/2 daemon channels for `environment_id` when a daemon

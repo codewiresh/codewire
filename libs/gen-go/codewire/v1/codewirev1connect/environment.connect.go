@@ -39,6 +39,9 @@ const (
 	// EnvironmentServiceCreateEnvironmentProcedure is the fully-qualified name of the
 	// EnvironmentService's CreateEnvironment RPC.
 	EnvironmentServiceCreateEnvironmentProcedure = "/codewire.v1.EnvironmentService/CreateEnvironment"
+	// EnvironmentServiceCreateAndExecProcedure is the fully-qualified name of the EnvironmentService's
+	// CreateAndExec RPC.
+	EnvironmentServiceCreateAndExecProcedure = "/codewire.v1.EnvironmentService/CreateAndExec"
 	// EnvironmentServiceForkEnvironmentProcedure is the fully-qualified name of the
 	// EnvironmentService's ForkEnvironment RPC.
 	EnvironmentServiceForkEnvironmentProcedure = "/codewire.v1.EnvironmentService/ForkEnvironment"
@@ -153,6 +156,11 @@ const (
 type EnvironmentServiceClient interface {
 	ListEnvironments(context.Context, *connect.Request[v1.ListEnvironmentsRequest]) (*connect.Response[v1.ListEnvironmentsResponse], error)
 	CreateEnvironment(context.Context, *connect.Request[v1.CreateEnvironmentRequest]) (*connect.Response[v1.CreateEnvironmentResponse], error)
+	// Creates a `standard` Sandbox and immediately runs a non-interactive
+	// initial command once ready, collapsing create + first exec into a single
+	// round trip (#8838). Strictly refused on confidential Sandboxes (use
+	// CreateEnvironment plus guest-terminated WireGuard SSH).
+	CreateAndExec(context.Context, *connect.Request[v1.CreateAndExecRequest]) (*connect.Response[v1.CreateAndExecResponse], error)
 	// Creates a new running `standard` Sandbox cloned directly from a running or
 	// suspended `standard` Sandbox (live VM memory + processes + disk) without
 	// saving a named Snapshot (#6819). Only the source Sandbox's creator may fork
@@ -255,6 +263,12 @@ func NewEnvironmentServiceClient(httpClient connect.HTTPClient, baseURL string, 
 			httpClient,
 			baseURL+EnvironmentServiceCreateEnvironmentProcedure,
 			connect.WithSchema(environmentServiceMethods.ByName("CreateEnvironment")),
+			connect.WithClientOptions(opts...),
+		),
+		createAndExec: connect.NewClient[v1.CreateAndExecRequest, v1.CreateAndExecResponse](
+			httpClient,
+			baseURL+EnvironmentServiceCreateAndExecProcedure,
+			connect.WithSchema(environmentServiceMethods.ByName("CreateAndExec")),
 			connect.WithClientOptions(opts...),
 		),
 		forkEnvironment: connect.NewClient[v1.ForkEnvironmentRequest, v1.ForkEnvironmentResponse](
@@ -491,6 +505,7 @@ func NewEnvironmentServiceClient(httpClient connect.HTTPClient, baseURL string, 
 type environmentServiceClient struct {
 	listEnvironments               *connect.Client[v1.ListEnvironmentsRequest, v1.ListEnvironmentsResponse]
 	createEnvironment              *connect.Client[v1.CreateEnvironmentRequest, v1.CreateEnvironmentResponse]
+	createAndExec                  *connect.Client[v1.CreateAndExecRequest, v1.CreateAndExecResponse]
 	forkEnvironment                *connect.Client[v1.ForkEnvironmentRequest, v1.ForkEnvironmentResponse]
 	getEnvironment                 *connect.Client[v1.GetEnvironmentRequest, v1.GetEnvironmentResponse]
 	getEnvironmentProjectSpec      *connect.Client[v1.GetEnvironmentProjectSpecRequest, v1.GetEnvironmentProjectSpecResponse]
@@ -537,6 +552,11 @@ func (c *environmentServiceClient) ListEnvironments(ctx context.Context, req *co
 // CreateEnvironment calls codewire.v1.EnvironmentService.CreateEnvironment.
 func (c *environmentServiceClient) CreateEnvironment(ctx context.Context, req *connect.Request[v1.CreateEnvironmentRequest]) (*connect.Response[v1.CreateEnvironmentResponse], error) {
 	return c.createEnvironment.CallUnary(ctx, req)
+}
+
+// CreateAndExec calls codewire.v1.EnvironmentService.CreateAndExec.
+func (c *environmentServiceClient) CreateAndExec(ctx context.Context, req *connect.Request[v1.CreateAndExecRequest]) (*connect.Response[v1.CreateAndExecResponse], error) {
+	return c.createAndExec.CallUnary(ctx, req)
 }
 
 // ForkEnvironment calls codewire.v1.EnvironmentService.ForkEnvironment.
@@ -724,6 +744,11 @@ func (c *environmentServiceClient) StreamEnvironmentMetrics(ctx context.Context,
 type EnvironmentServiceHandler interface {
 	ListEnvironments(context.Context, *connect.Request[v1.ListEnvironmentsRequest]) (*connect.Response[v1.ListEnvironmentsResponse], error)
 	CreateEnvironment(context.Context, *connect.Request[v1.CreateEnvironmentRequest]) (*connect.Response[v1.CreateEnvironmentResponse], error)
+	// Creates a `standard` Sandbox and immediately runs a non-interactive
+	// initial command once ready, collapsing create + first exec into a single
+	// round trip (#8838). Strictly refused on confidential Sandboxes (use
+	// CreateEnvironment plus guest-terminated WireGuard SSH).
+	CreateAndExec(context.Context, *connect.Request[v1.CreateAndExecRequest]) (*connect.Response[v1.CreateAndExecResponse], error)
 	// Creates a new running `standard` Sandbox cloned directly from a running or
 	// suspended `standard` Sandbox (live VM memory + processes + disk) without
 	// saving a named Snapshot (#6819). Only the source Sandbox's creator may fork
@@ -822,6 +847,12 @@ func NewEnvironmentServiceHandler(svc EnvironmentServiceHandler, opts ...connect
 		EnvironmentServiceCreateEnvironmentProcedure,
 		svc.CreateEnvironment,
 		connect.WithSchema(environmentServiceMethods.ByName("CreateEnvironment")),
+		connect.WithHandlerOptions(opts...),
+	)
+	environmentServiceCreateAndExecHandler := connect.NewUnaryHandler(
+		EnvironmentServiceCreateAndExecProcedure,
+		svc.CreateAndExec,
+		connect.WithSchema(environmentServiceMethods.ByName("CreateAndExec")),
 		connect.WithHandlerOptions(opts...),
 	)
 	environmentServiceForkEnvironmentHandler := connect.NewUnaryHandler(
@@ -1057,6 +1088,8 @@ func NewEnvironmentServiceHandler(svc EnvironmentServiceHandler, opts ...connect
 			environmentServiceListEnvironmentsHandler.ServeHTTP(w, r)
 		case EnvironmentServiceCreateEnvironmentProcedure:
 			environmentServiceCreateEnvironmentHandler.ServeHTTP(w, r)
+		case EnvironmentServiceCreateAndExecProcedure:
+			environmentServiceCreateAndExecHandler.ServeHTTP(w, r)
 		case EnvironmentServiceForkEnvironmentProcedure:
 			environmentServiceForkEnvironmentHandler.ServeHTTP(w, r)
 		case EnvironmentServiceGetEnvironmentProcedure:
@@ -1144,6 +1177,10 @@ func (UnimplementedEnvironmentServiceHandler) ListEnvironments(context.Context, 
 
 func (UnimplementedEnvironmentServiceHandler) CreateEnvironment(context.Context, *connect.Request[v1.CreateEnvironmentRequest]) (*connect.Response[v1.CreateEnvironmentResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.EnvironmentService.CreateEnvironment is not implemented"))
+}
+
+func (UnimplementedEnvironmentServiceHandler) CreateAndExec(context.Context, *connect.Request[v1.CreateAndExecRequest]) (*connect.Response[v1.CreateAndExecResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.EnvironmentService.CreateAndExec is not implemented"))
 }
 
 func (UnimplementedEnvironmentServiceHandler) ForkEnvironment(context.Context, *connect.Request[v1.ForkEnvironmentRequest]) (*connect.Response[v1.ForkEnvironmentResponse], error) {

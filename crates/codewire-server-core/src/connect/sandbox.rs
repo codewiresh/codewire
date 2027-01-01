@@ -133,6 +133,10 @@ const SANDBOX_METHOD_CAPABILITIES: &[(&str, SandboxCapability)] = &[
         SandboxCapability::Spawn,
     ),
     (
+        "/codewire.v1.EnvironmentService/CreateAndExec",
+        SandboxCapability::Spawn,
+    ),
+    (
         "/codewire.v1.EnvironmentService/ListEnvironments",
         SandboxCapability::Spawn,
     ),
@@ -430,6 +434,7 @@ mod tests {
 
         for allowed in [
             "/codewire.v1.EnvironmentService/CreateEnvironment",
+            "/codewire.v1.EnvironmentService/CreateAndExec",
             "/codewire.v1.EnvironmentService/ListEnvironments",
             "/codewire.v1.EnvironmentService/GetEnvironment",
             "/codewire.v1.EnvironmentService/GetEnvironmentDaemonStatus",

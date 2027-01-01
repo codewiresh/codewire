@@ -1035,13 +1035,51 @@ pub(crate) async fn created_by_request(
     org_id: &str,
     request_id: &str,
 ) -> AppResult<Option<Environment>> {
+    created_by_request_for_caller(pool, user, org_id, request_id, None).await
+}
+
+/// Checks whether an existing `request_id` environment row is owned by the
+/// caller (and, when invoked by a `SandboxPrincipal`, is a direct child of
+/// that sandbox rather than a sibling, parent, or self).
+pub(crate) fn check_created_by_request_owner(
+    existing_created_by: &str,
+    existing_parent_environment_id: Option<&str>,
+    caller_user_id: &str,
+    required_parent_environment_id: Option<&str>,
+) -> AppResult<()> {
+    if existing_created_by != caller_user_id {
+        return Err(request_id_in_use());
+    }
+    if let Some(required_parent) = required_parent_environment_id
+        && existing_parent_environment_id != Some(required_parent)
+    {
+        return Err(codewire_server_core::connect::sandbox_permission_denied(
+            "a sandbox token can only act on its own descendants",
+        ));
+    }
+    Ok(())
+}
+
+/// Variant of [`created_by_request`] that enforces strict sandbox-parent
+/// ownership when `required_parent_environment_id` is `Some` so a sandbox
+/// caller cannot deduplicate onto a non-descendant environment's `request_id`.
+async fn created_by_request_for_caller(
+    pool: &PgPool,
+    user: &AuthUser,
+    org_id: &str,
+    request_id: &str,
+    required_parent_environment_id: Option<&str>,
+) -> AppResult<Option<Environment>> {
     #[derive(sqlx::FromRow)]
     struct ExistingRequestRow {
         id: String,
         created_by: String,
+        parent_environment_id: Option<String>,
     }
     let existing: Option<ExistingRequestRow> = sqlx::query_as(
-        "SELECT id, created_by FROM environments WHERE org_id = $1 AND create_request_id = $2",
+        "SELECT id, created_by, parent_environment_id \
+           FROM environments \
+          WHERE org_id = $1 AND create_request_id = $2",
     )
     .bind(org_id)
     .bind(request_id)
@@ -1050,9 +1088,12 @@ pub(crate) async fn created_by_request(
     let Some(existing) = existing else {
         return Ok(None);
     };
-    if existing.created_by != user.user_id {
-        return Err(request_id_in_use());
-    }
+    check_created_by_request_owner(
+        &existing.created_by,
+        existing.parent_environment_id.as_deref(),
+        &user.user_id,
+        required_parent_environment_id,
+    )?;
     load_api_environment(pool, &existing.id).await
 }
 
@@ -1113,6 +1154,10 @@ pub(crate) struct CreateEnvironmentOutcome {
     pub(crate) withheld_credentials: Vec<super::environment_sources::WithheldCredentialEntry>,
     pub(crate) withheld_credentials_checked: bool,
     pub(crate) operation_id: Option<String>,
+    pub(crate) inline_exec_target: Option<Box<super::proxy::SandboxTarget>>,
+    /// True when `request_id` matched an existing environment rather than
+    /// inserting a brand-new row in this call.
+    pub(crate) deduplicated: bool,
 }
 
 enum InsertEnvironmentAttempt {
@@ -2576,12 +2621,22 @@ pub(crate) async fn create_environment_with_withheld_core(
                 "request_id must be 16 to 64 letters, digits, '-' or '_'",
             ));
         }
-        if let Some(environment) = created_by_request(pool, user, org_id, request_id).await? {
+        if let Some(environment) = created_by_request_for_caller(
+            pool,
+            user,
+            org_id,
+            request_id,
+            body.spawn.parent_environment_id.as_deref(),
+        )
+        .await?
+        {
             return Ok(CreateEnvironmentOutcome {
                 environment,
                 withheld_credentials: Vec::new(),
                 withheld_credentials_checked: false,
                 operation_id: None,
+                inline_exec_target: None,
+                deduplicated: true,
             });
         }
     }
@@ -2964,12 +3019,17 @@ pub(crate) async fn create_environment_with_withheld_core(
                         )
                         .await;
                         match inline {
-                            inline_warm::InlineWarmOutcome::Completed(updated) => {
+                            inline_warm::InlineWarmOutcome::Completed {
+                                environment: updated,
+                                exec_target,
+                            } => {
                                 return Ok(CreateEnvironmentOutcome {
                                     environment: updated.map(|updated| *updated).unwrap_or(env),
                                     withheld_credentials,
                                     withheld_credentials_checked: true,
                                     operation_id: None,
+                                    inline_exec_target: exec_target,
+                                    deduplicated: false,
                                 });
                             }
                             inline_warm::InlineWarmOutcome::NeedsSetup => {
@@ -3032,6 +3092,8 @@ pub(crate) async fn create_environment_with_withheld_core(
                         withheld_credentials,
                         withheld_credentials_checked: true,
                         operation_id,
+                        inline_exec_target: None,
+                        deduplicated: false,
                     })
                 }
                 .await;

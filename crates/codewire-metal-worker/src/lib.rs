@@ -22,6 +22,7 @@ pub mod erofs_nvme_cache;
 pub mod erofs_peer;
 #[cfg(target_os = "linux")]
 pub(crate) mod fs_guard;
+pub(crate) mod h2_tunnel;
 pub mod holder_client;
 #[cfg(feature = "hosted-guest")]
 pub mod hosted_guest;

@@ -183,6 +183,7 @@ fn cases() -> BTreeMap<&'static str, Check> {
         "codewire.v1.CompleteGmailSignInRequest" => v1::CompleteGmailSignInRequest,
         "codewire.v1.CompleteNotionSignInRequest" => v1::CompleteNotionSignInRequest,
         "codewire.v1.CompleteSlackSignInRequest" => v1::CompleteSlackSignInRequest,
+        "codewire.v1.CreateAndExecCommand" => v1::CreateAndExecCommand,
         "codewire.v1.CreateApiKeyResponse" => v1::CreateApiKeyResponse,
         "codewire.v1.CreateBrowserSessionResponse" => v1::CreateBrowserSessionResponse,
         "codewire.v1.CreateInvitationResponse" => v1::CreateInvitationResponse,

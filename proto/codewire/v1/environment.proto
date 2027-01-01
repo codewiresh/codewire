@@ -5,6 +5,7 @@ package codewire.v1;
 import "codewire/v1/common.proto";
 import "codewire/v1/credential.proto";
 import "codewire/v1/environment_import.proto";
+import "codewire/v1/exec.proto";
 import "codewire/v1/mesh_peer.proto";
 import "codewire/v1/network_policy.proto";
 import "codewire/v1/tailscale.proto";
@@ -21,6 +22,11 @@ service EnvironmentService {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
   rpc CreateEnvironment(CreateEnvironmentRequest) returns (CreateEnvironmentResponse);
+  // Creates a `standard` Sandbox and immediately runs a non-interactive
+  // initial command once ready, collapsing create + first exec into a single
+  // round trip (#8838). Strictly refused on confidential Sandboxes (use
+  // CreateEnvironment plus guest-terminated WireGuard SSH).
+  rpc CreateAndExec(CreateAndExecRequest) returns (CreateAndExecResponse);
   // Creates a new running `standard` Sandbox cloned directly from a running or
   // suspended `standard` Sandbox (live VM memory + processes + disk) without
   // saving a named Snapshot (#6819). Only the source Sandbox's creator may fork
@@ -580,6 +586,29 @@ message CreateEnvironmentResponse {
   // Stable orchestration operation ID (`op_...`) when creation was dispatched
   // through `public.orchestration_jobs` (#9012). Empty when settled inline.
   string operation_id = 4;
+}
+
+// Non-interactive command executed immediately after CreateAndExec provisions
+// a `standard` Sandbox (#8838).
+message CreateAndExecCommand {
+  repeated string command = 1;
+  string working_dir = 2;
+  map<string, string> env = 3 [debug_redact = true];
+  google.protobuf.Duration timeout = 4;
+  // Optional OS user to run the command as. Empty runs as the sandbox's
+  // default workspace user (uid 1000). "root" runs as uid 0 when supported
+  // by the sandbox runtime.
+  string user = 5;
+}
+
+message CreateAndExecRequest {
+  CreateEnvironmentRequest create = 1;
+  CreateAndExecCommand initial_command = 2;
+}
+
+message CreateAndExecResponse {
+  CreateEnvironmentResponse create = 1;
+  ExecResponse exec = 2;
 }
 
 message GetEnvironmentRequest {

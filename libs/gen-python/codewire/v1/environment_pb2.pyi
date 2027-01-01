@@ -1,6 +1,7 @@
 from codewire.v1 import common_pb2 as _common_pb2
 from codewire.v1 import credential_pb2 as _credential_pb2
 from codewire.v1 import environment_import_pb2 as _environment_import_pb2
+from codewire.v1 import exec_pb2 as _exec_pb2
 from codewire.v1 import mesh_peer_pb2 as _mesh_peer_pb2
 from codewire.v1 import network_policy_pb2 as _network_policy_pb2
 from codewire.v1 import tailscale_pb2 as _tailscale_pb2
@@ -593,6 +594,43 @@ class CreateEnvironmentResponse(_message.Message):
     withheld_credentials_checked: bool
     operation_id: str
     def __init__(self, environment: _Optional[_Union[Environment, _Mapping]] = ..., withheld_credentials: _Optional[_Iterable[_Union[WithheldCredential, _Mapping]]] = ..., withheld_credentials_checked: bool = ..., operation_id: _Optional[str] = ...) -> None: ...
+
+class CreateAndExecCommand(_message.Message):
+    __slots__ = ("command", "working_dir", "env", "timeout", "user")
+    class EnvEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    COMMAND_FIELD_NUMBER: _ClassVar[int]
+    WORKING_DIR_FIELD_NUMBER: _ClassVar[int]
+    ENV_FIELD_NUMBER: _ClassVar[int]
+    TIMEOUT_FIELD_NUMBER: _ClassVar[int]
+    USER_FIELD_NUMBER: _ClassVar[int]
+    command: _containers.RepeatedScalarFieldContainer[str]
+    working_dir: str
+    env: _containers.ScalarMap[str, str]
+    timeout: _duration_pb2.Duration
+    user: str
+    def __init__(self, command: _Optional[_Iterable[str]] = ..., working_dir: _Optional[str] = ..., env: _Optional[_Mapping[str, str]] = ..., timeout: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., user: _Optional[str] = ...) -> None: ...
+
+class CreateAndExecRequest(_message.Message):
+    __slots__ = ("create", "initial_command")
+    CREATE_FIELD_NUMBER: _ClassVar[int]
+    INITIAL_COMMAND_FIELD_NUMBER: _ClassVar[int]
+    create: CreateEnvironmentRequest
+    initial_command: CreateAndExecCommand
+    def __init__(self, create: _Optional[_Union[CreateEnvironmentRequest, _Mapping]] = ..., initial_command: _Optional[_Union[CreateAndExecCommand, _Mapping]] = ...) -> None: ...
+
+class CreateAndExecResponse(_message.Message):
+    __slots__ = ("create", "exec")
+    CREATE_FIELD_NUMBER: _ClassVar[int]
+    EXEC_FIELD_NUMBER: _ClassVar[int]
+    create: CreateEnvironmentResponse
+    exec: _exec_pb2.ExecResponse
+    def __init__(self, create: _Optional[_Union[CreateEnvironmentResponse, _Mapping]] = ..., exec: _Optional[_Union[_exec_pb2.ExecResponse, _Mapping]] = ...) -> None: ...
 
 class GetEnvironmentRequest(_message.Message):
     __slots__ = ("org_id", "environment_id")

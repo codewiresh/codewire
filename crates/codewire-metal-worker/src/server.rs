@@ -11,7 +11,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use codewire_tls::TlsPeer;
-use futures::StreamExt as _;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
@@ -1443,86 +1442,12 @@ async fn tunnel_vm_h2(
 ) -> Result<Response, WorkerError> {
     require_auth(req.headers(), &state.auth_token)?;
     let vsock_stream = resolve_and_open_vm_vsock(&state, &vm_id, &target).await?;
-    let (vsock_read, mut vsock_write) = vsock_stream.into_split();
-
-    let mut body_stream = req.into_body().into_data_stream();
-    let vm_id_log = vm_id.clone();
-    let target_log = target.clone();
-    tokio::spawn(async move {
-        while let Some(chunk) = body_stream.next().await {
-            match chunk {
-                Ok(bytes) => {
-                    if !bytes.is_empty()
-                        && let Err(err) = vsock_write.write_all(&bytes).await
-                    {
-                        tracing::debug!(
-                            vm_id = %vm_id_log,
-                            target = %target_log,
-                            error = %err,
-                            "metal VM H2 tunnel upload ended with vsock write error"
-                        );
-                        return;
-                    }
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        vm_id = %vm_id_log,
-                        target = %target_log,
-                        error = %err,
-                        "metal VM H2 tunnel upload body stream error"
-                    );
-                    return;
-                }
-            }
-        }
-        // Best-effort half-close to propagate client EOF to guest; peer may already have closed.
-        let _ = vsock_write.shutdown().await;
-    });
-
-    // Pump guest -> orchestration reads concurrently through a reusable
-    // adaptive BytesMut slab (8 KiB -> 256 KiB) and a compact bounded channel
-    // so idle/interactive tunnels stay under 128 KiB while bulk downloads ramp
-    // up without per-read heap allocations.
-    const H2_TUNNEL_DOWNLOAD_CHANNEL_CAPACITY: usize = 4;
-    let (download_tx, download_rx) = tokio::sync::mpsc::channel::<
-        Result<axum::body::Bytes, std::io::Error>,
-    >(H2_TUNNEL_DOWNLOAD_CHANNEL_CAPACITY);
-    tokio::spawn(async move {
-        let mut reader = vsock_read;
-        let mut slab = crate::tunnel_slab::AdaptiveBytesSlab::new();
-        loop {
-            let buf = slab.prepare_read_buf();
-            match reader.read_buf(buf).await {
-                Ok(0) => break,
-                Ok(_) => {
-                    let chunk = slab.finish_read();
-                    if download_tx.send(Ok(chunk)).await.is_err() {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    // Best-effort error delivery; receiver may already have dropped.
-                    let _ = download_tx.send(Err(err)).await;
-                    break;
-                }
-            }
-        }
-    });
-    let download_stream = futures::stream::unfold(download_rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
-    });
-
-    let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/octet-stream"),
-    );
-    Ok((
-        StatusCode::OK,
-        resp_headers,
-        axum::body::Body::from_stream(download_stream),
-    )
-        .into_response())
+    Ok(crate::h2_tunnel::bridge_h2_to_vsock(
+        vm_id,
+        target,
+        req.into_body(),
+        vsock_stream,
+    ))
 }
 
 async fn upload_snapshot_r2(

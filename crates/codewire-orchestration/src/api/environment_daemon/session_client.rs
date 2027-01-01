@@ -107,17 +107,13 @@ pub(crate) async fn connect_environment_exec_daemon_bridge_client(
             AppError::InternalMsg("failed to authorize environment daemon".into())
         })?
     } else {
-        let (_, token) = crate::daemon_rpc::daemon_channel_for_runtime_with_budget(
+        crate::daemon_rpc::resolve_daemon_credential(
             &state.pool,
             Some(runtime),
             &state.session_secret,
-            Some(&state.environment_daemon_endpoints),
-            &target.namespace,
             &target.environment_id,
-            DaemonRequestBudget::Stream,
         )
-        .await?;
-        token
+        .await?
     };
     let channel = crate::daemon_rpc::connect_metal_exec_daemon_channel_for_claim(
         runtime,

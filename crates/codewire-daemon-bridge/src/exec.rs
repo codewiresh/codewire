@@ -90,6 +90,194 @@ pub trait ExecBackend: Clone + Send + Sync + 'static {
     /// succeeded, so best-effort audit hooks never fire for rejected requests
     /// when `admit_stream` and `daemon` run concurrently.
     fn on_exec_admitted(&self, _ctx: &RequestContext, _org_id: &str, _environment_id: &str) {}
+
+    /// Evicts any pooled daemon transport channels for `environment_id` after a
+    /// transport error and returns `true` if a cached channel was removed.
+    ///
+    /// When `true` on a pre-start failure, the bridge reconnects once and
+    /// retries opening the exec stream; mid-stream failures only evict and
+    /// never retry a command that has already started.
+    fn evict_stale_daemon_channel(&self, _environment_id: &str) -> bool {
+        false
+    }
+}
+
+/// Validates and runs a unary non-interactive command against a resolved
+/// [`DaemonClient`], sharing timeout, 3 MiB output cap, closed-stdin
+/// pipelining, and mid-stream transport eviction with `ExecService.Exec`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_unary_command<B: ExecBackend>(
+    backend: &B,
+    daemon: DaemonClient,
+    environment_id: &str,
+    command: Vec<String>,
+    working_dir: String,
+    env: impl IntoIterator<Item = (String, String)>,
+    user: String,
+    timeout: StdDuration,
+    request_id: Option<&str>,
+    reconnect: impl std::future::Future<Output = Result<DaemonClient, connectrpc::ConnectError>>,
+) -> Result<proto::ExecResponse, connectrpc::ConnectError> {
+    let start = daemon_start(command, working_dir, env, user, false, String::new(), 0, 0);
+    let session = match daemon.start_run_closed_stdin(start.clone()).await {
+        Ok(session) => session,
+        Err(error) if is_retryable_start_transport_error(&error) => {
+            if !backend.evict_stale_daemon_channel(environment_id) {
+                return Err(backend.daemon_error(error, request_id));
+            }
+            let fresh = reconnect.await?;
+            fresh
+                .start_run_closed_stdin(start)
+                .await
+                .map_err(|retry_err| {
+                    if is_retryable_start_transport_error(&retry_err) {
+                        let _ = backend.evict_stale_daemon_channel(environment_id);
+                    }
+                    backend.daemon_error(retry_err, request_id)
+                })?
+        }
+        Err(error) => return Err(backend.daemon_error(error, request_id)),
+    };
+    collect_unary_exec(backend, environment_id, session, timeout, request_id).await
+}
+
+async fn collect_unary_exec<B: ExecBackend>(
+    backend: &B,
+    environment_id: &str,
+    mut session: DaemonRunSession,
+    timeout: StdDuration,
+    request_id: Option<&str>,
+) -> Result<proto::ExecResponse, connectrpc::ConnectError> {
+    tokio::time::timeout(timeout, async move {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        loop {
+            match session.next_output().await {
+                Ok(Some(DaemonRunOutput::Stdout(data))) => {
+                    if !extend_unary_output(&mut stdout, &stderr, &data) {
+                        return Err(backend.output_limit_error(request_id));
+                    }
+                }
+                Ok(Some(DaemonRunOutput::Stderr(data))) => {
+                    if !extend_unary_output(&mut stderr, &stdout, &data) {
+                        return Err(backend.output_limit_error(request_id));
+                    }
+                }
+                Ok(Some(DaemonRunOutput::Exit(exit_code))) => {
+                    return Ok(proto::ExecResponse {
+                        exit_code,
+                        stdout,
+                        stderr,
+                        ..Default::default()
+                    });
+                }
+                Ok(None) => return Err(backend.invalid_daemon_frame(request_id)),
+                Err(error) => {
+                    if is_retryable_start_transport_error(&error) {
+                        let _ = backend.evict_stale_daemon_channel(environment_id);
+                    }
+                    return Err(backend.daemon_error(error, request_id));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| backend.timeout_error(request_id))?
+}
+
+fn is_retryable_start_transport_error(error: &DaemonClientError) -> bool {
+    match error {
+        DaemonClientError::Connect | DaemonClientError::RequestClosed => true,
+        DaemonClientError::Status(status) => {
+            matches!(
+                status.code(),
+                tonic::Code::Unavailable | tonic::Code::Unknown
+            )
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_session_with_stale_reconnect<B: ExecBackend>(
+    backend: &B,
+    ctx: &RequestContext,
+    org_id: &str,
+    environment_id: &str,
+    daemon: DaemonClient,
+    start: DaemonRunStart,
+    close_stdin: bool,
+    request_id: Option<&str>,
+) -> Result<DaemonRunSession, connectrpc::ConnectError> {
+    let attempt = if close_stdin {
+        daemon.start_run_closed_stdin(start.clone()).await
+    } else {
+        daemon.start_run(start.clone()).await
+    };
+    match attempt {
+        Ok(session) => Ok(session),
+        Err(error) if is_retryable_start_transport_error(&error) => {
+            if !backend.evict_stale_daemon_channel(environment_id) {
+                return Err(backend.daemon_error(error, request_id));
+            }
+            let fresh = backend.daemon(ctx, org_id, environment_id).await?;
+            let retry = if close_stdin {
+                fresh.start_run_closed_stdin(start).await
+            } else {
+                fresh.start_run(start).await
+            };
+            retry.map_err(|retry_err| {
+                if is_retryable_start_transport_error(&retry_err) {
+                    let _ = backend.evict_stale_daemon_channel(environment_id);
+                }
+                backend.daemon_error(retry_err, request_id)
+            })
+        }
+        Err(error) => Err(backend.daemon_error(error, request_id)),
+    }
+}
+
+/// Validates a non-interactive initial command's `command`, `user`, and
+/// `timeout` fields using the exact same rules as `ExecService.Exec`.
+pub fn validate_initial_exec_command(
+    command: &[String],
+    user: &str,
+    timeout: Option<Duration>,
+    command_path: &'static str,
+    user_path: &'static str,
+    timeout_path: &'static str,
+) -> Result<StdDuration, Vec<FieldViolation>> {
+    let mut violations = Vec::new();
+    if command.is_empty() {
+        violations.push(FieldViolation {
+            path: Cow::Borrowed(command_path),
+            message: "must not be empty",
+        });
+    }
+    if !user.is_empty() && user != "root" {
+        violations.push(FieldViolation {
+            path: Cow::Borrowed(user_path),
+            message: "must be empty or \"root\"",
+        });
+    }
+    let resolved_timeout = match timeout {
+        None => Ok(DEFAULT_EXEC_TIMEOUT),
+        Some(duration) => match StdDuration::try_from(duration) {
+            Ok(std_dur) if std_dur.is_zero() => Ok(DEFAULT_EXEC_TIMEOUT),
+            Ok(std_dur) => Ok(std_dur),
+            Err(_) => {
+                violations.push(FieldViolation {
+                    path: Cow::Borrowed(timeout_path),
+                    message: "must be a valid non-negative duration",
+                });
+                Err(())
+            }
+        },
+    };
+    if !violations.is_empty() {
+        return Err(violations);
+    }
+    Ok(resolved_timeout.expect("violations checked above"))
 }
 
 #[derive(Clone)]
@@ -144,52 +332,20 @@ where
             .await?;
         self.backend
             .on_exec_admitted(&ctx, &request.org_id, &request.environment_id);
-        let start = daemon_start(
+        let result = run_unary_command(
+            &self.backend,
+            daemon,
+            &request.environment_id,
             request.command,
             request.working_dir,
             request.env,
             request.user,
-            false,
-            String::new(),
-            0,
-            0,
-        );
-        let mut session = daemon
-            .start_run_closed_stdin(start)
-            .await
-            .map_err(|error| self.backend.daemon_error(error, request_id))?;
-
-        let backend = self.backend.clone();
-        let result = tokio::time::timeout(timeout, async move {
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            loop {
-                match session.next_output().await {
-                    Ok(Some(DaemonRunOutput::Stdout(data))) => {
-                        if !extend_unary_output(&mut stdout, &stderr, &data) {
-                            return Err(backend.output_limit_error(request_id));
-                        }
-                    }
-                    Ok(Some(DaemonRunOutput::Stderr(data))) => {
-                        if !extend_unary_output(&mut stderr, &stdout, &data) {
-                            return Err(backend.output_limit_error(request_id));
-                        }
-                    }
-                    Ok(Some(DaemonRunOutput::Exit(exit_code))) => {
-                        return Ok(proto::ExecResponse {
-                            exit_code,
-                            stdout,
-                            stderr,
-                            ..Default::default()
-                        });
-                    }
-                    Ok(None) => return Err(backend.invalid_daemon_frame(request_id)),
-                    Err(error) => return Err(backend.daemon_error(error, request_id)),
-                }
-            }
-        })
-        .await
-        .map_err(|_| self.backend.timeout_error(request_id))??;
+            timeout,
+            request_id,
+            self.backend
+                .daemon(&ctx, &request.org_id, &request.environment_id),
+        )
+        .await?;
         connectrpc::Response::ok(result)
     }
 
@@ -230,8 +386,13 @@ where
         let daemon = daemon?;
         self.backend
             .on_exec_admitted(&ctx, &request.org_id, &request.environment_id);
-        let session = daemon
-            .start_run_closed_stdin(daemon_start(
+        let session = start_session_with_stale_reconnect(
+            &self.backend,
+            &ctx,
+            &request.org_id,
+            &request.environment_id,
+            daemon,
+            daemon_start(
                 request.command,
                 request.working_dir,
                 request.env,
@@ -240,13 +401,16 @@ where
                 String::new(),
                 0,
                 0,
-            ))
-            .await
-            .map_err(|error| self.backend.daemon_error(error, request_id.as_deref()))?;
+            ),
+            true,
+            request_id.as_deref(),
+        )
+        .await?;
 
         let (tx, rx) = mpsc::channel(STREAM_BUFFER);
         tokio::spawn(relay_stream_exec(
             session,
+            request.environment_id,
             timeout,
             self.backend.clone(),
             request_id,
@@ -325,8 +489,13 @@ where
         let daemon = daemon?;
         self.backend
             .on_exec_admitted(&ctx, &start.org_id, &start.environment_id);
-        let session = daemon
-            .start_run(daemon_start(
+        let session = start_session_with_stale_reconnect(
+            &self.backend,
+            &ctx,
+            &start.org_id,
+            &start.environment_id,
+            daemon,
+            daemon_start(
                 start.command,
                 start.working_dir,
                 start.env,
@@ -335,14 +504,17 @@ where
                 start.term,
                 terminal_dimension(start.columns),
                 terminal_dimension(start.rows),
-            ))
-            .await
-            .map_err(|error| self.backend.daemon_error(error, request_id.as_deref()))?;
+            ),
+            false,
+            request_id.as_deref(),
+        )
+        .await?;
 
         let (tx, rx) = mpsc::channel(STREAM_BUFFER);
         tokio::spawn(relay_run(
             requests,
             session,
+            start.environment_id,
             timeout,
             self.backend.clone(),
             request_id,
@@ -363,6 +535,7 @@ where
 
 async fn relay_stream_exec<B: ExecBackend>(
     mut session: DaemonRunSession,
+    environment_id: String,
     timeout: Option<StdDuration>,
     backend: B,
     request_id: Option<String>,
@@ -404,7 +577,12 @@ async fn relay_stream_exec<B: ExecBackend>(
         let message = match output {
             Ok(Some(output)) => stream_output(output),
             Ok(None) => Err(backend.invalid_daemon_frame(request_id.as_deref())),
-            Err(error) => Err(backend.daemon_error(error, request_id.as_deref())),
+            Err(error) => {
+                if is_retryable_start_transport_error(&error) {
+                    let _ = backend.evict_stale_daemon_channel(&environment_id);
+                }
+                Err(backend.daemon_error(error, request_id.as_deref()))
+            }
         };
         let terminal = matches!(
             &message,
@@ -419,9 +597,11 @@ async fn relay_stream_exec<B: ExecBackend>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_run<B: ExecBackend>(
     mut requests: InboundStream<proto::RunRequest>,
     mut session: DaemonRunSession,
+    environment_id: String,
     timeout: Option<StdDuration>,
     backend: B,
     request_id: Option<String>,
@@ -473,6 +653,9 @@ async fn relay_run<B: ExecBackend>(
                     None => {
                         requests_open = false;
                         if let Err(error) = session.send_input(DaemonRunInput::CloseStdin).await {
+                            if is_retryable_start_transport_error(&error) {
+                                let _ = backend.evict_stale_daemon_channel(&environment_id);
+                            }
                             let error = backend.daemon_error(error, request_id.as_deref());
                             let _ = tx.send(Err(error)).await;
                             return;
@@ -481,6 +664,9 @@ async fn relay_run<B: ExecBackend>(
                     }
                 };
                 if let Err(error) = session.send_input(input).await {
+                    if is_retryable_start_transport_error(&error) {
+                        let _ = backend.evict_stale_daemon_channel(&environment_id);
+                    }
                     let error = backend.daemon_error(error, request_id.as_deref());
                     let _ = tx.send(Err(error)).await;
                     return;
@@ -493,7 +679,12 @@ async fn relay_run<B: ExecBackend>(
                 let message = match output {
                     Ok(Some(output)) => run_output(output),
                     Ok(None) => Err(backend.invalid_daemon_frame(request_id.as_deref())),
-                    Err(error) => Err(backend.daemon_error(error, request_id.as_deref())),
+                    Err(error) => {
+                        if is_retryable_start_transport_error(&error) {
+                            let _ = backend.evict_stale_daemon_channel(&environment_id);
+                        }
+                        Err(backend.daemon_error(error, request_id.as_deref()))
+                    }
                 };
                 let exit = matches!(
                     &message,
@@ -1135,6 +1326,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(STREAM_BUFFER);
         tokio::spawn(relay_stream_exec(
             session,
+            "env-keepalive".to_owned(),
             None,
             backend,
             None,
@@ -1499,5 +1691,161 @@ mod tests {
             "on_exec_admitted must not fire when admit_stream rejects"
         );
         harness.shutdown().await;
+    }
+
+    #[derive(Clone)]
+    struct ReconnectingBackend {
+        daemons: Arc<std::sync::Mutex<std::collections::VecDeque<DaemonClient>>>,
+        evict_returns: bool,
+        daemon_calls: Arc<std::sync::atomic::AtomicUsize>,
+        evict_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ExecBackend for ReconnectingBackend {
+        fn authorize(&self, _ctx: &RequestContext) -> Result<(), connectrpc::ConnectError> {
+            Ok(())
+        }
+
+        fn validation_error(
+            &self,
+            _violations: Vec<FieldViolation>,
+            _request_id: Option<&str>,
+        ) -> connectrpc::ConnectError {
+            connectrpc::ConnectError::invalid_argument("invalid")
+        }
+
+        fn daemon_error(
+            &self,
+            error: DaemonClientError,
+            _request_id: Option<&str>,
+        ) -> connectrpc::ConnectError {
+            match error {
+                DaemonClientError::Status(status)
+                    if matches!(
+                        status.code(),
+                        tonic::Code::Unavailable | tonic::Code::Unknown
+                    ) =>
+                {
+                    connectrpc::ConnectError::unavailable("transport lost")
+                }
+                DaemonClientError::Connect | DaemonClientError::RequestClosed => {
+                    connectrpc::ConnectError::unavailable("transport lost")
+                }
+                _ => connectrpc::ConnectError::internal("daemon error"),
+            }
+        }
+
+        fn timeout_error(&self, _request_id: Option<&str>) -> connectrpc::ConnectError {
+            connectrpc::ConnectError::deadline_exceeded("timeout")
+        }
+
+        fn output_limit_error(&self, _request_id: Option<&str>) -> connectrpc::ConnectError {
+            connectrpc::ConnectError::resource_exhausted("output limit")
+        }
+
+        fn invalid_daemon_frame(&self, _request_id: Option<&str>) -> connectrpc::ConnectError {
+            connectrpc::ConnectError::internal("invalid frame")
+        }
+
+        async fn daemon(
+            &self,
+            _ctx: &RequestContext,
+            _org_id: &str,
+            _environment_id: &str,
+        ) -> Result<DaemonClient, connectrpc::ConnectError> {
+            self.daemon_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self
+                .daemons
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front()
+                .expect("queued daemon client"))
+        }
+
+        fn evict_stale_daemon_channel(&self, _environment_id: &str) -> bool {
+            self.evict_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.evict_returns
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_reconnects_once_when_stale_pooled_channel_is_evicted_and_skips_when_unpooled() {
+        let stale_harness = DaemonHarness::spawn().await;
+        let stale_client = stale_harness.client().await;
+        // Pre-verify capabilities so start_run_closed_stdin goes straight to
+        // ExecSession on the dead transport, matching pooled metal-v2 exec.
+        let caps = stale_client.require_ready(&[]).await.expect("initial caps");
+        let stale_client = stale_client.with_preverified_capabilities(caps);
+        stale_harness.shutdown().await;
+
+        let fresh_harness = DaemonHarness::spawn().await;
+        let fresh_client = fresh_harness.client().await;
+
+        // 1. Pooled channel evicted (evict_returns = true): reconnects once and succeeds.
+        let daemon_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let evict_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = ReconnectingBackend {
+            daemons: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+                stale_client.clone(),
+                fresh_client,
+            ]))),
+            evict_returns: true,
+            daemon_calls: Arc::clone(&daemon_calls),
+            evict_calls: Arc::clone(&evict_calls),
+        };
+        let bridge = ExecBridge::new(backend);
+        let req = proto::ExecRequest {
+            org_id: "org-1".into(),
+            environment_id: "env-reconnect".into(),
+            command: vec!["/bin/sh".into(), "-c".into(), "printf reconnected".into()],
+            ..Default::default()
+        };
+        let body = bytes::Bytes::from(buffa::Message::encode_to_vec(&req));
+        let view = proto::ExecRequest::decode_view(&body).expect("decode exec view");
+        let resp = proto::ExecService::exec(
+            &bridge,
+            RequestContext::default(),
+            ServiceRequest::from_parts(&view, &body),
+        )
+        .await
+        .expect("exec must succeed after single stale-channel reconnect");
+        assert_eq!(resp.body.exit_code, 0);
+        assert_eq!(resp.body.stdout, b"reconnected");
+        assert_eq!(daemon_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(evict_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2. Unpooled channel (evict_returns = false): never retries.
+        let daemon_calls_unpooled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let evict_calls_unpooled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let unpooled_backend = ReconnectingBackend {
+            daemons: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+                stale_client,
+            ]))),
+            evict_returns: false,
+            daemon_calls: Arc::clone(&daemon_calls_unpooled),
+            evict_calls: Arc::clone(&evict_calls_unpooled),
+        };
+        let unpooled_bridge = ExecBridge::new(unpooled_backend);
+        let err = proto::ExecService::exec(
+            &unpooled_bridge,
+            RequestContext::default(),
+            ServiceRequest::from_parts(&view, &body),
+        )
+        .await
+        .expect_err("unpooled dead channel must fail without retry");
+        assert_eq!(err.code, connectrpc::ErrorCode::Unavailable);
+        assert_eq!(
+            daemon_calls_unpooled.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            evict_calls_unpooled.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        fresh_harness.shutdown().await;
     }
 }

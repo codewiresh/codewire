@@ -14,6 +14,7 @@ use crate::confidential_storage::{confidential_refusal_reason, require_confident
 use crate::runtime::{Placement, RuntimeProbe};
 
 /// Mirrors `sandboxTarget`.
+#[derive(Debug)]
 pub(crate) struct SandboxTarget {
     pub environment_id: String,
     pub namespace: String,
@@ -305,10 +306,19 @@ async fn resolve_running_target_inner(
     let pool_endpoint = super::environment_daemon::daemon_pool_endpoint_for_sandbox(
         state, &namespace, &id, &pod_ip,
     );
-    let (pod_name, pod_ip) = resolve_probed_sandbox(
+    let exec_pool_endpoint = (isolation_tier
+        != crate::sandbox::template::RUNTIME_PROFILE_CONFIDENTIAL
+        && namespace == crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+        && state
+            .environment_daemon_endpoints
+            .override_for(&id)
+            .is_none())
+    .then(|| crate::daemon_rpc::metal_exec_daemon_pool_endpoint(&namespace, &id));
+    let (pod_name, pod_ip) = resolve_probed_sandbox_with_exec(
         allow_cached_channel_fast_path,
         &id,
         &pool_endpoint,
+        exec_pool_endpoint.as_deref(),
         &pod_name,
         &pod_ip,
         &pod_uid,
@@ -333,6 +343,7 @@ async fn resolve_running_target_inner(
 /// already holds a healthy, unexpired, Ready-verified channel bound to the
 /// exact live `pod_uid` (with `pod_uid == binding_pod_uid`), and failing closed
 /// to live `runtime.probe()` on any miss, mismatch, or error (#8109).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn resolve_probed_sandbox<F, Fut>(
     allow_fast_path: bool,
@@ -348,18 +359,55 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<RuntimeProbe>>,
 {
-    if allow_fast_path
+    resolve_probed_sandbox_with_exec(
+        allow_fast_path,
+        env_id,
+        pool_endpoint,
+        None,
+        pod_name,
+        pod_ip,
+        pod_uid,
+        binding_pod_uid,
+        probe_fn,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_probed_sandbox_with_exec<F, Fut>(
+    allow_fast_path: bool,
+    env_id: &str,
+    pool_endpoint: &str,
+    exec_pool_endpoint: Option<&str>,
+    pod_name: &str,
+    pod_ip: &str,
+    pod_uid: &str,
+    binding_pod_uid: &str,
+    probe_fn: F,
+) -> Result<(String, String), (StatusCode, &'static str)>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<RuntimeProbe>>,
+{
+    let has_healthy_channel = allow_fast_path
         && !pod_name.is_empty()
         && !pod_ip.is_empty()
         && !pod_uid.is_empty()
         && pod_uid == binding_pod_uid
-        && crate::daemon_rpc::has_healthy_daemon_channel_for_pod(
+        && (crate::daemon_rpc::has_healthy_daemon_channel_for_pod(
             env_id,
             pool_endpoint,
             crate::daemon_rpc::DaemonRequestBudget::Control,
             pod_uid,
-        )
-    {
+        ) || exec_pool_endpoint.is_some_and(|exec_ep| {
+            crate::daemon_rpc::has_healthy_daemon_channel_for_pod(
+                env_id,
+                exec_ep,
+                crate::daemon_rpc::DaemonRequestBudget::Stream,
+                pod_uid,
+            )
+        }));
+    if has_healthy_channel {
         return Ok((pod_name.to_owned(), pod_ip.to_owned()));
     }
     let probe = probe_fn().await.map_err(|_| {
@@ -1106,6 +1154,108 @@ mod tests {
         .expect("evicted channel must fall back to probe");
         assert_eq!(resolved, (pod_name.to_owned(), pod_ip.to_owned()));
         assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        crate::daemon_rpc::invalidate_daemon_channels_for_environment(env_id);
+    }
+
+    #[tokio::test]
+    async fn resolve_probed_sandbox_with_exec_skips_probe_for_standard_exec_channel_and_fails_closed_when_absent()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let env_id = "env-probe-exec-fast-path";
+        let pod_name = "sandbox-env-probe-exec";
+        let pod_ip = "100.64.9.9";
+        let pod_uid = "uid-exec-only-1";
+        let control_ep = crate::daemon_rpc::metal_daemon_pool_endpoint(
+            crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+            env_id,
+        );
+        let exec_ep = crate::daemon_rpc::metal_exec_daemon_pool_endpoint(
+            crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+            env_id,
+        );
+        crate::daemon_rpc::invalidate_daemon_channels_for_environment(env_id);
+
+        // Seed ONLY the metal-v2-exec Stream channel (no Control channel).
+        let (client_stream, _server_stream) = tokio::io::duplex(4096);
+        let driver = crate::runtime::fake::FakeRuntimeDriver::default();
+        driver
+            .daemon_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(crate::runtime::RuntimeStream::from_stream(client_stream));
+        crate::daemon_rpc::connect_metal_exec_daemon_channel_for_claim(
+            &driver,
+            crate::sandbox::template::RUNTIME_PROFILE_METAL_V2,
+            env_id,
+            Some(pod_uid),
+            crate::daemon_rpc::DaemonPoolPolicy::Pooled,
+            crate::daemon_rpc::DaemonRequestBudget::Stream,
+        )
+        .await
+        .expect("seed exec channel");
+        crate::daemon_rpc::record_daemon_capabilities_for_claim(
+            env_id,
+            Some(pod_uid),
+            &exec_ep,
+            crate::daemon_rpc::DaemonRequestBudget::Stream,
+            crate::daemon_rpc::metal_v2_default_exec_capabilities(),
+        );
+        crate::daemon_rpc::record_daemon_pod_uid(
+            env_id,
+            &exec_ep,
+            crate::daemon_rpc::DaemonRequestBudget::Stream,
+            pod_uid,
+        );
+
+        // Standard metal-v2 with exec_pool_endpoint skips runtime.probe().
+        let probe_calls = AtomicUsize::new(0);
+        let resolved = resolve_probed_sandbox_with_exec(
+            true,
+            env_id,
+            &control_ep,
+            Some(&exec_ep),
+            pod_name,
+            pod_ip,
+            pod_uid,
+            pod_uid,
+            || async {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("probe must not be called when exec channel is healthy")
+            },
+        )
+        .await
+        .expect("exec-only fast path must skip runtime.probe");
+        assert_eq!(resolved, (pod_name.to_owned(), pod_ip.to_owned()));
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+
+        // Confidential targets pass exec_pool_endpoint = None and fail closed to probe().
+        let conf_probe_calls = AtomicUsize::new(0);
+        let err = resolve_probed_sandbox_with_exec(
+            true,
+            env_id,
+            &control_ep,
+            None,
+            pod_name,
+            pod_ip,
+            pod_uid,
+            pod_uid,
+            || async {
+                conf_probe_calls.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("probe called")
+            },
+        )
+        .await
+        .expect_err("absent exec_pool_endpoint must fall back to probe");
+        assert_eq!(
+            err,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "environment runtime is unavailable"
+            )
+        );
+        assert_eq!(conf_probe_calls.load(Ordering::SeqCst), 1);
 
         crate::daemon_rpc::invalidate_daemon_channels_for_environment(env_id);
     }

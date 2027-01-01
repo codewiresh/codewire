@@ -22,7 +22,7 @@ use super::sandbox_self::{
     resolve_descendant_caller, resolve_self_or_descendant_caller, sandbox_acting_user,
 };
 use crate::api::ApiState;
-use crate::api::create::{CreateEnvironmentBody, create_environment_with_withheld_core};
+use crate::api::create::CreateEnvironmentBody;
 use crate::api::env_access::{
     AccessGrant, GrantAccessBody, grant_environment_access_core, list_environment_access_core,
     revoke_environment_access_core,
@@ -69,6 +69,7 @@ use crate::api::trust_report::{EnvironmentTrustReport, get_environment_trust_rep
 use crate::connect::fenced_stream;
 use crate::connect::presets::proto_preset;
 
+mod create_and_exec;
 mod create_body;
 use create_body::create_body;
 mod daemon_wire;
@@ -197,157 +198,28 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         ctx: RequestContext,
         request: ServiceRequest<'_, proto::CreateEnvironmentRequest>,
     ) -> ServiceResult<proto::CreateEnvironmentResponse> {
-        let span = tracing::Span::current();
-        span.record("codewire.synthetic", is_synthetic(&ctx));
-        let caller = codewire_server_core::connect::auth_caller(&ctx)?;
-        let request = request.to_owned_message();
-        let (user, org_id, mut body, credential) = match caller {
-            codewire_server_core::connect::AuthenticatedCaller::User(user) => {
-                let user = user.clone();
-                span.record("user_id", user.user_id.as_str());
-                let requested_org = (!request.org_id.is_empty()).then_some(request.org_id.as_str());
-                if let Some(org) = requested_org {
-                    span.record("org_id", org);
-                }
-                let credential = auth_context(&ctx)?;
-                refuse_disallowed_personal_confirmations(
-                    credential,
-                    request.confirm_personal_secrets,
-                    request.confirm_personal_credentials,
-                )
-                .map_err(|error| {
-                    create_environment_rpc_error(&error, &ctx, requested_org, Some(&user.user_id))
-                })?;
-                let org_id = create_organization(&self.state.pool, &user, &request)
-                    .await
-                    .map_err(|error| {
-                        create_environment_rpc_error(
-                            &error,
-                            &ctx,
-                            requested_org,
-                            Some(&user.user_id),
-                        )
-                    })?;
-                span.record("org_id", org_id.as_str());
-                let mut body = create_body(request).map_err(|error| {
-                    create_environment_rpc_error(&error, &ctx, Some(&org_id), Some(&user.user_id))
-                })?;
-                body.confirmed_with = confirmed_with(credential);
-                body.mesh_credential =
-                    crate::api::create::mesh_admission::extract_presented_credential(ctx.headers());
-                (user, org_id, body, Some(credential))
-            }
-            codewire_server_core::connect::AuthenticatedCaller::Sandbox(sandbox) => {
-                let acting_user = sandbox_acting_user(sandbox);
-                span.record("org_id", sandbox.org_id.as_str());
-                span.record("user_id", acting_user.user_id.as_str());
-                if !request.org_id.is_empty() && request.org_id != sandbox.org_id {
-                    return Err(create_environment_rpc_error(
-                        &codewire_server_core::connect::sandbox_permission_denied(
-                            "a sandbox token cannot create environments in another organization",
-                        ),
-                        &ctx,
-                        Some(&sandbox.org_id),
-                        Some(&acting_user.user_id),
-                    ));
-                }
-                if request
-                    .organization
-                    .as_deref()
-                    .is_some_and(|org| !org.is_empty() && org != sandbox.org_id)
-                {
-                    return Err(create_environment_rpc_error(
-                        &codewire_server_core::connect::sandbox_permission_denied(
-                            "a sandbox token cannot create environments in another organization",
-                        ),
-                        &ctx,
-                        Some(&sandbox.org_id),
-                        Some(&acting_user.user_id),
-                    ));
-                }
-                let mut body = create_body(request).map_err(|error| {
-                    create_environment_rpc_error(
-                        &error,
-                        &ctx,
-                        Some(&sandbox.org_id),
-                        Some(&acting_user.user_id),
-                    )
-                })?;
-                crate::api::spawn::prepare_sandbox_spawn_create(
-                    &self.state.pool,
-                    sandbox,
-                    &mut body,
-                )
-                .await
-                .map_err(|error| {
-                    create_environment_rpc_error(
-                        &error,
-                        &ctx,
-                        Some(&sandbox.org_id),
-                        Some(&acting_user.user_id),
-                    )
-                })?;
-                (acting_user, sandbox.org_id.clone(), body, None)
-            }
-        };
-        let (pending_audit, audit_done) = super::audit::pending_created_audit(credential).unzip();
-        body.inline_created_audit = pending_audit;
-        let created = Box::pin(create_environment_with_withheld_core(
+        let executed = create_and_exec::execute_create_environment_request(
             &self.state,
-            &user,
-            &org_id,
-            body,
-        ))
-        .await
-        .map_err(|error| {
-            create_environment_rpc_error(&error, &ctx, Some(&org_id), Some(&user.user_id))
-        })?;
-        let environment = created.environment;
-        let withheld_credentials = created
-            .withheld_credentials
-            .into_iter()
-            .map(|entry| proto::WithheldCredential {
-                profile_name: entry.profile_name,
-                capability_slot: entry.capability_slot,
-                credential: Some(super::credentials::proto_credential(entry.credential)).into(),
-                ..Default::default()
-            })
-            .collect();
-        let withheld_credentials_checked = created.withheld_credentials_checked;
-        let operation_id = created.operation_id.unwrap_or_default();
-        let err_org_id = org_id.clone();
-        let err_user_id = user.user_id.clone();
-        super::audit::spawn_created_if_needed(
-            self.state.pool.clone(),
-            credential.cloned(),
-            user,
-            org_id,
-            environment.id.clone(),
-            environment.preset_id.clone(),
-            audit_done.as_deref(),
-        );
-        connectrpc::Response::ok(proto::CreateEnvironmentResponse {
-            environment: Some(
-                proto_environment(
-                    environment,
-                    self.state.network_policy_flags,
-                    self.state.idle_stop,
-                )
-                .map_err(|error| {
-                    create_environment_rpc_error(
-                        &error,
-                        &ctx,
-                        Some(&err_org_id),
-                        Some(&err_user_id),
-                    )
-                })?,
-            )
-            .into(),
-            withheld_credentials,
-            withheld_credentials_checked,
-            operation_id,
-            ..Default::default()
-        })
+            &ctx,
+            request.to_owned_message(),
+        )
+        .await?;
+        let response = create_and_exec::build_create_environment_response(
+            &self.state,
+            &ctx,
+            &executed.org_id,
+            &executed.user.user_id,
+            executed.outcome,
+        )?;
+        connectrpc::Response::ok(response)
+    }
+
+    async fn create_and_exec(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::CreateAndExecRequest>,
+    ) -> ServiceResult<proto::CreateAndExecResponse> {
+        create_and_exec::handle_create_and_exec(self, ctx, request).await
     }
 
     async fn fork_environment(

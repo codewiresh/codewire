@@ -1651,3 +1651,127 @@ async fn role_scoped_peer_san_authenticates_shared_daemonset_cert_over_ip_and_bl
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn h2_tunnel_cancellation_closes_idle_guest_vsock_promptly() {
+    use crate::types::{CreateVmRequest, LaunchMode, VmResources};
+    use futures::SinkExt as _;
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::{TcpListener, UnixListener};
+
+    let (state, dir) = test_state();
+    let vm = state
+        .manager
+        .create_vm(CreateVmRequest {
+            vm_id: "sandbox-cancel-h2-1".to_owned(),
+            environment_id: "env-cancel-h2-1".to_owned(),
+            organization_id: "org-cancel-h2".to_owned(),
+            claim_uid: "claim-cancel-h2-1".to_owned(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 1,
+                memory_mib: 512,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "tok-d".to_owned(),
+            egress_token: "tok-e".to_owned(),
+            sandbox_api_token: None,
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: None,
+            nested_kvm: false,
+            volumes: Vec::new(),
+        })
+        .await
+        .expect("create VM");
+
+    let vsock_path = dir
+        .path()
+        .join("state")
+        .join("vms")
+        .join(&vm.vm_id)
+        .join("vsock.sock");
+    let vsock_listener = UnixListener::bind(&vsock_path).expect("bind vsock.sock");
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+    let vsock_task = tokio::spawn(async move {
+        let (stream, _) = vsock_listener.accept().await.expect("accept vsock");
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("read CONNECT");
+        assert_eq!(line.trim(), "CONNECT 7781");
+        let mut stream = reader.into_inner();
+        stream.write_all(b"OK 40001\n").await.expect("write OK");
+        // Stay completely idle (never write bytes) and wait for client
+        // cancellation to propagate EOF into the guest vsock stream.
+        let mut buf = [0_u8; 64];
+        let n = stream.read(&mut buf).await.expect("read until EOF");
+        assert_eq!(n, 0, "guest vsock must observe clean EOF on H2 cancel");
+        // Verify the worker ALSO dropped its read half (`vsock_read`) without
+        // waiting for guest output: writing to the peer must fail promptly.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match stream.write_all(b"probe-closed").await {
+                Err(_) => break,
+                Ok(()) => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "worker kept vsock_read open after H2 tunnel cancellation"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        }
+        let _ = closed_tx.send(());
+    });
+
+    let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = tcp.local_addr().expect("local_addr");
+    let app = build_router(state);
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(tcp, app).await;
+    });
+
+    let client = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .build()
+        .expect("h2 client");
+    // Mirror `H2TunnelStream` in `MetalDriver`: hold both an open upload
+    // channel and the response stream, then cancel by resetting/dropping both
+    // while the guest is completely idle.
+    let (mut upload_tx, upload_rx) =
+        futures::channel::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
+    let resp = client
+        .post(format!("http://{addr}/v1/vms/{}/tunnel/exec", vm.vm_id))
+        .bearer_auth("test-bearer-token")
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .body(reqwest::Body::wrap_stream(upload_rx))
+        .send()
+        .await
+        .expect("open H2 exec tunnel");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Send a stream error on upload (triggers H2 RST_STREAM) and drop both
+    // halves while the guest is completely idle.
+    let _ = upload_tx
+        .send(Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "client cancelled tunnel",
+        )))
+        .await;
+    drop(upload_tx);
+    drop(resp);
+
+    tokio::time::timeout(Duration::from_secs(2), closed_rx)
+        .await
+        .expect("idle guest vsock must close both halves promptly on H2 tunnel cancellation")
+        .expect("vsock task observed both halves closed");
+
+    vsock_task.await.expect("vsock task finished cleanly");
+    server.abort();
+}

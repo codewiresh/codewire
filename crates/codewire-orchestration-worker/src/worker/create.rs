@@ -2309,6 +2309,22 @@ impl CreateHandover {
     pub fn api_snapshot(&self) -> Option<&DirectCreateApiSnapshot> {
         self.api_snapshot.as_ref()
     }
+
+    /// Returns `(namespace, pod_name, pod_ip, pod_uid)` when create already
+    /// proved the exact live runtime Pod, allowing `CreateAndExec` to open
+    /// the pooled exec daemon channel immediately with zero extra DB or
+    /// `runtime.probe()` round-trips (#8838).
+    pub fn proven_runtime_target(&self) -> Option<(&str, &str, &str, &str)> {
+        if !self.proved_its_runtime() {
+            return None;
+        }
+        Some((
+            self.runtime.namespace.as_str(),
+            self.runtime.pod_name.as_str(),
+            self.runtime.pod_ip.as_str(),
+            self.runtime.pod_uid.as_str(),
+        ))
+    }
 }
 
 /// The daemon status read that runs beside create's tail after its full

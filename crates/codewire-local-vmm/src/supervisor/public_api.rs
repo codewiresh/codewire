@@ -1337,6 +1337,14 @@ impl proto::EnvironmentService for SupervisorRpc {
         unsupported()
     }
 
+    async fn create_and_exec(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, proto::CreateAndExecRequest>,
+    ) -> ServiceResult<proto::CreateAndExecResponse> {
+        unsupported()
+    }
+
     async fn get_environment(
         &self,
         _ctx: RequestContext,

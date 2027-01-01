@@ -449,6 +449,10 @@ pub(super) const ENVIRONMENT_RPC_SEMANTICS: &[RpcSemantics] = &[
         RpcBehavior::UnimplementedPlatformOnly,
     ),
     rpc(
+        proto::ENVIRONMENT_SERVICE_CREATE_AND_EXEC_SPEC,
+        RpcBehavior::UnimplementedPlatformOnly,
+    ),
+    rpc(
         proto::ENVIRONMENT_SERVICE_FORK_ENVIRONMENT_SPEC,
         RpcBehavior::UnimplementedPlatformOnly,
     ),

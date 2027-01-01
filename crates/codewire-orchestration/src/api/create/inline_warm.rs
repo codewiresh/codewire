@@ -73,8 +73,12 @@ const METAL_INLINE_SNAPSHOT_RESTORE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) enum InlineWarmOutcome {
     /// Environment reached `running` and completed its no-setup-work finish
     /// inline; carries the reloaded API row (fetched in parallel with marking
-    /// the inline claim done) so Temporal does not need to be triggered.
-    Completed(Option<Box<Environment>>),
+    /// the inline claim done) and, for non-confidential proven runtimes, the
+    /// live `SandboxTarget` so `CreateAndExec` skips redundant DB/probe RTTs.
+    Completed {
+        environment: Option<Box<Environment>>,
+        exec_target: Option<Box<crate::api::proxy::SandboxTarget>>,
+    },
     /// Not a warm-pool candidate or no cached warm member available; caller
     /// triggers Temporal as usual.
     NotCandidate,
@@ -966,11 +970,37 @@ async fn finalize_inline_create_outcome(
 ) -> InlineWarmOutcome {
     let mut inline_claim_done_in_tx3 = false;
     let mut tx3_api_snapshot: Option<DirectCreateApiSnapshot> = None;
+    let mut inline_exec_target: Option<Box<crate::api::proxy::SandboxTarget>> = None;
+    let build_exec_target = |handover: &CreateHandover| {
+        if env.isolation_tier == crate::sandbox::template::RUNTIME_PROFILE_CONFIDENTIAL {
+            return None;
+        }
+        handover
+            .proven_runtime_target()
+            .map(|(namespace, pod_name, pod_ip, pod_uid)| {
+                Box::new(crate::api::proxy::SandboxTarget {
+                    environment_id: env.id.clone(),
+                    namespace: namespace.to_owned(),
+                    pod_name: pod_name.to_owned(),
+                    pod_ip: pod_ip.to_owned(),
+                    isolation_tier: env.isolation_tier.clone(),
+                    node_name: String::new(),
+                    daemon_binding: Some((
+                        pod_uid.to_owned(),
+                        crate::worker::environment_auth::WorkspaceCredentialScope::Pod,
+                    )),
+                })
+            })
+    };
     let outcome = match result {
         Ok(Ok(Some(handover))) if handover.setup_completed() => {
             inline_claim_done_in_tx3 = handover.inline_claim_marked_done();
             tx3_api_snapshot = handover.api_snapshot().cloned();
-            InlineWarmOutcome::Completed(None)
+            inline_exec_target = build_exec_target(&handover);
+            InlineWarmOutcome::Completed {
+                environment: None,
+                exec_target: None,
+            }
         }
         Ok(Ok(Some(handover))) if handover.needs_durable_setup() => {
             inline_claim_done_in_tx3 = handover.inline_claim_marked_done();
@@ -987,9 +1017,18 @@ async fn finalize_inline_create_outcome(
             )
             .await
             {
-                Ok(Ok(SetupAfterCreate::Ran)) => InlineWarmOutcome::Completed(None),
+                Ok(Ok(SetupAfterCreate::Ran)) => {
+                    inline_exec_target = build_exec_target(&handover);
+                    InlineWarmOutcome::Completed {
+                        environment: None,
+                        exec_target: None,
+                    }
+                }
                 Ok(Ok(SetupAfterCreate::Deferred)) => InlineWarmOutcome::NeedsSetup,
-                Ok(Err(error)) if is_authority_lost(&error) => InlineWarmOutcome::Completed(None),
+                Ok(Err(error)) if is_authority_lost(&error) => InlineWarmOutcome::Completed {
+                    environment: None,
+                    exec_target: None,
+                },
                 Ok(Err(error)) => {
                     tracing::warn!(env = %env.id, error = %format!("{error:#}"), "inline warm setup failed; falling back to Temporal");
                     InlineWarmOutcome::FallbackToTemporal
@@ -1001,7 +1040,10 @@ async fn finalize_inline_create_outcome(
             }
         }
         Ok(Ok(None)) => InlineWarmOutcome::FallbackToTemporal,
-        Ok(Err(error)) if is_authority_lost(&error) => InlineWarmOutcome::Completed(None),
+        Ok(Err(error)) if is_authority_lost(&error) => InlineWarmOutcome::Completed {
+            environment: None,
+            exec_target: None,
+        },
         Ok(Err(error)) => {
             tracing::debug!(env = %env.id, error = %format!("{error:#}"), "inline warm create fell back to Temporal");
             InlineWarmOutcome::FallbackToTemporal
@@ -1012,29 +1054,43 @@ async fn finalize_inline_create_outcome(
         }
     };
 
-    if matches!(outcome, InlineWarmOutcome::Completed(_)) {
+    if matches!(outcome, InlineWarmOutcome::Completed { .. }) {
         if inline_claim_done_in_tx3 {
             if let Some(updated) = tx3_api_snapshot
                 .as_ref()
                 .filter(|_| env.network.is_none() && env.tailscale.is_none())
                 .and_then(|snapshot| apply_tx3_completion_snapshot(env, snapshot))
             {
-                return InlineWarmOutcome::Completed(Some(Box::new(updated)));
+                return InlineWarmOutcome::Completed {
+                    environment: Some(Box::new(updated)),
+                    exec_target: inline_exec_target,
+                };
             }
             return match crate::api::create::load_api_environment(&wctx.pool, &env.id).await {
-                Ok(updated) => InlineWarmOutcome::Completed(updated.map(Box::new)),
+                Ok(updated) => InlineWarmOutcome::Completed {
+                    environment: updated.map(Box::new),
+                    exec_target: inline_exec_target,
+                },
                 Err(error) => {
                     tracing::warn!(
                         env = %env.id,
                         error = %format!("{error:?}"),
                         "failed to reload environment after inline TX3 completion"
                     );
-                    InlineWarmOutcome::Completed(None)
+                    InlineWarmOutcome::Completed {
+                        environment: None,
+                        exec_target: inline_exec_target,
+                    }
                 }
             };
         }
         match finish_inline_create_and_load_api_environment(&wctx.pool, authority).await {
-            Ok(updated) => return InlineWarmOutcome::Completed(updated.map(Box::new)),
+            Ok(updated) => {
+                return InlineWarmOutcome::Completed {
+                    environment: updated.map(Box::new),
+                    exec_target: inline_exec_target,
+                };
+            }
             Err(error) => {
                 tracing::warn!(
                     env = %env.id,
@@ -1048,7 +1104,10 @@ async fn finalize_inline_create_outcome(
                         "failed to mark inline warm create done"
                     );
                 }
-                return InlineWarmOutcome::Completed(None);
+                return InlineWarmOutcome::Completed {
+                    environment: None,
+                    exec_target: inline_exec_target,
+                };
             }
         }
     }

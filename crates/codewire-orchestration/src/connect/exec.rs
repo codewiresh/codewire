@@ -163,6 +163,70 @@ impl ExecBackend for PlatformExecBackend {
             environment_id.to_owned(),
         );
     }
+
+    fn evict_stale_daemon_channel(&self, environment_id: &str) -> bool {
+        crate::daemon_rpc::invalidate_daemon_channels_for_environment_reporting(environment_id)
+    }
+}
+
+/// Runs a non-interactive initial command for `EnvironmentService.CreateAndExec`
+/// over the exact same pooled `ExecService` daemon bridge, error rendering,
+/// timeout, 3 MiB output cap, stale-channel reconnect, and audit fold (#8838).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_initial_exec_on_target(
+    state: &ApiState,
+    ctx: &RequestContext,
+    org_id: &str,
+    target: &crate::api::proxy::SandboxTarget,
+    command: Vec<String>,
+    working_dir: String,
+    env: impl IntoIterator<Item = (String, String)>,
+    user: String,
+    timeout: std::time::Duration,
+) -> Result<codewire_proto::codewire::v1::ExecResponse, connectrpc::ConnectError> {
+    let backend = PlatformExecBackend {
+        state: state.clone(),
+    };
+    let req_id = request_id(ctx);
+    let daemon = connect_environment_exec_daemon_bridge_client(state, target)
+        .await
+        .map_err(|error| render(&error, req_id))?;
+    backend.on_exec_admitted(ctx, org_id, &target.environment_id);
+    codewire_daemon_bridge::exec::run_unary_command(
+        &backend,
+        daemon,
+        &target.environment_id,
+        command,
+        working_dir,
+        env,
+        user,
+        timeout,
+        req_id,
+        async {
+            connect_environment_exec_daemon_bridge_client(state, target)
+                .await
+                .map_err(|error| render(&error, req_id))
+        },
+    )
+    .await
+}
+
+pub(crate) fn render_exec_validation_error(
+    violations: Vec<FieldViolation>,
+    ctx: &RequestContext,
+) -> connectrpc::ConnectError {
+    render(
+        &AppError::Validation {
+            errors: violations
+                .into_iter()
+                .map(|violation| ValidationIssue {
+                    path: violation.path,
+                    message: Cow::Borrowed(violation.message),
+                })
+                .collect(),
+        },
+        request_id(ctx),
+    )
 }
 
 fn exec_client_error(error: DaemonClientError) -> AppError {
