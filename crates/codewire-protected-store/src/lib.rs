@@ -556,11 +556,16 @@ async fn linux_get_with_service(
         .first()
         .or_else(|| search.locked.first())
         .ok_or(ProtectedStoreError::Unavailable)?;
-    linux_unlock_item(item).await?;
-    let value = item
-        .get_secret()
-        .await
-        .map_err(map_linux_secret_service_error)?;
+    match linux_unlock_item_raw(item).await {
+        Ok(()) => {}
+        Err(error) if is_vanished_secret_service_item(&error) => return Ok(None),
+        Err(error) => return Err(map_linux_secret_service_error(error)),
+    }
+    let value = match item.get_secret().await {
+        Ok(value) => value,
+        Err(error) if is_vanished_secret_service_item(&error) => return Ok(None),
+        Err(error) => return Err(map_linux_secret_service_error(error)),
+    };
     protected_value_from_store(value).map(Some)
 }
 
@@ -598,11 +603,18 @@ async fn linux_put_with_service(
         return Err(ProtectedStoreError::AmbiguousEntry);
     }
     if let Some(item) = search.unlocked.first().or_else(|| search.locked.first()) {
-        linux_unlock_item(item).await?;
-        return item
-            .set_secret(value.expose_secret(), "application/octet-stream")
-            .await
-            .map_err(map_linux_secret_service_error);
+        match linux_unlock_item_raw(item).await {
+            Ok(()) => match item
+                .set_secret(value.expose_secret(), "application/octet-stream")
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) if is_vanished_secret_service_item(&error) => {}
+                Err(error) => return Err(map_linux_secret_service_error(error)),
+            },
+            Err(error) if is_vanished_secret_service_item(&error) => {}
+            Err(error) => return Err(map_linux_secret_service_error(error)),
+        }
     }
 
     let collection = service
@@ -664,8 +676,16 @@ async fn linux_delete_with_service(
         .first()
         .or_else(|| search.locked.first())
         .ok_or(ProtectedStoreError::Unavailable)?;
-    linux_unlock_item(item).await?;
-    item.delete().await.map_err(map_linux_secret_service_error)
+    match linux_unlock_item_raw(item).await {
+        Ok(()) => {}
+        Err(error) if is_vanished_secret_service_item(&error) => return Ok(()),
+        Err(error) => return Err(map_linux_secret_service_error(error)),
+    }
+    match item.delete().await {
+        Ok(()) => Ok(()),
+        Err(error) if is_vanished_secret_service_item(&error) => Ok(()),
+        Err(error) => Err(map_linux_secret_service_error(error)),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -678,17 +698,33 @@ async fn linux_secret_service() -> Result<SecretService<'static>, ProtectedStore
 }
 
 #[cfg(target_os = "linux")]
-async fn linux_unlock_item(item: &secret_service::Item<'_>) -> Result<(), ProtectedStoreError> {
-    if item
-        .is_locked()
-        .await
-        .map_err(map_linux_secret_service_error)?
-    {
-        item.unlock()
-            .await
-            .map_err(map_linux_secret_service_error)?;
+async fn linux_unlock_item_raw(
+    item: &secret_service::Item<'_>,
+) -> Result<(), secret_service::Error> {
+    if item.is_locked().await? {
+        item.unlock().await?;
     }
     Ok(())
+}
+
+/// Returns true when Secret Service reported that the D-Bus item object path
+/// returned by `SearchItems` no longer exists (for example a stale in-memory
+/// object in `gnome-keyring-daemon`).
+#[cfg(target_os = "linux")]
+fn is_vanished_secret_service_item(error: &secret_service::Error) -> bool {
+    match error {
+        secret_service::Error::Zbus(_) | secret_service::Error::ZbusFdo(_) => {
+            is_vanished_dbus_message(&error.to_string())
+        }
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_vanished_dbus_message(message: &str) -> bool {
+    message.contains("UnknownObject")
+        || message.contains("NoSuchObject")
+        || (message.contains("UnknownMethod") && message.contains("Object does not exist at path"))
 }
 
 #[cfg(target_os = "linux")]
@@ -854,6 +890,32 @@ mod tests {
             assert!(!format!("{mapped:?} {mapped}").contains("synthetic-secret"));
             assert!(std::error::Error::source(&mapped).is_none());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_vanished_item_dbus_errors_are_detected_narrowly() {
+        assert!(is_vanished_dbus_message(
+            "org.freedesktop.DBus.Error.UnknownMethod: Object does not exist at path \u{201c}/org/freedesktop/secrets/collection/Default_5fKeyring/1198\u{201d}"
+        ));
+        assert!(is_vanished_dbus_message(
+            "org.freedesktop.DBus.Error.UnknownObject: No such object"
+        ));
+        assert!(is_vanished_dbus_message(
+            "org.freedesktop.Secret.Error.NoSuchObject"
+        ));
+        assert!(!is_vanished_dbus_message(
+            "org.freedesktop.DBus.Error.UnknownMethod: Method foo does not exist"
+        ));
+        assert!(!is_vanished_dbus_message(
+            "org.freedesktop.DBus.Error.AccessDenied"
+        ));
+        assert!(!is_vanished_secret_service_item(
+            &secret_service::Error::Locked
+        ));
+        assert!(!is_vanished_secret_service_item(
+            &secret_service::Error::Unavailable
+        ));
     }
 
     #[cfg(target_os = "linux")]
