@@ -476,6 +476,60 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                     "holder TeardownVm failed during provisioning rollback; quarantining UID slot"
                 );
             }
+        } else {
+            let aborted_teardowns = manager.vmm.take_aborted_launch_teardown(&self.vm_id);
+            if !aborted_teardowns.is_empty()
+                && let Ok(rt) = tokio::runtime::Handle::try_current()
+            {
+                deferred_teardown = true;
+                let vmm = Arc::clone(&manager.vmm);
+                let volumes = std::mem::take(&mut self.volumes_attached)
+                    .then(|| Arc::clone(&manager.volumes));
+                let cgroups = Arc::clone(&manager.cgroups);
+                let uid_pool = Arc::clone(&manager.uid_pool);
+                let cgroup = self.cgroup.take();
+                let uid_slot = self.uid_slot.take();
+                let vm_id = self.vm_id.clone();
+                rt.spawn(async move {
+                    for rx in aborted_teardowns {
+                        // A closed sender means the background VMM teardown task
+                        // already exited and released its volume fds / flocks.
+                        let _ = rx.await;
+                    }
+                    let cgroup_destroyed = if let Some(cgroup) = cgroup {
+                        let cgroups_bg = Arc::clone(&cgroups);
+                        let cg_path = cgroup.path.clone();
+                        let vm_id_bg = vm_id.clone();
+                        tokio::task::spawn_blocking(move || match cgroups_bg.destroy(&cgroup) {
+                            Ok(()) => true,
+                            Err(err) => {
+                                tracing::error!(
+                                    vm_id = %vm_id_bg,
+                                    cgroup = %cg_path.display(),
+                                    error = %err,
+                                    "cgroup teardown failed during aborted-launch provisioning rollback; quarantining UID slot"
+                                );
+                                false
+                            }
+                        })
+                        .await
+                        .unwrap_or(false)
+                    } else {
+                        true
+                    };
+                    if let Some(volumes) = volumes {
+                        volumes.detach_all_for_vm(&vm_id);
+                    }
+                    vmm.on_vm_cgroup_destroyed(&vm_id, cgroup_destroyed);
+                    if let Some(uid_slot) = uid_slot {
+                        if cgroup_destroyed {
+                            uid_pool.release(uid_slot);
+                        } else {
+                            uid_pool.quarantine(uid_slot);
+                        }
+                    }
+                });
+            }
         }
         if let Some((key, credit_mib)) = self.warm_standby_credit.take() {
             manager.release_warm_standby_credit(&key, credit_mib);
@@ -485,9 +539,6 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
         }
         if self.net_egress_attached {
             manager.net_egress.detach_vm(&self.vm_id);
-        }
-        if self.volumes_attached {
-            manager.volumes.detach_all_for_vm(&self.vm_id);
         }
         if let Some(dm_vm_id) = self.dm_thin_vm_id.take()
             && let Some(pool) = &manager.dm_thin
@@ -528,6 +579,9 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
             } else {
                 true
             };
+            if self.volumes_attached {
+                manager.volumes.detach_all_for_vm(&self.vm_id);
+            }
             let teardown_clean = sync_holder_teardown_ok && cgroup_destroyed;
             manager
                 .vmm

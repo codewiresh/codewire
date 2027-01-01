@@ -492,6 +492,32 @@ fn workspace_root_share_capability_requires_exactly_one_marker() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn inline_state_disk_resize_capability_requires_exactly_one_initramfs_marker() {
+    let task = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = PrivateRoot::open(task.path()).unwrap();
+    let marker = codewire_vmm_guest_probe::INLINE_STATE_DISK_RESIZE_CAPABILITY_MARKER;
+    for (index, capability) in [Vec::new(), marker.to_vec(), [marker, marker].concat()]
+        .into_iter()
+        .enumerate()
+    {
+        let mut init = vec![0; 64];
+        init[..4].copy_from_slice(b"\x7fELF");
+        init.extend(codewire_vmm_guest_probe::GUEST_RUNTIME_ABI_MARKER);
+        init.extend(capability);
+        let archive = canonical_newc(&init).unwrap();
+        let name = format!("inline-resize-{index}");
+        write_artifact(&root.path().join(&name), &archive, 0o400);
+        let admitted = admit_one(&root, &spec(&name, &archive), false).unwrap();
+        let supported = initramfs_supports_inline_state_disk_resize(&admitted).unwrap();
+        assert_eq!(supported, index == 1, "case {index}");
+    }
+}
+
 #[test]
 fn live_runtime_capability_requires_the_exact_pinned_init() {
     let task = tempfile::Builder::new()

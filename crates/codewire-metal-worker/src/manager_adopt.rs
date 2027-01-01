@@ -332,6 +332,46 @@ impl MetalVmManager {
         entry: &AdoptedVmEntry,
         vm_info_timeout: Duration,
     ) -> Result<(), String> {
+        struct AdoptionSlotGuard<'a> {
+            manager: &'a MetalVmManager,
+            vm_id: String,
+            armed: bool,
+        }
+        impl Drop for AdoptionSlotGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let mut shard = self
+                    .manager
+                    .shard_for(&self.vm_id)
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if matches!(shard.get(&self.vm_id), Some(ShardSlot::Provisioning)) {
+                    shard.remove(&self.vm_id);
+                }
+            }
+        }
+
+        // Atomically reserve `manifest.vm_id` in its shard BEFORE touching UID
+        // slots, capacity, eBPF, or VolumeStore so a duplicate or racing
+        // adoption can never overwrite or detach an already-live VM's volumes.
+        {
+            let mut shard = self
+                .shard_for(&manifest.vm_id)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if shard.contains_key(&manifest.vm_id) {
+                return Err(format!("vm_id {} already present in shard", manifest.vm_id));
+            }
+            shard.insert(manifest.vm_id.clone(), ShardSlot::Provisioning);
+        }
+        let mut adoption_slot = AdoptionSlotGuard {
+            manager: self,
+            vm_id: manifest.vm_id.clone(),
+            armed: true,
+        };
+
         if let Some(expected_token) = manifest.holder_vm_token.as_deref()
             && expected_token != entry.holder_vm_token
         {
@@ -679,16 +719,16 @@ impl MetalVmManager {
                 .shard_for(&manifest.vm_id)
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if shard.contains_key(&manifest.vm_id) {
+            if !matches!(shard.get(&manifest.vm_id), Some(ShardSlot::Provisioning)) {
                 drop(shard);
-                self.volumes.detach_all_for_vm(&manifest.vm_id);
-                self.net_egress.detach_vm(&manifest.vm_id);
-                self.tap_ebpf.detach_vm(&manifest.vm_id);
+                // Never call `volumes.detach_all_for_vm`, `net_egress.detach_vm`,
+                // or `tap_ebpf.detach_vm` here: another live VM owns `vm_id`.
                 self.release_capacity(manifest.resources.vcpus, manifest.resources.memory_mib);
                 self.uid_pool.quarantine(uid_slot);
                 return Err(format!("vm_id {} already present in shard", manifest.vm_id));
             }
             shard.insert(manifest.vm_id.clone(), ShardSlot::Ready(Box::new(managed)));
+            adoption_slot.armed = false;
         }
         // Register adopted VMM paths BEFORE snapshotting the refreshed manifest
         // so `self.vmm.vsock_socket(&vm_id)` preserves the real per-UID

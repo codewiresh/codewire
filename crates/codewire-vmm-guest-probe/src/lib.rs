@@ -98,6 +98,7 @@ pub use export_capture::{
     default_include_home, is_sensitive_warning_path, is_ssh_private_key_name, read_frame,
     scan_export_inventory, write_frame,
 };
+pub use hosted_control::INLINE_STATE_DISK_RESIZE_CAPABILITY_MARKER;
 #[cfg(target_os = "linux")]
 pub use newc::write_canonical_guest_root_initramfs_with_cw;
 pub use newc::{

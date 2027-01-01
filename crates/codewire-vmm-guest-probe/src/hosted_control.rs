@@ -1270,6 +1270,13 @@ impl SignedInlineBinding {
     }
 }
 
+/// Embedded in guest PID 1 when it accepts `HostedTokens::target_state_disk_bytes`
+/// and runs online `EXT4_IOC_RESIZE_FS` concurrently with inline workspace
+/// binding during `HostedMessage::Tokens`. Host preflight reads this marker from
+/// the admitted initramfs ELF without executing it so older initramfs images
+/// (whose `HostedTokens` uses `deny_unknown_fields`) never receive the field.
+pub const INLINE_STATE_DISK_RESIZE_CAPABILITY_MARKER: &[u8] = b"\0CWINLINERESIZEABI\0v=1\0";
+
 /// Machine-readable capabilities advertised by `cw __hosted-capabilities` so
 /// `cw-metal-worker` can verify the staged `pod-runtime` guest binary supports
 /// async `WorkspaceAccess` grant fetch (#8707) before delivering a
@@ -1293,8 +1300,11 @@ pub struct HostedGuestCapabilities {
 /// Guest acknowledgement returned in a v2 reply (`CWHCR2`) to
 /// `HostedMessage::Tokens` when the host carries a [`SignedInlineBinding`]
 /// (#8109).
+///
+/// Intentionally omits `deny_unknown_fields` so `cw-metal-worker` stays
+/// forward-compatible with newer guest/supervisor replies across rolling
+/// upgrades and rollbacks.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TokensAck {
     /// True when the guest daemon verified and applied the inline workspace
     /// binding without needing a guest->orchestration `BindWorkspace` RPC.
@@ -2756,6 +2766,15 @@ mod tests {
         let ack_false = TokensAck::default();
         let ack_false_json = serde_json::to_string(&ack_false).unwrap();
         assert!(!ack_false_json.contains("state_filesystem_resized"));
+
+        // Forward compatibility: `TokensAck` ignores unknown additive fields
+        // from newer supervisors/guests across rolling upgrades.
+        let future_ack: TokensAck = serde_json::from_str(
+            r#"{"inline_bound":true,"future_capability_flag":true,"unknown_nested":{"a":1}}"#,
+        )
+        .unwrap();
+        assert!(future_ack.inline_bound);
+        assert!(!future_ack.state_filesystem_resized);
 
         // `state_filesystem_resized == true` round-trips in v2 reply.
         let ack_true = TokensAck {

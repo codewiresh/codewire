@@ -12,7 +12,7 @@
 use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::AsRawFd as _;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 
 use crate::STATE_DISK_SERIAL;
+
+/// Linux `EXT4_SUPER_MAGIC` (`<linux/magic.h>`).
+const EXT4_SUPER_MAGIC: i64 = 0xEF53;
 
 /// `_IOW('f', 16, __u64)` on x86_64 and aarch64 Linux (`<linux/fs.h>`).
 pub(crate) const EXT4_IOC_RESIZE_FS: u32 = 0x4008_6610;
@@ -51,6 +54,33 @@ pub(crate) fn compute_target_blocks(device_bytes: u64, block_size: u64) -> Resul
     Ok(blocks)
 }
 
+/// Verify that the opened `/state` mount directory is a real ext4 filesystem
+/// backed by the exact `CWSTATE1` block device (`st_dev == st_rdev`).
+fn verify_state_mount_matches_block_device(
+    fs_type: i64,
+    state_st_dev: u64,
+    dev_is_block: bool,
+    dev_st_rdev: u64,
+) -> Result<()> {
+    if !dev_is_block {
+        bail!("CWSTATE1 target path is not a block device");
+    }
+    if fs_type != EXT4_SUPER_MAGIC {
+        bail!(
+            "refusing online resize on non-ext4 {} filesystem (f_type=0x{:x})",
+            super::STATE_MOUNT_PATH,
+            fs_type
+        );
+    }
+    if state_st_dev != dev_st_rdev {
+        bail!(
+            "refusing online resize: {} st_dev ({state_st_dev}) does not match CWSTATE1 st_rdev ({dev_st_rdev})",
+            super::STATE_MOUNT_PATH
+        );
+    }
+    Ok(())
+}
+
 /// Expand the mounted `/state` (`CWSTATE1`) ext4 filesystem online to fill the
 /// live virtio-blk device capacity (at least `target_bytes`).
 pub(super) fn resize_state_filesystem_online(target_bytes: u64) -> Result<()> {
@@ -61,12 +91,19 @@ pub(super) fn resize_state_filesystem_online(target_bytes: u64) -> Result<()> {
     )
     .context("locate CWSTATE1 block device for online resize")?;
 
-    let device_bytes = wait_for_block_device_bytes(&dev_path, target_bytes)?;
+    let (device_bytes, dev_rdev) = wait_for_block_device_bytes(&dev_path, target_bytes)?;
     let state_dir = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(super::STATE_MOUNT_PATH)
         .with_context(|| format!("open {} for online ext4 resize", super::STATE_MOUNT_PATH))?;
+
+    let state_meta = state_dir
+        .metadata()
+        .with_context(|| format!("fstat {} before online resize", super::STATE_MOUNT_PATH))?;
+    let state_fs = rustix::fs::fstatfs(&state_dir)
+        .with_context(|| format!("fstatfs {} before online resize", super::STATE_MOUNT_PATH))?;
+    verify_state_mount_matches_block_device(state_fs.f_type, state_meta.dev(), true, dev_rdev)?;
 
     let stat = rustix::fs::fstatvfs(&state_dir)
         .with_context(|| format!("fstatvfs {} before online resize", super::STATE_MOUNT_PATH))?;
@@ -136,12 +173,12 @@ fn find_resize2fs_binary() -> Option<&'static Path> {
         .find(|p| p.is_file())
 }
 
-fn wait_for_block_device_bytes(dev_path: &Path, target_bytes: u64) -> Result<u64> {
+fn wait_for_block_device_bytes(dev_path: &Path, target_bytes: u64) -> Result<(u64, u64)> {
     let deadline = Instant::now() + BLOCK_SIZE_POLL_TIMEOUT;
     loop {
-        let size = read_block_device_bytes(dev_path)?;
+        let (size, rdev) = read_block_device_bytes(dev_path)?;
         if size >= target_bytes {
-            return Ok(size);
+            return Ok((size, rdev));
         }
         if Instant::now() >= deadline {
             bail!(
@@ -156,12 +193,21 @@ fn wait_for_block_device_bytes(dev_path: &Path, target_bytes: u64) -> Result<u64
     }
 }
 
-fn read_block_device_bytes(dev_path: &Path) -> Result<u64> {
+fn read_block_device_bytes(dev_path: &Path) -> Result<(u64, u64)> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(dev_path)
         .with_context(|| format!("open block device {}", dev_path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("fstat block device {}", dev_path.display()))?;
+    if !meta.file_type().is_block_device() {
+        bail!(
+            "refusing BLKGETSIZE64 on non-block device {}",
+            dev_path.display()
+        );
+    }
     let mut size_bytes: u64 = 0;
     // SAFETY: `BLKGETSIZE64` writes a single `u64` into `size_bytes` for an
     // open block device descriptor. `as _` matches `c_ulong` on glibc and
@@ -171,7 +217,7 @@ fn read_block_device_bytes(dev_path: &Path) -> Result<u64> {
         return Err(io::Error::last_os_error())
             .with_context(|| format!("BLKGETSIZE64 on {}", dev_path.display()));
     }
-    Ok(size_bytes)
+    Ok((size_bytes, meta.rdev()))
 }
 
 fn ext4_ioc_resize_fs(state_dir_fd: i32, target_blocks: u64) -> Result<()> {
@@ -213,6 +259,40 @@ mod tests {
         assert!(compute_target_blocks(gib_120, 0).is_err());
         assert!(compute_target_blocks(gib_120, 3000).is_err());
         assert!(compute_target_blocks(2048, 4096).is_err());
+    }
+
+    #[test]
+    fn state_mount_and_block_device_guards_enforce_ext4_rdev_and_nofollow() {
+        // Exact ext4 + block device + st_dev == st_rdev passes.
+        assert!(
+            verify_state_mount_matches_block_device(EXT4_SUPER_MAGIC, 2531, true, 2531).is_ok()
+        );
+        // Non-ext4 filesystem (e.g. tmpfs 0x01021994) is refused.
+        assert!(verify_state_mount_matches_block_device(0x0102_1994, 2531, true, 2531).is_err());
+        // Mismatched st_dev vs st_rdev (bind-mount or wrong device) is refused.
+        assert!(
+            verify_state_mount_matches_block_device(EXT4_SUPER_MAGIC, 2532, true, 2531).is_err()
+        );
+        // Non-block device is refused.
+        assert!(
+            verify_state_mount_matches_block_device(EXT4_SUPER_MAGIC, 2531, false, 2531).is_err()
+        );
+
+        // `read_block_device_bytes` refuses both regular files and symlinks (`O_NOFOLLOW`).
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("fake-blk");
+        std::fs::write(&regular, b"not a block device").unwrap();
+        let regular_err = read_block_device_bytes(&regular).unwrap_err();
+        assert!(
+            regular_err.to_string().contains("non-block device"),
+            "unexpected error for regular file: {regular_err:#}"
+        );
+        let symlink = dir.path().join("blk-link");
+        std::os::unix::fs::symlink(&regular, &symlink).unwrap();
+        assert!(
+            read_block_device_bytes(&symlink).is_err(),
+            "symlink to device path must be rejected via O_NOFOLLOW"
+        );
     }
 
     #[test]

@@ -188,9 +188,7 @@ impl VolumeStore {
         let mut pending: Vec<(String, PathBuf)> = Vec::with_capacity(volume_ids.len());
         for volume_id in volume_ids {
             validate_volume_id(volume_id)?;
-            if let Some(existing) = attached.get(volume_id)
-                && existing.vm_id != vm_id
-            {
+            if let Some(existing) = attached.get(volume_id) {
                 return Err(WorkerError::Conflict(format!(
                     "adopted volume {volume_id} is already attached to vm {}",
                     existing.vm_id
@@ -945,11 +943,17 @@ mod tests {
             ),
             Err(WorkerError::Conflict(_))
         ));
-        // Restoring the same volume for a different adopted VM is also rejected.
+        // Restoring the same volume for a different adopted VM or a duplicate
+        // adoption of the same VM is rejected without disturbing ownership.
         assert!(matches!(
             store.restore_adopted_attachments("vm-other", &["vol-adopt-a".to_owned()]),
             Err(WorkerError::Conflict(_))
         ));
+        assert!(matches!(
+            store.restore_adopted_attachments("vm-adopted", &["vol-adopt-a".to_owned()]),
+            Err(WorkerError::Conflict(_))
+        ));
+        assert!(store.has_attached_volumes_for_vm("vm-adopted"));
 
         store.detach_all_for_vm("vm-adopted");
         assert!(!store.has_attached_volumes_for_vm("vm-adopted"));

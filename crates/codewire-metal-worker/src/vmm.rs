@@ -1163,6 +1163,18 @@ pub trait VmmBackend: Send + Sync {
     /// released only when cgroup teardown succeeded and quarantined otherwise.
     fn on_vm_cgroup_destroyed(&self, _vm_id: &str, _cgroup_destroyed: bool) {}
 
+    /// Take any async teardown completion handles registered when an
+    /// uncommitted `launch()` for `vm_id` was cancelled before returning a
+    /// `VmmHandle`. `ProvisioningGuard::drop` awaits these before releasing
+    /// `VolumeStore` locks or recycling UID slots so an immediate re-attach
+    /// never collides with a dying VMM's open volume `flock`.
+    fn take_aborted_launch_teardown(
+        &self,
+        _vm_id: &str,
+    ) -> Vec<tokio::sync::oneshot::Receiver<()>> {
+        Vec::new()
+    }
+
     /// Wait up to `timeout` for an in-flight warm-pool standby boot matching
     /// `(vcpus, memory_mib, disk_gib, image_ref)` to finish (or return `true`
     /// immediately if a matching standby is already ready).

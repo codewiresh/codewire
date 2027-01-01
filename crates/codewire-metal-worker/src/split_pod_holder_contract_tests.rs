@@ -2096,6 +2096,40 @@ async fn contract_i_adopted_vm_restores_attached_volumes_and_takes_sync_teardown
         Err(WorkerError::Conflict(_))
     ));
 
+    // 3b. Duplicate adoption of an already-tracked live VM must refuse cleanly
+    //     WITHOUT detaching the live VM's volumes from VolumeStore.
+    let dup_report = manager
+        .adopt_from_holder()
+        .await
+        .expect("duplicate adopt_from_holder");
+    assert!(
+        dup_report.adopted_vms.is_empty(),
+        "duplicate adopt_from_holder must not re-adopt already-live VM"
+    );
+    assert!(
+        manager.volumes.has_attached_volumes_for_vm(vm_id),
+        "duplicate adoption MUST NOT detach the live VM's volumes from VolumeStore"
+    );
+    assert!(
+        matches!(
+            manager.volumes.attach_for_vm(
+                "sandbox-other-i",
+                &vm2_dir,
+                0,
+                "vol-adopt-i",
+                "org-test",
+                1,
+                "CWVOL0",
+                "/mnt/data",
+                false,
+                uid,
+                uid,
+            ),
+            Err(WorkerError::Conflict(_))
+        ),
+        "live VM volume must remain locked after duplicate adoption attempt"
+    );
+
     // 4. destroy_vm_async must take the synchronous teardown path: vmm.destroy()
     //    AND volumes.detach_all_for_vm() must have completed BEFORE it returns.
     let existed = manager
@@ -2135,4 +2169,559 @@ async fn contract_i_adopted_vm_restores_attached_volumes_and_takes_sync_teardown
     fx.bridge
         .teardown_vm(vm_id, Some(0))
         .expect("cleanup holder process");
+}
+
+/// Contract (j): Mid-`launch()` cancellation (after `vm.add-disk` opened/flocked
+/// the staged persistent volume inode, BEFORE `vmm.launch()` returns a
+/// `VmmHandle`) must NOT release the `VolumeStore` lock synchronously in
+/// `ProvisioningGuard::drop` while `SupervisorChild::drop` tears down the VMM
+/// asynchronously. The volume stays locked until VMM teardown exits and
+/// releases its `flock`, after which an immediate re-attach on another VM
+/// succeeds cleanly.
+#[tokio::test]
+async fn contract_j_mid_launch_cancel_defers_volume_detach_until_dying_vmm_releases_flock() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    use crate::hosted_guest_launcher::{AbortedLaunchTeardownMap, SupervisorChild};
+    use crate::types::CreateVmRequest;
+
+    // Part 1: Deterministic barrier proving `ProvisioningGuard::drop` (with
+    // `launched_vmm == None`) holds `VolumeStore` lock until every aborted
+    // launch teardown receiver signals completion.
+    struct BarrierAbortedLaunchVmm {
+        teardowns: AbortedLaunchTeardownMap,
+    }
+
+    #[async_trait]
+    impl VmmBackend for BarrierAbortedLaunchVmm {
+        async fn launch(&self, _spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+            unreachable!("not used in barrier part")
+        }
+        async fn stop(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn destroy(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn pause(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn resume(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn snapshot(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _snapshot_dir: &Path,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn resize(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _desired_vcpus: Option<u32>,
+            _desired_memory_mib: Option<u32>,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn send_migration(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _destination: &MigrationTransportUrl,
+        ) -> Result<MigrationTransferStats, WorkerError> {
+            Ok(MigrationTransferStats {
+                bytes_transferred: 0,
+                transfer_duration_ms: 0,
+                sparse_pagemap_enabled: false,
+            })
+        }
+        async fn receive_migration(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _receiver_url: &MigrationTransportUrl,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+            Ok(true)
+        }
+        fn take_aborted_launch_teardown(
+            &self,
+            vm_id: &str,
+        ) -> Vec<tokio::sync::oneshot::Receiver<()>> {
+            self.teardowns
+                .lock()
+                .unwrap()
+                .remove(vm_id)
+                .unwrap_or_default()
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_root = dir.path().join("state-j1");
+    let teardowns: AbortedLaunchTeardownMap = Arc::default();
+    let vmm = Arc::new(BarrierAbortedLaunchVmm {
+        teardowns: Arc::clone(&teardowns),
+    });
+    let manager = MetalVmManager::new(
+        WorkerConfig {
+            node_name: "metal-split-pod-contract-j1".to_owned(),
+            state_root: state_root.clone(),
+            kernel_path: dir.path().join("vmlinux"),
+            snapshot_root: dir.path().join("snapshots-j1"),
+            total_vcpus: 16,
+            total_memory_mib: 32_768,
+            max_vms: 2,
+            uid_base: 217_000,
+        },
+        Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        vmm,
+    )
+    .expect("manager j1");
+
+    let uid = crate::fs_guard::current_euid();
+    manager
+        .volumes
+        .ensure_volume(&crate::volumes::EnsureVolumeRequest {
+            volume_id: "vol-j1".to_owned(),
+            organization_id: "org-test".to_owned(),
+            size_gib: 1,
+            source_volume_id: None,
+        })
+        .expect("ensure vol-j1");
+    let vm1_dir = state_root.join("vms/sandbox-j1");
+    let vm2_dir = state_root.join("vms/sandbox-j1-other");
+    std::fs::create_dir_all(&vm1_dir).expect("vm1 dir");
+    std::fs::create_dir_all(&vm2_dir).expect("vm2 dir");
+    manager
+        .volumes
+        .attach_for_vm(
+            "sandbox-j1",
+            &vm1_dir,
+            0,
+            "vol-j1",
+            "org-test",
+            1,
+            "CWVOL0",
+            "/mnt/data",
+            false,
+            uid,
+            uid,
+        )
+        .expect("attach vol-j1");
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    teardowns
+        .lock()
+        .unwrap()
+        .insert("sandbox-j1".to_owned(), vec![done_rx]);
+
+    let uid_slot = manager.uid_pool.allocate().expect("allocate uid_slot");
+    {
+        let mut guard = ProvisioningGuard::new(&manager, "sandbox-j1".to_owned());
+        guard.slot_reserved = false;
+        guard.uid_slot = Some(uid_slot);
+        guard.volumes_attached = true;
+        // `launched_vmm` stays `None`: simulates cancel mid-`vmm.launch()`.
+    }
+
+    // While the aborted launch's VMM teardown is still running, VolumeStore
+    // MUST stay locked and reject any concurrent re-attach on another VM.
+    tokio::task::yield_now().await;
+    assert!(
+        manager.volumes.has_attached_volumes_for_vm("sandbox-j1"),
+        "ProvisioningGuard::drop must NOT detach volumes synchronously while mid-launch VMM teardown is running"
+    );
+    assert!(
+        matches!(
+            manager.volumes.attach_for_vm(
+                "sandbox-j1-other",
+                &vm2_dir,
+                0,
+                "vol-j1",
+                "org-test",
+                1,
+                "CWVOL0",
+                "/mnt/data",
+                false,
+                uid,
+                uid,
+            ),
+            Err(WorkerError::Conflict(_))
+        ),
+        "second VM must see Conflict while dying VMM still holds staged volume"
+    );
+
+    // Signal that VMM teardown exited; ProvisioningGuard's async task must now
+    // release the VolumeStore lock so re-attach succeeds.
+    drop(done_tx);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while manager.volumes.has_attached_volumes_for_vm("sandbox-j1") {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for deferred VolumeStore detach after aborted launch teardown"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    manager
+        .volumes
+        .attach_for_vm(
+            "sandbox-j1-other",
+            &vm2_dir,
+            0,
+            "vol-j1",
+            "org-test",
+            1,
+            "CWVOL0",
+            "/mnt/data",
+            false,
+            uid,
+            uid,
+        )
+        .expect("re-attach must succeed once aborted VMM teardown finishes");
+    manager.volumes.detach_all_for_vm("sandbox-j1-other");
+
+    // Part 2: End-to-end real SplitPodHolder + `SupervisorChild::drop` + real
+    // OS `flock` on the staged hard link inside a cancelled `create_vm` future.
+    struct RealHolderMidLaunchCancelVmm {
+        holder: Arc<HolderBridge>,
+        state_root: PathBuf,
+        teardowns: AbortedLaunchTeardownMap,
+        flock_acquired: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl VmmBackend for RealHolderMidLaunchCancelVmm {
+        async fn launch(&self, spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+            let uid = crate::fs_guard::current_euid();
+            let engine_root = self.state_root.join("r/w0-cancel-j2");
+            std::fs::create_dir_all(&engine_root).expect("create engine_root");
+            crate::hosted_guest_volumes::prepare_vm_hotplug_volumes_dir(&engine_root, uid, uid)
+                .expect("prepare hotplug dir");
+            let volumes_dir = self.state_root.join("volumes");
+            let staged = crate::hosted_guest_volumes::stage_warm_attach_volumes(
+                &spec.extra_volumes,
+                &volumes_dir,
+                &engine_root,
+                uid,
+                uid,
+            )
+            .expect("stage hard link");
+            let _staged_guard =
+                crate::hosted_guest_volumes::StagedWarmAttachVolumesGuard::with_owner_rollback(
+                    engine_root.clone(),
+                    spec.extra_volumes.clone(),
+                    volumes_dir,
+                    spec.uid_slot.uid,
+                    spec.uid_slot.gid,
+                );
+
+            let ready_marker = engine_root.join("flock-ready");
+            let holder_vm_id = format!("standby-cancel-{}", spec.vm_id);
+            let resp = self
+                .holder
+                .spawn_vm(SpawnVmRequest {
+                    vm_id: holder_vm_id.clone(),
+                    role: VmRole::Standby,
+                    supervisor: ProcessSpec {
+                        program: PathBuf::from("/bin/sh"),
+                        args: vec![
+                            "-c".to_owned(),
+                            "exec 9<>\"$1\" && flock -x 9 && touch \"$2\" && exec sleep 30"
+                                .to_owned(),
+                            "sh".to_owned(),
+                            staged[0].path.to_string_lossy().into_owned(),
+                            ready_marker.to_string_lossy().into_owned(),
+                        ],
+                        env: Vec::new(),
+                        working_dir: engine_root.clone(),
+                        uid: None,
+                        gid: None,
+                    },
+                    launcher: None,
+                    cgroup_limits: None,
+                    direct_udp_port: None,
+                    vsock_api_socket_path: None,
+                    capture_stdio: false,
+                    pipe_stdin: false,
+                    launcher_fd_env_var: None,
+                    launcher_isolate_netns: false,
+                    runtime_artifact_sha256: None,
+                    image_disk_build_id: None,
+                })
+                .expect("spawn flock-holding holder vm");
+
+            let mut child = SupervisorChild::from_holder_for_test(
+                Arc::clone(&self.holder),
+                holder_vm_id.clone(),
+                crate::holder_client::HolderVmMetadata {
+                    holder_vm_id: Some(holder_vm_id),
+                    holder_vm_token: resp.holder_vm_token,
+                    supervisor_pid: resp.supervisor_pid,
+                    supervisor_start_ticks: resp.supervisor_start_ticks,
+                    launcher_pid: resp.launcher_pid,
+                    launcher_start_ticks: resp.launcher_start_ticks,
+                    cgroup_path: resp.cgroup_path,
+                },
+                None,
+                None,
+            );
+            child.arm_drop_teardown_for_test();
+            child.bind_aborted_launch_teardown(
+                spec.vm_id.clone(),
+                Arc::clone(&self.teardowns),
+                None,
+            );
+
+            // Wait until the holder process actually holds `flock(LOCK_EX)` on
+            // the staged volume inode before signaling readiness for cancel.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready_marker.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for holder process to acquire flock"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            self.flock_acquired.notify_one();
+
+            // Hang mid-launch so the caller cancels `create_vm` before
+            // `launch()` ever returns a `VmmHandle`.
+            let _keep_alive = child;
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+        async fn stop(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn destroy(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn pause(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn resume(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn snapshot(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _snapshot_dir: &Path,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn resize(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _desired_vcpus: Option<u32>,
+            _desired_memory_mib: Option<u32>,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn send_migration(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _destination: &MigrationTransportUrl,
+        ) -> Result<MigrationTransferStats, WorkerError> {
+            Ok(MigrationTransferStats {
+                bytes_transferred: 0,
+                transfer_duration_ms: 0,
+                sparse_pagemap_enabled: false,
+            })
+        }
+        async fn receive_migration(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _receiver_url: &MigrationTransportUrl,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+            Ok(true)
+        }
+        fn requires_existing_artifact_paths(&self) -> bool {
+            false
+        }
+        fn uses_host_disk_artifact(&self) -> bool {
+            false
+        }
+        fn take_aborted_launch_teardown(
+            &self,
+            vm_id: &str,
+        ) -> Vec<tokio::sync::oneshot::Receiver<()>> {
+            self.teardowns
+                .lock()
+                .unwrap()
+                .remove(vm_id)
+                .unwrap_or_default()
+        }
+    }
+
+    let fx = SplitPodHolderFixture::start();
+    let state_root_2 = fx.dir.path().join("state-j2");
+    let teardowns_2: AbortedLaunchTeardownMap = Arc::default();
+    let flock_acquired = Arc::new(tokio::sync::Notify::new());
+    let vmm_2 = Arc::new(RealHolderMidLaunchCancelVmm {
+        holder: Arc::clone(&fx.bridge),
+        state_root: state_root_2.clone(),
+        teardowns: Arc::clone(&teardowns_2),
+        flock_acquired: Arc::clone(&flock_acquired),
+    });
+    let manager_2 = Arc::new(
+        MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-split-pod-contract-j2".to_owned(),
+                state_root: state_root_2.clone(),
+                kernel_path: fx.dir.path().join("vmlinux"),
+                snapshot_root: fx.dir.path().join("snapshots-j2"),
+                total_vcpus: 16,
+                total_memory_mib: 32_768,
+                max_vms: 4,
+                uid_base: 218_000,
+            },
+            Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm_2,
+        )
+        .expect("manager j2"),
+    );
+
+    let vm_id_2 = "sandbox-cancel-j2";
+    let vol_id_2 = "vol-cancel-j2";
+    manager_2
+        .volumes
+        .ensure_volume(&crate::volumes::EnsureVolumeRequest {
+            volume_id: vol_id_2.to_owned(),
+            organization_id: "org-test".to_owned(),
+            size_gib: 1,
+            source_volume_id: None,
+        })
+        .expect("ensure vol-cancel-j2");
+
+    let req = CreateVmRequest {
+        vm_id: vm_id_2.to_owned(),
+        environment_id: "env-cancel-j2".to_owned(),
+        organization_id: "org-test".to_owned(),
+        claim_uid: "22222222-2222-2222-2222-222222222222".to_owned(),
+        operation_generation: 1,
+        resources: VmResources {
+            vcpus: 1,
+            memory_mib: 1_024,
+            disk_gib: 32,
+        },
+        launch_mode: LaunchMode::ColdBoot,
+        daemon_token: "daemon-tok-j2".to_owned(),
+        egress_token: "egress-tok-j2".to_owned(),
+        sandbox_api_token: None,
+        image_digest: None,
+        image_ref: None,
+        virtual_ip: None,
+        tenant_vni: None,
+        migration_epoch: None,
+        inline_binding: None,
+        dedicated_cpu: false,
+        confidential: None,
+        nested_kvm: false,
+        volumes: vec![crate::types::VmVolumeAttachment {
+            volume_id: vol_id_2.to_owned(),
+            size_gib: 1,
+            mount_path: "/mnt/data".to_owned(),
+            serial: "CWVOL0".to_owned(),
+            read_only: false,
+        }],
+    };
+
+    let mgr_bg = Arc::clone(&manager_2);
+    let mut create_handle = tokio::spawn(async move { mgr_bg.create_vm(req).await });
+    tokio::select! {
+        _ = flock_acquired.notified() => {}
+        res = &mut create_handle => {
+            panic!("create_vm returned early before acquiring staged volume flock: {res:?}");
+        }
+        _ = tokio::time::sleep(Duration::from_secs(10)) => {
+            create_handle.abort();
+            panic!("timed out waiting for RealHolderMidLaunchCancelVmm to acquire staged volume flock");
+        }
+    }
+
+    // Confirm the holder child currently holds an exclusive OS `flock` on the
+    // canonical volume inode via its staged hard link.
+    let canonical_path_2 = state_root_2.join(format!("volumes/{vol_id_2}.raw"));
+    let probe_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&canonical_path_2)
+        .expect("open canonical volume");
+    assert!(
+        probe_file.try_lock().is_err(),
+        "holder VMM must hold exclusive flock on staged volume inode before cancel"
+    );
+
+    // Cancel `create_vm` mid-`launch()` before any `VmmHandle` is returned.
+    create_handle.abort();
+    let _ = create_handle.await;
+
+    // Wait for deferred `VolumeStore` release triggered after holder teardown exits.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while manager_2.volumes.has_attached_volumes_for_vm(vm_id_2) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for VolumeStore detach after mid-launch holder cancel"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The exact moment `VolumeStore` unlocks the volume, the dying VMM MUST
+    // already have exited and released its OS `flock` (zero retry loop!).
+    probe_file.try_lock().expect(
+        "canonical volume flock must ALREADY be released before VolumeStore unlocks the volume",
+    );
+    drop(probe_file);
+    assert_eq!(
+        std::fs::symlink_metadata(&canonical_path_2)
+            .expect("stat canonical volume")
+            .nlink(),
+        1,
+        "staged hard link must be unlinked (st_nlink == 1)"
+    );
+    assert!(
+        fx.bridge
+            .adopt_inventory_async()
+            .await
+            .expect("holder inventory")
+            .vms
+            .is_empty(),
+        "holder must have zero leaked VMs after mid-launch cancel"
+    );
+
+    // Immediate re-attach on another VM succeeds cleanly.
+    let vm2_dir_2 = state_root_2.join("vms/sandbox-reattach-j2");
+    std::fs::create_dir_all(&vm2_dir_2).expect("vm2 dir");
+    let reattached = manager_2
+        .volumes
+        .attach_for_vm(
+            "sandbox-reattach-j2",
+            &vm2_dir_2,
+            0,
+            vol_id_2,
+            "org-test",
+            1,
+            "CWVOL0",
+            "/mnt/data",
+            false,
+            uid,
+            uid,
+        )
+        .expect("re-attach volume on second VM after mid-launch cancel");
+    assert_eq!(reattached.volume_id, vol_id_2);
+    manager_2.volumes.detach_all_for_vm("sandbox-reattach-j2");
 }

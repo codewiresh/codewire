@@ -413,6 +413,7 @@ pub fn run_init() -> Result<()> {
     std::hint::black_box(crate::cw_runtime_live::LIVE_RUNTIME_CAPABILITY_MARKER);
     std::hint::black_box(crate::VM_ONLY_CAPABILITY_MARKER);
     std::hint::black_box(crate::WORKSPACE_ROOT_SHARE_CAPABILITY_MARKER);
+    std::hint::black_box(crate::INLINE_STATE_DISK_RESIZE_CAPABILITY_MARKER);
     ensure!(
         unsafe { libc::getpid() } == 1,
         "guest init must run as PID 1"

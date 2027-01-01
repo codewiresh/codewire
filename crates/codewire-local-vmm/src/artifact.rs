@@ -1186,6 +1186,8 @@ struct InitramfsCapabilities {
     guest_checkpoint_thaw_clock: Result<bool, ()>,
     live_cw_runtime_publisher: bool,
     image_disk: bool,
+    #[cfg(target_os = "linux")]
+    inline_state_disk_resize: bool,
 }
 
 impl InitramfsCapabilities {
@@ -1228,6 +1230,10 @@ impl InitramfsCapabilities {
             image_disk: init
                 .windows(image_disk_marker.len())
                 .any(|bytes| bytes == image_disk_marker),
+            #[cfg(target_os = "linux")]
+            inline_state_disk_resize: has_single_marker(
+                codewire_vmm_guest_probe::INLINE_STATE_DISK_RESIZE_CAPABILITY_MARKER,
+            ),
         }
     }
 }
@@ -1359,6 +1365,18 @@ pub(crate) fn initramfs_supports_image_disk(
     initramfs: &AdmittedArtifact,
 ) -> Result<bool, ArtifactError> {
     Ok(cached_initramfs_capabilities(initramfs)?.image_disk)
+}
+
+/// Whether an initramfs's guest PID 1 embeds
+/// [`INLINE_STATE_DISK_RESIZE_CAPABILITY_MARKER`], proving it accepts
+/// `HostedTokens::target_state_disk_bytes` without tripping `deny_unknown_fields`.
+///
+/// [`INLINE_STATE_DISK_RESIZE_CAPABILITY_MARKER`]: codewire_vmm_guest_probe::INLINE_STATE_DISK_RESIZE_CAPABILITY_MARKER
+#[cfg(target_os = "linux")]
+pub(crate) fn initramfs_supports_inline_state_disk_resize(
+    initramfs: &AdmittedArtifact,
+) -> Result<bool, ArtifactError> {
+    Ok(cached_initramfs_capabilities(initramfs)?.inline_state_disk_resize)
 }
 
 /// One stored data file, admitted alone: no executable is probed.

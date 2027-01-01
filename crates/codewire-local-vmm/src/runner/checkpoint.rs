@@ -86,6 +86,16 @@ impl CloudHypervisorRunner {
         )
     }
 
+    /// Whether the admitted guest initramfs PID 1 embeds
+    /// `INLINE_STATE_DISK_RESIZE_CAPABILITY_MARKER` and therefore accepts
+    /// `HostedTokens::target_state_disk_bytes` without hitting
+    /// `deny_unknown_fields`. Fails closed to `false` on error.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn initramfs_supports_inline_state_disk_resize(&self) -> bool {
+        crate::artifact::initramfs_supports_inline_state_disk_resize(&self.artifacts.initramfs)
+            .unwrap_or(false)
+    }
+
     /// The hook ABI a capture's requests use. A Mac's guest clocks stop while
     /// its VM is paused, so a Mac guest whose init carries the marker gets
     /// ABI 2, whose `Thaw` steps its clock; Linux keeps ABI 1 (#4654).

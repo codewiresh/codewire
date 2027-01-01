@@ -405,6 +405,11 @@ pub struct MetalHostedVmSpec {
     /// Optional persistent volume disks attached as extra `virtio-blk` devices.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_volumes: Vec<crate::cloud_hypervisor::ExtraVolumeDisk>,
+    /// True only when host-side `PUT /api/v1/vm.resize-disk` already expanded
+    /// the standby's `cw-state` disk prior to `Activate`, allowing guest PID 1
+    /// to run inline `EXT4_IOC_RESIZE_FS` without stalling on an unresized disk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_resized_state_disk: bool,
 }
 
 /// Pre-booted standby VM waiting at the vsock hosted-control gate with full
@@ -416,39 +421,14 @@ pub struct MetalHostedStandbyVm {
     /// `CODEWIRE_POD_UID = uid` were already delivered and `systemd` + unbound
     /// `cw-daemon` booted to `DaemonStarted` with zero tokens on disk.
     prebooted_claim_uid: Option<String>,
-    /// True when the staged guest `cw` binary advertised
-    /// `inline_state_disk_resize = true` during standby boot, allowing
+    /// True when the admitted guest initramfs PID 1 embeds
+    /// `INLINE_STATE_DISK_RESIZE_CAPABILITY_MARKER`, allowing
     /// `activate_metal_hosted_standby_with_records` to carry
     /// `HostedTokens::target_state_disk_bytes` so guest PID 1 runs
-    /// `EXT4_IOC_RESIZE_FS` concurrently with inline workspace binding.
+    /// `EXT4_IOC_RESIZE_FS` concurrently with inline workspace binding without
+    /// hitting `HostedTokens` `deny_unknown_fields` on older initramfs images.
     supports_inline_state_disk_resize: bool,
     boot: sleep::MetalVmBootContext,
-}
-
-/// Probe `cw __hosted-capabilities` during background standby boot (off the
-/// claim hot path) to determine whether the staged `pod-runtime` guest
-/// supports inline `/state` filesystem expansion inside `HostedMessage::Tokens`.
-/// Always fails closed to `false` on error or timeout so older guest binaries
-/// never receive unknown `HostedTokens` fields.
-async fn probe_inline_state_disk_resize_capability(cw_binary: &Path) -> bool {
-    let mut cmd = tokio::process::Command::new(cw_binary);
-    cmd.arg("__hosted-capabilities")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let Ok(Ok(output)) =
-        tokio::time::timeout(std::time::Duration::from_secs(2), cmd.output()).await
-    else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    serde_json::from_slice::<codewire_vmm_guest_probe::hosted_control::HostedGuestCapabilities>(
-        &output.stdout,
-    )
-    .is_ok_and(|caps| caps.inline_state_disk_resize)
 }
 
 impl MetalHostedStandbyVm {
@@ -949,8 +929,7 @@ async fn boot_standby_with_runner(
         );
     }
 
-    let supports_inline_state_disk_resize =
-        probe_inline_state_disk_resize_capability(&cfg.cw_binary).await;
+    let supports_inline_state_disk_resize = runner.initramfs_supports_inline_state_disk_resize();
 
     Ok((
         runner,
@@ -1066,6 +1045,47 @@ async fn hotplug_attach_extra_volumes(
     Ok(())
 }
 
+/// Compute the one-shot `HostedTokens::target_state_disk_bytes` hint for
+/// standby activation. Only returns `Some` when host-side `vm.resize-disk`
+/// actually ran prior to `Activate` (`pre_resized_state_disk == true`), so a
+/// standby whose disk resize is deferred post-Activate never incurs a 2 s
+/// guest resize-polling stall.
+fn compute_inline_target_state_disk_bytes(
+    base_state_disk_bytes: u64,
+    target_disk_gib: u32,
+    supports_inline_state_disk_resize: bool,
+    has_inline_binding: bool,
+    pre_resized_state_disk: bool,
+) -> Option<u64> {
+    let disk_bytes = u64::from(target_disk_gib.max(2)) * 1024 * 1024 * 1024;
+    if pre_resized_state_disk
+        && disk_bytes > base_state_disk_bytes
+        && supports_inline_state_disk_resize
+        && has_inline_binding
+    {
+        Some(metal_unified_disk_bytes(target_disk_gib))
+    } else {
+        None
+    }
+}
+
+/// Clears one-shot Activate-only fields on `tokens` before handing them to
+/// `MetalSleepControl` so subsequent suspend/resume or hibernate/restore token
+/// replays never re-trigger inline `/state` resize polling.
+fn clear_one_shot_activate_token_fields(tokens: &mut HostedTokens) {
+    tokens.target_state_disk_bytes = None;
+}
+
+/// Ensures `TokensAck::state_filesystem_resized` is only emitted when the
+/// caller actually requested inline `/state` expansion (`target_state_disk_bytes`
+/// was `Some`), preserving wire compatibility with older/rolled-back
+/// `cw-metal-worker` binaries whose `TokensAck` uses `deny_unknown_fields`.
+fn sanitize_tokens_ack_for_request(ack: &mut TokensAck, requested_inline_disk_resize: bool) {
+    if !requested_inline_disk_resize {
+        ack.state_filesystem_resized = false;
+    }
+}
+
 /// Like [`activate_metal_hosted_standby`], routing host-observed pause and
 /// hibernate record lines to `record_sink`.
 pub async fn activate_metal_hosted_standby_with_records(
@@ -1092,16 +1112,15 @@ pub async fn activate_metal_hosted_standby_with_records(
     let norm_memory_mib = spec.memory_mib.max(512);
     let base_state_disk_bytes = boot.settings.state_disk_bytes;
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
-    let target_state_disk_bytes = if disk_bytes > base_state_disk_bytes
-        && supports_inline_state_disk_resize
-        && spec.inline_binding.is_some()
-    {
-        Some(metal_unified_disk_bytes(spec.disk_gib))
-    } else {
-        None
-    };
+    let target_state_disk_bytes = compute_inline_target_state_disk_bytes(
+        base_state_disk_bytes,
+        spec.disk_gib,
+        supports_inline_state_disk_resize,
+        spec.inline_binding.is_some(),
+        spec.pre_resized_state_disk,
+    );
 
-    let tokens = HostedTokens {
+    let mut tokens = HostedTokens {
         binding: spec.daemon_token.clone(),
         credential: Some(spec.daemon_token.clone()),
         egress: Some(spec.egress_token.clone()),
@@ -1135,7 +1154,7 @@ pub async fn activate_metal_hosted_standby_with_records(
         let _ = running.stop().await;
         return Err(error);
     }
-    let tokens_ack = if let Some(expected_uid) = prebooted_claim_uid {
+    let mut tokens_ack = if let Some(expected_uid) = prebooted_claim_uid {
         if spec.inline_binding.is_none() && spec.claim_uid != expected_uid {
             if !spec.extra_volumes.is_empty() {
                 let _ = hosted::detach_volumes(&running, Vec::new()).await;
@@ -1174,8 +1193,10 @@ pub async fn activate_metal_hosted_standby_with_records(
             }
         }
     };
+    sanitize_tokens_ack_for_request(&mut tokens_ack, target_state_disk_bytes.is_some());
     let hand_over_ms = t_hand_over.elapsed().as_millis();
 
+    clear_one_shot_activate_token_fields(&mut tokens);
     let sleep = match sleep::MetalSleepControl::attach(
         &running,
         tokens,
@@ -2552,8 +2573,7 @@ pub async fn boot_metal_hosted_standby_from_golden_snapshot(
         t_boot.elapsed().as_millis(),
     );
 
-    let supports_inline_state_disk_resize =
-        probe_inline_state_disk_resize_capability(&cfg.cw_binary).await;
+    let supports_inline_state_disk_resize = runner.initramfs_supports_inline_state_disk_resize();
 
     Ok(MetalHostedStandbyVm {
         running,
@@ -2944,6 +2964,7 @@ mod tests {
             workspace_block_device: None,
             nested_kvm: false,
             extra_volumes: Vec::new(),
+            pre_resized_state_disk: false,
         }
     }
 
@@ -3608,6 +3629,7 @@ mod tests {
             workspace_block_device: None,
             nested_kvm: false,
             extra_volumes: Vec::new(),
+            pre_resized_state_disk: false,
         };
 
         let cold = build_hosted_settings(&cfg, &spec).expect("build cold-boot hosted settings");
@@ -3726,31 +3748,94 @@ mod tests {
         assert!(validate_vm_hotplug_volumes_dir(&engine_root, Some(&symlink_dir)).is_err());
     }
 
-    #[tokio::test]
-    async fn probe_inline_state_disk_resize_capability_gates_on_guest_advertisement() {
-        use std::os::unix::fs::PermissionsExt as _;
+    #[test]
+    fn inline_target_state_disk_bytes_requires_pre_resized_state_disk_and_clears_before_sleep_attach()
+     {
+        let base_bytes = 32_u64 * 1024 * 1024 * 1024;
+        let expected_120g = metal_unified_disk_bytes(120);
 
-        let dir = tempfile::tempdir().unwrap();
-        let write_script = |name: &str, body: &str| {
-            let path = dir.path().join(name);
-            std::fs::write(&path, body).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            path
+        // When `pre_resize_socket` was None (`pre_resized_state_disk == false`),
+        // `target_state_disk_bytes` MUST remain `None` so guest PID 1 does not
+        // stall for 2 s polling an unresized block device during Activate.
+        assert_eq!(
+            compute_inline_target_state_disk_bytes(base_bytes, 120, true, true, false),
+            None
+        );
+
+        // Only when `vm.resize-disk` actually ran pre-Activate AND disk grew AND
+        // guest initramfs supports inline resize AND inline binding is present
+        // do we emit `Some(target_bytes)`.
+        assert_eq!(
+            compute_inline_target_state_disk_bytes(base_bytes, 120, true, true, true),
+            Some(expected_120g)
+        );
+        // Same disk size, missing guest initramfs capability, or absent inline binding -> None.
+        assert_eq!(
+            compute_inline_target_state_disk_bytes(base_bytes, 32, true, true, true),
+            None
+        );
+        assert_eq!(
+            compute_inline_target_state_disk_bytes(base_bytes, 120, false, true, true),
+            None
+        );
+        assert_eq!(
+            compute_inline_target_state_disk_bytes(base_bytes, 120, true, false, true),
+            None
+        );
+
+        // Clearing one-shot Activate fields before `MetalSleepControl::attach`
+        // strips `target_state_disk_bytes` while keeping auth tokens intact so
+        // hibernate/resume never re-triggers resize polling.
+        let mut tokens = HostedTokens {
+            binding: "daemon-tok".to_owned(),
+            credential: Some("daemon-tok".to_owned()),
+            egress: Some("egress-tok".to_owned()),
+            inline_binding: None,
+            target_state_disk_bytes: Some(expected_120g),
         };
+        clear_one_shot_activate_token_fields(&mut tokens);
+        assert_eq!(tokens.target_state_disk_bytes, None);
+        assert_eq!(tokens.binding, "daemon-tok");
+        assert_eq!(tokens.egress.as_deref(), Some("egress-tok"));
 
-        let modern = write_script(
-            "cw-modern",
-            "#!/bin/sh\nif [ \"$1\" = \"__hosted-capabilities\" ]; then echo '{\"inline_bind_async_access\":true,\"inline_state_disk_resize\":true}'; exit 0; fi\nexit 1\n",
-        );
-        assert!(probe_inline_state_disk_resize_capability(&modern).await);
+        // Rolling-upgrade safety: `state_filesystem_resized` MUST be cleared and
+        // omitted on the wire whenever `target_state_disk_bytes` was not
+        // requested (e.g. old/rolled-back `cw-metal-worker` with
+        // `deny_unknown_fields` on `TokensAck`).
+        let mut ack = TokensAck {
+            inline_bound: true,
+            state_filesystem_resized: true,
+            ..TokensAck::default()
+        };
+        sanitize_tokens_ack_for_request(&mut ack, false);
+        assert!(!ack.state_filesystem_resized);
+        let ack_json = serde_json::to_string(&ack).expect("serialize sanitized ack");
+        assert!(!ack_json.contains("state_filesystem_resized"));
 
-        let legacy = write_script(
-            "cw-legacy",
-            "#!/bin/sh\nif [ \"$1\" = \"__hosted-capabilities\" ]; then echo '{\"inline_bind_async_access\":true}'; exit 0; fi\nexit 1\n",
-        );
-        assert!(!probe_inline_state_disk_resize_capability(&legacy).await);
+        let mut ack_requested = TokensAck {
+            inline_bound: true,
+            state_filesystem_resized: true,
+            ..TokensAck::default()
+        };
+        sanitize_tokens_ack_for_request(&mut ack_requested, true);
+        assert!(ack_requested.state_filesystem_resized);
 
-        let failing = write_script("cw-fail", "#!/bin/sh\nexit 1\n");
-        assert!(!probe_inline_state_disk_resize_capability(&failing).await);
+        // `MetalHostedVmSpec::pre_resized_state_disk` defaults to false and is
+        // omitted on the wire when false so older supervisors with
+        // `deny_unknown_fields` deserialize cleanly.
+        let mut spec = sample_spec();
+        assert!(!spec.pre_resized_state_disk);
+        let json_false = serde_json::to_string(&spec).expect("serialize false");
+        assert!(!json_false.contains("pre_resized_state_disk"));
+        let decoded_false: MetalHostedVmSpec =
+            serde_json::from_str(&json_false).expect("deserialize false");
+        assert!(!decoded_false.pre_resized_state_disk);
+
+        spec.pre_resized_state_disk = true;
+        let json_true = serde_json::to_string(&spec).expect("serialize true");
+        assert!(json_true.contains("\"pre_resized_state_disk\":true"));
+        let decoded_true: MetalHostedVmSpec =
+            serde_json::from_str(&json_true).expect("deserialize true");
+        assert!(decoded_true.pre_resized_state_disk);
     }
 }

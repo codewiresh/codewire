@@ -913,7 +913,8 @@ async fn serve(mut stream: VsockStream, state: &HostedState) -> Result<()> {
     };
     let ((), state_filesystem_resized, ack_opt) = tokio::join!(cpu_fut, disk_fut, bind_fut);
     if let Some(mut ack) = ack_opt {
-        ack.state_filesystem_resized = state_filesystem_resized;
+        ack.state_filesystem_resized =
+            target_state_disk_bytes.is_some() && state_filesystem_resized;
         let reply = encode_reply_with_ack(&key, &challenge, applied, &ack)
             .context("encode the hosted v2 reply")?;
         tokio::io::AsyncWriteExt::write_all(&mut stream, &reply)

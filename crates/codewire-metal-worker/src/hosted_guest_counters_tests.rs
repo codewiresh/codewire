@@ -70,6 +70,7 @@ fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
         nvme_evictor: Mutex::new(None),
         holder: None,
         adopted_vms: Mutex::new(HashMap::new()),
+        aborted_launch_teardowns: Arc::default(),
     }
 }
 
@@ -1123,4 +1124,181 @@ fn stage_cached_oci_image_into_engine_root_restages_on_restart_and_refuses_symli
         outside.exists(),
         "symlink target must never be removed when refusing symlink"
     );
+}
+
+#[tokio::test]
+async fn memory_convergence_cleanup_detaches_guest_volumes_before_stop_and_avoids_double_rollback()
+{
+    use std::os::unix::fs::MetadataExt as _;
+    use std::process::Stdio;
+    use tokio::io::BufReader;
+    use tokio::process::Command;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_root = tmp.path().join("state");
+    let volumes_dir = state_root.join("volumes");
+    let standby_engine_root = state_root.join("r/w0-conv");
+    std::fs::create_dir_all(&volumes_dir).expect("create volumes_dir");
+    std::fs::create_dir_all(&standby_engine_root).expect("create standby_engine_root");
+
+    let canonical_vol = volumes_dir.join("vol-conv.raw");
+    std::fs::write(&canonical_vol, b"persistent-ext4-data").expect("write canonical vol");
+    let uid = crate::fs_guard::current_euid();
+
+    crate::hosted_guest_volumes::prepare_vm_hotplug_volumes_dir(&standby_engine_root, uid, uid)
+        .expect("prepare hotplug dir");
+    let extra_volumes = vec![crate::vmm::VmmExtraVolume {
+        volume_id: "vol-conv".to_owned(),
+        host_path: canonical_vol.clone(),
+        serial: "CWVOL0".to_owned(),
+        mount_path: "/mnt/data".to_owned(),
+        read_only: false,
+        direct_io: true,
+    }];
+    let _staged = crate::hosted_guest_volumes::stage_warm_attach_volumes(
+        &extra_volumes,
+        &volumes_dir,
+        &standby_engine_root,
+        uid,
+        uid,
+    )
+    .expect("stage volume hard link");
+    assert_eq!(
+        std::fs::symlink_metadata(&canonical_vol)
+            .expect("stat after stage")
+            .nlink(),
+        2
+    );
+
+    let mut staged_volumes_guard = Some(
+        crate::hosted_guest_volumes::StagedWarmAttachVolumesGuard::with_owner_rollback(
+            standby_engine_root.clone(),
+            extra_volumes.clone(),
+            volumes_dir.clone(),
+            uid,
+            uid,
+        ),
+    );
+
+    // Fake activated standby supervisor: logs every live stdin command, replies
+    // `volumes_detached`, and logs `sigterm` when stopped.
+    let event_log = tmp.path().join("events.log");
+    let script = r#"
+LOG="$1"
+trap 'echo sigterm >> "$LOG"; exit 0' TERM
+while IFS= read -r line; do
+    echo "cmd:$line" >> "$LOG"
+    echo '{"status":"volumes_detached"}'
+done
+sleep 30
+"#;
+    let sup = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .arg("sh")
+        .arg(&event_log)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn fake standby supervisor");
+    let launcher = Command::new("sh")
+        .arg("-c")
+        .arg("exit 0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn fake launcher");
+
+    let mut child = SupervisorChild::from_test_children(sup, launcher);
+    let stdin = child.stdin.take().expect("supervisor stdin");
+    let stdout = BufReader::new(child.stdout.take().expect("supervisor stdout"));
+
+    let warm_uid_pool = Arc::new(crate::uid_pool::UidPool::new(uid, 1).expect("warm uid pool"));
+    let standby_uid_slot = warm_uid_pool.allocate().expect("allocate standby uid slot");
+    assert!(
+        warm_uid_pool.allocate().is_err(),
+        "standby uid slot must be held until cleanup finishes"
+    );
+
+    super::cleanup_memory_convergence_standby(
+        super::MemoryConvergenceStandbyCleanup {
+            vm_id: "vm-conv-1".to_owned(),
+            child,
+            stdin,
+            stdout,
+            runtime_logs: Arc::new(crate::hosted_guest_sleep::RuntimeLogStore::default()),
+            warm_attach_volumes: true,
+            engine_root: standby_engine_root.clone(),
+            updated_cgroup: None,
+            standby_cgroup: None,
+            uid_slot: standby_uid_slot,
+            warm_uid_pool: Some(Arc::clone(&warm_uid_pool)),
+            cgroups: None,
+        },
+        &mut staged_volumes_guard,
+    )
+    .await;
+
+    // 1. `DetachVolumes` MUST have been sent to the guest strictly BEFORE
+    //    SIGTERM/stop killed the standby.
+    let log_text = std::fs::read_to_string(&event_log).expect("read event log");
+    let lines: Vec<&str> = log_text.lines().collect();
+    let detach_idx = lines
+        .iter()
+        .position(|line| line.contains("\"cmd\":\"detach_volumes\""))
+        .unwrap_or_else(|| panic!("expected detach_volumes before stop, got: {lines:?}"));
+    let term_idx = lines
+        .iter()
+        .position(|line| *line == "sigterm")
+        .unwrap_or_else(|| panic!("expected sigterm stop event, got: {lines:?}"));
+    assert!(
+        detach_idx < term_idx,
+        "detach_volumes must run strictly before stopping standby; events={lines:?}"
+    );
+
+    // 2. `staged_volumes_guard` MUST be consumed/disarmed (None) and canonical
+    //    nlink restored to 1, preventing any double-rollback when the outer
+    //    scope drops `staged_volumes_guard`.
+    assert!(
+        staged_volumes_guard.is_none(),
+        "cleanup_memory_convergence_standby must consume staged_volumes_guard via take()"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&canonical_vol)
+            .expect("stat after cleanup")
+            .nlink(),
+        1
+    );
+    // 3. `standby.uid_slot` must be released back to `warm_uid_pool` after
+    //    volume rollback completes.
+    let reallocated_slot = warm_uid_pool
+        .allocate()
+        .expect("standby uid_slot must be released back to warm_uid_pool");
+    assert_eq!(reallocated_slot.uid, standby_uid_slot.uid);
+    warm_uid_pool.release(reallocated_slot);
+
+    // Re-create a hard link at the same path to prove dropping the consumed
+    // `Option<StagedWarmAttachVolumesGuard>` does NOT perform a second rollback.
+    std::fs::create_dir_all(&standby_engine_root).expect("recreate engine_root");
+    crate::hosted_guest_volumes::prepare_vm_hotplug_volumes_dir(&standby_engine_root, uid, uid)
+        .expect("re-prepare hotplug dir");
+    let _restaged = crate::hosted_guest_volumes::stage_warm_attach_volumes(
+        &extra_volumes,
+        &volumes_dir,
+        &standby_engine_root,
+        uid,
+        uid,
+    )
+    .expect("restage volume");
+    drop(staged_volumes_guard);
+    assert_eq!(
+        std::fs::symlink_metadata(&canonical_vol)
+            .expect("stat after dropping consumed guard")
+            .nlink(),
+        2,
+        "dropping consumed staged_volumes_guard must be a no-op (no double-rollback)"
+    );
+    crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(&standby_engine_root);
 }

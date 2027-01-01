@@ -87,12 +87,14 @@ impl MetalSleepControl {
 
     pub(super) fn attach_with_listener(
         running: &RunningVm,
-        tokens: HostedTokens,
+        mut tokens: HostedTokens,
         boot: MetalVmBootContext,
         hibernate_control: Arc<hibernate::HibernateControl>,
         record_sink: MetalRecordSink,
         prebound_listener: Option<tokio::net::UnixListener>,
     ) -> Result<Self, PodRuntimeError> {
+        // Never persist one-shot Activate resize hints into sleep/resume replays.
+        tokens.target_state_disk_bytes = None;
         let vmm_sha = boot
             .runner
             .as_ref()

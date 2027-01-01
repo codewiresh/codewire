@@ -556,14 +556,13 @@ async fn linux_get_with_service(
         .first()
         .or_else(|| search.locked.first())
         .ok_or(ProtectedStoreError::Unavailable)?;
-    match linux_unlock_item_raw(item).await {
-        Ok(()) => {}
-        Err(error) if is_vanished_secret_service_item(&error) => return Ok(None),
-        Err(error) => return Err(map_linux_secret_service_error(error)),
+    if !linux_unlock_item_for_read_or_write(item).await? {
+        return Ok(None);
     }
+    let item_path = item.item_path.as_str();
     let value = match item.get_secret().await {
         Ok(value) => value,
-        Err(error) if is_vanished_secret_service_item(&error) => return Ok(None),
+        Err(error) if is_vanished_secret_service_item(&error, item_path) => return Ok(None),
         Err(error) => return Err(map_linux_secret_service_error(error)),
     };
     protected_value_from_store(value).map(Some)
@@ -602,17 +601,16 @@ async fn linux_put_with_service(
     if count > 1 {
         return Err(ProtectedStoreError::AmbiguousEntry);
     }
-    if let Some(item) = search.unlocked.first().or_else(|| search.locked.first()) {
-        match linux_unlock_item_raw(item).await {
-            Ok(()) => match item
-                .set_secret(value.expose_secret(), "application/octet-stream")
-                .await
-            {
-                Ok(()) => return Ok(()),
-                Err(error) if is_vanished_secret_service_item(&error) => {}
-                Err(error) => return Err(map_linux_secret_service_error(error)),
-            },
-            Err(error) if is_vanished_secret_service_item(&error) => {}
+    if let Some(item) = search.unlocked.first().or_else(|| search.locked.first())
+        && linux_unlock_item_for_read_or_write(item).await?
+    {
+        let item_path = item.item_path.as_str();
+        match item
+            .set_secret(value.expose_secret(), "application/octet-stream")
+            .await
+        {
+            Ok(()) => return Ok(()),
+            Err(error) if is_vanished_secret_service_item(&error, item_path) => {}
             Err(error) => return Err(map_linux_secret_service_error(error)),
         }
     }
@@ -676,14 +674,23 @@ async fn linux_delete_with_service(
         .first()
         .or_else(|| search.locked.first())
         .ok_or(ProtectedStoreError::Unavailable)?;
-    match linux_unlock_item_raw(item).await {
-        Ok(()) => {}
-        Err(error) if is_vanished_secret_service_item(&error) => return Ok(()),
+    let item_path = item.item_path.as_str();
+    let locked = match item.is_locked().await {
+        Ok(locked) => locked,
+        Err(error) if is_vanished_secret_service_item(&error, item_path) => return Ok(()),
         Err(error) => return Err(map_linux_secret_service_error(error)),
+    };
+    if locked {
+        // Fail closed on delete when unlocking or prompting fails: an
+        // unlock/prompt/daemon UnknownObject or NoSuchObject error leaves the
+        // stored credential intact in the keyring.
+        item.unlock()
+            .await
+            .map_err(map_linux_secret_service_error)?;
     }
     match item.delete().await {
         Ok(()) => Ok(()),
-        Err(error) if is_vanished_secret_service_item(&error) => Ok(()),
+        Err(error) if is_vanished_secret_service_item(&error, item_path) => Ok(()),
         Err(error) => Err(map_linux_secret_service_error(error)),
     }
 }
@@ -697,34 +704,75 @@ async fn linux_secret_service() -> Result<SecretService<'static>, ProtectedStore
         .map_err(map_linux_secret_service_error)
 }
 
+/// Checks whether `item` is locked and unlocks it for read/write paths.
+/// Returns `Ok(false)` only when Secret Service reports that `item.item_path`
+/// itself vanished on D-Bus; prompt/service/daemon errors always fail closed.
 #[cfg(target_os = "linux")]
-async fn linux_unlock_item_raw(
+async fn linux_unlock_item_for_read_or_write(
     item: &secret_service::Item<'_>,
-) -> Result<(), secret_service::Error> {
-    if item.is_locked().await? {
-        item.unlock().await?;
+) -> Result<bool, ProtectedStoreError> {
+    let item_path = item.item_path.as_str();
+    let locked = match item.is_locked().await {
+        Ok(locked) => locked,
+        Err(error) if is_vanished_secret_service_item(&error, item_path) => return Ok(false),
+        Err(error) => return Err(map_linux_secret_service_error(error)),
+    };
+    if locked {
+        match item.unlock().await {
+            Ok(()) => {}
+            Err(error) if is_vanished_secret_service_item(&error, item_path) => return Ok(false),
+            Err(error) => return Err(map_linux_secret_service_error(error)),
+        }
     }
-    Ok(())
+    Ok(true)
 }
 
-/// Returns true when Secret Service reported that the D-Bus item object path
-/// returned by `SearchItems` no longer exists (for example a stale in-memory
-/// object in `gnome-keyring-daemon`).
+/// Returns true when Secret Service reported that the exact D-Bus item object
+/// path returned by `SearchItems` no longer exists (for example a stale
+/// in-memory object in `gnome-keyring-daemon`). Errors naming a prompt,
+/// session, collection, or daemon service path — or naming no path at all —
+/// return `false` so failures stay fail-closed.
 #[cfg(target_os = "linux")]
-fn is_vanished_secret_service_item(error: &secret_service::Error) -> bool {
+fn is_vanished_secret_service_item(error: &secret_service::Error, item_path: &str) -> bool {
     match error {
         secret_service::Error::Zbus(_) | secret_service::Error::ZbusFdo(_) => {
-            is_vanished_dbus_message(&error.to_string())
+            is_vanished_dbus_message(&error.to_string(), item_path)
         }
         _ => false,
     }
 }
 
 #[cfg(target_os = "linux")]
-fn is_vanished_dbus_message(message: &str) -> bool {
-    message.contains("UnknownObject")
+fn is_dbus_object_path_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'/'
+}
+
+#[cfg(target_os = "linux")]
+fn dbus_message_names_object_path(message: &str, item_path: &str) -> bool {
+    if item_path.is_empty() || !item_path.starts_with('/') {
+        return false;
+    }
+    let bytes = message.as_bytes();
+    let mut search_from = 0;
+    while let Some(offset) = message[search_from..].find(item_path) {
+        let start = search_from + offset;
+        let end = start + item_path.len();
+        let before_ok = start == 0 || !is_dbus_object_path_byte(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_dbus_object_path_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        search_from = start + 1;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn is_vanished_dbus_message(message: &str, item_path: &str) -> bool {
+    let is_missing_object = message.contains("UnknownObject")
         || message.contains("NoSuchObject")
-        || (message.contains("UnknownMethod") && message.contains("Object does not exist at path"))
+        || (message.contains("UnknownMethod") && message.contains("Object does not exist at path"));
+    is_missing_object && dbus_message_names_object_path(message, item_path)
 }
 
 #[cfg(target_os = "linux")]
@@ -895,26 +943,61 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_vanished_item_dbus_errors_are_detected_narrowly() {
+        let item_path = "/org/freedesktop/secrets/collection/Default_5fKeyring/1198";
         assert!(is_vanished_dbus_message(
-            "org.freedesktop.DBus.Error.UnknownMethod: Object does not exist at path \u{201c}/org/freedesktop/secrets/collection/Default_5fKeyring/1198\u{201d}"
+            "org.freedesktop.DBus.Error.UnknownMethod: Object does not exist at path \u{201c}/org/freedesktop/secrets/collection/Default_5fKeyring/1198\u{201d}",
+            item_path,
         ));
         assert!(is_vanished_dbus_message(
-            "org.freedesktop.DBus.Error.UnknownObject: No such object"
+            "org.freedesktop.DBus.Error.UnknownObject: No such object '/org/freedesktop/secrets/collection/Default_5fKeyring/1198'",
+            item_path,
         ));
         assert!(is_vanished_dbus_message(
-            "org.freedesktop.Secret.Error.NoSuchObject"
+            "org.freedesktop.Secret.Error.NoSuchObject: /org/freedesktop/secrets/collection/Default_5fKeyring/1198",
+            item_path,
+        ));
+        // Pathless UnknownObject / NoSuchObject (e.g. generic daemon or unlock
+        // prompt error) MUST NOT match.
+        assert!(!is_vanished_dbus_message(
+            "org.freedesktop.DBus.Error.UnknownObject: No such object",
+            item_path,
         ));
         assert!(!is_vanished_dbus_message(
-            "org.freedesktop.DBus.Error.UnknownMethod: Method foo does not exist"
+            "org.freedesktop.Secret.Error.NoSuchObject",
+            item_path,
+        ));
+        // Prompt, daemon service, session, or sibling item paths MUST NOT match.
+        assert!(!is_vanished_dbus_message(
+            "org.freedesktop.DBus.Error.UnknownObject: Object does not exist at path '/org/freedesktop/secrets/prompt/p42'",
+            item_path,
         ));
         assert!(!is_vanished_dbus_message(
-            "org.freedesktop.DBus.Error.AccessDenied"
+            "org.freedesktop.DBus.Error.UnknownObject: Object does not exist at path '/org/freedesktop/secrets'",
+            item_path,
+        ));
+        assert!(!is_vanished_dbus_message(
+            "org.freedesktop.DBus.Error.UnknownObject: Object does not exist at path '/org/freedesktop/secrets/collection/Default_5fKeyring/11980'",
+            item_path,
+        ));
+        assert!(!is_vanished_dbus_message(
+            "org.freedesktop.DBus.Error.UnknownMethod: Method foo does not exist at /org/freedesktop/secrets/collection/Default_5fKeyring/1198",
+            item_path,
+        ));
+        assert!(!is_vanished_dbus_message(
+            "org.freedesktop.DBus.Error.AccessDenied: /org/freedesktop/secrets/collection/Default_5fKeyring/1198",
+            item_path,
+        ));
+        assert!(!is_vanished_dbus_message(
+            "org.freedesktop.DBus.Error.UnknownObject: /org/freedesktop/secrets/collection/Default_5fKeyring/1198",
+            "",
         ));
         assert!(!is_vanished_secret_service_item(
-            &secret_service::Error::Locked
+            &secret_service::Error::Locked,
+            item_path,
         ));
         assert!(!is_vanished_secret_service_item(
-            &secret_service::Error::Unavailable
+            &secret_service::Error::Unavailable,
+            item_path,
         ));
     }
 

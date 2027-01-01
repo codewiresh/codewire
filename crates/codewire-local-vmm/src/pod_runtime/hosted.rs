@@ -426,37 +426,69 @@ pub(super) async fn send_tokens_only(
     Ok(())
 }
 
-/// Sends [`HostedTokens`] (optionally carrying a `SignedInlineBinding`) over
-/// vsock and returns the guest's [`TokensAck`] (#8109).
+/// Sends [`HostedTokens`] (optionally carrying a `SignedInlineBinding` and/or
+/// `target_state_disk_bytes`) over vsock and returns the guest's [`TokensAck`]
+/// (#8109).
 ///
-/// Rolling-upgrade compatibility: if `tokens.inline_binding` is `Some(_)` and
-/// an older guest initramfs rejects the unknown `inline_binding` JSON field
-/// (`deny_unknown_fields`), retries once with `inline_binding: None` and
-/// returns `TokensAck::default()` so the guest falls back to `BindWorkspace`.
-pub(super) async fn send_tokens_with_ack(
-    running: &RunningVm,
-    tokens: HostedTokens,
-) -> Result<TokensAck, PodRuntimeError> {
+/// Rolling-upgrade compatibility:
+/// - If `tokens.target_state_disk_bytes` is `Some(_)` and an older guest
+///   initramfs rejects the unknown field (`deny_unknown_fields`), retries once
+///   with `target_state_disk_bytes: None` while keeping `inline_binding`.
+/// - If `tokens.inline_binding` is `Some(_)` and an even older guest initramfs
+///   rejects `inline_binding`, retries with both stripped and returns
+///   `TokensAck::default()` so the guest falls back to `BindWorkspace`.
+async fn send_tokens_with_ack_inner<FAck, FutAck, FPlain, FutPlain>(
+    mut tokens: HostedTokens,
+    mut send_with_ack: FAck,
+    mut send_plain: FPlain,
+) -> Result<TokensAck, PodRuntimeError>
+where
+    FAck: FnMut(HostedMessage) -> FutAck,
+    FutAck: std::future::Future<Output = Result<TokensAck, crate::runner::HostedSendError>>,
+    FPlain: FnMut(HostedMessage) -> FutPlain,
+    FutPlain: std::future::Future<Output = Result<(), crate::runner::HostedSendError>>,
+{
+    if tokens.target_state_disk_bytes.is_some() {
+        match send_with_ack(HostedMessage::Tokens(tokens.clone())).await {
+            Ok(ack) => return Ok(ack),
+            Err(
+                crate::runner::HostedSendError::Io(_)
+                | crate::runner::HostedSendError::Protocol(_)
+                | crate::runner::HostedSendError::NotApplied,
+            ) => {
+                tokens.target_state_disk_bytes = None;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     let has_inline = tokens.inline_binding.is_some();
-    match running
-        .send_hosted_with_ack(&HostedMessage::Tokens(tokens.clone()))
-        .await
-    {
+    match send_with_ack(HostedMessage::Tokens(tokens.clone())).await {
         Ok(ack) => Ok(ack),
         Err(
             crate::runner::HostedSendError::Io(_)
             | crate::runner::HostedSendError::Protocol(_)
             | crate::runner::HostedSendError::NotApplied,
         ) if has_inline => {
-            let mut fallback = tokens;
-            fallback.inline_binding = None;
-            running
-                .send_hosted(&HostedMessage::Tokens(fallback))
-                .await?;
+            tokens.inline_binding = None;
+            send_plain(HostedMessage::Tokens(tokens)).await?;
             Ok(TokensAck::default())
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// Sends [`HostedTokens`] (optionally carrying a `SignedInlineBinding`) over
+/// vsock and returns the guest's [`TokensAck`] (#8109).
+pub(super) async fn send_tokens_with_ack(
+    running: &RunningVm,
+    tokens: HostedTokens,
+) -> Result<TokensAck, PodRuntimeError> {
+    send_tokens_with_ack_inner(
+        tokens,
+        |msg| async move { running.send_hosted_with_ack(&msg).await },
+        |msg| async move { running.send_hosted(&msg).await },
+    )
+    .await
 }
 
 /// Sends the settings and first tokens, so the guest can start its
@@ -495,24 +527,12 @@ pub(super) async fn hand_over_with_ack_handle(
         |message| async move { handle.send_hosted(&message).await },
     )
     .await?;
-    let has_inline = tokens.inline_binding.is_some();
-    match handle
-        .send_hosted_with_ack(&HostedMessage::Tokens(tokens.clone()))
-        .await
-    {
-        Ok(ack) => Ok(ack),
-        Err(
-            crate::runner::HostedSendError::Io(_)
-            | crate::runner::HostedSendError::Protocol(_)
-            | crate::runner::HostedSendError::NotApplied,
-        ) if has_inline => {
-            let mut fallback = tokens;
-            fallback.inline_binding = None;
-            handle.send_hosted(&HostedMessage::Tokens(fallback)).await?;
-            Ok(TokensAck::default())
-        }
-        Err(error) => Err(error.into()),
-    }
+    send_tokens_with_ack_inner(
+        tokens,
+        |msg| async move { handle.send_hosted_with_ack(&msg).await },
+        |msg| async move { handle.send_hosted(&msg).await },
+    )
+    .await
 }
 
 /// Sends an authenticated [`HostedMessage::AttachVolumes`] request to a
@@ -1303,5 +1323,51 @@ mod tests {
             elapsed < Duration::from_millis(100),
             "expected fast initial backoff (<100ms), got {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn send_tokens_with_ack_strips_target_state_disk_bytes_before_inline_binding() {
+        let tokens = HostedTokens {
+            binding: "bind-tok".to_owned(),
+            credential: Some("bind-tok".to_owned()),
+            egress: Some("egress-tok".to_owned()),
+            inline_binding: None,
+            target_state_disk_bytes: Some(132 * 1024 * 1024 * 1024),
+        };
+        let mut seen_targets = Vec::new();
+        let ack = send_tokens_with_ack_inner(
+            tokens,
+            |msg| {
+                let target = match msg {
+                    HostedMessage::Tokens(t) => t.target_state_disk_bytes,
+                    _ => None,
+                };
+                seen_targets.push(target);
+                async move {
+                    if target.is_some() {
+                        Err(crate::runner::HostedSendError::Io(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "older initramfs rejected target_state_disk_bytes",
+                        )))
+                    } else {
+                        Ok(TokensAck {
+                            inline_bound: true,
+                            ..TokensAck::default()
+                        })
+                    }
+                }
+            },
+            |_msg| async {
+                unreachable!(
+                    "plain fallback should not run when stripping target_state_disk_bytes succeeds"
+                )
+            },
+        )
+        .await
+        .expect("fallback stripping target_state_disk_bytes should succeed");
+
+        assert_eq!(seen_targets, vec![Some(132 * 1024 * 1024 * 1024), None]);
+        assert!(ack.inline_bound);
+        assert!(!ack.state_filesystem_resized);
     }
 }
