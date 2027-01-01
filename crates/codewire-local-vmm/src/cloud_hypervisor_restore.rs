@@ -1265,6 +1265,36 @@ mod tests {
     }
 
     #[test]
+    fn admits_and_preserves_disk_num_queues_for_standby_and_multiqueue_checkpoints() {
+        // 1. Resized warm standby checkpoint: booted with 1 vCPU (num_queues=1),
+        //    resized to 4 vCPUs before capture -> restore keeps num_queues=1
+        //    so Cloud Hypervisor vring_bases match.
+        let mut standby_resized = captured();
+        standby_resized["cpus"]["boot_vcpus"] = 4.into();
+        standby_resized["cpus"]["max_vcpus"] = 32.into();
+        standby_resized["disks"][0]["num_queues"] = 1.into();
+        let mut standby_target = target();
+        standby_target.vcpus = 4;
+        let admitted_standby = admit_and_rewrite(
+            &serde_json::to_vec(&standby_resized).unwrap(),
+            &standby_target,
+        )
+        .unwrap();
+        let rewritten_standby: Value =
+            serde_json::from_slice(&admitted_standby.config_json).unwrap();
+        assert_eq!(rewritten_standby["disks"][0]["num_queues"], 1);
+
+        // 2. Cold-boot 4-vCPU checkpoint with multi-queue cw-state (num_queues=4)
+        //    is admitted cleanly and preserves num_queues=4.
+        let mut cold_mq = standby_resized;
+        cold_mq["disks"][0]["num_queues"] = 4.into();
+        let admitted_mq =
+            admit_and_rewrite(&serde_json::to_vec(&cold_mq).unwrap(), &standby_target).unwrap();
+        let rewritten_mq: Value = serde_json::from_slice(&admitted_mq.config_json).unwrap();
+        assert_eq!(rewritten_mq["disks"][0]["num_queues"], 4);
+    }
+
+    #[test]
     fn admits_universal_warm_pool_hotplugged_vm_checkpoint_and_rejects_mismatches() {
         // Universal warm pool standby boots at 1 vCPU / 1024 MiB with
         // max_vcpus=32 and 31744 MiB virtio-mem headroom, then hotplugs via

@@ -78,6 +78,26 @@ pub const METAL_DEFAULT_DISK_MAX_BW_BYTES_PER_SEC: u64 = 600 * 1024 * 1024;
 pub const METAL_DEFAULT_DISK_MAX_IOPS: u64 = 3_000;
 /// Default token-bucket refill window (ms) for Cloud Hypervisor rate limiters.
 pub const DEFAULT_DISK_REFILL_TIME_MS: u64 = 1_000;
+/// Maximum `virtio-blk` queue count per writable disk (`num_queues`).
+/// Cloud Hypervisor v55 enforces `num_queues <= boot_vcpus`, so callers derive
+/// this from the VM's boot vCPU count clamped to `1..=MAX_VIRTIO_BLK_QUEUES`.
+pub const MAX_VIRTIO_BLK_QUEUES: u8 = 4;
+
+/// Compute the Cloud Hypervisor `virtio-blk` `num_queues` value for a VM
+/// booting with `boot_vcpus`: `boot_vcpus.clamp(1, 4)`.
+///
+/// Using `boot_vcpus` (never `max_vcpus`) keeps 1-vCPU warm standbys
+/// compatible with Cloud Hypervisor's `num_queues <= boot_vcpus` check while
+/// enabling multi-queue I/O on multi-vCPU cold boots and non-1-vCPU standbys.
+pub const fn virtio_blk_num_queues(boot_vcpus: u8) -> u8 {
+    if boot_vcpus < 1 {
+        1
+    } else if boot_vcpus > MAX_VIRTIO_BLK_QUEUES {
+        MAX_VIRTIO_BLK_QUEUES
+    } else {
+        boot_vcpus
+    }
+}
 const MIN_DISK_BW_BYTES_PER_SEC: u64 = 1024 * 1024;
 const MAX_DISK_BW_BYTES_PER_SEC: u64 = 4 * 1024 * 1024 * 1024;
 const MIN_DISK_IOPS: u64 = 100;
@@ -890,6 +910,7 @@ impl CloudHypervisorConfig {
         } else {
             "off"
         };
+        let disk_queues = virtio_blk_num_queues(self.vcpus);
         // Multi-tenant hosted VMs rate-limit guest-writable disks so one
         // noisy sandbox cannot saturate shared NVMe/dm-thin I/O (#7979).
         // Local single-user VMs omit the throttle.
@@ -905,7 +926,7 @@ impl CloudHypervisorConfig {
             &mut arguments,
             "--disk",
             format!(
-                "path={},readonly=off,direct={state_direct},id=cw-state,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full{disk_rate_limit}",
+                "path={},readonly=off,direct={state_direct},num_queues={disk_queues},id=cw-state,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full{disk_rate_limit}",
                 display(&self.state_disk)?,
                 STATE_DISK_SERIAL,
             ),
@@ -915,7 +936,7 @@ impl CloudHypervisorConfig {
                 &mut arguments,
                 "--disk",
                 format!(
-                    "path={},readonly=off,direct=off,id=cw-docker,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full{disk_rate_limit}",
+                    "path={},readonly=off,direct=off,num_queues={disk_queues},id=cw-docker,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full{disk_rate_limit}",
                     display(docker_disk)?,
                     DOCKER_DISK_SERIAL,
                 ),
@@ -926,7 +947,7 @@ impl CloudHypervisorConfig {
                 &mut arguments,
                 "--disk",
                 format!(
-                    "path={},readonly=off,direct=off,id=cw-root,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full{disk_rate_limit}",
+                    "path={},readonly=off,direct=off,num_queues={disk_queues},id=cw-root,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full{disk_rate_limit}",
                     display(root_disk)?,
                     ROOT_DISK_SERIAL,
                 ),
@@ -954,7 +975,7 @@ impl CloudHypervisorConfig {
                 &mut arguments,
                 "--disk",
                 format!(
-                    "path={},readonly={readonly},direct={direct},id=cw-vol-{index},serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full{vol_rate_limit}",
+                    "path={},readonly={readonly},direct={direct},num_queues={disk_queues},id=cw-vol-{index},serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full{vol_rate_limit}",
                     display(&volume.path)?,
                     volume.serial,
                 ),
@@ -2200,7 +2221,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(
             disks[0].contains(
-                "path=/dev/codewire-workspace,readonly=off,direct=on,id=cw-state,serial=CWSTATE1,"
+                "path=/dev/codewire-workspace,readonly=off,direct=on,num_queues=1,id=cw-state,serial=CWSTATE1,"
             ) && disks[0].contains("sparse=on")
                 && !disks[0].contains("sparse=off")
                 && disks[0].contains(DEFAULT_DISK_RATE_LIMITER_ARGS),
@@ -2345,7 +2366,7 @@ mod tests {
             .unwrap();
         assert!(
             disk_arg.contains(
-                "path=/dev/cw-vg/cw-vm-sandbox-1,readonly=off,direct=on,id=cw-state,serial=CWSTATE1,"
+                "path=/dev/cw-vg/cw-vm-sandbox-1,readonly=off,direct=on,num_queues=1,id=cw-state,serial=CWSTATE1,"
             ) && disk_arg.contains("sparse=on")
                 && disk_arg.contains("bw_size=629145600,bw_one_time_burst=1258291200,bw_refill_time=1000,ops_size=3000,ops_one_time_burst=6000,ops_refill_time=1000"),
             "unexpected dm-thin disk arg: {disk_arg}"
@@ -2423,7 +2444,7 @@ mod tests {
             .unwrap();
         assert!(
             disk_arg.contains(
-                "path=/var/lib/cw-metal-worker/vms/sbx-xfs/disks/state.raw,readonly=off,direct=on,id=cw-state,serial=CWSTATE1,"
+                "path=/var/lib/cw-metal-worker/vms/sbx-xfs/disks/state.raw,readonly=off,direct=on,num_queues=1,id=cw-state,serial=CWSTATE1,"
             ) && disk_arg.contains("sparse=on")
                 && disk_arg.contains("bw_size=629145600"),
             "unexpected file-backed direct disk arg: {disk_arg}"
@@ -2437,6 +2458,80 @@ mod tests {
             assert!(
                 !disk_value.contains("disable_io_uring"),
                 "cloud-hypervisor v55 rejects disable_io_uring on --disk: {disk_value}"
+            );
+        }
+    }
+
+    #[test]
+    fn virtio_blk_num_queues_scales_with_boot_vcpus_clamped_to_4_and_keeps_standby_safe() {
+        assert_eq!(virtio_blk_num_queues(0), 1);
+        assert_eq!(virtio_blk_num_queues(1), 1);
+        assert_eq!(virtio_blk_num_queues(2), 2);
+        assert_eq!(virtio_blk_num_queues(3), 3);
+        assert_eq!(virtio_blk_num_queues(4), 4);
+        assert_eq!(virtio_blk_num_queues(8), 4);
+        assert_eq!(virtio_blk_num_queues(32), 4);
+
+        // Universal warm standby: boot=1, max=32 must emit num_queues=1 (never > boot_vcpus).
+        let mut standby = config();
+        standby.vcpus = 1;
+        standby.max_vcpus = Some(32);
+        standby.extra_volumes = vec![ExtraVolumeDisk {
+            path: "/state/volumes/vol-0.raw".into(),
+            serial: "CWVOL0".into(),
+            mount_path: "/mnt/data".into(),
+            read_only: false,
+            direct: true,
+        }];
+        let standby_cmd = standby.command().unwrap();
+        let standby_disks: Vec<_> = standby_cmd
+            .arguments()
+            .windows(2)
+            .filter(|p| p[0] == "--disk")
+            .map(|p| p[1].to_str().unwrap())
+            .collect();
+        assert!(
+            standby_disks
+                .iter()
+                .any(|d| d.contains("id=cw-state,") && d.contains("num_queues=1,"))
+        );
+        assert!(
+            standby_disks
+                .iter()
+                .any(|d| d.contains("id=cw-vol-0,") && d.contains("num_queues=1,"))
+        );
+
+        // Cold-boot 4 vCPU and 8 vCPU VMs emit num_queues=4 on writable & volume disks.
+        for (vcpus, expected) in [(2_u8, 2_u8), (4, 4), (8, 4)] {
+            let mut cold = config();
+            cold.vcpus = vcpus;
+            cold.max_vcpus = Some(32);
+            cold.extra_volumes = vec![ExtraVolumeDisk {
+                path: "/state/volumes/vol-0.raw".into(),
+                serial: "CWVOL0".into(),
+                mount_path: "/mnt/data".into(),
+                read_only: false,
+                direct: true,
+            }];
+            let cmd = cold.command().unwrap();
+            let disks: Vec<_> = cmd
+                .arguments()
+                .windows(2)
+                .filter(|p| p[0] == "--disk")
+                .map(|p| p[1].to_str().unwrap())
+                .collect();
+            let needle = format!("num_queues={expected},");
+            assert!(
+                disks
+                    .iter()
+                    .any(|d| d.contains("id=cw-state,") && d.contains(&needle)),
+                "vcpus={vcpus} expected {needle} on cw-state: {disks:?}"
+            );
+            assert!(
+                disks
+                    .iter()
+                    .any(|d| d.contains("id=cw-vol-0,") && d.contains(&needle)),
+                "vcpus={vcpus} expected {needle} on cw-vol-0: {disks:?}"
             );
         }
     }

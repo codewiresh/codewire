@@ -2511,17 +2511,17 @@ mod tests {
             File::create(&disk).unwrap().set_len(64 << 20).unwrap();
             disk
         };
-        let verity = |disk: &Path| {
-            crate::state::read_ext4_superblock(&File::open(disk).unwrap(), disk)
-                .unwrap()
-                .verity
+        let superblock = |disk: &Path| {
+            crate::state::read_ext4_superblock(&File::open(disk).unwrap(), disk).unwrap()
         };
         let state = blank("state.raw");
         format_state_disk(&staging, &state).unwrap();
-        assert!(verity(&state));
+        let state_sb = superblock(&state);
+        assert!(state_sb.verity);
+        assert!(state_sb.fast_commit);
         let docker = blank("docker.raw");
         format_empty_ext4(&docker).unwrap();
-        assert!(!verity(&docker));
+        assert!(!superblock(&docker).verity);
     }
 
     fn write_test_ext4(path: &Path, size: u64) {

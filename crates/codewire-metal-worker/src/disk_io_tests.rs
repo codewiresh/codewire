@@ -234,7 +234,10 @@ fn direct_io_enables_for_block_and_4k_aligned_files_and_disables_for_unaligned_e
                 .windows(2)
                 .find_map(|w| (w[0] == "--disk").then(|| w[1].as_str()))
                 .expect("--disk arg");
-            assert!(disk_arg.contains("direct=on,sparse=on,image_type=raw,"));
+            assert!(
+                disk_arg.contains("direct=on,sparse=on,num_queues=2,image_type=raw,"),
+                "unexpected disk_arg: {disk_arg}"
+            );
             assert!(!disk_arg.contains("disable_io_uring"));
             assert!(disk_arg.contains("bw_size=629145600"));
             assert!(disk_arg.contains(DEFAULT_DISK_RATE_LIMITER_ARGS));

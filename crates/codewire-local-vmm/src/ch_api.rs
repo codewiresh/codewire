@@ -73,6 +73,7 @@ struct HotplugDiskRequest<'a> {
     path: &'a Path,
     readonly: bool,
     direct: bool,
+    num_queues: u32,
     vhost_user: bool,
     id: String,
     serial: &'a str,
@@ -317,7 +318,27 @@ impl ChApiClient {
         index: usize,
         allowed_volumes_dir: &Path,
     ) -> Result<(), ChApiError> {
-        let body = build_hotplug_volume_disk_body(volume, index, allowed_volumes_dir)?;
+        self.add_volume_disk_with_queues(volume, index, allowed_volumes_dir, 1)
+            .await
+    }
+
+    /// Hotplug a validated persistent volume (`CWVOL0..CWVOL3`) onto a running
+    /// Cloud Hypervisor VM with explicit `num_queues` (`1..=4`, bounded by the
+    /// VM's `boot_vcpus` so 1-vCPU warm standbys stay compatible with Cloud
+    /// Hypervisor's queue-count check).
+    pub async fn add_volume_disk_with_queues(
+        &self,
+        volume: &crate::runner::ExtraVolumeDisk,
+        index: usize,
+        allowed_volumes_dir: &Path,
+        num_queues: u8,
+    ) -> Result<(), ChApiError> {
+        let body = build_hotplug_volume_disk_body_with_queues(
+            volume,
+            index,
+            allowed_volumes_dir,
+            num_queues,
+        )?;
         let response = self
             .request(Method::Put, Endpoint::VmAddDisk, &body)
             .await?;
@@ -541,13 +562,26 @@ fn sanitize_error_body(body: &[u8]) -> String {
 /// Validates and serializes a Cloud Hypervisor `PUT /api/v1/vm.add-disk`
 /// payload for a persistent volume, enforcing strict containment under
 /// `allowed_volumes_dir` and rejecting symlinks, traversal, or invalid serials.
+#[cfg(test)]
 pub(crate) fn build_hotplug_volume_disk_body(
     volume: &crate::runner::ExtraVolumeDisk,
     index: usize,
     allowed_volumes_dir: &Path,
 ) -> Result<Vec<u8>, ChApiError> {
+    build_hotplug_volume_disk_body_with_queues(volume, index, allowed_volumes_dir, 1)
+}
+
+pub(crate) fn build_hotplug_volume_disk_body_with_queues(
+    volume: &crate::runner::ExtraVolumeDisk,
+    index: usize,
+    allowed_volumes_dir: &Path,
+    num_queues: u8,
+) -> Result<Vec<u8>, ChApiError> {
     use std::path::Component;
 
+    if num_queues == 0 || num_queues > crate::cloud_hypervisor::MAX_VIRTIO_BLK_QUEUES {
+        return Err(ChApiError::EncodeRequest);
+    }
     if index >= codewire_vmm_guest_probe::volumes::MAX_VOLUME_MOUNTS {
         return Err(ChApiError::EncodeRequest);
     }
@@ -604,6 +638,7 @@ pub(crate) fn build_hotplug_volume_disk_body(
         path: &volume.path,
         readonly: volume.read_only,
         direct: volume.direct,
+        num_queues: u32::from(num_queues),
         vhost_user: false,
         id: format!("cw-vol-{index}"),
         serial: &volume.serial,
@@ -1191,12 +1226,22 @@ mod tests {
         assert_eq!(body["serial"], "CWVOL0");
         assert_eq!(body["readonly"], false);
         assert_eq!(body["direct"], true);
+        assert_eq!(body["num_queues"], 1);
         assert_eq!(body["vhost_user"], false);
         assert_eq!(body["backing_files"], false);
         assert_eq!(body["sparse"], true);
         assert_eq!(body["image_type"], "Raw");
         assert_eq!(body["lock_granularity"], "Full");
         assert!(body.get("rate_limiter_config").is_some());
+
+        // Multi-queue hotplug disk encodes explicit num_queues (up to 4) and
+        // rejects 0 or >4.
+        let mq_bytes =
+            build_hotplug_volume_disk_body_with_queues(&volume, 0, &volumes_dir, 4).unwrap();
+        let mq_body: serde_json::Value = serde_json::from_slice(&mq_bytes).unwrap();
+        assert_eq!(mq_body["num_queues"], 4);
+        assert!(build_hotplug_volume_disk_body_with_queues(&volume, 0, &volumes_dir, 0).is_err());
+        assert!(build_hotplug_volume_disk_body_with_queues(&volume, 0, &volumes_dir, 5).is_err());
 
         // Read-only volume omits rate_limiter_config.
         let mut ro_vol = volume;
@@ -1205,6 +1250,7 @@ mod tests {
         let ro_body: serde_json::Value = serde_json::from_slice(&ro_bytes).unwrap();
         assert_eq!(ro_body["id"], "cw-vol-1");
         assert_eq!(ro_body["readonly"], true);
+        assert_eq!(ro_body["num_queues"], 1);
         assert!(ro_body.get("rate_limiter_config").is_none());
     }
 

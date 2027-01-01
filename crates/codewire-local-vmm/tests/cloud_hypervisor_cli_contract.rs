@@ -100,6 +100,33 @@ fn all_generated_command_vectors() -> Vec<(&'static str, Vec<String>)> {
         os_to_strings(hosted_dm_thin_cmd.arguments()),
     ));
 
+    // 2b. Universal warm standby (boot=1, max=32 -> num_queues=1).
+    let mut warm_standby = hosted_dm_thin.clone();
+    warm_standby.vcpus = 1;
+    warm_standby.max_vcpus = Some(32);
+    let warm_standby_cmd = warm_standby.command().unwrap();
+    cases.push((
+        "hosted_universal_warm_standby_1vcpu_mq1",
+        os_to_strings(warm_standby_cmd.arguments()),
+    ));
+
+    // 2c. Multi-vCPU cold boot (boot=8, max=32 -> num_queues=4 clamped) with extra volume.
+    let mut cold_8vcpu = hosted_dm_thin.clone();
+    cold_8vcpu.vcpus = 8;
+    cold_8vcpu.max_vcpus = Some(32);
+    cold_8vcpu.extra_volumes = vec![codewire_local_vmm::cloud_hypervisor::ExtraVolumeDisk {
+        path: PathBuf::from("/var/codewire/volumes/vol-0.raw"),
+        serial: "CWVOL0".to_owned(),
+        mount_path: "/mnt/data".to_owned(),
+        read_only: false,
+        direct: true,
+    }];
+    let cold_8vcpu_cmd = cold_8vcpu.command().unwrap();
+    cases.push((
+        "hosted_cold_boot_8vcpu_mq4_with_volume",
+        os_to_strings(cold_8vcpu_cmd.arguments()),
+    ));
+
     // 3. Local VM with virtio-fs direct share and shared memory.
     let mut local_virtiofs = base_standard_config();
     local_virtiofs.state_disk_direct = true;
@@ -284,6 +311,46 @@ fn injected_disable_io_uring_on_disk_is_rejected_by_contract_and_real_binary() {
                 );
             }
             other => panic!("expected BinaryRejectedArgs for disable_io_uring, got: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn injected_num_queues_exceeding_boot_vcpus_is_rejected_by_contract_and_real_binary() {
+    let mut cfg = base_standard_config();
+    cfg.vcpus = 1;
+    cfg.max_vcpus = Some(32);
+    let mut args = os_to_strings(cfg.command().unwrap().arguments());
+    let disk_value = args
+        .windows(2)
+        .enumerate()
+        .find_map(|(idx, pair)| (pair[0] == "--disk").then_some(idx + 1))
+        .expect("generated command must contain --disk");
+    args[disk_value] = args[disk_value].replace("num_queues=1", "num_queues=4");
+
+    let err = validate_args(&args).unwrap_err();
+    assert_eq!(
+        err,
+        CliContractError::DiskQueuesExceedBootVcpus {
+            num_queues: 4,
+            boot_vcpus: 1,
+        }
+    );
+
+    if let Some(binary) = discover_cloud_hypervisor_binary()
+        .expect("CODEWIRE_CLOUD_HYPERVISOR_BIN must be valid if set")
+    {
+        let bin_err = verify_args_with_binary(&binary, &args).unwrap_err();
+        match bin_err {
+            CliContractError::BinaryRejectedArgs { stderr } => {
+                assert!(
+                    stderr.contains("Queue count (4) must not exceed boot vCPUs (1)"),
+                    "expected queue count error from real binary, got: {stderr}"
+                );
+            }
+            other => {
+                panic!("expected BinaryRejectedArgs for num_queues > boot_vcpus, got: {other:?}")
+            }
         }
     }
 }

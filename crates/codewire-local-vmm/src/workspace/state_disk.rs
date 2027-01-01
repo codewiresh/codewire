@@ -142,7 +142,9 @@ pub(crate) fn ensure_block_state_disk(
 
 /// Format a new VM's state disk with the contents of `staging`. It alone has
 /// the ext4 `verity` feature, so the guest can seal files on it; a kernel
-/// without fs-verity mounts such a disk read-only.
+/// without fs-verity mounts such a disk read-only. Also enables `fast_commit`
+/// (compatible with `has_journal` and online `EXT4_IOC_RESIZE_FS`) to cut
+/// `fsync`/metadata commit latency on writable guest state disks.
 pub(super) fn format_state_disk(staging: &Path, disk: &Path) -> Result<(), WorkspaceError> {
     let mkfs = crate::host::e2fsprogs("mkfs.ext4").ok_or(WorkspaceError::MkfsUnavailable)?;
     let mut command = crate::swept_command(mkfs, &[]);
@@ -150,7 +152,7 @@ pub(super) fn format_state_disk(staging: &Path, disk: &Path) -> Result<(), Works
         .args(crate::host::EXT4_FORMAT)
         .args([
             OsStr::new("-O"),
-            OsStr::new("verity"),
+            OsStr::new("verity,fast_commit"),
             OsStr::new("-q"),
             OsStr::new("-F"),
             OsStr::new("-m"),

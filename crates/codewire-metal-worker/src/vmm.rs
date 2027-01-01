@@ -189,6 +189,24 @@ pub const STANDARD_BALLOON_VALUE: &str = "size=0,deflate_on_oom=on,free_page_rep
 /// (600 MiB/s sustained, 1,200 MiB burst, 3,000 IOPS sustained; #8109 Lever L2).
 pub const DEFAULT_DISK_RATE_LIMITER_ARGS: &str = "bw_size=629145600,bw_one_time_burst=1258291200,bw_refill_time=1000,ops_size=3000,ops_one_time_burst=6000,ops_refill_time=1000";
 
+/// Maximum `virtio-blk` queue count per writable disk (`num_queues`).
+/// Cloud Hypervisor v55 enforces `num_queues <= boot_vcpus`, so callers derive
+/// this from `spec.resources.vcpus` (the `--cpus boot=` count) clamped to
+/// `1..=MAX_VIRTIO_BLK_QUEUES`.
+pub const MAX_VIRTIO_BLK_QUEUES: u32 = 4;
+
+/// Compute the Cloud Hypervisor `virtio-blk` `num_queues` value for a VM
+/// booting with `boot_vcpus`: `boot_vcpus.clamp(1, 4)`.
+pub const fn virtio_blk_num_queues(boot_vcpus: u32) -> u32 {
+    if boot_vcpus < 1 {
+        1
+    } else if boot_vcpus > MAX_VIRTIO_BLK_QUEUES {
+        MAX_VIRTIO_BLK_QUEUES
+    } else {
+        boot_vcpus
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloudHypervisorArgs {
     pub binary: PathBuf,
@@ -363,13 +381,14 @@ impl CloudHypervisorArgs {
                     "--kernel".to_owned(),
                     spec.kernel_path.display().to_string(),
                 ]);
+                let disk_queues = virtio_blk_num_queues(spec.resources.vcpus);
                 if let Some(group_arg) = rate_limit_arg {
                     args.extend([
                         "--rate-limit-group".to_owned(),
                         group_arg,
                         "--disk".to_owned(),
                         format!(
-                            "path={},readonly=off,direct=on,serial={},image_type=raw,rate_limit_group=disk0",
+                            "path={},readonly=off,direct=on,num_queues={disk_queues},serial={},image_type=raw,rate_limit_group=disk0",
                             spec.disk_path.display(),
                             CONFIDENTIAL_WORKSPACE_DISK_SERIAL,
                         ),
@@ -378,7 +397,7 @@ impl CloudHypervisorArgs {
                     args.extend([
                         "--disk".to_owned(),
                         format!(
-                            "path={},readonly=off,direct=on,serial={},image_type=raw,{}",
+                            "path={},readonly=off,direct=on,num_queues={disk_queues},serial={},image_type=raw,{}",
                             spec.disk_path.display(),
                             CONFIDENTIAL_WORKSPACE_DISK_SERIAL,
                             DEFAULT_DISK_RATE_LIMITER_ARGS,
@@ -445,13 +464,14 @@ impl CloudHypervisorArgs {
                 } else {
                     direct_opts
                 };
+                let disk_queues = virtio_blk_num_queues(spec.resources.vcpus);
                 if let Some(group_arg) = rate_limit_arg {
                     args.extend([
                         "--rate-limit-group".to_owned(),
                         group_arg,
                         "--disk".to_owned(),
                         format!(
-                            "path={},{}image_type=raw,rate_limit_group=disk0",
+                            "path={},{}num_queues={disk_queues},image_type=raw,rate_limit_group=disk0",
                             spec.disk_path.display(),
                             disk_opts
                         ),
@@ -460,7 +480,7 @@ impl CloudHypervisorArgs {
                     args.extend([
                         "--disk".to_owned(),
                         format!(
-                            "path={},{}image_type=raw,{}",
+                            "path={},{}num_queues={disk_queues},image_type=raw,{}",
                             spec.disk_path.display(),
                             disk_opts,
                             DEFAULT_DISK_RATE_LIMITER_ARGS
@@ -476,7 +496,7 @@ impl CloudHypervisorArgs {
                     args.extend([
                         "--disk".to_owned(),
                         format!(
-                            "path={},readonly={readonly},direct={direct},serial={},image_type=raw,sparse=on,rate_limit_group=disk0",
+                            "path={},readonly={readonly},direct={direct},num_queues={disk_queues},serial={},image_type=raw,sparse=on,rate_limit_group=disk0",
                             vol.host_path.display(),
                             vol.serial,
                         ),

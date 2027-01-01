@@ -338,10 +338,10 @@ pub(super) fn workspace_oci_config_with_all_options(
             { "destination": CONTAINER_HOSTNAME_DESTINATION, "type": "none", "source": CONTAINER_HOSTNAME_PATH, "options": ["bind", "ro", "nosuid", "nodev", "noexec"] },
             { "destination": CONTAINER_HOSTS_DESTINATION, "type": "none", "source": CONTAINER_HOSTS_PATH, "options": ["bind", "ro", "nosuid", "nodev", "noexec"] },
             { "destination": CONTAINER_RESOLV_CONF_DESTINATION, "type": "none", "source": CONTAINER_RESOLV_CONF_PATH, "options": ["bind", "ro", "nosuid", "nodev", "noexec"] },
-            { "destination": "/tmp", "type": "none", "source": super::workspace_tmp::WORKSPACE_TMP_PATH, "options": ["rbind", "rw", "nosuid", "nodev"] },
-            { "destination": WORKSPACE_PATH, "type": "none", "source": PERSISTENT_WORKSPACE_PATH, "options": ["rbind", "rw", "nosuid", "nodev"] },
-            { "destination": plan.identity.home, "type": "none", "source": HOME_MERGED_PATH, "options": ["rbind", "rw", "nosuid", "nodev"] },
-            { "destination": crate::CODEX_GUEST_HOME_PATH, "type": "none", "source": PERSISTENT_CODEX_HOME_PATH, "options": ["rbind", "rw", "nosuid", "nodev"] },
+            { "destination": "/tmp", "type": "none", "source": super::workspace_tmp::WORKSPACE_TMP_PATH, "options": ["rbind", "rw", "nosuid", "nodev", "noatime", "nodiratime"] },
+            { "destination": WORKSPACE_PATH, "type": "none", "source": PERSISTENT_WORKSPACE_PATH, "options": ["rbind", "rw", "nosuid", "nodev", "noatime", "nodiratime"] },
+            { "destination": plan.identity.home, "type": "none", "source": HOME_MERGED_PATH, "options": ["rbind", "rw", "nosuid", "nodev", "noatime", "nodiratime"] },
+            { "destination": crate::CODEX_GUEST_HOME_PATH, "type": "none", "source": PERSISTENT_CODEX_HOME_PATH, "options": ["rbind", "rw", "nosuid", "nodev", "noatime", "nodiratime"] },
             { "destination": CONTAINER_CONTROL_DESTINATION, "type": "none", "source": CONTAINER_CONTROL_PATH, "options": ["rbind", "ro", "nosuid", "nodev", "noexec"] },
             { "destination": CONTAINER_PROBE_DESTINATION, "type": "none", "source": PERSISTENT_PROBE_PATH, "options": ["rbind", "rw", "nosuid", "nodev", "noexec"] },
             { "destination": CONTAINER_DOCKER_RUNTIME_PATH, "type": "none", "source": DOCKER_RUNTIME_PATH, "options": ["rbind", "rw", "nosuid", "nodev", "noexec"] }
@@ -615,7 +615,7 @@ mod tests {
             assert_ne!(tmp["source"], "/tmp");
             assert_eq!(
                 tmp["options"],
-                serde_json::json!(["rbind", "rw", "nosuid", "nodev"])
+                serde_json::json!(["rbind", "rw", "nosuid", "nodev", "noatime", "nodiratime"])
             );
         }
     }
@@ -1298,7 +1298,7 @@ mod tests {
             assert_eq!(bench_mount["source"], "/run/codewire/volumes/CWVOL0");
             assert_eq!(
                 bench_mount["options"],
-                serde_json::json!(["rbind", "rw", "nosuid", "nodev"])
+                serde_json::json!(["rbind", "rw", "nosuid", "nodev", "noatime", "nodiratime"])
             );
         }
 

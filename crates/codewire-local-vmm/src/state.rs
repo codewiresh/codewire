@@ -1317,6 +1317,9 @@ pub(crate) struct Ext4Superblock {
     /// The filesystem may hold fs-verity files, whose Merkle trees lie past
     /// their end.
     pub(crate) verity: bool,
+    /// The filesystem enables ext4 journal fast commits
+    /// (`EXT4_FEATURE_COMPAT_FAST_COMMIT`).
+    pub(crate) fast_commit: bool,
 }
 
 impl Ext4Superblock {
@@ -1332,8 +1335,10 @@ impl Ext4Superblock {
 pub(crate) fn read_ext4_superblock(file: &File, path: &Path) -> Result<Ext4Superblock, StateError> {
     const EXT4_STATE_OFFSET: usize = 0x3a;
     const EXT4_LOG_BLOCK_SIZE_OFFSET: usize = 0x18;
+    const EXT4_FEATURE_COMPAT_OFFSET: usize = 0x5c;
     const EXT4_FEATURE_INCOMPAT_OFFSET: usize = 0x60;
     const EXT4_FEATURE_RO_COMPAT_OFFSET: usize = 0x64;
+    const EXT4_FEATURE_COMPAT_FAST_COMMIT: u32 = 0x0400;
     const EXT4_FEATURE_RO_COMPAT_VERITY: u32 = 0x8000;
     const EXT4_STATE_VALID: u16 = 0x0001;
     const EXT4_STATE_ERROR: u16 = 0x0002;
@@ -1344,6 +1349,11 @@ pub(crate) fn read_ext4_superblock(file: &File, path: &Path) -> Result<Ext4Super
         superblock[EXT4_STATE_OFFSET],
         superblock[EXT4_STATE_OFFSET + 1],
     ]);
+    let compat = u32::from_le_bytes(
+        superblock[EXT4_FEATURE_COMPAT_OFFSET..EXT4_FEATURE_COMPAT_OFFSET + 4]
+            .try_into()
+            .expect("four bytes"),
+    );
     let incompat = u32::from_le_bytes(
         superblock[EXT4_FEATURE_INCOMPAT_OFFSET..EXT4_FEATURE_INCOMPAT_OFFSET + 4]
             .try_into()
@@ -1368,6 +1378,7 @@ pub(crate) fn read_ext4_superblock(file: &File, path: &Path) -> Result<Ext4Super
         needs_recovery: incompat & EXT4_FEATURE_INCOMPAT_RECOVER != 0,
         block_size: 1024 << log_block_size,
         verity: ro_compat & EXT4_FEATURE_RO_COMPAT_VERITY != 0,
+        fast_commit: compat & EXT4_FEATURE_COMPAT_FAST_COMMIT != 0,
     })
 }
 

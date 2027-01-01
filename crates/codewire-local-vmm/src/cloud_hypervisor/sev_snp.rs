@@ -190,11 +190,12 @@ impl ConfidentialSnpVmConfig {
             "--memory",
             format!("size={}M,shared=off,mergeable=off", self.memory_mib),
         );
+        let disk_queues = super::virtio_blk_num_queues(self.vcpus);
         push_option(
             &mut arguments,
             "--disk",
             format!(
-                "path={},readonly=off,direct=on,id=cw-confidential-workspace,serial={},image_type=raw,backing_files=off,sparse=off,lock_granularity=full,{}",
+                "path={},readonly=off,direct=on,num_queues={disk_queues},id=cw-confidential-workspace,serial={},image_type=raw,backing_files=off,sparse=off,lock_granularity=full,{}",
                 display(&self.workspace_block_device)?,
                 CONFIDENTIAL_WORKSPACE_DISK_SERIAL,
                 super::DEFAULT_DISK_RATE_LIMITER_ARGS,

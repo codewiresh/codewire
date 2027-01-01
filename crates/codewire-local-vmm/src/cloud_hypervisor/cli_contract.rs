@@ -587,6 +587,16 @@ pub enum CliContractError {
         "invalid bare token {token:?} for Cloud Hypervisor {CONTRACT_CLOUD_HYPERVISOR_RELEASE} flag {flag}"
     )]
     InvalidBareToken { flag: String, token: String },
+    #[error("invalid value {value:?} for option key {key:?} in Cloud Hypervisor flag {flag}")]
+    InvalidOptionValue {
+        flag: String,
+        key: String,
+        value: String,
+    },
+    #[error(
+        "Cloud Hypervisor --disk num_queues ({num_queues}) must not exceed --cpus boot ({boot_vcpus})"
+    )]
+    DiskQueuesExceedBootVcpus { num_queues: u32, boot_vcpus: u32 },
     #[error("configured {CLOUD_HYPERVISOR_BIN_ENV} binary failed: {detail}")]
     BinaryUnavailable { detail: String },
     #[error("cloud-hypervisor binary rejected CLI arguments: {stderr}")]
@@ -611,6 +621,8 @@ pub fn validate_os_args(args: &[OsString]) -> Result<(), CliContractError> {
 /// Validate a Cloud Hypervisor string argument slice against the pinned
 /// `v55.0` CLI flag and option-key schema.
 pub fn validate_args<S: AsRef<str>>(args: &[S]) -> Result<(), CliContractError> {
+    let mut boot_vcpus: Option<u32> = None;
+    let mut disk_num_queues: Vec<u32> = Vec::new();
     let mut index = 0;
     while index < args.len() {
         let token = args[index].as_ref();
@@ -659,6 +671,45 @@ pub fn validate_args<S: AsRef<str>>(args: &[S]) -> Result<(), CliContractError> 
                     });
                 }
                 validate_flag_value(spec.flag, spec.kind, value)?;
+                if spec.flag == "--cpus" {
+                    for part in split_top_level_commas(value) {
+                        if let Some(("boot", raw)) = part.split_once('=') {
+                            let parsed =
+                                raw.parse::<u32>().ok().filter(|&n| n >= 1).ok_or_else(|| {
+                                    CliContractError::InvalidOptionValue {
+                                        flag: "--cpus".to_owned(),
+                                        key: "boot".to_owned(),
+                                        value: raw.to_owned(),
+                                    }
+                                })?;
+                            boot_vcpus = Some(parsed);
+                        }
+                    }
+                } else if spec.flag == "--disk" {
+                    for part in split_top_level_commas(value) {
+                        if let Some(("num_queues", raw)) = part.split_once('=') {
+                            let parsed =
+                                raw.parse::<u32>().ok().filter(|&n| n >= 1).ok_or_else(|| {
+                                    CliContractError::InvalidOptionValue {
+                                        flag: "--disk".to_owned(),
+                                        key: "num_queues".to_owned(),
+                                        value: raw.to_owned(),
+                                    }
+                                })?;
+                            disk_num_queues.push(parsed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(boot) = boot_vcpus {
+        for queues in disk_num_queues {
+            if queues > boot {
+                return Err(CliContractError::DiskQueuesExceedBootVcpus {
+                    num_queues: queues,
+                    boot_vcpus: boot,
+                });
             }
         }
     }
@@ -1097,8 +1148,63 @@ mod tests {
     fn supported_disk_keys_do_not_include_disable_io_uring() {
         let keys = supported_disk_option_keys();
         assert!(keys.contains(&"direct"));
+        assert!(keys.contains(&"num_queues"));
         assert!(keys.contains(&"sparse"));
         assert!(keys.contains(&"rate_limit_group"));
         assert!(!keys.contains(&"disable_io_uring"));
+    }
+
+    #[test]
+    fn rejects_disk_num_queues_exceeding_boot_vcpus_and_accepts_valid_mq() {
+        // Warm standby (boot=1, max=32) with num_queues=1 passes.
+        validate_args(&[
+            "--cpus",
+            "boot=1,max=32",
+            "--disk",
+            "path=/tmp/state.raw,readonly=off,direct=on,num_queues=1,id=cw-state,serial=CWSTATE1,image_type=raw,sparse=on",
+        ])
+        .expect("boot=1 with num_queues=1 must pass");
+
+        // Cold boot (boot=4, max=32) with num_queues=4 passes.
+        validate_args(&[
+            "--cpus",
+            "boot=4,max=32",
+            "--disk",
+            "path=/tmp/state.raw,readonly=off,direct=on,num_queues=4,id=cw-state,serial=CWSTATE1,image_type=raw,sparse=on",
+        ])
+        .expect("boot=4 with num_queues=4 must pass");
+
+        // Warm standby (boot=1, max=32) with num_queues=4 must fail closed.
+        let err = validate_args(&[
+            "--cpus",
+            "boot=1,max=32",
+            "--disk",
+            "path=/tmp/state.raw,readonly=off,direct=on,num_queues=4,id=cw-state,serial=CWSTATE1,image_type=raw,sparse=on",
+        ])
+        .unwrap_err();
+        assert_eq!(
+            err,
+            CliContractError::DiskQueuesExceedBootVcpus {
+                num_queues: 4,
+                boot_vcpus: 1,
+            }
+        );
+
+        // Zero queues must fail closed.
+        let zero_err = validate_args(&[
+            "--cpus",
+            "boot=2,max=32",
+            "--disk",
+            "path=/tmp/state.raw,num_queues=0,image_type=raw",
+        ])
+        .unwrap_err();
+        assert_eq!(
+            zero_err,
+            CliContractError::InvalidOptionValue {
+                flag: "--disk".to_owned(),
+                key: "num_queues".to_owned(),
+                value: "0".to_owned(),
+            }
+        );
     }
 }

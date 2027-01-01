@@ -3545,16 +3545,29 @@ fn mount_workspace_cgroups() -> Result<()> {
     Ok(())
 }
 
+const STATE_MOUNT_FLAGS: libc::c_ulong =
+    libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOATIME | libc::MS_NODIRATIME;
+
 fn mount_state(device: &Path) -> Result<()> {
-    create_dir(Path::new(STATE_MOUNT_PATH), 0o700)?;
+    mount_state_at(device, Path::new(STATE_MOUNT_PATH), mount_fs)
+}
+
+fn mount_state_at<F>(device: &Path, target: &Path, mut mount: F) -> Result<()>
+where
+    F: FnMut(&str, &str, &str, libc::c_ulong, &str) -> Result<()>,
+{
+    create_dir(target, 0o700)?;
     let device = device
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("state disk path is not UTF-8"))?;
-    mount_fs(
+    let target = target
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("state mount path is not UTF-8"))?;
+    mount(
         device,
-        STATE_MOUNT_PATH,
+        target,
         "ext4",
-        libc::MS_NOSUID | libc::MS_NODEV,
+        STATE_MOUNT_FLAGS,
         "errors=remount-ro",
     )
     .context("mount persistent state disk")
@@ -3567,8 +3580,14 @@ fn mount_docker_data(device: &Path) -> Result<()> {
     let device = device
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("Docker data disk path is not UTF-8"))?;
-    mount_fs(device, DOCKER_DATA_PATH, "ext4", 0, "errors=remount-ro")
-        .context("mount dedicated Docker data disk")
+    mount_fs(
+        device,
+        DOCKER_DATA_PATH,
+        "ext4",
+        libc::MS_NOATIME | libc::MS_NODIRATIME,
+        "errors=remount-ro",
+    )
+    .context("mount dedicated Docker data disk")
 }
 
 fn mount_root_generation(device: &Path) -> Result<()> {
@@ -3580,7 +3599,7 @@ fn mount_root_generation(device: &Path) -> Result<()> {
         device,
         ROOT_MOUNT_PATH,
         "ext4",
-        libc::MS_NOSUID | libc::MS_NODEV,
+        STATE_MOUNT_FLAGS,
         "errors=remount-ro",
     )
     .context("mount root generation disk")
@@ -3630,7 +3649,7 @@ where
         source,
         target,
         "none",
-        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOSUID | libc::MS_NODEV,
+        libc::MS_BIND | libc::MS_REMOUNT | STATE_MOUNT_FLAGS,
         "",
     )
     .context("confine unified root generation bind mount")
@@ -3663,8 +3682,14 @@ where
         .context("Docker data mount path is not UTF-8")?;
     mount(source, target, "none", libc::MS_BIND, "")
         .context("bind unified Docker data directory")?;
-    mount(source, target, "none", libc::MS_BIND | libc::MS_REMOUNT, "")
-        .context("configure unified Docker data bind mount flags")
+    mount(
+        source,
+        target,
+        "none",
+        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOATIME | libc::MS_NODIRATIME,
+        "",
+    )
+    .context("configure unified Docker data bind mount flags")
 }
 
 fn start_boot_progress(seed: &Seed, initial_stage: GuestBootStage) -> Result<()> {
@@ -4988,7 +5013,7 @@ fn bind_mount(source: &str, target: &str) -> Result<()> {
         source,
         target,
         "none",
-        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOSUID | libc::MS_NODEV,
+        libc::MS_BIND | libc::MS_REMOUNT | STATE_MOUNT_FLAGS,
         "",
     )
     .with_context(|| format!("confine persistent guest bind mount {target}"))
@@ -5002,7 +5027,7 @@ fn bind_mount_tree(source: &str, target: &str) -> Result<()> {
         source,
         target,
         "none",
-        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOSUID | libc::MS_NODEV,
+        libc::MS_BIND | libc::MS_REMOUNT | STATE_MOUNT_FLAGS,
         "",
     )
     .with_context(|| format!("confine persistent guest bind mount {target}"))
@@ -5016,7 +5041,7 @@ fn bind_mount_confined(source: &str, target: &str, recursive: bool) -> Result<()
         source,
         target,
         "none",
-        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOSUID | libc::MS_NODEV,
+        libc::MS_BIND | libc::MS_REMOUNT | STATE_MOUNT_FLAGS,
         "",
     )
     .with_context(|| format!("confine private Docker bind mount {target}"))
@@ -5029,7 +5054,7 @@ fn bind_mount_read_only(source: &str, target: &str) -> Result<()> {
         source,
         target,
         "none",
-        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
+        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | STATE_MOUNT_FLAGS,
         "",
     )
     .with_context(|| format!("make sealed Docker path read-only {target}"))
@@ -6889,7 +6914,7 @@ mod tests {
         assert_eq!(codex_home["source"], PERSISTENT_CODEX_HOME_PATH);
         assert_eq!(
             codex_home["options"],
-            serde_json::json!(["rbind", "rw", "nosuid", "nodev"])
+            serde_json::json!(["rbind", "rw", "nosuid", "nodev", "noatime", "nodiratime"])
         );
         let docker_runtime = mounts
             .iter()
@@ -8182,7 +8207,12 @@ mod tests {
         assert_eq!(recorded[0].3, libc::MS_BIND);
         assert_eq!(
             recorded[1].3,
-            libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOSUID | libc::MS_NODEV
+            libc::MS_BIND
+                | libc::MS_REMOUNT
+                | libc::MS_NOSUID
+                | libc::MS_NODEV
+                | libc::MS_NOATIME
+                | libc::MS_NODIRATIME
         );
 
         // Invalid generation identifiers fail closed before touching the filesystem.
@@ -8233,7 +8263,10 @@ mod tests {
         assert_eq!(docker_recorded[0].0, docker_backing.to_str().unwrap());
         assert_eq!(docker_recorded[0].1, docker_mount.to_str().unwrap());
         assert_eq!(docker_recorded[0].3, libc::MS_BIND);
-        assert_eq!(docker_recorded[1].3, libc::MS_BIND | libc::MS_REMOUNT);
+        assert_eq!(
+            docker_recorded[1].3,
+            libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOATIME | libc::MS_NODIRATIME
+        );
         assert_eq!(docker_recorded[1].3 & (libc::MS_NOSUID | libc::MS_NODEV), 0);
 
         let symlink_docker = root.path().join("docker-link");
@@ -8244,6 +8277,34 @@ mod tests {
             })
             .is_err()
         );
+
+        // /state itself mounts ext4 with nosuid, nodev, noatime, nodiratime, and errors=remount-ro.
+        let state_mount = root.path().join("state-mount");
+        let mut state_recorded = Vec::new();
+        mount_state_at(
+            Path::new("/dev/vda"),
+            &state_mount,
+            |source, target, kind, flags, data| {
+                state_recorded.push((
+                    source.to_owned(),
+                    target.to_owned(),
+                    kind.to_owned(),
+                    flags,
+                    data.to_owned(),
+                ));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(state_recorded.len(), 1);
+        assert_eq!(state_recorded[0].0, "/dev/vda");
+        assert_eq!(state_recorded[0].1, state_mount.to_str().unwrap());
+        assert_eq!(state_recorded[0].2, "ext4");
+        assert_eq!(
+            state_recorded[0].3,
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOATIME | libc::MS_NODIRATIME
+        );
+        assert_eq!(state_recorded[0].4, "errors=remount-ro");
     }
 
     #[test]

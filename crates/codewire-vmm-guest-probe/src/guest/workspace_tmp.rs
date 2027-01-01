@@ -10,8 +10,12 @@ use super::*;
 pub(super) const WORKSPACE_TMP_BACKING_PATH: &str = "/generation/workspace-tmp";
 pub(super) const WORKSPACE_TMP_PATH: &str = "/run/codewire/workspace-tmp";
 pub(super) const WORKSPACE_TMP_BIND_FLAGS: libc::c_ulong = libc::MS_BIND;
-pub(super) const WORKSPACE_TMP_REMOUNT_FLAGS: libc::c_ulong =
-    libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOSUID | libc::MS_NODEV;
+pub(super) const WORKSPACE_TMP_REMOUNT_FLAGS: libc::c_ulong = libc::MS_BIND
+    | libc::MS_REMOUNT
+    | libc::MS_NOSUID
+    | libc::MS_NODEV
+    | libc::MS_NOATIME
+    | libc::MS_NODIRATIME;
 
 pub(super) fn prepare_workspace_tmp() -> Result<()> {
     prepare_workspace_tmp_at(
@@ -98,6 +102,8 @@ mod tests {
         assert_ne!(remount_flags & libc::MS_REMOUNT, 0);
         assert_ne!(remount_flags & libc::MS_NOSUID, 0);
         assert_ne!(remount_flags & libc::MS_NODEV, 0);
+        assert_ne!(remount_flags & libc::MS_NOATIME, 0);
+        assert_ne!(remount_flags & libc::MS_NODIRATIME, 0);
         assert_eq!(remount_flags & libc::MS_NOEXEC, 0);
         assert_eq!(remount_flags & libc::MS_RDONLY, 0);
         assert_eq!(remount_data, "");

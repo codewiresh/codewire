@@ -36,10 +36,13 @@ const OPEN_TREE_CLONE: libc::c_uint = 1;
 const OPEN_TREE_CLOEXEC: libc::c_uint = libc::O_CLOEXEC as libc::c_uint;
 /// Linux `move_mount(2)` flag: source is an empty path relative to `from_dfd`.
 const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x0000_0004;
-/// Linux `mount_setattr(2)` attribute flags.
+/// Linux `mount_setattr(2)` attribute flags (`<linux/mount.h>`).
 const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
 const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
 const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
+const MOUNT_ATTR_NOATIME: u64 = 0x0000_0010;
+const MOUNT_ATTR__ATIME: u64 = 0x0000_0070;
+const MOUNT_ATTR_NODIRATIME: u64 = 0x0000_0080;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,14 +53,25 @@ struct MountAttr {
     userns_fd: u64,
 }
 
+fn volume_mount_flags(read_only: bool) -> libc::c_ulong {
+    let mut flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOATIME | libc::MS_NODIRATIME;
+    if read_only {
+        flags |= libc::MS_RDONLY;
+    }
+    flags
+}
+
 fn build_volume_mount_attr(read_only: bool) -> MountAttr {
-    let mut attr_set = MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV;
+    let mut attr_set =
+        MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOATIME | MOUNT_ATTR_NODIRATIME;
     if read_only {
         attr_set |= MOUNT_ATTR_RDONLY;
     }
     MountAttr {
         attr_set,
-        attr_clr: 0,
+        // Setting `MOUNT_ATTR_NOATIME` requires clearing `MOUNT_ATTR__ATIME`
+        // per `mount_setattr(2)` so the kernel replaces the atime mode cleanly.
+        attr_clr: MOUNT_ATTR__ATIME,
         propagation: 0,
         userns_fd: 0,
     }
@@ -244,10 +258,7 @@ pub(super) fn mount_hosted_volumes(mounts: &[HostedVolumeMount], uid: u32, gid: 
 
         let target = format!("{HOSTED_VOLUMES_ROOT}/{}", spec.serial);
         create_dir(Path::new(&target), 0o700)?;
-        let mut flags = libc::MS_NOSUID | libc::MS_NODEV;
-        if spec.read_only {
-            flags |= libc::MS_RDONLY;
-        }
+        let flags = volume_mount_flags(spec.read_only);
         let device_str = device
             .to_str()
             .context("volume block device path is not UTF-8")?;
@@ -352,10 +363,7 @@ pub(super) fn hotplug_attach_volumes(
 
             let target = format!("{HOSTED_VOLUMES_ROOT}/{}", spec.serial);
             create_dir(Path::new(&target), 0o700)?;
-            let mut flags = libc::MS_NOSUID | libc::MS_NODEV;
-            if spec.read_only {
-                flags |= libc::MS_RDONLY;
-            }
+            let flags = volume_mount_flags(spec.read_only);
             let device_str = device
                 .to_str()
                 .context("volume block device path is not UTF-8")?;
@@ -658,7 +666,7 @@ pub(super) fn render_container_mounts(mounted: &[MountedVolume]) -> Vec<serde_js
                 "destination": vol.mount_path,
                 "type": "none",
                 "source": vol.source_path,
-                "options": ["rbind", access, "nosuid", "nodev"]
+                "options": ["rbind", access, "nosuid", "nodev", "noatime", "nodiratime"]
             })
         })
         .collect()
@@ -708,12 +716,12 @@ mod tests {
         assert_eq!(mounts[0]["source"], "/run/codewire/volumes/CWVOL0");
         assert_eq!(
             mounts[0]["options"],
-            serde_json::json!(["rbind", "rw", "nosuid", "nodev"])
+            serde_json::json!(["rbind", "rw", "nosuid", "nodev", "noatime", "nodiratime"])
         );
         assert_eq!(mounts[1]["destination"], "/mnt/shared");
         assert_eq!(
             mounts[1]["options"],
-            serde_json::json!(["rbind", "ro", "nosuid", "nodev"])
+            serde_json::json!(["rbind", "ro", "nosuid", "nodev", "noatime", "nodiratime"])
         );
     }
 
@@ -743,18 +751,40 @@ mod tests {
     }
 
     #[test]
-    fn volume_mount_attrs_always_enforce_nosuid_nodev_and_optional_rdonly() {
+    fn volume_mount_attrs_and_flags_enforce_nosuid_nodev_noatime_nodiratime_and_rdonly() {
+        let rw_flags = volume_mount_flags(false);
+        assert_eq!(
+            rw_flags,
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOATIME | libc::MS_NODIRATIME
+        );
+        let ro_flags = volume_mount_flags(true);
+        assert_eq!(
+            ro_flags,
+            libc::MS_NOSUID
+                | libc::MS_NODEV
+                | libc::MS_NOATIME
+                | libc::MS_NODIRATIME
+                | libc::MS_RDONLY
+        );
+
         let rw = build_volume_mount_attr(false);
-        assert_eq!(rw.attr_set, MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV);
-        assert_eq!(rw.attr_clr, 0);
+        assert_eq!(
+            rw.attr_set,
+            MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOATIME | MOUNT_ATTR_NODIRATIME
+        );
+        assert_eq!(rw.attr_clr, MOUNT_ATTR__ATIME);
         assert_eq!(rw.propagation, 0);
         assert_eq!(rw.userns_fd, 0);
 
         let ro = build_volume_mount_attr(true);
         assert_eq!(
             ro.attr_set,
-            MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_RDONLY
+            MOUNT_ATTR_NOSUID
+                | MOUNT_ATTR_NODEV
+                | MOUNT_ATTR_NOATIME
+                | MOUNT_ATTR_NODIRATIME
+                | MOUNT_ATTR_RDONLY
         );
-        assert_eq!(ro.attr_clr, 0);
+        assert_eq!(ro.attr_clr, MOUNT_ATTR__ATIME);
     }
 }

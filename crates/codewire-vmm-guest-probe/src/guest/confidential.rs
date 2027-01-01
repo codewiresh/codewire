@@ -498,7 +498,7 @@ pub(super) fn run(cmdline: &str) -> Result<()> {
             crypt_source,
             WORKSPACE_PATH,
             "ext4",
-            libc::MS_NOSUID | libc::MS_NODEV,
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOATIME | libc::MS_NODIRATIME,
             "errors=remount-ro,inode_readahead_blks=0",
         )
         .context("mount encrypted confidential workspace at /workspace")?;
@@ -540,7 +540,7 @@ pub(super) fn run(cmdline: &str) -> Result<()> {
         crypt_source,
         STATE_MOUNT_PATH,
         "ext4",
-        libc::MS_NOSUID | libc::MS_NODEV,
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOATIME | libc::MS_NODIRATIME,
         "errors=remount-ro,inode_readahead_blks=0",
     )
     .context("mount encrypted confidential volume at /state")?;

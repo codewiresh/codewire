@@ -6,7 +6,9 @@ use std::process::Command;
 use codewire_metal_worker::confidential::ConfidentialVmmSpec;
 use codewire_metal_worker::types::{LaunchMode, VmResources};
 use codewire_metal_worker::uid_pool::UidSlot;
-use codewire_metal_worker::vmm::{CloudHypervisorArgs, DiskIoLimits, VmmLaunchSpec};
+use codewire_metal_worker::vmm::{
+    CloudHypervisorArgs, DiskIoLimits, VmmExtraVolume, VmmLaunchSpec, virtio_blk_num_queues,
+};
 
 const SAMPLE_HOST_DATA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -89,6 +91,26 @@ fn all_metal_worker_command_vectors() -> Vec<(&'static str, Vec<String>)> {
     dm_thin_spec.disk_path = PathBuf::from("/dev/cw-vg/cw-vm-contract");
     let cold_dm_thin = CloudHypervisorArgs::build(ch, &dm_thin_spec).unwrap();
     cases.push(("cold_boot_dm_thin_inline_limiter", cold_dm_thin.args));
+
+    // 2b. Universal warm standby (1 vCPU boot, max=32 -> num_queues=1).
+    let mut standby_1vcpu = base_spec(LaunchMode::ColdBoot);
+    standby_1vcpu.resources.vcpus = 1;
+    let standby_built = CloudHypervisorArgs::build(ch, &standby_1vcpu).unwrap();
+    cases.push(("warm_standby_1vcpu_mq1", standby_built.args));
+
+    // 2c. Multi-vCPU ColdBoot (8 vCPUs -> num_queues=4 clamped) with extra volume.
+    let mut cold_8vcpu = dm_thin_spec.clone();
+    cold_8vcpu.resources.vcpus = 8;
+    cold_8vcpu.extra_volumes = vec![VmmExtraVolume {
+        volume_id: "vol-contract-0".to_owned(),
+        host_path: PathBuf::from("/var/lib/cw-metal/volumes/vol-contract-0.raw"),
+        serial: "CWVOL0".to_owned(),
+        mount_path: "/mnt/data".to_owned(),
+        read_only: false,
+        direct_io: true,
+    }];
+    let cold_8vcpu_built = CloudHypervisorArgs::build(ch, &cold_8vcpu).unwrap();
+    cases.push(("cold_boot_8vcpu_mq4_with_volume", cold_8vcpu_built.args));
 
     // 3. Standard ColdBoot with explicit `--rate-limit-group`.
     let cold_rlg =
@@ -338,5 +360,43 @@ fn injected_disable_io_uring_is_rejected_on_metal_worker_args() {
             bin_err.contains("Unknown option: disable_io_uring"),
             "expected Unknown option: disable_io_uring from real binary, got: {bin_err}"
         );
+    }
+}
+
+#[test]
+fn virtio_blk_num_queues_matches_vcpus_clamped_to_4_and_standby_stays_compatible() {
+    assert_eq!(virtio_blk_num_queues(0), 1);
+    assert_eq!(virtio_blk_num_queues(1), 1);
+    assert_eq!(virtio_blk_num_queues(2), 2);
+    assert_eq!(virtio_blk_num_queues(3), 3);
+    assert_eq!(virtio_blk_num_queues(4), 4);
+    assert_eq!(virtio_blk_num_queues(8), 4);
+
+    let ch = Path::new("/opt/codewire/runtime/artifacts/cloud-hypervisor");
+    for (vcpus, expected) in [(1_u32, 1_u32), (2, 2), (4, 4), (8, 4)] {
+        let mut spec = base_spec(LaunchMode::ColdBoot);
+        spec.resources.vcpus = vcpus;
+        spec.extra_volumes = vec![VmmExtraVolume {
+            volume_id: "vol-mq".to_owned(),
+            host_path: PathBuf::from("/var/lib/cw-metal/volumes/vol-mq.raw"),
+            serial: "CWVOL0".to_owned(),
+            mount_path: "/mnt/data".to_owned(),
+            read_only: false,
+            direct_io: true,
+        }];
+        let built = CloudHypervisorArgs::build(ch, &spec).unwrap();
+        let disks: Vec<&str> = built
+            .args
+            .windows(2)
+            .filter_map(|w| (w[0] == "--disk").then_some(w[1].as_str()))
+            .collect();
+        assert_eq!(disks.len(), 2);
+        let needle = format!("num_queues={expected},");
+        for disk in disks {
+            assert!(
+                disk.contains(&needle),
+                "vcpus={vcpus} expected {needle} in --disk {disk}"
+            );
+        }
     }
 }

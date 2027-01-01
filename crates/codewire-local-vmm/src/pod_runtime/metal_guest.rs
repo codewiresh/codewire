@@ -1068,6 +1068,7 @@ async fn hotplug_attach_extra_volumes(
     cfg: &MetalHostedGuestConfig,
     engine_root: &Path,
     extra_volumes: &[crate::cloud_hypervisor::ExtraVolumeDisk],
+    boot_vcpus: u8,
     is_prebooted: bool,
 ) -> Result<(), PodRuntimeError> {
     if extra_volumes.is_empty() {
@@ -1088,9 +1089,14 @@ async fn hotplug_attach_extra_volumes(
     codewire_vmm_guest_probe::volumes::validate_volume_mounts(&mounts)
         .map_err(|_| PodRuntimeError::Setting("invalid persistent volume mounts"))?;
 
+    let disk_queues = crate::cloud_hypervisor::virtio_blk_num_queues(boot_vcpus);
     let mut added_ids: Vec<String> = Vec::with_capacity(extra_volumes.len());
     for (idx, vol) in extra_volumes.iter().enumerate() {
-        if let Err(err) = running.api().add_volume_disk(vol, idx, &volumes_dir).await {
+        if let Err(err) = running
+            .api()
+            .add_volume_disk_with_queues(vol, idx, &volumes_dir, disk_queues)
+            .await
+        {
             for id in added_ids.iter().rev() {
                 let _ = running.api().remove_device(id).await;
             }
@@ -1173,6 +1179,10 @@ pub async fn activate_metal_hosted_standby_with_records(
     // instead of the standby's boot shape (#9041).
     let norm_vcpus = u8::try_from(spec.vcpus.clamp(1, 64)).unwrap_or(1);
     let norm_memory_mib = spec.memory_mib.max(512);
+    // Preserve the standby's original boot vCPU count before syncing live
+    // resources so hotplugged volumes respect Cloud Hypervisor's
+    // `num_queues <= boot_vcpus` constraint on resized 1-vCPU standbys.
+    let standby_boot_vcpus = boot.settings.vcpus;
     let base_state_disk_bytes = boot.settings.state_disk_bytes;
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
     let target_state_disk_bytes = compute_inline_target_state_disk_bytes(
@@ -1209,6 +1219,7 @@ pub async fn activate_metal_hosted_standby_with_records(
             cfg,
             &boot.engine_root,
             &spec.extra_volumes,
+            standby_boot_vcpus,
             prebooted,
         )
         .await
@@ -1884,8 +1895,11 @@ pub fn seed_empty_state_disk_from_template(
     }
 
     ensure_private_dir(template_root)?;
+    // Versioned template key (`-fc-`) so existing nodes seed a fresh
+    // `verity,fast_commit` ext4 state template instead of reusing pre-fast_commit
+    // templates on disk.
     let template_engine =
-        ensure_private_dir(&template_root.join(format!("unified-docker-{disk_gib}g")))?;
+        ensure_private_dir(&template_root.join(format!("unified-docker-fc-{disk_gib}g")))?;
     let template_path = {
         let _guard = TEMPLATE_FORMAT_LOCK
             .lock()
@@ -2901,9 +2915,15 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
     let restore_ms = restore_elapsed.as_millis();
     let network_worker_ms = network_worker_elapsed.as_millis();
     if !spec.extra_volumes.is_empty()
-        && let Err(error) =
-            hotplug_attach_extra_volumes(&running, cfg, &engine_root, &spec.extra_volumes, true)
-                .await
+        && let Err(error) = hotplug_attach_extra_volumes(
+            &running,
+            cfg,
+            &engine_root,
+            &spec.extra_volumes,
+            settings.vcpus,
+            true,
+        )
+        .await
     {
         log_forwarder.abort();
         let _ = running.stop().await;
@@ -3161,6 +3181,18 @@ mod tests {
             2 * 1024 * 1024 * 1024
                 + crate::state::DEFAULT_DOCKER_DISK_BYTES
                 + super::super::settings::DEFAULT_ROOT_DISK_BYTES
+        );
+        let sb_a =
+            crate::state::read_ext4_superblock(&std::fs::File::open(&disk_a).unwrap(), &disk_a)
+                .expect("read seeded ext4 superblock");
+        assert!(sb_a.verity, "seeded state disk must enable fs-verity");
+        assert!(
+            sb_a.fast_commit,
+            "seeded state disk must enable ext4 fast_commit"
+        );
+        assert!(
+            templates.join("unified-docker-fc-2g").is_dir(),
+            "template directory must use versioned fast_commit key"
         );
 
         // Second call on same engine root must preserve existing disk.
