@@ -29,6 +29,7 @@ use crate::cgroup::{CgroupHandle, CgroupManager};
 use crate::error::WorkerError;
 use crate::holder_client::{HolderBridge, HolderVmMetadata};
 use crate::vm_logs::VmLogBuffer;
+use crate::vmm::{AbortedLaunchTeardownError, AbortedLaunchTeardownResult};
 
 /// Internal argv sentinel for the synchronous, zero-Tokio pre-isolated VMM
 /// netns launcher process spawned by `cw-metal-worker`.
@@ -69,10 +70,12 @@ const LAUNCHER_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Shared per-`vm_id` registry of completion handles for uncommitted
 /// `SupervisorChild` teardowns triggered by mid-`launch()` future cancellation.
 ///
-/// `ProvisioningGuard::drop` drains these receivers before releasing
-/// `VolumeStore` locks (or recycling UID slots) so an immediate re-attach on
-/// another VM can never collide with a dying VMM's open volume `flock`.
-pub(crate) type AbortedLaunchTeardownMap = Arc<Mutex<HashMap<String, Vec<oneshot::Receiver<()>>>>>;
+/// `ProvisioningGuard::drop` drains these receivers and only releases
+/// `VolumeStore` locks or recycles UID slots when every receiver explicitly
+/// confirms `Ok(())` (VMM stopped), preventing collisions with a live VMM when
+/// holder teardown fails or times out.
+pub(crate) type AbortedLaunchTeardownMap =
+    Arc<Mutex<HashMap<String, Vec<oneshot::Receiver<AbortedLaunchTeardownResult>>>>>;
 
 /// Standby resources that must be cleaned up if a claimed warm standby's
 /// `launch()` future is cancelled before commit or explicit teardown.
@@ -125,13 +128,120 @@ pub(crate) struct SupervisorChild {
     aborted_launch_binding: Option<AbortedLaunchBinding>,
 }
 
-fn wait_direct_child_sync(child: &mut Child, timeout: Duration) {
+fn wait_direct_child_sync(child: &mut Child, timeout: Duration) -> Result<(), String> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) if std::time::Instant::now() >= deadline => return,
+            Ok(Some(_)) => return Ok(()),
+            Err(err) => return Err(format!("try_wait failed: {err}")),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                return Err(format!("child did not exit within {timeout:?}"));
+            }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+async fn teardown_process_async(process: SupervisorProcess) -> (bool, AbortedLaunchTeardownResult) {
+    match process {
+        SupervisorProcess::Direct {
+            mut supervisor,
+            mut vmm_launcher,
+        } => {
+            // Best-effort SIGKILL of both processes before bounded reap.
+            let _ = supervisor.start_kill();
+            let _ = vmm_launcher.start_kill();
+            let sup_res = tokio::time::timeout(LAUNCHER_REAP_TIMEOUT, supervisor.wait()).await;
+            let launch_res = tokio::time::timeout(LAUNCHER_REAP_TIMEOUT, vmm_launcher.wait()).await;
+            let result = match (sup_res, launch_res) {
+                (Ok(Ok(_)), Ok(Ok(_))) => Ok(()),
+                (Err(_), _) => Err(AbortedLaunchTeardownError::DirectChildReapFailed {
+                    reason: format!("supervisor did not exit within {LAUNCHER_REAP_TIMEOUT:?}"),
+                }),
+                (Ok(Err(err)), _) => Err(AbortedLaunchTeardownError::DirectChildReapFailed {
+                    reason: format!("supervisor wait failed: {err}"),
+                }),
+                (_, Err(_)) => Err(AbortedLaunchTeardownError::DirectChildReapFailed {
+                    reason: format!("vmm launcher did not exit within {LAUNCHER_REAP_TIMEOUT:?}"),
+                }),
+                (_, Ok(Err(err))) => Err(AbortedLaunchTeardownError::DirectChildReapFailed {
+                    reason: format!("vmm launcher wait failed: {err}"),
+                }),
+            };
+            (false, result)
+        }
+        #[cfg(target_os = "linux")]
+        SupervisorProcess::Holder {
+            holder,
+            holder_vm_id,
+            ..
+        } => {
+            let result = match holder
+                .teardown_vm_async(holder_vm_id.clone(), Some(0))
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    tracing::error!(
+                        vm_id = %holder_vm_id,
+                        error = %err,
+                        "background holder TeardownVm failed on uncommitted SupervisorChild drop; retaining volume lock and quarantining UID slot"
+                    );
+                    Err(AbortedLaunchTeardownError::HolderTeardownFailed {
+                        holder_vm_id,
+                        reason: err.to_string(),
+                    })
+                }
+            };
+            (true, result)
+        }
+    }
+}
+
+fn teardown_process_sync(process: SupervisorProcess) -> (bool, AbortedLaunchTeardownResult) {
+    match process {
+        SupervisorProcess::Direct {
+            mut supervisor,
+            mut vmm_launcher,
+        } => {
+            // Synchronous fallback when no Tokio runtime is active: kill
+            // and reap both processes before returning to ProvisioningGuard.
+            let _ = supervisor.start_kill();
+            let _ = vmm_launcher.start_kill();
+            let sup_res = wait_direct_child_sync(&mut supervisor, LAUNCHER_REAP_TIMEOUT);
+            let launch_res = wait_direct_child_sync(&mut vmm_launcher, LAUNCHER_REAP_TIMEOUT);
+            let result = match (sup_res, launch_res) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(reason), _) => Err(AbortedLaunchTeardownError::DirectChildReapFailed {
+                    reason: format!("supervisor: {reason}"),
+                }),
+                (_, Err(reason)) => Err(AbortedLaunchTeardownError::DirectChildReapFailed {
+                    reason: format!("vmm launcher: {reason}"),
+                }),
+            };
+            (false, result)
+        }
+        #[cfg(target_os = "linux")]
+        SupervisorProcess::Holder {
+            holder,
+            holder_vm_id,
+            ..
+        } => {
+            let result = match holder.teardown_vm(&holder_vm_id, Some(0)) {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    tracing::error!(
+                        vm_id = %holder_vm_id,
+                        error = %err,
+                        "synchronous holder TeardownVm failed on uncommitted SupervisorChild drop; retaining volume lock and quarantining UID slot"
+                    );
+                    Err(AbortedLaunchTeardownError::HolderTeardownFailed {
+                        holder_vm_id,
+                        reason: err.to_string(),
+                    })
+                }
+            };
+            (true, result)
         }
     }
 }
@@ -172,52 +282,16 @@ impl Drop for SupervisorChild {
             };
             let uid_socket_base_bg = uid_socket_base.clone();
             rt.spawn(async move {
-                let _done_tx = done_tx;
-                let (is_holder, child_stopped) = match process {
-                    SupervisorProcess::Direct {
-                        mut supervisor,
-                        mut vmm_launcher,
-                    } => {
-                        // Best-effort SIGKILL of both processes before bounded reap.
-                        let _ = supervisor.start_kill();
-                        let _ = vmm_launcher.start_kill();
-                        let _ = tokio::time::timeout(LAUNCHER_REAP_TIMEOUT, supervisor.wait())
-                            .await;
-                        let _ = tokio::time::timeout(LAUNCHER_REAP_TIMEOUT, vmm_launcher.wait())
-                            .await;
-                        (false, true)
-                    }
-                    #[cfg(target_os = "linux")]
-                    SupervisorProcess::Holder {
-                        holder,
-                        holder_vm_id,
-                        ..
-                    } => {
-                        let ok = match holder
-                            .teardown_vm_async(holder_vm_id.clone(), Some(0))
-                            .await
-                        {
-                            Ok(_) => true,
-                            Err(err) => {
-                                tracing::warn!(
-                                    vm_id = %holder_vm_id,
-                                    error = %err,
-                                    "background holder TeardownVm failed on uncommitted SupervisorChild drop"
-                                );
-                                false
-                            }
-                        };
-                        (true, ok)
-                    }
-                };
+                let (is_holder, mut teardown_result) = teardown_process_async(process).await;
+                let child_stopped = teardown_result.is_ok();
                 if let Some(cleanup) = standby_cleanup {
-                    let cgroup_destroyed = if !is_holder
+                    let cgroup_result = if !is_holder
                         && let (Some(cg), Some(mgr)) = (cleanup.standby_cgroup, cleanup.cgroups)
                     {
                         let cg_path = cg.path.clone();
                         let uid = cleanup.uid_slot.uid;
                         tokio::task::spawn_blocking(move || match mgr.destroy(&cg) {
-                            Ok(()) => true,
+                            Ok(()) => Ok(()),
                             Err(err) => {
                                 tracing::error!(
                                     uid,
@@ -225,84 +299,95 @@ impl Drop for SupervisorChild {
                                     error = %err,
                                     "standby cgroup teardown failed during aborted-launch drop; quarantining warm-pool UID slot"
                                 );
-                                false
+                                Err(AbortedLaunchTeardownError::StandbyCgroupFailed {
+                                    cgroup_path: cg_path.display().to_string(),
+                                    reason: err.to_string(),
+                                })
                             }
                         })
                         .await
-                        .unwrap_or(false)
+                        .unwrap_or_else(|err| {
+                            Err(AbortedLaunchTeardownError::StandbyCgroupFailed {
+                                cgroup_path: String::from("<unknown>"),
+                                reason: format!("standby cgroup teardown task panicked: {err}"),
+                            })
+                        })
                     } else {
-                        true
+                        Ok(())
                     };
-                    let owner_uid = cleanup.uid_slot.uid;
-                    let engine_root = cleanup.engine_root;
-                    // Best-effort removal of ephemeral standby runtime directory and UID socket root.
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = std::fs::remove_dir_all(&engine_root);
-                        let _ = std::fs::remove_dir_all(
-                            uid_socket_base_bg.join(format!("cw-{owner_uid}")),
-                        );
-                    })
-                    .await;
+                    let cgroup_destroyed = cgroup_result.is_ok();
+                    if teardown_result.is_ok()
+                        && let Err(err) = cgroup_result
+                    {
+                        teardown_result = Err(err);
+                    }
                     if child_stopped && cgroup_destroyed {
+                        let owner_uid = cleanup.uid_slot.uid;
+                        let engine_root = cleanup.engine_root;
+                        // Best-effort removal of ephemeral standby runtime directory and UID socket root.
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = std::fs::remove_dir_all(&engine_root);
+                            let _ = std::fs::remove_dir_all(
+                                uid_socket_base_bg.join(format!("cw-{owner_uid}")),
+                            );
+                        })
+                        .await;
                         cleanup.uid_pool.release(cleanup.uid_slot);
                     } else {
                         cleanup.uid_pool.quarantine(cleanup.uid_slot);
                     }
                 }
+                // Receiver may already have been dropped if no ProvisioningGuard awaited it.
+                let _ = done_tx.send(teardown_result);
             });
         }
         if !deferred_teardown && let Some(process) = process.take() {
-            let (is_holder, child_stopped) = match process {
-                SupervisorProcess::Direct {
-                    mut supervisor,
-                    mut vmm_launcher,
-                } => {
-                    // Synchronous fallback when no Tokio runtime is active: kill
-                    // and reap both processes before returning to ProvisioningGuard.
-                    let _ = supervisor.start_kill();
-                    let _ = vmm_launcher.start_kill();
-                    wait_direct_child_sync(&mut supervisor, LAUNCHER_REAP_TIMEOUT);
-                    wait_direct_child_sync(&mut vmm_launcher, LAUNCHER_REAP_TIMEOUT);
-                    (false, true)
-                }
-                #[cfg(target_os = "linux")]
-                SupervisorProcess::Holder {
-                    holder,
-                    holder_vm_id,
-                    ..
-                } => {
-                    let ok = match holder.teardown_vm(&holder_vm_id, Some(0)) {
-                        Ok(_) => true,
-                        Err(err) => {
-                            tracing::warn!(
-                                vm_id = %holder_vm_id,
-                                error = %err,
-                                "synchronous holder TeardownVm failed on uncommitted SupervisorChild drop"
-                            );
-                            false
-                        }
-                    };
-                    (true, ok)
-                }
-            };
-            if let Some(cleanup) = binding.take().and_then(|b| b.standby_cleanup) {
-                let cgroup_destroyed = if !is_holder
+            let (is_holder, mut teardown_result) = teardown_process_sync(process);
+            let child_stopped = teardown_result.is_ok();
+            let standby_cleanup = binding.as_mut().and_then(|b| b.standby_cleanup.take());
+            if let Some(cleanup) = standby_cleanup {
+                let cgroup_result = if !is_holder
                     && let (Some(cg), Some(mgr)) = (cleanup.standby_cgroup, cleanup.cgroups)
                 {
-                    mgr.destroy(&cg).is_ok()
+                    let cg_path = cg.path.clone();
+                    mgr.destroy(&cg).map_err(|err| {
+                        AbortedLaunchTeardownError::StandbyCgroupFailed {
+                            cgroup_path: cg_path.display().to_string(),
+                            reason: err.to_string(),
+                        }
+                    })
                 } else {
-                    true
+                    Ok(())
                 };
-                // Best-effort cleanup of ephemeral standby runtime directory and UID socket root.
-                let _ = std::fs::remove_dir_all(&cleanup.engine_root);
-                let _ = std::fs::remove_dir_all(
-                    uid_socket_base.join(format!("cw-{}", cleanup.uid_slot.uid)),
-                );
+                let cgroup_destroyed = cgroup_result.is_ok();
+                if teardown_result.is_ok()
+                    && let Err(err) = cgroup_result
+                {
+                    teardown_result = Err(err);
+                }
                 if child_stopped && cgroup_destroyed {
+                    // Best-effort cleanup of ephemeral standby runtime directory and UID socket root.
+                    let _ = std::fs::remove_dir_all(&cleanup.engine_root);
+                    let _ = std::fs::remove_dir_all(
+                        uid_socket_base.join(format!("cw-{}", cleanup.uid_slot.uid)),
+                    );
                     cleanup.uid_pool.release(cleanup.uid_slot);
                 } else {
                     cleanup.uid_pool.quarantine(cleanup.uid_slot);
                 }
+            }
+            if let Some(binding) = binding.take() {
+                let (done_tx, done_rx) = oneshot::channel();
+                // Pre-populate the receiver so synchronous ProvisioningGuard::drop observes
+                // the exact teardown outcome without a Tokio runtime.
+                let _ = done_tx.send(teardown_result);
+                binding
+                    .registry
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .entry(binding.vm_id)
+                    .or_default()
+                    .push(done_rx);
             }
         }
     }
@@ -1493,10 +1578,11 @@ mod tests {
             .expect("aborted launch teardown must be registered on drop");
         assert_eq!(receivers.len(), 1);
         for rx in receivers {
-            // Closed or signaled sender indicates child teardown completed.
-            let _ = tokio::time::timeout(Duration::from_secs(3), rx)
+            let outcome = tokio::time::timeout(Duration::from_secs(3), rx)
                 .await
-                .expect("aborted teardown must complete within timeout");
+                .expect("aborted teardown must complete within timeout")
+                .expect("aborted teardown sender must report outcome");
+            assert_eq!(outcome, Ok(()));
         }
 
         // The direct child must already have exited and released its flock when
@@ -1576,10 +1662,11 @@ mod tests {
             .remove("vm-standby-cancel")
             .expect("aborted teardown registered");
         for rx in receivers {
-            // Closed or signaled sender indicates full standby teardown finished.
-            let _ = tokio::time::timeout(Duration::from_secs(3), rx)
+            let outcome = tokio::time::timeout(Duration::from_secs(3), rx)
                 .await
-                .expect("standby teardown completes within timeout");
+                .expect("standby teardown completes within timeout")
+                .expect("standby teardown sender reports outcome");
+            assert_eq!(outcome, Ok(()));
         }
 
         assert!(
@@ -1591,5 +1678,84 @@ mod tests {
             .expect("standby uid_slot must be released back to pool on clean teardown");
         assert_eq!(reallocated.uid, uid_slot.uid);
         uid_pool.release(reallocated);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dropping_bound_holder_supervisor_child_propagates_teardown_error_when_holder_unreachable()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine_root = dir.path().join("r/w0-holder-fail");
+        std::fs::create_dir_all(&engine_root).expect("create engine_root");
+
+        let uid_pool = Arc::new(crate::uid_pool::UidPool::new(241_000, 1).expect("uid pool"));
+        let uid_slot = uid_pool
+            .allocate()
+            .expect("allocate single standby uid slot");
+
+        // Point HolderBridge at a nonexistent socket so TeardownVm fails deterministically.
+        let bridge = Arc::new(HolderBridge::for_test(
+            dir.path().join("missing-holder.sock"),
+        ));
+        let registry: AbortedLaunchTeardownMap = Arc::default();
+        let mut child = SupervisorChild::from_holder_for_test(
+            bridge,
+            "holder-vm-fail".to_owned(),
+            HolderVmMetadata {
+                holder_vm_id: Some("holder-vm-fail".to_owned()),
+                holder_vm_token: "tok-fail".to_owned(),
+                supervisor_pid: 42_001,
+                supervisor_start_ticks: 1,
+                launcher_pid: None,
+                launcher_start_ticks: None,
+                cgroup_path: None,
+            },
+            None,
+            None,
+        );
+        child.arm_drop_teardown_for_test();
+        child.bind_aborted_launch_teardown(
+            "vm-holder-fail".to_owned(),
+            Arc::clone(&registry),
+            Some(StandbyAbortedCleanup {
+                engine_root: engine_root.clone(),
+                uid_slot,
+                uid_pool: Arc::clone(&uid_pool),
+                standby_cgroup: None,
+                cgroups: None,
+            }),
+        );
+
+        drop(child);
+
+        let receivers = registry
+            .lock()
+            .unwrap()
+            .remove("vm-holder-fail")
+            .expect("aborted holder teardown must be registered on drop");
+        assert_eq!(receivers.len(), 1);
+        for rx in receivers {
+            let outcome = tokio::time::timeout(Duration::from_secs(3), rx)
+                .await
+                .expect("failed holder teardown must resolve promptly")
+                .expect("sender must report explicit error rather than closing silently");
+            assert!(
+                matches!(
+                    outcome,
+                    Err(AbortedLaunchTeardownError::HolderTeardownFailed { ref holder_vm_id, .. })
+                        if holder_vm_id == "holder-vm-fail"
+                ),
+                "expected HolderTeardownFailed, got {outcome:?}"
+            );
+        }
+
+        assert!(
+            uid_pool.allocate().is_err(),
+            "standby uid_slot must remain quarantined when holder TeardownVm fails"
+        );
+        assert!(
+            engine_root.exists(),
+            "standby engine_root must not be removed while holder VMM stop is unconfirmed"
+        );
     }
 }

@@ -9139,7 +9139,10 @@ impl VmmBackend for HostedGuestVmmBackend {
         }
     }
 
-    fn take_aborted_launch_teardown(&self, vm_id: &str) -> Vec<tokio::sync::oneshot::Receiver<()>> {
+    fn take_aborted_launch_teardown(
+        &self,
+        vm_id: &str,
+    ) -> Vec<tokio::sync::oneshot::Receiver<crate::vmm::AbortedLaunchTeardownResult>> {
         self.aborted_launch_teardowns
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

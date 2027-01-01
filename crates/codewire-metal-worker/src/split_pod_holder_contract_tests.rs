@@ -2252,7 +2252,7 @@ async fn contract_j_mid_launch_cancel_defers_volume_detach_until_dying_vmm_relea
         fn take_aborted_launch_teardown(
             &self,
             vm_id: &str,
-        ) -> Vec<tokio::sync::oneshot::Receiver<()>> {
+        ) -> Vec<tokio::sync::oneshot::Receiver<crate::vmm::AbortedLaunchTeardownResult>> {
             self.teardowns
                 .lock()
                 .unwrap()
@@ -2357,9 +2357,9 @@ async fn contract_j_mid_launch_cancel_defers_volume_detach_until_dying_vmm_relea
         "second VM must see Conflict while dying VMM still holds staged volume"
     );
 
-    // Signal that VMM teardown exited; ProvisioningGuard's async task must now
-    // release the VolumeStore lock so re-attach succeeds.
-    drop(done_tx);
+    // Signal confirmed VMM teardown exit; ProvisioningGuard's async task must
+    // now release both the VolumeStore lock and the UID slot.
+    let _ = done_tx.send(Ok(()));
     let deadline = Instant::now() + Duration::from_secs(3);
     while manager.volumes.has_attached_volumes_for_vm("sandbox-j1") {
         assert!(
@@ -2368,6 +2368,11 @@ async fn contract_j_mid_launch_cancel_defers_volume_detach_until_dying_vmm_relea
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert_eq!(
+        manager.quarantined_uid_count(),
+        0,
+        "confirmed aborted-launch teardown must release uid_slot rather than quarantine it"
+    );
     manager
         .volumes
         .attach_for_vm(
@@ -2557,7 +2562,7 @@ async fn contract_j_mid_launch_cancel_defers_volume_detach_until_dying_vmm_relea
         fn take_aborted_launch_teardown(
             &self,
             vm_id: &str,
-        ) -> Vec<tokio::sync::oneshot::Receiver<()>> {
+        ) -> Vec<tokio::sync::oneshot::Receiver<crate::vmm::AbortedLaunchTeardownResult>> {
             self.teardowns
                 .lock()
                 .unwrap()
@@ -2724,4 +2729,418 @@ async fn contract_j_mid_launch_cancel_defers_volume_detach_until_dying_vmm_relea
         .expect("re-attach volume on second VM after mid-launch cancel");
     assert_eq!(reattached.volume_id, vol_id_2);
     manager_2.volumes.detach_all_for_vm("sandbox-reattach-j2");
+}
+
+/// Contract K: Failed or unconfirmed split-Pod holder teardown during
+/// mid-launch cancel MUST quarantine the UID slot, pass `false` to
+/// `on_vm_cgroup_destroyed`, and RETAIN the `VolumeStore` attachment lock even
+/// when worker-local cgroup destruction succeeds.
+#[tokio::test]
+async fn contract_k_mid_launch_cancel_failed_holder_teardown_quarantines_uid_and_retains_volume_lock()
+ {
+    use crate::hosted_guest_launcher::{AbortedLaunchTeardownMap, SupervisorChild};
+    use crate::vmm::{AbortedLaunchTeardownError, AbortedLaunchTeardownResult};
+
+    struct RecordingAbortedLaunchVmm {
+        teardowns: AbortedLaunchTeardownMap,
+        cgroup_destroyed_calls: Mutex<Vec<(String, bool)>>,
+    }
+
+    #[async_trait]
+    impl VmmBackend for RecordingAbortedLaunchVmm {
+        async fn launch(&self, _spec: &VmmLaunchSpec) -> Result<VmmHandle, WorkerError> {
+            unreachable!("not used in contract k")
+        }
+        async fn stop(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn destroy(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn pause(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn resume(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn snapshot(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _snapshot_dir: &Path,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn resize(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _desired_vcpus: Option<u32>,
+            _desired_memory_mib: Option<u32>,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        async fn send_migration(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _destination: &MigrationTransportUrl,
+        ) -> Result<MigrationTransferStats, WorkerError> {
+            Ok(MigrationTransferStats {
+                bytes_transferred: 0,
+                transfer_duration_ms: 0,
+                sparse_pagemap_enabled: false,
+            })
+        }
+        async fn receive_migration(
+            &self,
+            _vm_id: &str,
+            _handle: &VmmHandle,
+            _receiver_url: &MigrationTransportUrl,
+        ) -> Result<(), WorkerError> {
+            Ok(())
+        }
+        fn verify_pagemap(&self) -> Result<bool, WorkerError> {
+            Ok(true)
+        }
+        fn on_vm_cgroup_destroyed(&self, vm_id: &str, cgroup_destroyed: bool) {
+            self.cgroup_destroyed_calls
+                .lock()
+                .unwrap()
+                .push((vm_id.to_owned(), cgroup_destroyed));
+        }
+        fn take_aborted_launch_teardown(
+            &self,
+            vm_id: &str,
+        ) -> Vec<tokio::sync::oneshot::Receiver<AbortedLaunchTeardownResult>> {
+            self.teardowns
+                .lock()
+                .unwrap()
+                .remove(vm_id)
+                .unwrap_or_default()
+        }
+    }
+
+    // Part 1: Explicit HolderTeardownFailed error and dropped-sender (unconfirmed)
+    // cases must both quarantine the UID slot and retain the VolumeStore lock.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_root = dir.path().join("state-k1");
+    let teardowns: AbortedLaunchTeardownMap = Arc::default();
+    let vmm = Arc::new(RecordingAbortedLaunchVmm {
+        teardowns: Arc::clone(&teardowns),
+        cgroup_destroyed_calls: Mutex::new(Vec::new()),
+    });
+    let cgroups = Arc::new(crate::cgroup::InMemoryCgroupManager::default());
+    let manager = MetalVmManager::new(
+        WorkerConfig {
+            node_name: "metal-split-pod-contract-k1".to_owned(),
+            state_root: state_root.clone(),
+            kernel_path: dir.path().join("vmlinux"),
+            snapshot_root: dir.path().join("snapshots-k1"),
+            total_vcpus: 16,
+            total_memory_mib: 32_768,
+            max_vms: 2,
+            uid_base: 219_000,
+        },
+        Arc::clone(&cgroups) as Arc<dyn crate::cgroup::CgroupManager>,
+        Arc::new(InMemoryNetnsManager::default()),
+        Arc::clone(&vmm) as Arc<dyn VmmBackend>,
+    )
+    .expect("manager k1");
+
+    let uid = crate::fs_guard::current_euid();
+    for (vm_id, vol_id, send_err) in [
+        ("sandbox-k1-err", "vol-k1-err", true),
+        ("sandbox-k1-drop", "vol-k1-drop", false),
+    ] {
+        manager
+            .volumes
+            .ensure_volume(&crate::volumes::EnsureVolumeRequest {
+                volume_id: vol_id.to_owned(),
+                organization_id: "org-test".to_owned(),
+                size_gib: 1,
+                source_volume_id: None,
+            })
+            .expect("ensure volume");
+        let vm_dir = state_root.join(format!("vms/{vm_id}"));
+        let other_dir = state_root.join(format!("vms/{vm_id}-other"));
+        std::fs::create_dir_all(&vm_dir).expect("vm dir");
+        std::fs::create_dir_all(&other_dir).expect("other dir");
+        manager
+            .volumes
+            .attach_for_vm(
+                vm_id,
+                &vm_dir,
+                0,
+                vol_id,
+                "org-test",
+                1,
+                "CWVOL0",
+                "/mnt/data",
+                false,
+                uid,
+                uid,
+            )
+            .expect("attach volume");
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        teardowns
+            .lock()
+            .unwrap()
+            .insert(vm_id.to_owned(), vec![done_rx]);
+
+        let cg = cgroups
+            .create(
+                vm_id,
+                VmResources {
+                    vcpus: 1,
+                    memory_mib: 1_024,
+                    disk_gib: 32,
+                },
+            )
+            .expect("create worker placeholder cgroup");
+        let uid_slot = manager.uid_pool.allocate().expect("allocate uid_slot");
+        {
+            let mut guard = ProvisioningGuard::new(&manager, vm_id.to_owned());
+            guard.slot_reserved = false;
+            guard.uid_slot = Some(uid_slot);
+            guard.cgroup = Some(cg);
+            guard.volumes_attached = true;
+        }
+
+        if send_err {
+            let _ = done_tx.send(Err(AbortedLaunchTeardownError::HolderTeardownFailed {
+                holder_vm_id: format!("holder-{vm_id}"),
+                reason: "holder socket closed".to_owned(),
+            }));
+        } else {
+            drop(done_tx);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if vmm
+                .cgroup_destroyed_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, _)| id == vm_id)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for ProvisioningGuard rollback completion for {vm_id}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(
+            vmm.cgroup_destroyed_calls
+                .lock()
+                .unwrap()
+                .contains(&(vm_id.to_owned(), false)),
+            "failed/unconfirmed teardown for {vm_id} must report false to on_vm_cgroup_destroyed"
+        );
+        assert!(
+            manager.volumes.has_attached_volumes_for_vm(vm_id),
+            "failed/unconfirmed teardown for {vm_id} must retain VolumeStore lock"
+        );
+        assert!(
+            matches!(
+                manager.volumes.attach_for_vm(
+                    &format!("{vm_id}-other"),
+                    &other_dir,
+                    0,
+                    vol_id,
+                    "org-test",
+                    1,
+                    "CWVOL0",
+                    "/mnt/data",
+                    false,
+                    uid,
+                    uid,
+                ),
+                Err(WorkerError::Conflict(_))
+            ),
+            "second VM must get Conflict when failed teardown retained VolumeStore lock for {vm_id}"
+        );
+    }
+
+    assert_eq!(
+        manager.quarantined_uid_count(),
+        2,
+        "both failed and unconfirmed teardowns must quarantine their UID slots"
+    );
+    assert!(
+        manager.uid_pool.allocate().is_err(),
+        "all UID slots are quarantined and must not be reallocated"
+    );
+
+    // Part 2: End-to-end real `SupervisorChild::drop` (Holder mode) wired into
+    // `ProvisioningGuard::drop` when the holder socket is unreachable.
+    let dir_2 = tempfile::tempdir().expect("tempdir 2");
+    let state_root_2 = dir_2.path().join("state-k2");
+    let teardowns_2: AbortedLaunchTeardownMap = Arc::default();
+    let vmm_2 = Arc::new(RecordingAbortedLaunchVmm {
+        teardowns: Arc::clone(&teardowns_2),
+        cgroup_destroyed_calls: Mutex::new(Vec::new()),
+    });
+    let cgroups_2 = Arc::new(crate::cgroup::InMemoryCgroupManager::default());
+    let unreachable_bridge = Arc::new(HolderBridge::for_test(
+        dir_2.path().join("dead-holder.sock"),
+    ));
+    let manager_2 = MetalVmManager::new(
+        WorkerConfig {
+            node_name: "metal-split-pod-contract-k2".to_owned(),
+            state_root: state_root_2.clone(),
+            kernel_path: dir_2.path().join("vmlinux"),
+            snapshot_root: dir_2.path().join("snapshots-k2"),
+            total_vcpus: 16,
+            total_memory_mib: 32_768,
+            max_vms: 1,
+            uid_base: 220_000,
+        },
+        Arc::clone(&cgroups_2) as Arc<dyn crate::cgroup::CgroupManager>,
+        Arc::new(InMemoryNetnsManager::default()),
+        Arc::clone(&vmm_2) as Arc<dyn VmmBackend>,
+    )
+    .expect("manager k2")
+    .with_holder(Arc::clone(&unreachable_bridge));
+
+    let vm_id_2 = "sandbox-k2-holder-down";
+    let vol_id_2 = "vol-k2-holder-down";
+    manager_2
+        .volumes
+        .ensure_volume(&crate::volumes::EnsureVolumeRequest {
+            volume_id: vol_id_2.to_owned(),
+            organization_id: "org-test".to_owned(),
+            size_gib: 1,
+            source_volume_id: None,
+        })
+        .expect("ensure vol k2");
+    let vm2_dir = state_root_2.join(format!("vms/{vm_id_2}"));
+    let vm2_other_dir = state_root_2.join("vms/sandbox-k2-other");
+    std::fs::create_dir_all(&vm2_dir).expect("vm2 dir");
+    std::fs::create_dir_all(&vm2_other_dir).expect("vm2 other dir");
+    manager_2
+        .volumes
+        .attach_for_vm(
+            vm_id_2,
+            &vm2_dir,
+            0,
+            vol_id_2,
+            "org-test",
+            1,
+            "CWVOL0",
+            "/mnt/data",
+            false,
+            uid,
+            uid,
+        )
+        .expect("attach vol k2");
+
+    let cg_2 = cgroups_2
+        .create(
+            vm_id_2,
+            VmResources {
+                vcpus: 1,
+                memory_mib: 1_024,
+                disk_gib: 32,
+            },
+        )
+        .expect("create worker placeholder cgroup k2");
+    let slot_2 = manager_2
+        .uid_pool
+        .allocate()
+        .expect("allocate sole uid slot k2");
+
+    // Simulate drop order on mid-launch cancel: inner `SupervisorChild` drops
+    // first (registering its failed holder teardown in `teardowns_2`), followed
+    // immediately by outer `ProvisioningGuard`.
+    {
+        let mut guard = ProvisioningGuard::new(&manager_2, vm_id_2.to_owned());
+        guard.slot_reserved = false;
+        guard.uid_slot = Some(slot_2);
+        guard.cgroup = Some(cg_2);
+        guard.volumes_attached = true;
+
+        let mut child = SupervisorChild::from_holder_for_test(
+            Arc::clone(&unreachable_bridge),
+            "holder-vm-k2".to_owned(),
+            crate::holder_client::HolderVmMetadata {
+                holder_vm_id: Some("holder-vm-k2".to_owned()),
+                holder_vm_token: "tok-k2".to_owned(),
+                supervisor_pid: 42_009,
+                supervisor_start_ticks: 1,
+                launcher_pid: None,
+                launcher_start_ticks: None,
+                cgroup_path: None,
+            },
+            None,
+            None,
+        );
+        child.arm_drop_teardown_for_test();
+        child.bind_aborted_launch_teardown(vm_id_2.to_owned(), Arc::clone(&teardowns_2), None);
+        drop(child);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if vmm_2
+            .cgroup_destroyed_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _)| id == vm_id_2)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for ProvisioningGuard rollback after failed holder SupervisorChild drop"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(
+        vmm_2
+            .cgroup_destroyed_calls
+            .lock()
+            .unwrap()
+            .contains(&(vm_id_2.to_owned(), false)),
+        "failed holder SupervisorChild drop must report false to on_vm_cgroup_destroyed"
+    );
+    assert_eq!(
+        manager_2.quarantined_uid_count(),
+        1,
+        "failed holder teardown must quarantine the sole UID slot even when worker cgroup destroy succeeds"
+    );
+    assert!(
+        manager_2.uid_pool.allocate().is_err(),
+        "quarantined UID slot must never be reallocated to another VM"
+    );
+    assert!(
+        manager_2.volumes.has_attached_volumes_for_vm(vm_id_2),
+        "failed holder teardown must retain the VolumeStore lock"
+    );
+    assert!(
+        matches!(
+            manager_2.volumes.attach_for_vm(
+                "sandbox-k2-other",
+                &vm2_other_dir,
+                0,
+                vol_id_2,
+                "org-test",
+                1,
+                "CWVOL0",
+                "/mnt/data",
+                false,
+                uid,
+                uid,
+            ),
+            Err(WorkerError::Conflict(_))
+        ),
+        "second VM must see Conflict when holder teardown failed during mid-launch cancel"
+    );
 }

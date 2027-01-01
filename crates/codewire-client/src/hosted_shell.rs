@@ -1005,4 +1005,68 @@ mod tests {
             "pre-restart tailnet handle must be discarded after a restart"
         );
     }
+
+    #[tokio::test]
+    async fn launch_and_preconnect_cancel_stops_coordinator_and_drops_tailnet_conn() {
+        use russh::keys::PrivateKey;
+        use russh::keys::ssh_key::private::Ed25519Keypair;
+
+        let key = PrivateKey::from(Ed25519Keypair::from_seed(&[19; 32]));
+        let host_key = key.public_key().to_openssh().unwrap();
+        let (conn, weak_conn, coordinator_guard, coordinator_dropped, peer) =
+            crate::tailnet_session::test_conn_and_coordinator();
+        let (client_end, _stalled_server_end) = tokio::io::duplex(4096);
+        let dialed_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let dialed_notify_tx = std::sync::Arc::clone(&dialed_notify);
+        let dialed_notify_launch = std::sync::Arc::clone(&dialed_notify);
+
+        let err = launch_and_preconnect(
+            async move {
+                // Wait until the speculative tailnet connect has spawned its
+                // coordinator task and entered the SSH handshake, then fail
+                // `launch_session` just as a real rejected or timed-out launch does.
+                dialed_notify_launch.notified().await;
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+                Err::<&'static str, _>("launch_session failed")
+            },
+            || false,
+            crate::tailnet_session::connect_with_dialer(
+                || {
+                    let host_key = host_key.clone();
+                    async move { Ok(host_key) }
+                },
+                async move {
+                    dialed_notify_tx.notify_one();
+                    Ok(crate::tailnet_session::DialedSession {
+                        stream: client_end,
+                        coordinator_task: coordinator_guard,
+                        conn,
+                        peer,
+                        environment_uuid: uuid::Uuid::new_v4(),
+                        dial_timeout: Duration::from_secs(30),
+                    })
+                },
+                |_conn, _uuid, _timeout| async { Err(anyhow::anyhow!("unexpected redial")) },
+            ),
+        )
+        .await
+        .err()
+        .expect("launch error must be returned");
+        assert_eq!(err, "launch_session failed");
+
+        tokio::time::timeout(Duration::from_secs(2), coordinator_dropped)
+            .await
+            .expect("cancelling speculative preconnect must abort the coordinator task")
+            .expect("coordinator task drop signal must fire");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while weak_conn.upgrade().is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cancelling speculative preconnect must drop Arc<Conn>"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
 }

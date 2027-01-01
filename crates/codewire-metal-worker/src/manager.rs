@@ -383,11 +383,118 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
     }
 }
 
+/// Upper bound for awaiting background aborted-launch VMM teardown confirmation
+/// in `ProvisioningGuard::drop`. Exceeds `HolderClient`'s 10 s RPC timeout for
+/// `grace_timeout_ms = Some(0)` while ensuring a wedged task fails closed
+/// (quarantining the UID slot and retaining the volume lock).
+const ABORTED_LAUNCH_TEARDOWN_WAIT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+async fn await_aborted_launch_teardowns(
+    vm_id: &str,
+    aborted_teardowns: Vec<tokio::sync::oneshot::Receiver<crate::vmm::AbortedLaunchTeardownResult>>,
+    timeout: std::time::Duration,
+) -> bool {
+    let mut all_confirmed = true;
+    for rx in aborted_teardowns {
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(err))) => {
+                all_confirmed = false;
+                tracing::error!(
+                    vm_id,
+                    error = %err,
+                    "aborted launch VMM teardown failed; quarantining UID slot and retaining volume lock"
+                );
+            }
+            Ok(Err(_)) => {
+                all_confirmed = false;
+                tracing::error!(
+                    vm_id,
+                    "aborted launch VMM teardown channel closed without confirmation; quarantining UID slot and retaining volume lock"
+                );
+            }
+            Err(_) => {
+                all_confirmed = false;
+                tracing::error!(
+                    vm_id,
+                    timeout_secs = timeout.as_secs(),
+                    "timed out waiting for aborted launch VMM teardown confirmation; quarantining UID slot and retaining volume lock"
+                );
+            }
+        }
+    }
+    all_confirmed
+}
+
+fn drain_aborted_launch_teardowns_sync(
+    vm_id: &str,
+    aborted_teardowns: Vec<tokio::sync::oneshot::Receiver<crate::vmm::AbortedLaunchTeardownResult>>,
+) -> bool {
+    let mut all_confirmed = true;
+    for mut rx in aborted_teardowns {
+        match rx.try_recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                all_confirmed = false;
+                tracing::error!(
+                    vm_id,
+                    error = %err,
+                    "synchronous aborted launch VMM teardown failed; quarantining UID slot and retaining volume lock"
+                );
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                all_confirmed = false;
+                tracing::error!(
+                    vm_id,
+                    "aborted launch VMM teardown did not complete without a Tokio runtime; quarantining UID slot and retaining volume lock"
+                );
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                all_confirmed = false;
+                tracing::error!(
+                    vm_id,
+                    "synchronous aborted launch VMM teardown channel closed without confirmation; quarantining UID slot and retaining volume lock"
+                );
+            }
+        }
+    }
+    all_confirmed
+}
+
+fn finalize_rollback_isolation_resources(
+    vm_id: &str,
+    teardown_clean: bool,
+    volumes: Option<&crate::volumes::VolumeStore>,
+    vmm: &dyn VmmBackend,
+    uid_pool: &UidPool,
+    uid_slot: Option<UidSlot>,
+) {
+    if let Some(volumes) = volumes {
+        if teardown_clean {
+            volumes.detach_all_for_vm(vm_id);
+        } else {
+            tracing::error!(
+                vm_id,
+                "retaining VolumeStore lock after unconfirmed VMM teardown so another VM cannot attach a volume still held by a live VMM"
+            );
+        }
+    }
+    vmm.on_vm_cgroup_destroyed(vm_id, teardown_clean);
+    if let Some(uid_slot) = uid_slot {
+        if teardown_clean {
+            uid_pool.release(uid_slot);
+        } else {
+            uid_pool.quarantine(uid_slot);
+        }
+    }
+}
+
 impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
     fn drop(&mut self) {
         let manager = self.manager.borrow();
         let mut deferred_teardown = false;
-        let mut sync_holder_teardown_ok = true;
+        let mut sync_vmm_teardown_confirmed = true;
         if let Some(vmm_handle) = self.launched_vmm.take() {
             let holder_teardown_id = self
                 .holder_vm_id
@@ -418,11 +525,11 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                         {
                             Ok(_) => true,
                             Err(err) => {
-                                tracing::warn!(
+                                tracing::error!(
                                     vm_id = %vm_id,
                                     holder_vm_id = %holder_teardown_id,
                                     error = %err,
-                                    "holder TeardownVm failed during provisioning rollback; quarantining UID slot"
+                                    "holder TeardownVm failed during provisioning rollback; quarantining UID slot and retaining volume lock"
                                 );
                                 false
                             }
@@ -431,9 +538,6 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                         true
                     };
                     let _ = vmm.destroy(&vm_id, &vmm_handle).await;
-                    if let Some(volumes) = volumes {
-                        volumes.detach_all_for_vm(&vm_id);
-                    }
                     let cgroup_destroyed = if let Some(cgroup) = cgroup {
                         let cgroups_bg = Arc::clone(&cgroups);
                         let cg_path = cgroup.path.clone();
@@ -456,79 +560,81 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                         true
                     };
                     let teardown_clean = holder_teardown_ok && cgroup_destroyed;
-                    vmm.on_vm_cgroup_destroyed(&vm_id, teardown_clean);
-                    if let Some(uid_slot) = uid_slot {
-                        if teardown_clean {
-                            uid_pool.release(uid_slot);
-                        } else {
-                            uid_pool.quarantine(uid_slot);
-                        }
-                    }
+                    finalize_rollback_isolation_resources(
+                        &vm_id,
+                        teardown_clean,
+                        volumes.as_deref(),
+                        vmm.as_ref(),
+                        &uid_pool,
+                        uid_slot,
+                    );
                 });
             } else if let Some(holder) = manager.holder.as_ref()
                 && let Err(err) = holder.teardown_vm(&holder_teardown_id, Some(0))
             {
-                sync_holder_teardown_ok = false;
-                tracing::warn!(
+                sync_vmm_teardown_confirmed = false;
+                tracing::error!(
                     vm_id = %self.vm_id,
                     holder_vm_id = %holder_teardown_id,
                     error = %err,
-                    "holder TeardownVm failed during provisioning rollback; quarantining UID slot"
+                    "holder TeardownVm failed during provisioning rollback; quarantining UID slot and retaining volume lock"
                 );
             }
         } else {
             let aborted_teardowns = manager.vmm.take_aborted_launch_teardown(&self.vm_id);
-            if !aborted_teardowns.is_empty()
-                && let Ok(rt) = tokio::runtime::Handle::try_current()
-            {
-                deferred_teardown = true;
-                let vmm = Arc::clone(&manager.vmm);
-                let volumes = std::mem::take(&mut self.volumes_attached)
-                    .then(|| Arc::clone(&manager.volumes));
-                let cgroups = Arc::clone(&manager.cgroups);
-                let uid_pool = Arc::clone(&manager.uid_pool);
-                let cgroup = self.cgroup.take();
-                let uid_slot = self.uid_slot.take();
-                let vm_id = self.vm_id.clone();
-                rt.spawn(async move {
-                    for rx in aborted_teardowns {
-                        // A closed sender means the background VMM teardown task
-                        // already exited and released its volume fds / flocks.
-                        let _ = rx.await;
-                    }
-                    let cgroup_destroyed = if let Some(cgroup) = cgroup {
-                        let cgroups_bg = Arc::clone(&cgroups);
-                        let cg_path = cgroup.path.clone();
-                        let vm_id_bg = vm_id.clone();
-                        tokio::task::spawn_blocking(move || match cgroups_bg.destroy(&cgroup) {
-                            Ok(()) => true,
-                            Err(err) => {
-                                tracing::error!(
-                                    vm_id = %vm_id_bg,
-                                    cgroup = %cg_path.display(),
-                                    error = %err,
-                                    "cgroup teardown failed during aborted-launch provisioning rollback; quarantining UID slot"
-                                );
-                                false
-                            }
-                        })
-                        .await
-                        .unwrap_or(false)
-                    } else {
-                        true
-                    };
-                    if let Some(volumes) = volumes {
-                        volumes.detach_all_for_vm(&vm_id);
-                    }
-                    vmm.on_vm_cgroup_destroyed(&vm_id, cgroup_destroyed);
-                    if let Some(uid_slot) = uid_slot {
-                        if cgroup_destroyed {
-                            uid_pool.release(uid_slot);
+            if !aborted_teardowns.is_empty() {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    deferred_teardown = true;
+                    let vmm = Arc::clone(&manager.vmm);
+                    let volumes = std::mem::take(&mut self.volumes_attached)
+                        .then(|| Arc::clone(&manager.volumes));
+                    let cgroups = Arc::clone(&manager.cgroups);
+                    let uid_pool = Arc::clone(&manager.uid_pool);
+                    let cgroup = self.cgroup.take();
+                    let uid_slot = self.uid_slot.take();
+                    let vm_id = self.vm_id.clone();
+                    rt.spawn(async move {
+                        let teardowns_confirmed = await_aborted_launch_teardowns(
+                            &vm_id,
+                            aborted_teardowns,
+                            ABORTED_LAUNCH_TEARDOWN_WAIT_TIMEOUT,
+                        )
+                        .await;
+                        let cgroup_destroyed = if let Some(cgroup) = cgroup {
+                            let cgroups_bg = Arc::clone(&cgroups);
+                            let cg_path = cgroup.path.clone();
+                            let vm_id_bg = vm_id.clone();
+                            tokio::task::spawn_blocking(move || match cgroups_bg.destroy(&cgroup) {
+                                Ok(()) => true,
+                                Err(err) => {
+                                    tracing::error!(
+                                        vm_id = %vm_id_bg,
+                                        cgroup = %cg_path.display(),
+                                        error = %err,
+                                        "cgroup teardown failed during aborted-launch provisioning rollback; quarantining UID slot"
+                                    );
+                                    false
+                                }
+                            })
+                            .await
+                            .unwrap_or(false)
                         } else {
-                            uid_pool.quarantine(uid_slot);
-                        }
-                    }
-                });
+                            true
+                        };
+                        let teardown_clean = teardowns_confirmed && cgroup_destroyed;
+                        finalize_rollback_isolation_resources(
+                            &vm_id,
+                            teardown_clean,
+                            volumes.as_deref(),
+                            vmm.as_ref(),
+                            &uid_pool,
+                            uid_slot,
+                        );
+                    });
+                } else {
+                    sync_vmm_teardown_confirmed =
+                        drain_aborted_launch_teardowns_sync(&self.vm_id, aborted_teardowns);
+                }
             }
         }
         if let Some((key, credit_mib)) = self.warm_standby_credit.take() {
@@ -579,20 +685,15 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
             } else {
                 true
             };
-            if self.volumes_attached {
-                manager.volumes.detach_all_for_vm(&self.vm_id);
-            }
-            let teardown_clean = sync_holder_teardown_ok && cgroup_destroyed;
-            manager
-                .vmm
-                .on_vm_cgroup_destroyed(&self.vm_id, teardown_clean);
-            if let Some(uid_slot) = self.uid_slot.take() {
-                if teardown_clean {
-                    manager.uid_pool.release(uid_slot);
-                } else {
-                    manager.uid_pool.quarantine(uid_slot);
-                }
-            }
+            let teardown_clean = sync_vmm_teardown_confirmed && cgroup_destroyed;
+            finalize_rollback_isolation_resources(
+                &self.vm_id,
+                teardown_clean,
+                self.volumes_attached.then_some(&manager.volumes),
+                manager.vmm.as_ref(),
+                &manager.uid_pool,
+                self.uid_slot.take(),
+            );
         }
         if let Some(resources) = self.capacity_reserved.take() {
             manager.release_capacity(resources.vcpus, resources.memory_mib);
@@ -7946,5 +8047,56 @@ mod tests {
             vmm.cgroup_destroyed_calls()
         );
         assert_eq!(manager.quarantined_uid_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn await_and_drain_aborted_launch_teardowns_require_explicit_ok_confirmation() {
+        use crate::vmm::AbortedLaunchTeardownError;
+
+        let (tx_ok, rx_ok) = tokio::sync::oneshot::channel();
+        let _ = tx_ok.send(Ok(()));
+        assert!(
+            await_aborted_launch_teardowns("vm-ok", vec![rx_ok], Duration::from_millis(50)).await,
+            "explicit Ok(()) must confirm teardown"
+        );
+
+        let (tx_err, rx_err) = tokio::sync::oneshot::channel();
+        let _ = tx_err.send(Err(AbortedLaunchTeardownError::HolderTeardownFailed {
+            holder_vm_id: "vm-err".to_owned(),
+            reason: "connection refused".to_owned(),
+        }));
+        assert!(
+            !await_aborted_launch_teardowns("vm-err", vec![rx_err], Duration::from_millis(50))
+                .await,
+            "explicit teardown error must fail closed"
+        );
+
+        let (tx_drop, rx_drop) = tokio::sync::oneshot::channel();
+        drop(tx_drop);
+        assert!(
+            !await_aborted_launch_teardowns("vm-drop", vec![rx_drop], Duration::from_millis(50))
+                .await,
+            "dropped sender without confirmation must fail closed"
+        );
+
+        let (_tx_hang, rx_hang) = tokio::sync::oneshot::channel();
+        assert!(
+            !await_aborted_launch_teardowns("vm-timeout", vec![rx_hang], Duration::from_millis(20))
+                .await,
+            "timed-out teardown wait must fail closed"
+        );
+
+        let (tx_sync_ok, rx_sync_ok) = tokio::sync::oneshot::channel();
+        let _ = tx_sync_ok.send(Ok(()));
+        assert!(drain_aborted_launch_teardowns_sync(
+            "vm-sync-ok",
+            vec![rx_sync_ok]
+        ));
+
+        let (_tx_sync_pending, rx_sync_pending) = tokio::sync::oneshot::channel();
+        assert!(
+            !drain_aborted_launch_teardowns_sync("vm-sync-pending", vec![rx_sync_pending]),
+            "pending receiver in sync drop must fail closed"
+        );
     }
 }

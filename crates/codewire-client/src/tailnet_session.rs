@@ -404,6 +404,7 @@ impl Drop for EnvironmentTailnet {
     fn drop(&mut self) {
         self.coordinator.abort();
         self.refused.abort();
+        self.conn.close();
     }
 }
 
@@ -475,73 +476,25 @@ impl EnvironmentTailnet {
                 .map(|response| response.public_key_openssh)
                 .context("read the environment's recorded SSH host key")
         };
-        let (recorded_host_key, dialed) = tokio::try_join!(
-            fetch_host_key(),
-            dial_tailnet_ssh(client, org_id, environment_id, surface)
-        )?;
-        let coordinator = dialed.coordinator_task;
-        let conn = dialed.conn;
-        let environment_uuid = dialed.environment_uuid;
-        let dial_timeout = dialed.dial_timeout;
-        let ssh_started = std::time::Instant::now();
-        // `codewire-netstack`'s TCP connect resolves before SYN-ACK completes,
-        // so bound the initial SSH handshake by `dial_timeout` instead of
-        // waiting for the 45 s inactivity timeout on a blackholed tunnel.
-        let ssh = match tokio::time::timeout(
-            dial_timeout,
-            connect_ssh_refreshing_rotated_host_key(
-                dialed.stream,
-                &recorded_host_key,
-                fetch_host_key,
-                || {
-                    let conn = Arc::clone(&conn);
-                    async move {
-                        crate::tailnet::dial_tailnet_ssh_tcp(&conn, environment_uuid, dial_timeout)
-                            .await
-                    }
-                },
-            ),
+        let dial = async {
+            let dialed = dial_tailnet_ssh(client, org_id, environment_id, surface).await?;
+            Ok(DialedSession {
+                stream: dialed.stream,
+                coordinator_task: dialed.coordinator_task,
+                conn: dialed.conn,
+                peer: dialed.peer,
+                environment_uuid: dialed.environment_uuid,
+                dial_timeout: dialed.dial_timeout,
+            })
+        };
+        connect_with_dialer(
+            fetch_host_key,
+            dial,
+            |conn, environment_uuid, dial_timeout| async move {
+                crate::tailnet::dial_tailnet_ssh_tcp(&conn, environment_uuid, dial_timeout).await
+            },
         )
         .await
-        {
-            Ok(Ok(ssh)) => Arc::new(ssh),
-            Ok(Err(error)) => {
-                coordinator.abort();
-                return Err(error);
-            }
-            Err(_) => {
-                coordinator.abort();
-                return Err(anyhow!(
-                    "SSH handshake with the environment timed out after {}",
-                    crate::tailnet::humantime(dial_timeout)
-                ));
-            }
-        };
-        crate::tailnet::debug_phase("ssh_connect", ssh_started);
-        let refusal = Arc::new(std::sync::OnceLock::new());
-        let coordinator_abort = coordinator.abort_handle();
-        let refused = tokio::spawn({
-            let ssh = Arc::clone(&ssh);
-            let refusal = Arc::clone(&refusal);
-            async move {
-                if let Ok(error) = coordinator.await
-                    && let Some(refused) = error.into_refusal()
-                {
-                    // This task is the cell's only writer, so it is empty here.
-                    let _ = refusal.set(refused);
-                }
-                ssh.close(REFUSED_CLOSE_LIMIT).await;
-            }
-        });
-        Ok(Self {
-            ssh,
-            conn,
-            peer: dialed.peer,
-            derp_forced: std::env::var_os("CW_DERP_ONLY").is_some(),
-            coordinator: coordinator_abort,
-            refused,
-            refusal,
-        })
     }
 
     /// Whether the connection has ended, or the coordinator refused this
@@ -856,6 +809,88 @@ fn is_unknown_server_key(error: &anyhow::Error) -> bool {
     })
 }
 
+pub(crate) struct DialedSession<S> {
+    pub(crate) stream: S,
+    pub(crate) coordinator_task: crate::tailnet::CoordinatorTaskGuard,
+    pub(crate) conn: Arc<Conn>,
+    pub(crate) peer: Node,
+    pub(crate) environment_uuid: uuid::Uuid,
+    pub(crate) dial_timeout: Duration,
+}
+
+pub(crate) async fn connect_with_dialer<S, FKey, KeyFut, FDial, FRedial, RedialFut>(
+    fetch_host_key: FKey,
+    dial: FDial,
+    mut redial: FRedial,
+) -> anyhow::Result<EnvironmentTailnet>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    FKey: Fn() -> KeyFut,
+    KeyFut: std::future::Future<Output = anyhow::Result<String>>,
+    FDial: std::future::Future<Output = anyhow::Result<DialedSession<S>>>,
+    FRedial: FnMut(Arc<Conn>, uuid::Uuid, Duration) -> RedialFut,
+    RedialFut: std::future::Future<Output = anyhow::Result<S>>,
+{
+    let (recorded_host_key, dialed) = tokio::try_join!(fetch_host_key(), dial)?;
+    let coordinator = dialed.coordinator_task;
+    let conn = dialed.conn;
+    let environment_uuid = dialed.environment_uuid;
+    let dial_timeout = dialed.dial_timeout;
+    let ssh_started = std::time::Instant::now();
+    // `codewire-netstack`'s TCP connect resolves before SYN-ACK completes,
+    // so bound the initial SSH handshake by `dial_timeout` instead of
+    // waiting for the 45 s inactivity timeout on a blackholed tunnel.
+    // `coordinator` stays wrapped in `CoordinatorTaskGuard` across this
+    // `.await` so future cancellation, handshake failure, or timeout aborts
+    // the coordinator task and closes `conn` immediately.
+    let ssh = match tokio::time::timeout(
+        dial_timeout,
+        connect_ssh_refreshing_rotated_host_key(
+            dialed.stream,
+            &recorded_host_key,
+            fetch_host_key,
+            || redial(Arc::clone(&conn), environment_uuid, dial_timeout),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(ssh)) => Arc::new(ssh),
+        Ok(Err(error)) => return Err(error),
+        Err(_) => {
+            return Err(anyhow!(
+                "SSH handshake with the environment timed out after {}",
+                crate::tailnet::humantime(dial_timeout)
+            ));
+        }
+    };
+    crate::tailnet::debug_phase("ssh_connect", ssh_started);
+    let coordinator = coordinator.into_handle();
+    let refusal = Arc::new(std::sync::OnceLock::new());
+    let coordinator_abort = coordinator.abort_handle();
+    let refused = tokio::spawn({
+        let ssh = Arc::clone(&ssh);
+        let refusal = Arc::clone(&refusal);
+        async move {
+            if let Ok(error) = coordinator.await
+                && let Some(refused) = error.into_refusal()
+            {
+                // This task is the cell's only writer, so it is empty here.
+                let _ = refusal.set(refused);
+            }
+            ssh.close(REFUSED_CLOSE_LIMIT).await;
+        }
+    });
+    Ok(EnvironmentTailnet {
+        ssh,
+        conn,
+        peer: dialed.peer,
+        derp_forced: std::env::var_os("CW_DERP_ONLY").is_some(),
+        coordinator: coordinator_abort,
+        refused,
+        refusal,
+    })
+}
+
 /// Accepts only the host key the platform recorded for the environment.
 struct RecordedHostKey {
     expected: PublicKey,
@@ -884,6 +919,63 @@ mod attach_tests;
 #[cfg(test)]
 #[path = "tailnet_ssh_flush_tests.rs"]
 mod flush_tests;
+
+#[cfg(test)]
+pub(crate) fn test_conn_and_coordinator() -> (
+    Arc<Conn>,
+    std::sync::Weak<Conn>,
+    crate::tailnet::CoordinatorTaskGuard,
+    tokio::sync::oneshot::Receiver<()>,
+    Node,
+) {
+    use codewire_tailnet::conn::{Options as ConnOptions, Transport};
+    use codewire_tailnet::node::{DiscoPublic, NodePublic, prefix_from_uuid};
+    use tokio::sync::mpsc;
+
+    let client_id = uuid::Uuid::new_v4();
+    let peer_id = uuid::Uuid::new_v4();
+    let mut opts = ConnOptions::new(client_id);
+    opts.addresses = vec![prefix_from_uuid(&client_id)];
+    let (to_tx, _to_rx) = mpsc::unbounded_channel();
+    let (_from_tx, from_rx) = mpsc::unbounded_channel();
+    let transport = Transport {
+        to_transport: to_tx,
+        from_transport: from_rx,
+        peer_updates: None,
+        path_probe: None,
+        local_endpoint_updates: None,
+    };
+    let conn = Arc::new(Conn::new(opts, transport).expect("create test Conn"));
+    let weak_conn = Arc::downgrade(&conn);
+
+    struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+    let task_conn = Arc::clone(&conn);
+    let coordinator_handle = tokio::spawn(async move {
+        let _drop_signal = DropSignal(Some(dropped_tx));
+        let _held_conn = task_conn;
+        std::future::pending::<crate::coordinator::Error>().await
+    });
+    let coordinator_guard = crate::tailnet::CoordinatorTaskGuard::new(coordinator_handle, &conn);
+    let peer = Node {
+        id: peer_id,
+        as_of: time::OffsetDateTime::now_utc(),
+        key: NodePublic::from_raw([1; 32]),
+        disco_key: DiscoPublic::from_raw([2; 32]),
+        preferred_derp: 1,
+        derp_latency: None,
+        addresses: vec![prefix_from_uuid(&peer_id)],
+        endpoints: Vec::new(),
+    };
+    (conn, weak_conn, coordinator_guard, dropped_rx, peer)
+}
 
 #[cfg(test)]
 mod tests {
@@ -1185,5 +1277,134 @@ mod tests {
         .unwrap();
         assert_eq!(report.path, TailnetPath::DirectUdp);
         assert_eq!(started.elapsed(), DIRECT_WAIT_POLL_INTERVAL);
+    }
+
+    #[tokio::test]
+    async fn cancelled_connect_during_ssh_handshake_aborts_coordinator_and_drops_conn() {
+        let key = PrivateKey::from(Ed25519Keypair::from_seed(&[11; 32]));
+        let host_key = key.public_key().to_openssh().unwrap();
+        let (conn, weak_conn, coordinator_guard, coordinator_dropped, peer) =
+            test_conn_and_coordinator();
+        let (client_end, _stalled_server_end) = tokio::io::duplex(4096);
+        let ssh_phase_entered = Arc::new(tokio::sync::Notify::new());
+        let ssh_phase_entered_tx = Arc::clone(&ssh_phase_entered);
+
+        let connect_fut = connect_with_dialer(
+            || {
+                let host_key = host_key.clone();
+                async move { Ok(host_key) }
+            },
+            async move {
+                ssh_phase_entered_tx.notify_one();
+                Ok(DialedSession {
+                    stream: client_end,
+                    coordinator_task: coordinator_guard,
+                    conn,
+                    peer,
+                    environment_uuid: uuid::Uuid::new_v4(),
+                    dial_timeout: Duration::from_secs(30),
+                })
+            },
+            |_conn, _uuid, _timeout| async { Err(anyhow!("unexpected redial")) },
+        );
+
+        let mut connect_fut = Box::pin(connect_fut);
+        tokio::select! {
+            _ = &mut connect_fut => panic!("stalled SSH handshake should not complete"),
+            _ = async {
+                ssh_phase_entered.notified().await;
+                // Yield so `connect_with_dialer` advances past `try_join!` into the SSH handshake.
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+            } => {}
+        }
+        // Cancel the speculative connect future mid-SSH handshake.
+        drop(connect_fut);
+
+        tokio::time::timeout(Duration::from_secs(2), coordinator_dropped)
+            .await
+            .expect("coordinator task must stop promptly when connect future is cancelled")
+            .expect("coordinator drop signal must fire");
+
+        // Wait briefly for the aborted coordinator task to release its Arc<Conn>.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while weak_conn.upgrade().is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Arc<Conn> must be dropped after cancelled connect"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_failed_host_key_after_dial_aborts_coordinator_and_drops_conn() {
+        for fail_host_key in [false, true] {
+            let (conn, weak_conn, coordinator_guard, coordinator_dropped, peer) =
+                test_conn_and_coordinator();
+            let (client_end, _stalled_server_end) = tokio::io::duplex(4096);
+            let dial_done = Arc::new(tokio::sync::Notify::new());
+            let dial_done_tx = Arc::clone(&dial_done);
+            let dial_done_key = Arc::clone(&dial_done);
+
+            let connect_fut = connect_with_dialer(
+                move || {
+                    let dial_done_key = Arc::clone(&dial_done_key);
+                    async move {
+                        dial_done_key.notified().await;
+                        if fail_host_key {
+                            Err(anyhow!("host key fetch failed"))
+                        } else {
+                            std::future::pending::<anyhow::Result<String>>().await
+                        }
+                    }
+                },
+                async move {
+                    dial_done_tx.notify_waiters();
+                    Ok(DialedSession {
+                        stream: client_end,
+                        coordinator_task: coordinator_guard,
+                        conn,
+                        peer,
+                        environment_uuid: uuid::Uuid::new_v4(),
+                        dial_timeout: Duration::from_secs(30),
+                    })
+                },
+                |_conn, _uuid, _timeout| async { Err(anyhow!("unexpected redial")) },
+            );
+
+            if fail_host_key {
+                let err = connect_fut
+                    .await
+                    .err()
+                    .expect("host key error must fail connect");
+                assert!(err.to_string().contains("host key fetch failed"));
+            } else {
+                let mut connect_fut = Box::pin(connect_fut);
+                tokio::select! {
+                    _ = &mut connect_fut => panic!("pending host key should not complete"),
+                    _ = async {
+                        dial_done.notified().await;
+                        tokio::task::yield_now().await;
+                        tokio::task::yield_now().await;
+                    } => {}
+                }
+                drop(connect_fut);
+            }
+
+            tokio::time::timeout(Duration::from_secs(2), coordinator_dropped)
+                .await
+                .expect("coordinator task must stop after dial drop")
+                .expect("coordinator drop signal must fire");
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while weak_conn.upgrade().is_some() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "Arc<Conn> must be dropped (fail_host_key={fail_host_key})"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
     }
 }

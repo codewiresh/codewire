@@ -98,8 +98,10 @@ pub async fn pipe_shell_stdio(
 /// the lifetime of the connection.
 pub struct TailnetConnection {
     stream: Option<codewire_tailnet::netstack::TcpStream>,
+    // Drop `_coordinator_task` before `_conn` so the guard aborts the
+    // coordinator task and closes the `Conn` immediately on drop.
+    _coordinator_task: CoordinatorTaskGuard,
     _conn: Arc<Conn>,
-    coordinator_task: tokio::task::JoinHandle<crate::coordinator::Error>,
 }
 
 impl TailnetConnection {
@@ -109,12 +111,6 @@ impl TailnetConnection {
     pub async fn pipe_stdio(mut self) -> anyhow::Result<()> {
         let stream = self.stream.take().expect("tailnet stream present");
         pipe_stream_stdio(stream).await
-    }
-}
-
-impl Drop for TailnetConnection {
-    fn drop(&mut self) {
-        self.coordinator_task.abort();
     }
 }
 
@@ -132,8 +128,8 @@ async fn connect_tailnet_ssh(
     .await?;
     Ok(TailnetConnection {
         stream: Some(dialed.stream),
+        _coordinator_task: dialed.coordinator_task,
         _conn: dialed.conn,
-        coordinator_task: dialed.coordinator_task,
     })
 }
 
@@ -141,6 +137,10 @@ async fn connect_tailnet_ssh(
 /// the tailnet it rides.
 pub(crate) struct DialedTailnetSsh {
     pub(crate) stream: codewire_tailnet::netstack::TcpStream,
+    // Keep the coordinator task guarded until the caller explicitly hands it
+    // off to a live `EnvironmentTailnet` or `TailnetConnection`, so cancelling
+    // or failing mid-connect aborts the coordinator task and closes `conn`.
+    pub(crate) coordinator_task: CoordinatorTaskGuard,
     pub(crate) conn: Arc<Conn>,
     /// Read by `tailnet_session` for the live path.
     #[cfg_attr(not(feature = "tailnet-session"), allow(dead_code))]
@@ -149,7 +149,6 @@ pub(crate) struct DialedTailnetSsh {
     pub(crate) environment_uuid: Uuid,
     #[cfg_attr(not(feature = "tailnet-session"), allow(dead_code))]
     pub(crate) dial_timeout: Duration,
-    pub(crate) coordinator_task: tokio::task::JoinHandle<crate::coordinator::Error>,
 }
 
 /// Opens a fresh TCP stream to the environment daemon's SSH port (`:22`) over
@@ -220,11 +219,11 @@ pub(crate) async fn dial_tailnet_ssh(
 
     Ok(DialedTailnetSsh {
         stream,
+        coordinator_task: session.coordinator_task,
         conn: session.conn,
         peer: session.peer,
         environment_uuid: session.environment_uuid,
         dial_timeout,
-        coordinator_task: session.coordinator_task.into_handle(),
     })
 }
 
@@ -306,15 +305,25 @@ fn native_shell_start(
     }
 }
 
-struct CoordinatorTaskGuard(Option<tokio::task::JoinHandle<crate::coordinator::Error>>);
+pub(crate) struct CoordinatorTaskGuard {
+    handle: Option<tokio::task::JoinHandle<crate::coordinator::Error>>,
+    conn: std::sync::Weak<Conn>,
+}
 
 impl CoordinatorTaskGuard {
-    fn new(handle: tokio::task::JoinHandle<crate::coordinator::Error>) -> Self {
-        Self(Some(handle))
+    pub(crate) fn new(
+        handle: tokio::task::JoinHandle<crate::coordinator::Error>,
+        conn: &Arc<Conn>,
+    ) -> Self {
+        Self {
+            handle: Some(handle),
+            conn: Arc::downgrade(conn),
+        }
     }
 
-    fn into_handle(mut self) -> tokio::task::JoinHandle<crate::coordinator::Error> {
-        self.0
+    #[cfg_attr(not(feature = "tailnet-session"), allow(dead_code))]
+    pub(crate) fn into_handle(mut self) -> tokio::task::JoinHandle<crate::coordinator::Error> {
+        self.handle
             .take()
             .expect("coordinator task handle taken more than once")
     }
@@ -322,8 +331,11 @@ impl CoordinatorTaskGuard {
 
 impl Drop for CoordinatorTaskGuard {
     fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
+        if let Some(handle) = self.handle.take() {
             handle.abort();
+            if let Some(conn) = self.conn.upgrade() {
+                conn.close();
+            }
         }
     }
 }
@@ -506,18 +518,21 @@ async fn connect_tailnet_session(
     let phase = Instant::now();
 
     let (target_peer, target_peer_rx) = watch::channel(None::<Node>);
-    let coordinator_task = CoordinatorTaskGuard::new(spawn_coordinator_task(
-        CoordinatorTask {
-            conn: conn.clone(),
-            client: client.clone(),
-            identity,
-            setup_timeout: peer_timeout,
-            environment_uuid,
-            target_peer,
-            suppress_peer_direct_udp,
-        },
-        coordinator,
-    ));
+    let coordinator_task = CoordinatorTaskGuard::new(
+        spawn_coordinator_task(
+            CoordinatorTask {
+                conn: conn.clone(),
+                client: client.clone(),
+                identity,
+                setup_timeout: peer_timeout,
+                environment_uuid,
+                target_peer,
+                suppress_peer_direct_udp,
+            },
+            coordinator,
+        ),
+        &conn,
+    );
 
     let peer = wait_for_target_peer(target_peer_rx, peer_timeout)
         .await

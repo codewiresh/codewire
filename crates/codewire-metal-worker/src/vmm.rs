@@ -1165,13 +1165,14 @@ pub trait VmmBackend: Send + Sync {
 
     /// Take any async teardown completion handles registered when an
     /// uncommitted `launch()` for `vm_id` was cancelled before returning a
-    /// `VmmHandle`. `ProvisioningGuard::drop` awaits these before releasing
-    /// `VolumeStore` locks or recycling UID slots so an immediate re-attach
-    /// never collides with a dying VMM's open volume `flock`.
+    /// `VmmHandle`. `ProvisioningGuard::drop` awaits these and only releases
+    /// `VolumeStore` locks or recycles UID slots when every receiver confirms
+    /// `Ok(())`, preventing a live VMM from colliding with another VM on the
+    /// same volume or UID.
     fn take_aborted_launch_teardown(
         &self,
         _vm_id: &str,
-    ) -> Vec<tokio::sync::oneshot::Receiver<()>> {
+    ) -> Vec<tokio::sync::oneshot::Receiver<AbortedLaunchTeardownResult>> {
         Vec::new()
     }
 
@@ -1193,6 +1194,29 @@ pub trait VmmBackend: Send + Sync {
         false
     }
 }
+
+/// Outcome of an uncommitted VMM teardown triggered by mid-`launch()` future
+/// cancellation.
+///
+/// Callers (`ProvisioningGuard::drop`) must only release the VM's UID slot and
+/// detach its persistent `VolumeStore` locks once every registered teardown
+/// confirms `Ok(())`. Any error, timeout, or dropped sender leaves VMM liveness
+/// unproven and must quarantine the UID slot and retain the volume lock.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AbortedLaunchTeardownError {
+    #[error("holder TeardownVm failed for {holder_vm_id}: {reason}")]
+    HolderTeardownFailed {
+        holder_vm_id: String,
+        reason: String,
+    },
+    #[error("direct VMM child reap failed: {reason}")]
+    DirectChildReapFailed { reason: String },
+    #[error("standby cgroup teardown failed for {cgroup_path}: {reason}")]
+    StandbyCgroupFailed { cgroup_path: String, reason: String },
+}
+
+/// Result delivered over the aborted-launch teardown completion channel.
+pub type AbortedLaunchTeardownResult = Result<(), AbortedLaunchTeardownError>;
 
 /// Real Linux Cloud Hypervisor `v55.0` backend using `codewire-confinement`.
 #[derive(Debug)]
