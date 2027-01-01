@@ -115,6 +115,28 @@ class Context(unittest.TestCase):
             context.assemble(self.runtime, self.cw, self.output)
         self.assertEqual(list(self.output.iterdir()), [])
 
+    def test_optional_wirevm_is_staged_executable_0500(self):
+        wirevm_bytes = fixture.executable("x86_64-unknown-linux-musl", tag=b"wirevm")
+        wirevm_digest = hashlib.sha256(wirevm_bytes).hexdigest()
+        document = json.loads((self.runtime / release.LOCAL_RUNTIME_NAME).read_bytes())
+        document["targets"]["linux-x86_64"]["lock"]["wirevm"] = {
+            "path": "wirevm",
+            "size": len(wirevm_bytes),
+            "sha256": wirevm_digest,
+            "architecture": "x86_64",
+            "version": "v0.4.0",
+        }
+        shutil.rmtree(self.base / "dist")
+        files = dict(self.files)
+        files[wirevm_digest] = wirevm_bytes
+        fixture.write_local_runtime(self.base / "dist", release.canonical(document), files)
+        self.assertEqual(context.assemble(self.runtime, self.cw, self.output), fixture.REVISION)
+        staged = self.output / "runtime/artifacts/wirevm"
+        self.assertEqual(staged.read_bytes(), wirevm_bytes)
+        self.assertEqual(stat.S_IMODE(staged.lstat().st_mode), 0o500)
+        staged_lock = json.loads((self.output / "runtime/artifacts.lock").read_bytes())
+        self.assertEqual(staged_lock["wirevm"]["sha256"], wirevm_digest)
+
 
 class DiskLine(unittest.TestCase):
     DISK_REF = "registry.example.com/codewire/workspace-disk@sha256:" + "1" * 64

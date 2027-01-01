@@ -34,7 +34,7 @@ PINS = ROOT / "scripts/ci/release/local-runtime-sources.json"
 SCHEMA = "codewire.local-runtime-sources/v1"
 SIDES = {
     "linux": ("busybox", "busybox-alpine-build", "runc", "libseccomp", "libpathrs", "linux"),
-    "linux-host": ("cloud-hypervisor", "virtiofsd"),
+    "linux-host": ("cloud-hypervisor", "virtiofsd", "wirevm"),
     "macos": ("e2fsprogs", "git"),
 }
 PIN_SECTIONS = {"schema", "kernel_builder", "kernel_bc", "guest_root_builder", "initramfs_inputs",
@@ -47,6 +47,7 @@ LINUX_RUNTIME = {
     "cloud_hypervisor": "v55.0",
     "igvm_stage0": "oak-stage0-84600929-codewire1",
     "virtiofsd": "v1.14.0",
+    "wirevm": "v0.4.0",
 }
 TIMEOUT = 120
 

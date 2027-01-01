@@ -1812,7 +1812,7 @@ class SourcesTest(unittest.TestCase):
     def test_pins_are_exact_and_agree_with_the_mac_tools(self):
         pins = sources.load_pins()
         self.assertEqual(set(pins["sources"]), {name for names in sources.SIDES.values() for name in names})
-        self.assertEqual(sources.SIDES["linux-host"], ("cloud-hypervisor", "virtiofsd"))
+        self.assertEqual(sources.SIDES["linux-host"], ("cloud-hypervisor", "virtiofsd", "wirevm"))
         for tool, name in (("macos-ext4-tool", "e2fsprogs"), ("macos-git-tool", "git")):
             module = load_tool(tool)
             self.assertEqual((pins["sources"][name]["url"], pins["sources"][name]["sha256"],
@@ -1869,8 +1869,16 @@ class SourcesTest(unittest.TestCase):
         self.assertEqual(host["virtiofsd"]["member"], "target/x86_64-unknown-linux-musl/release/virtiofsd")
         self.assertTrue(host["virtiofsd"]["url"].startswith("https://gitlab.com/-/project/21523468/uploads/"))
         self.assertEqual(host["virtiofsd"]["release"], "https://gitlab.com/virtio-fs/virtiofsd/-/releases/v1.14.0")
+        self.assertEqual(host["wirevm"]["version"], "v0.4.0")
+        self.assertEqual(host["wirevm"]["url"],
+                         "https://github.com/noeljackson/wirevm/releases/download/v0.4.0/wirevm-x86_64-linux")
+        self.assertEqual(host["wirevm"]["release"], "https://github.com/noeljackson/wirevm/releases/tag/v0.4.0")
+        self.assertEqual(host["wirevm"]["size"], 2903136)
+        self.assertEqual(host["wirevm"]["sha256"],
+                         "7e958121fa884a29831ba68a4b47a764f080a5776eabfc25f2313a77e2bdeed1")
         # Each host program's source is a component of the Linux target.
-        for name, source in (("cloud_hypervisor", "cloud-hypervisor"), ("virtiofsd", "virtiofsd")):
+        for name, source in (("cloud_hypervisor", "cloud-hypervisor"), ("virtiofsd", "virtiofsd"),
+                             ("wirevm", "wirevm")):
             self.assertEqual("v" + pins["sources"][source]["version"], host[name]["version"])
 
     def test_the_kernel_builder_installs_the_recorded_toolchains(self):
@@ -1897,6 +1905,8 @@ class SourcesTest(unittest.TestCase):
              .__setitem__("version", "v52.0")),
             ("an unpinned virtiofsd member", lambda pins: pins["linux_runtime"]["virtiofsd"].pop("member_sha256")),
             ("an unsized Cloud Hypervisor", lambda pins: pins["linux_runtime"]["cloud_hypervisor"].pop("size")),
+            ("another wirevm release", lambda pins: pins["linux_runtime"]["wirevm"].__setitem__("version", "v0.2.0")),
+            ("an unsized wirevm", lambda pins: pins["linux_runtime"]["wirevm"].pop("size")),
             ("plain HTTP", lambda pins: pins["linux_runtime"]["virtiofsd"].__setitem__("url", "http://gitlab.com/x")),
             ("an unpinned zig", lambda pins: pins["cw_runtime_builder"]["zig"].pop("sha256")),
             ("a host source on no side", lambda pins: pins["sources"].__setitem__("qemu", pins["sources"]["runc"])),
@@ -2031,9 +2041,9 @@ class SourcesTest(unittest.TestCase):
         host = sources.fetch_side("linux-host", self.base / "linux-host", None, pins, fetch)
         mac = sources.fetch_side("macos", self.base / "macos", None, pins, fetch)
         self.assertEqual([component["name"] for component in linux], list(sources.SIDES["linux"]))
-        self.assertEqual([component["name"] for component in host], ["cloud-hypervisor", "virtiofsd"])
+        self.assertEqual([component["name"] for component in host], ["cloud-hypervisor", "virtiofsd", "wirevm"])
         self.assertEqual([component["file"] for component in host],
-                         ["cloud-hypervisor.tar.gz", "virtiofsd.tar.gz"])
+                         ["cloud-hypervisor.tar.gz", "virtiofsd.tar.gz", "wirevm.tar.gz"])
         self.assertEqual(host[1]["license"], "Apache-2.0 AND BSD-3-Clause")
         self.assertEqual([component["name"] for component in mac], ["e2fsprogs", "git"])
         listed = json.loads((self.base / "linux/components.json").read_bytes())

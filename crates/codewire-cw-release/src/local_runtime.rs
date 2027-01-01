@@ -261,6 +261,12 @@ fn present<'de, D: serde::Deserializer<'de>>(
     Spec::deserialize(deserializer).map(Some)
 }
 
+fn present_versioned<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<VersionedSpec>, D::Error> {
+    VersionedSpec::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Git {
@@ -275,6 +281,10 @@ struct LinuxLock {
     cloud_hypervisor: VersionedSpec,
     #[serde(default)]
     virtiofsd: Option<VersionedSpec>,
+    /// Optional pure-Zig `wirevm` VMM binary staged alongside Cloud Hypervisor
+    /// for per-VM opt-in. Omitted when absent; explicit `null` is rejected.
+    #[serde(default, deserialize_with = "present_versioned")]
+    wirevm: Option<VersionedSpec>,
     kernel: Spec,
     initramfs: Spec,
     /// Optional IGVM firmware image (`stage0.igvm`) for confidential AMD
@@ -389,6 +399,17 @@ impl TargetLock {
                         virtiofsd.size,
                         virtiofsd.sha256.as_str(),
                         virtiofsd.architecture.as_str(),
+                    ));
+                }
+                if let Some(wirevm) = &lock.wirevm {
+                    if wirevm.version.is_empty() || wirevm.version.len() > MAX_TEXT {
+                        return Err(ReleaseError::Invalid("local runtime lock"));
+                    }
+                    specs.push((
+                        wirevm.path.as_str(),
+                        wirevm.size,
+                        wirevm.sha256.as_str(),
+                        wirevm.architecture.as_str(),
                     ));
                 }
                 if let Some(igvm) = &lock.igvm {

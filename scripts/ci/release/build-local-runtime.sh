@@ -653,6 +653,7 @@ linux() {
       "$work/buildigvm.tar.gz"
   fi
   fetch "$(pin linux_runtime virtiofsd url)" "$(pin linux_runtime virtiofsd sha256)" "$work/virtiofsd.zip"
+  fetch "$(pin linux_runtime wirevm url)" "$(pin linux_runtime wirevm sha256)" "$work/wirevm"
   python3 "$release_dir/local_runtime_sources.py" fetch --side linux-host --output "$work/host-sources"
   local guest
   for guest in aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
@@ -703,6 +704,7 @@ linux() {
     --initramfs "$work/initramfs-x86_64.cpio" \
     --igvm "$work/igvm-stage0-x86_64/stage0.igvm" \
     --cloud-hypervisor "$work/cloud-hypervisor-x86_64/cloud-hypervisor" --virtiofsd-zip "$work/virtiofsd.zip" \
+    --wirevm "$work/wirevm" \
     --cw-runtime "$work/cw-runtime-x86_64" \
     --components "$output/sources" --components "$work/host-sources" \
     --source-revision "$source_sha" --output "$output/linux-x86_64"

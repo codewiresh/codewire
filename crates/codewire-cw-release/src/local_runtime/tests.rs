@@ -412,3 +412,50 @@ fn linux_lock_accepts_optional_igvm_and_rejects_explicit_null() {
     value["targets"]["linux-x86_64"]["lock"]["igvm"] = json!(null);
     assert!(decode(&value).is_err());
 }
+
+#[test]
+fn linux_lock_accepts_optional_wirevm_and_rejects_explicit_null() {
+    let mut value = json!({
+        "schema": LOCAL_RUNTIME_SCHEMA,
+        "source_revision": "0".repeat(40),
+        "targets": {
+            "linux-x86_64": {
+                "lock": {
+                    "schema_version": 1,
+                    "cloud_hypervisor": {
+                        "path": "cloud-hypervisor",
+                        "size": 100,
+                        "sha256": digest(1),
+                        "architecture": "x86_64",
+                        "version": "v55.0",
+                    },
+                    "wirevm": {
+                        "path": "wirevm",
+                        "size": 150,
+                        "sha256": digest(5),
+                        "architecture": "x86_64",
+                        "version": "v0.4.0",
+                    },
+                    "kernel": {
+                        "path": "kernel",
+                        "size": 200,
+                        "sha256": digest(2),
+                        "architecture": "x86_64",
+                    },
+                    "initramfs": {
+                        "path": "initramfs",
+                        "size": 300,
+                        "sha256": digest(3),
+                        "architecture": "x86_64",
+                    },
+                },
+            },
+        },
+    });
+    let document = decode(&value).unwrap();
+    assert_eq!(document.blobs().len(), 4);
+    assert!(document.blobs().iter().any(|blob| blob.sha256 == digest(5)));
+
+    value["targets"]["linux-x86_64"]["lock"]["wirevm"] = json!(null);
+    assert!(decode(&value).is_err());
+}

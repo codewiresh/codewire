@@ -58,6 +58,7 @@ ZIP_LIMIT = 64 * 1024 * 1024
 # Lock key and installed file name; cw installs executables 0500 and data 0400
 # (crates/codewire-local-vmm/src/artifact.rs).
 EXECUTABLES = (("cloud_hypervisor", "cloud-hypervisor"), ("virtiofsd", "virtiofsd"))
+OPTIONAL_EXECUTABLES = (("wirevm", "wirevm"),)
 DATA = (("kernel", "kernel"), ("initramfs", "initramfs"))
 OPTIONAL_DATA = (("igvm", "stage0.igvm"),)
 GUEST_ROOT_HINT = ("build it with scripts/ci/release/build-runtime-guest-root.sh --target "
@@ -146,6 +147,15 @@ def virtiofsd(path: Path, pin: dict) -> bytes:
     require(len(data) == pin["member_size"] and release.sha256(data) == pin["member_sha256"],
             "the virtiofsd archive's %s differs from its pin" % pin["member"])
     static_elf(data, CW_TARGET, "virtiofsd")
+    return data
+
+
+def wirevm(path: Path, pin: dict) -> bytes:
+    """The pinned static wirevm executable."""
+    data = read_input(path, release.MAX_OBJECT, "wirevm")
+    require(len(data) == pin["size"] and release.sha256(data) == pin["sha256"],
+            "%s is not the pinned wirevm %s (%s)" % (path, pin["version"], pin["url"]))
+    static_elf(data, CW_TARGET, "wirevm")
     return data
 
 
@@ -286,7 +296,8 @@ def put(output: Path, data: bytes) -> dict:
 
 
 def pack(kernel: Path, initramfs: Path, cloud_hypervisor_path: Path, virtiofsd_zip: Path, cw_runtime: Path,
-         output: Path, revision: str = "", components=(), pins=None, igvm: Path | None = None) -> bytes:
+         output: Path, revision: str = "", components=(), pins=None, igvm: Path | None = None,
+         wirevm_path: Path | None = None) -> bytes:
     """Write the linux-x86_64 runtime directory into a new `output`."""
     pins = pins or sources.load_pins()
     host = pins["linux_runtime"]
@@ -296,6 +307,10 @@ def pack(kernel: Path, initramfs: Path, cloud_hypervisor_path: Path, virtiofsd_z
         raise PackError(str(error)) from None
     executables = {"cloud_hypervisor": cloud_hypervisor(cloud_hypervisor_path, host["cloud_hypervisor"]),
                    "virtiofsd": virtiofsd(virtiofsd_zip, host["virtiofsd"])}
+    optional_executables = ()
+    if wirevm_path is not None:
+        executables["wirevm"] = wirevm(wirevm_path, host["wirevm"])
+        optional_executables = OPTIONAL_EXECUTABLES
     data = {"kernel": check_kernel(kernel), "initramfs": check_initramfs(initramfs)}
     optional_data = ()
     if igvm is not None:
@@ -307,7 +322,7 @@ def pack(kernel: Path, initramfs: Path, cloud_hypervisor_path: Path, virtiofsd_z
     require(not os.path.lexists(output), "%s already exists; pack into a new directory" % output)
     output.mkdir(mode=0o700)
     lock = {"schema_version": 1}
-    for key, name in EXECUTABLES:
+    for key, name in EXECUTABLES + optional_executables:
         lock[key] = {"path": name, "architecture": ARCHITECTURE, "version": host[key]["version"],
                      **put(output, executables[key])}
     for key, name in DATA + optional_data:
@@ -324,7 +339,7 @@ def pack(kernel: Path, initramfs: Path, cloud_hypervisor_path: Path, virtiofsd_z
     except release.ReleaseError as error:
         raise PackError("the packed runtime does not verify: %s" % error) from None
     require(loaded is not None and loaded[0] == document, "the packed runtime does not verify")
-    for key, _name in EXECUTABLES + DATA + optional_data:
+    for key, _name in EXECUTABLES + optional_executables + DATA + optional_data:
         log("%-16s sha256=%s size=%d" % (key, lock[key]["sha256"], lock[key]["size"]))
     log("%-16s sha256=%s size=%d" % ("cw_runtime.pack", target["cw_runtime"]["pack"]["sha256"],
                                      target["cw_runtime"]["pack"]["size"]))
@@ -344,6 +359,8 @@ def main(argv=None) -> int:
                         help="directory with a sealed x86_64 cw-runtime.lock.json and runtime.pack")
     packer.add_argument("--igvm", type=Path, default=None,
                         help="optional IGVM firmware image (stage0.igvm) for confidential SEV-SNP guests")
+    packer.add_argument("--wirevm", type=Path, default=None,
+                        help="optional pinned static wirevm binary for side-by-side VMM opt-in")
     packer.add_argument("--components", type=Path, action="append", default=[],
                         help="directory from local_runtime_sources.py fetch; repeatable")
     packer.add_argument("--source-revision", default="", help="the source commit (default: git rev-parse HEAD)")
@@ -356,7 +373,7 @@ def main(argv=None) -> int:
     try:
         if args.command == "pack":
             pack(args.kernel, args.initramfs, args.cloud_hypervisor, args.virtiofsd_zip, args.cw_runtime,
-                 args.output, args.source_revision, args.components, igvm=args.igvm)
+                 args.output, args.source_revision, args.components, igvm=args.igvm, wirevm_path=args.wirevm)
         else:
             revision = source_revision(args.source_revision)
             _lock, data = check_cw_runtime(args.dir, args.target, revision)

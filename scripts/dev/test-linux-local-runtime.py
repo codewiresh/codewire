@@ -149,6 +149,12 @@ class Inputs:
             self.pins["linux_runtime"]["virtiofsd"].update(sha256=sha(archive), member_sha256=sha(data),
                                                            member_size=len(data))
 
+    def set_wirevm(self, data: bytes, pin: bool = True) -> Path:
+        self.wirevm = self.write("wirevm", data)
+        if pin:
+            self.pins["linux_runtime"]["wirevm"].update(sha256=sha(data), size=len(data))
+        return self.wirevm
+
 
 class PackTests(unittest.TestCase):
     def setUp(self):
@@ -235,6 +241,33 @@ class PackTests(unittest.TestCase):
         with self.assertRaisesRegex(runtime.PackError, "IGVM"):
             self.pack(output=self.base / "out-bad-igvm", igvm=bad_igvm)
 
+    def test_pack_accepts_optional_wirevm_and_enforces_pin_and_static_elf(self):
+        good = elf(tag=b"wirevm 0.4.0")
+        wirevm_path = self.inputs.set_wirevm(good)
+        document = self.pack(wirevm_path=wirevm_path)
+        lock = json.loads(document)["targets"]["linux-x86_64"]["lock"]
+        self.assertEqual(
+            lock["wirevm"],
+            {"path": "wirevm", "size": len(good), "sha256": sha(good), "architecture": "x86_64", "version": "v0.4.0"},
+        )
+        self.assertEqual((self.output / "blobs/sha256" / sha(good)).read_bytes(), good)
+
+        # Wrong digest is refused.
+        wrong = self.inputs.set_wirevm(elf(tag=b"other"), pin=False)
+        with self.assertRaisesRegex(runtime.PackError, "is not the pinned wirevm v0.4.0"):
+            self.pack(output=self.base / "out-bad-wirevm-digest", wirevm_path=wrong)
+
+        # Dynamic or wrong-architecture ELF is refused even if pinned.
+        for label, data, message in (
+            ("dynamic", elf(tag=b"wirevm", interpreter=True), "dynamic interpreter"),
+            ("needed", elf(tag=b"wirevm", needed=True), "names a shared library"),
+            ("arm64", elf(tag=b"wirevm", machine=183), "is not a static x86_64-unknown-linux-musl ELF"),
+        ):
+            with self.subTest(label=label):
+                bad_path = self.inputs.set_wirevm(data)
+                with self.assertRaisesRegex(runtime.PackError, message):
+                    self.pack(output=self.base / f"out-bad-wirevm-{label}", wirevm_path=bad_path)
+
     def test_versions_follow_artifact_admission(self):
         artifact = (REPOSITORY / "crates/codewire-local-vmm/src/artifact.rs").read_text()
         for key, constant in (("cloud_hypervisor", "CLOUD_HYPERVISOR_RELEASE"), ("virtiofsd", "VIRTIOFSD_RELEASE")):
@@ -246,7 +279,7 @@ class PackTests(unittest.TestCase):
         decoder = (REPOSITORY / "crates/codewire-cw-release/src/local_runtime.rs").read_text()
         linux_lock = re.search(r"struct LinuxLock \{(.*?)\}", decoder, re.S).group(1)
         self.assertEqual(re.findall(r"(\w+):", linux_lock),
-                         ["schema_version", "cloud_hypervisor", "virtiofsd", "kernel", "initramfs", "igvm"])
+                         ["schema_version", "cloud_hypervisor", "virtiofsd", "wirevm", "kernel", "initramfs", "igvm"])
 
     def test_cloud_hypervisor_must_be_the_pinned_static_build(self):
         pin = self.inputs.pins["linux_runtime"]["cloud_hypervisor"]
