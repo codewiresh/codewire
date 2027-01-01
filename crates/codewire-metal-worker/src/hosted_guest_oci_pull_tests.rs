@@ -562,3 +562,112 @@ fn prepare_capture_dirs_uses_sibling_traversable_staging_and_keeps_root_0700() {
         "nested staging_dir inside 0700 root_dir must be refused"
     );
 }
+
+#[test]
+fn select_erofs_promotion_policy_routes_official_shared_custom_isolated_and_unplanned_denied() {
+    let planned = vec!["a".repeat(64), "b".repeat(64)];
+    let expected_set: BTreeSet<String> = planned.iter().cloned().collect();
+
+    assert_eq!(
+        select_erofs_promotion_policy(true, true, "ghcr.io/org/app:v1", &planned),
+        ErofsPromotionPolicy::AllowPlanned(expected_set.clone())
+    );
+    assert_eq!(
+        select_erofs_promotion_policy(true, false, "docker.io/library/python:3.12-slim", &planned),
+        ErofsPromotionPolicy::AllowPlanned(expected_set.clone())
+    );
+    assert_eq!(
+        select_erofs_promotion_policy(true, false, "ghcr.io/acme/backend:v1", &planned),
+        ErofsPromotionPolicy::IsolatePerImage(expected_set.clone())
+    );
+    assert_eq!(
+        select_erofs_promotion_policy(true, false, "docker.io/myuser/app:v1", &planned),
+        ErofsPromotionPolicy::IsolatePerImage(expected_set)
+    );
+    assert_eq!(
+        select_erofs_promotion_policy(true, false, "docker.io/library/ubuntu:24.04", &[]),
+        ErofsPromotionPolicy::DenyUntrusted
+    );
+    assert_eq!(
+        select_erofs_promotion_policy(false, true, "docker.io/library/ubuntu:24.04", &planned),
+        ErofsPromotionPolicy::DenyUntrusted
+    );
+}
+
+#[test]
+fn isolate_per_image_reuses_shared_base_keeps_upper_private_and_verifies_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared_cache_dir = dir.path().join("erofs-layer-cache");
+    let nvme_cache = crate::erofs_nvme_cache::NvmeErofsLayerCache::new(
+        shared_cache_dir.clone(),
+        16,
+        1024 * 1024,
+    );
+
+    // Pre-populate shared base layer in NVMe EROFS cache.
+    let base_digest = "1".repeat(64);
+    let upper_digest = "2".repeat(64);
+    let base_stage = dir.path().join("base.erofs");
+    fs::write(&base_stage, vec![0xAA; 4096]).unwrap();
+    nvme_cache
+        .promote_staged_file(&base_stage, &base_digest, None, None)
+        .unwrap();
+
+    // Custom non-official image stages only its new upper layer.
+    let image_dir = dir.path().join("custom-img");
+    let staged_layers = image_dir.join("erofs-layers");
+    fs::create_dir_all(&staged_layers).unwrap();
+    fs::write(
+        staged_layers.join(format!("{upper_digest}.erofs")),
+        vec![0xBB; 8192],
+    )
+    .unwrap();
+
+    let policy = ErofsPromotionPolicy::IsolatePerImage(BTreeSet::from([
+        base_digest.clone(),
+        upper_digest.clone(),
+    ]));
+    let promoted =
+        promote_staged_erofs_layers_into_cache(&image_dir, &nvme_cache, None, &policy).unwrap();
+    assert_eq!(
+        promoted, 0,
+        "isolated tenant upper layers must never enter shared cache"
+    );
+    assert!(!crate::erofs_nvme_cache::erofs_layer_path(&shared_cache_dir, &upper_digest).exists());
+    assert!(
+        crate::erofs_nvme_cache::erofs_sidecar_path(&staged_layers, &upper_digest).is_file(),
+        "isolated upper layer must have sealed digest sidecar"
+    );
+
+    let ordered = vec![base_digest.clone(), upper_digest.clone()];
+    validate_sealed_per_image_erofs_dir(&image_dir, &ordered).unwrap();
+
+    // Admitting layers resolves base from shared NVMe cache and upper from private dir.
+    let admitted = admit_image_erofs_layers(&image_dir, &nvme_cache, &ordered).unwrap();
+    assert_eq!(
+        admitted,
+        vec![
+            crate::erofs_nvme_cache::erofs_layer_path(&shared_cache_dir, &base_digest),
+            crate::erofs_nvme_cache::erofs_layer_path(&staged_layers, &upper_digest),
+        ]
+    );
+
+    // Corrupting the private upper layer fails closed on digest mismatch.
+    fs::set_permissions(&staged_layers, fs::Permissions::from_mode(0o700)).unwrap();
+    let corrupt_upper = dir.path().join("corrupt-upper.erofs");
+    fs::write(&corrupt_upper, vec![0xFF; 8192]).unwrap();
+    fs::set_permissions(&corrupt_upper, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::rename(
+        &corrupt_upper,
+        crate::erofs_nvme_cache::erofs_layer_path(&staged_layers, &upper_digest),
+    )
+    .unwrap();
+    fs::set_permissions(&staged_layers, fs::Permissions::from_mode(0o500)).unwrap();
+
+    assert!(
+        admit_image_erofs_layers(&image_dir, &nvme_cache, &ordered).is_err(),
+        "tampered per-image EROFS layer must fail SHA-256 verification"
+    );
+    // Restore permissions so tempdir cleanup succeeds as non-root.
+    fs::set_permissions(&staged_layers, fs::Permissions::from_mode(0o700)).unwrap();
+}

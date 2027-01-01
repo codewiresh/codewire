@@ -248,6 +248,12 @@ impl ErofsPeerStore {
             len: size_bytes,
         };
         let digest_hex = self.sha256_for_open_file(file_key, &mut file)?;
+        crate::erofs_nvme_cache::verify_optional_sidecar_matches(
+            erofs_cache_dir,
+            digest,
+            &digest_hex,
+        )
+        .map_err(|err| WorkerError::NotFound(err.to_string()))?;
         file.seek(SeekFrom::Start(0)).map_err(WorkerError::Io)?;
         // Best-effort LRU mtime refresh; fails with EPERM for non-owner UIDs.
         let _ = file.set_modified(SystemTime::now());
@@ -723,17 +729,20 @@ impl HttpPeerErofsClient {
         tmp_file.sync_all().await.map_err(WorkerError::Io)?;
         drop(tmp_file);
 
-        #[cfg(target_os = "linux")]
-        if let Some((uid, gid)) = target_owner {
-            crate::fs_guard::chown_no_follow_if_root(&tmp_path, uid, gid)?;
+        let cache = crate::erofs_nvme_cache::NvmeErofsLayerCache::new(
+            erofs_cache_dir.to_path_buf(),
+            crate::erofs_nvme_cache::DEFAULT_NVME_EROFS_MAX_ENTRIES,
+            crate::erofs_nvme_cache::DEFAULT_NVME_EROFS_MAX_BYTES,
+        )
+        .with_max_layer_bytes(self.max_layer_bytes);
+        match cache.promote_staged_file(&tmp_path, digest, Some(&actual_sha256), target_owner)? {
+            crate::erofs_nvme_cache::ErofsPromoteOutcome::Promoted { bytes, sha256 } => {
+                Ok(PeerLayerFetchOutcome::Fetched { bytes, sha256 })
+            }
+            crate::erofs_nvme_cache::ErofsPromoteOutcome::AlreadyCached { .. } => {
+                Ok(PeerLayerFetchOutcome::AlreadyCached)
+            }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = target_owner;
-
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o444))
-            .map_err(WorkerError::Io)?;
-
-        commit_verified_erofs_layer_atomic(&tmp_path, &final_path, written, actual_sha256)
     }
 }
 
@@ -915,59 +924,6 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Atomically publish a sealed `0444` verified `.erofs` temp file into its
-/// content-addressed cache destination using write-once `hard_link` (with
-/// `rename` fallback on cross-device links).
-pub(crate) fn commit_verified_erofs_layer_atomic(
-    tmp_path: &Path,
-    dst_path: &Path,
-    written: u64,
-    sha256: String,
-) -> Result<PeerLayerFetchOutcome, WorkerError> {
-    match fs::hard_link(tmp_path, dst_path) {
-        Ok(()) => {
-            // Best-effort removal of staging link; TempFileGuard also cleans up on drop.
-            let _ = fs::remove_file(tmp_path);
-            touch_admitted_file(dst_path);
-            Ok(PeerLayerFetchOutcome::Fetched {
-                bytes: written,
-                sha256,
-            })
-        }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            // Concurrent pull or peer fetch already committed this exact digest.
-            let _ = fs::remove_file(tmp_path);
-            touch_admitted_file(dst_path);
-            Ok(PeerLayerFetchOutcome::AlreadyCached)
-        }
-        Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
-            if dst_path.exists() {
-                let _ = fs::remove_file(tmp_path);
-                touch_admitted_file(dst_path);
-                Ok(PeerLayerFetchOutcome::AlreadyCached)
-            } else {
-                fs::rename(tmp_path, dst_path).map_err(|rename_err| {
-                    WorkerError::Vmm(format!(
-                        "commit peer EROFS layer {} -> {}: {rename_err}",
-                        tmp_path.display(),
-                        dst_path.display()
-                    ))
-                })?;
-                touch_admitted_file(dst_path);
-                Ok(PeerLayerFetchOutcome::Fetched {
-                    bytes: written,
-                    sha256,
-                })
-            }
-        }
-        Err(err) => Err(WorkerError::Vmm(format!(
-            "commit peer EROFS layer {} -> {}: {err}",
-            tmp_path.display(),
-            dst_path.display()
-        ))),
-    }
-}
-
 fn map_open_error(path: &Path, err: io::Error) -> WorkerError {
     if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ELOOP) {
         WorkerError::NotFound(format!("EROFS cache entry not found at {}", path.display()))
@@ -1041,19 +997,6 @@ fn is_admitted_erofs_file(path: &Path, max_bytes: u64) -> bool {
     };
     file.metadata()
         .is_ok_and(|meta| validate_admitted_erofs_metadata(&meta, max_bytes).is_ok())
-}
-
-fn touch_admitted_file(path: &Path) {
-    if let Ok(file) = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        && let Ok(meta) = file.metadata()
-        && meta.file_type().is_file()
-    {
-        // Best-effort mtime refresh; fails with EPERM for non-owner UIDs.
-        let _ = file.set_modified(SystemTime::now());
-    }
 }
 
 fn hash_file_sha256(file: &mut File) -> Result<String, WorkerError> {

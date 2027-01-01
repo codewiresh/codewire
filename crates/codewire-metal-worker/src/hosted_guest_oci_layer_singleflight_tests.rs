@@ -353,3 +353,26 @@ async fn resolve_zot_erofs_layer_keys_resolves_multi_arch_index_and_fails_open()
 
     server.await.unwrap();
 }
+
+#[test]
+fn is_official_zot_library_image_accepts_only_single_segment_docker_library_refs() {
+    assert!(is_official_zot_library_image(
+        "docker.io/library/ubuntu:24.04"
+    ));
+    assert!(is_official_zot_library_image(
+        "docker.io/library/python:3.12-slim"
+    ));
+    assert!(is_official_zot_library_image("alpine:3.21"));
+    assert!(!is_official_zot_library_image(
+        "docker.io/attacker/ubuntu:24.04"
+    ));
+    assert!(!is_official_zot_library_image(
+        "docker.io/library/nested/img:v1"
+    ));
+    assert!(!is_official_zot_library_image(
+        "ghcr.io/library/ubuntu:24.04"
+    ));
+    assert!(!is_official_zot_library_image(
+        "registry.example.com/library/ubuntu:24.04"
+    ));
+}

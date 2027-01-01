@@ -533,6 +533,17 @@ pub(crate) async fn head_zot_manifest_digest(
 /// eviction directory under `staging_root`, replaced by `target_dir`, and then
 /// removed; if the promotion rename fails, the previous `final_dir` is
 /// restored so concurrent readers never observe a missing cache entry.
+/// Remove a sealed OCI cache directory (`0500`) including an optional sealed
+/// `erofs-layers` (`0500`) subdirectory.
+pub(crate) fn remove_sealed_oci_cache_dir(dir: &Path) {
+    // Best-effort chmod to 0700 so unprivileged test runs can unlink entries
+    // inside sealed 0500 cache directories before `remove_dir_all`.
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    let erofs_sub = dir.join(codewire_local_vmm::erofs_cache::STAGED_EROFS_LAYERS_DIR);
+    let _ = fs::set_permissions(&erofs_sub, fs::Permissions::from_mode(0o700));
+    let _ = fs::remove_dir_all(dir);
+}
+
 pub(crate) fn swap_oci_cache_dir(
     staging_root: &Path,
     target_dir: &Path,
@@ -549,8 +560,7 @@ pub(crate) fn swap_oci_cache_dir(
         });
     }
     let evicted_dir = staging_root.join(format!(".evict-{}-{seq}", &key[..12.min(key.len())]));
-    let _ = fs::set_permissions(&evicted_dir, fs::Permissions::from_mode(0o700));
-    let _ = fs::remove_dir_all(&evicted_dir);
+    remove_sealed_oci_cache_dir(&evicted_dir);
     fs::rename(final_dir, &evicted_dir).map_err(|err| {
         WorkerError::Vmm(format!(
             "rotate previous cached OCI image {}: {err}",
@@ -564,8 +574,7 @@ pub(crate) fn swap_oci_cache_dir(
             final_dir.display()
         )));
     }
-    let _ = fs::set_permissions(&evicted_dir, fs::Permissions::from_mode(0o700));
-    let _ = fs::remove_dir_all(&evicted_dir);
+    remove_sealed_oci_cache_dir(&evicted_dir);
     Ok(())
 }
 

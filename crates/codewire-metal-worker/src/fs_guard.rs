@@ -256,6 +256,56 @@ pub(crate) fn fchmod_fd(fd: RawFd, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Atomically rename `src` to `dst` without overwriting an existing `dst`
+/// (`renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_NOREPLACE)`).
+///
+/// Fails with `ErrorKind::AlreadyExists` if `dst` already exists, never
+/// clobbering a live read-only cache blob. Safe under
+/// `fs.protected_hardlinks=1` without `CAP_FOWNER` because it does not create
+/// a second directory link to an existing inode.
+pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
+    let c_src = path_to_cstring(src)?;
+    let c_dst = path_to_cstring(dst)?;
+    // SAFETY: `c_src` and `c_dst` are valid NUL-terminated paths and
+    // `SYS_renameat2` with `AT_FDCWD` and `RENAME_NOREPLACE` takes 5 integer/pointer args.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            c_src.as_ptr(),
+            libc::AT_FDCWD,
+            c_dst.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Open (or create) `lock_path` without following symlinks and acquire an
+/// exclusive BSD `flock(2)` lock on its open file description.
+///
+/// Serializes cross-instance and cross-process critical sections on a shared
+/// cache directory; the lock releases automatically when the returned `File`
+/// is dropped.
+pub(crate) fn acquire_exclusive_flock(lock_path: &Path) -> io::Result<File> {
+    let file = open_create_regular_no_follow(lock_path, 0o600, false)?;
+    loop {
+        // SAFETY: `file` is a valid open descriptor and `LOCK_EX` is a valid flock op.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
 /// Change ownership of a freshly staged regular-file hard link (`staged_path`)
 /// without following symlinks, verifying via `fstat` on pinned `O_NOFOLLOW`
 /// descriptors that both `canonical_path` and `staged_path` are regular files

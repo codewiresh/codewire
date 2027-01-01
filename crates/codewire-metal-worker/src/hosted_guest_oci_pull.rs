@@ -133,27 +133,31 @@ impl GoldenPullVmConfig {
 /// cross-tenant shared `erofs-layer-cache` directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ErofsPromotionPolicy {
-    /// Untrusted tenant pull (or pull without host-precomputed keys): refuse
-    /// any promotion of guest-produced `.erofs` blobs into the shared cache.
+    /// Untrusted pull without host-precomputed keys: refuse any promotion of
+    /// guest-produced `.erofs` blobs and fall back to isolated ext4 `image.raw`.
     DenyUntrusted,
-    /// Trusted preseed/allowlisted pull: promote only `.erofs` blobs whose
-    /// digest appears in the host-precomputed `planned_keys` set.
+    /// Non-official Zot-mirrored custom OCI pull: reuse verified shared base
+    /// layers read-only while sealing newly converted upper layers strictly
+    /// inside `staged_out_dir/erofs-layers/` (never writing to the cross-tenant
+    /// shared `erofs-layer-cache`).
+    IsolatePerImage(BTreeSet<String>),
+    /// Trusted preseed or official `docker.io/library/*` Zot pull: promote
+    /// only `.erofs` blobs whose digest appears in the host-precomputed
+    /// `planned_keys` set into the shared local NVMe EROFS layer cache.
     AllowPlanned(BTreeSet<String>),
 }
 
-/// Verify, seal (`chown target_owner`, `chmod 0444`), and atomically move any
-/// newly uploaded opaque `<digest>.erofs` layer blobs out of
-/// `staged_out_dir/erofs-layers` into `shared_erofs_cache_dir`, then remove
-/// the staging subdirectory so `seal_oci_cache_dir_for_publish` sees only
-/// `image.raw` and `record.json`.
+/// Verify, seal (`chown target_owner`, `chmod 0444`), and atomically promote
+/// or isolate any newly uploaded opaque `<digest>.erofs` layer blobs out of
+/// `staged_out_dir/erofs-layers` according to `policy`.
 ///
 /// The host never parses or mounts any `.erofs` file; it verifies file type
 /// (regular, no symlink, `nlink == 1`), digest filename, read-only mode, 4 KiB
-/// block alignment, and enforces `policy` before promoting any blob into the
-/// shared cross-tenant cache.
-pub(crate) fn promote_staged_erofs_layers(
+/// block alignment, writes a verified `.erofs.sha256` sidecar, and enforces
+/// `policy` before promoting any blob into the shared cross-tenant cache.
+pub(crate) fn promote_staged_erofs_layers_into_cache(
     staged_out_dir: &Path,
-    shared_erofs_cache_dir: &Path,
+    nvme_cache: &crate::erofs_nvme_cache::NvmeErofsLayerCache,
     target_owner: Option<(u32, u32)>,
     policy: &ErofsPromotionPolicy,
 ) -> Result<usize, WorkerError> {
@@ -172,7 +176,7 @@ pub(crate) fn promote_staged_erofs_layers(
         None,
     )?;
 
-    let allowed_keys = match policy {
+    let (allowed_keys, isolate_per_image) = match policy {
         ErofsPromotionPolicy::DenyUntrusted => {
             let _ = fs::remove_dir_all(&staged_layers_dir);
             if !seen.is_empty() {
@@ -183,13 +187,15 @@ pub(crate) fn promote_staged_erofs_layers(
             }
             return Ok(0);
         }
-        ErofsPromotionPolicy::AllowPlanned(allowed) => allowed,
+        ErofsPromotionPolicy::IsolatePerImage(allowed) => (allowed, true),
+        ErofsPromotionPolicy::AllowPlanned(allowed) => (allowed, false),
     };
 
     // Validate the entire staged batch against the host-precomputed allowlist
-    // and file admission rules BEFORE promoting any blob into the shared cache,
-    // so a misbehaving Phase-1 VM cannot partially poison shared storage.
-    let mut validated_files: Vec<String> = Vec::with_capacity(seen.len());
+    // and file admission rules BEFORE promoting any blob into shared or
+    // per-image storage, so a misbehaving Phase-1 VM cannot partially poison
+    // cached layers.
+    let mut validated_digests: Vec<String> = Vec::with_capacity(seen.len());
     for filename in seen {
         let Some(digest) = filename.strip_suffix(".erofs") else {
             let _ = fs::remove_dir_all(&staged_layers_dir);
@@ -217,66 +223,46 @@ pub(crate) fn promote_staged_erofs_layers(
                 src.display()
             )));
         }
-        validated_files.push(filename);
+        validated_digests.push(digest.to_owned());
     }
 
-    fs::create_dir_all(shared_erofs_cache_dir).map_err(|err| {
-        WorkerError::Vmm(format!(
-            "create shared EROFS layer cache dir {}: {err}",
-            shared_erofs_cache_dir.display()
-        ))
-    })?;
-    fs::set_permissions(shared_erofs_cache_dir, fs::Permissions::from_mode(0o755)).map_err(
-        |err| {
-            WorkerError::Vmm(format!(
-                "chmod shared EROFS layer cache dir {}: {err}",
-                shared_erofs_cache_dir.display()
-            ))
-        },
-    )?;
+    if isolate_per_image {
+        if validated_digests.is_empty() {
+            fs::remove_dir_all(&staged_layers_dir).map_err(|err| {
+                WorkerError::Vmm(format!(
+                    "remove empty staged erofs-layers dir {}: {err}",
+                    staged_layers_dir.display()
+                ))
+            })?;
+            return Ok(0);
+        }
+        for digest in &validated_digests {
+            crate::erofs_nvme_cache::seal_per_image_erofs_layer_sidecar(
+                &staged_layers_dir,
+                digest,
+                crate::erofs_nvme_cache::MAX_NVME_EROFS_LAYER_BYTES,
+                target_owner,
+            )?;
+        }
+        fs::set_permissions(&staged_layers_dir, fs::Permissions::from_mode(0o500)).map_err(
+            |err| {
+                WorkerError::Vmm(format!(
+                    "seal per-image erofs-layers dir {}: {err}",
+                    staged_layers_dir.display()
+                ))
+            },
+        )?;
+        return Ok(0);
+    }
 
     let mut promoted = 0usize;
-    for filename in validated_files {
-        let src = staged_layers_dir.join(&filename);
-        let dst = shared_erofs_cache_dir.join(&filename);
-        // Atomic write-once promotion: `hard_link` fails with `AlreadyExists` if
-        // a concurrent pull already promoted this exact digest, guaranteeing zero
-        // overwrite or corruption of live read-only `.erofs` blobs.
-        match fs::hard_link(&src, &dst) {
-            Ok(()) => {
-                // Best-effort cleanup of staging link; parent staging dir is removed below.
-                let _ = fs::remove_file(&src);
-                codewire_local_vmm::erofs_cache::touch_erofs_layer_file(&dst);
+    for digest in validated_digests {
+        let src = staged_layers_dir.join(format!("{digest}.erofs"));
+        match nvme_cache.promote_staged_file(&src, &digest, None, target_owner)? {
+            crate::erofs_nvme_cache::ErofsPromoteOutcome::Promoted { .. } => {
                 promoted += 1;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Another pull already promoted this digest; discard duplicate safely.
-                let _ = fs::remove_file(&src);
-                codewire_local_vmm::erofs_cache::touch_erofs_layer_file(&dst);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
-                if dst.exists() {
-                    let _ = fs::remove_file(&src);
-                    codewire_local_vmm::erofs_cache::touch_erofs_layer_file(&dst);
-                } else {
-                    fs::rename(&src, &dst).map_err(|rename_err| {
-                        WorkerError::Vmm(format!(
-                            "promote EROFS layer {} -> {}: {rename_err}",
-                            src.display(),
-                            dst.display()
-                        ))
-                    })?;
-                    codewire_local_vmm::erofs_cache::touch_erofs_layer_file(&dst);
-                    promoted += 1;
-                }
-            }
-            Err(err) => {
-                return Err(WorkerError::Vmm(format!(
-                    "promote EROFS layer {} -> {}: {err}",
-                    src.display(),
-                    dst.display()
-                )));
-            }
+            crate::erofs_nvme_cache::ErofsPromoteOutcome::AlreadyCached { .. } => {}
         }
     }
 
@@ -287,6 +273,133 @@ pub(crate) fn promote_staged_erofs_layers(
         ))
     })?;
     Ok(promoted)
+}
+
+/// Choose the EROFS promotion policy for an OCI pull given host-precomputed
+/// exact layer keys (`planned_keys`):
+/// - Empty `planned_keys` -> [`ErofsPromotionPolicy::DenyUntrusted`] (ext4 fallback).
+/// - Trusted preseed or official `docker.io/library/*` -> [`ErofsPromotionPolicy::AllowPlanned`]
+///   (promotes verified blobs into the shared local NVMe EROFS layer cache).
+/// - Non-official mirrored custom OCI image -> [`ErofsPromotionPolicy::IsolatePerImage`]
+///   (reuses verified shared base layers read-only; keeps upper layers isolated
+///   inside the image's own directory).
+pub(crate) fn select_erofs_promotion_policy(
+    erofs_requested: bool,
+    allow_shared_promotion: bool,
+    normalized_ref: &str,
+    planned_keys: &[String],
+) -> ErofsPromotionPolicy {
+    if !erofs_requested || planned_keys.is_empty() {
+        return ErofsPromotionPolicy::DenyUntrusted;
+    }
+    let allowed: BTreeSet<String> = planned_keys.iter().cloned().collect();
+    if allow_shared_promotion
+        || crate::hosted_guest_oci_layer_singleflight::is_official_zot_library_image(normalized_ref)
+    {
+        ErofsPromotionPolicy::AllowPlanned(allowed)
+    } else {
+        ErofsPromotionPolicy::IsolatePerImage(allowed)
+    }
+}
+
+/// Resolve and verify all ordered `erofs_layers` for a sealed OCI image,
+/// checking image-private `<image_dir>/erofs-layers/` first and falling back
+/// to the shared local NVMe [`NvmeErofsLayerCache`].
+pub(crate) fn admit_image_erofs_layers(
+    image_dir: &Path,
+    nvme_cache: &crate::erofs_nvme_cache::NvmeErofsLayerCache,
+    erofs_layers: &[String],
+) -> Result<Vec<PathBuf>, WorkerError> {
+    if erofs_layers.is_empty() {
+        return Ok(Vec::new());
+    }
+    if erofs_layers.len() > codewire_vmm_guest_probe::erofs_layer::MAX_EROFS_LAYER_DISKS {
+        return Err(WorkerError::InvalidRequest(format!(
+            "too many EROFS layer disks: {}",
+            erofs_layers.len()
+        )));
+    }
+    let private_dir = image_dir.join(codewire_local_vmm::erofs_cache::STAGED_EROFS_LAYERS_DIR);
+    let has_private_dir = private_dir.is_dir();
+    let mut paths = Vec::with_capacity(erofs_layers.len());
+    for digest in erofs_layers {
+        if has_private_dir
+            && crate::erofs_nvme_cache::erofs_layer_path(&private_dir, digest).exists()
+        {
+            let verified = crate::erofs_nvme_cache::verify_per_image_erofs_layer(
+                &private_dir,
+                digest,
+                crate::erofs_nvme_cache::MAX_NVME_EROFS_LAYER_BYTES,
+            )?;
+            paths.push(verified.path);
+        } else {
+            paths.push(nvme_cache.admit_layer(digest)?.path);
+        }
+    }
+    Ok(paths)
+}
+
+/// Verify that an image-private `erofs-layers` directory contains only sealed
+/// regular `<digest>.erofs` and `<digest>.erofs.sha256` files matching
+/// `record_layers` (zero symlinks, zero subdirectories, zero extra files).
+pub(crate) fn validate_sealed_per_image_erofs_dir(
+    image_dir: &Path,
+    record_layers: &[String],
+) -> Result<(), WorkerError> {
+    let private_dir = image_dir.join(codewire_local_vmm::erofs_cache::STAGED_EROFS_LAYERS_DIR);
+    if !private_dir.exists() {
+        return Ok(());
+    }
+    let allowed: BTreeSet<&str> = record_layers.iter().map(String::as_str).collect();
+    for entry in fs::read_dir(&private_dir).map_err(|err| {
+        WorkerError::Vmm(format!(
+            "read sealed per-image erofs-layers dir {}: {err}",
+            private_dir.display()
+        ))
+    })? {
+        let entry = entry.map_err(WorkerError::Io)?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            return Err(WorkerError::Vmm(
+                "non-UTF8 entry in sealed per-image erofs-layers dir".into(),
+            ));
+        };
+        let digest = name_str
+            .strip_suffix(crate::erofs_nvme_cache::EROFS_DIGEST_SIDECAR_SUFFIX)
+            .or_else(|| name_str.strip_suffix(".erofs"))
+            .ok_or_else(|| {
+                WorkerError::Vmm(format!(
+                    "unexpected file {name_str:?} in sealed per-image erofs-layers dir"
+                ))
+            })?;
+        if !allowed.contains(digest) {
+            return Err(WorkerError::Vmm(format!(
+                "unreferenced layer {digest} in sealed per-image erofs-layers dir"
+            )));
+        }
+        let meta = fs::symlink_metadata(entry.path()).map_err(WorkerError::Io)?;
+        if !meta.file_type().is_file() || meta.permissions().mode() & 0o222 != 0 {
+            return Err(WorkerError::Vmm(format!(
+                "non-regular or writable entry {name_str:?} in sealed per-image erofs-layers dir"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn promote_staged_erofs_layers(
+    staged_out_dir: &Path,
+    shared_erofs_cache_dir: &Path,
+    target_owner: Option<(u32, u32)>,
+    policy: &ErofsPromotionPolicy,
+) -> Result<usize, WorkerError> {
+    let cache = crate::erofs_nvme_cache::NvmeErofsLayerCache::new(
+        shared_erofs_cache_dir.to_path_buf(),
+        crate::erofs_nvme_cache::DEFAULT_NVME_EROFS_MAX_ENTRIES,
+        crate::erofs_nvme_cache::DEFAULT_NVME_EROFS_MAX_BYTES,
+    );
+    promote_staged_erofs_layers_into_cache(staged_out_dir, &cache, target_owner, policy)
 }
 
 /// Failure from exchanging a pull command with a Phase-1 OCI pull supervisor.

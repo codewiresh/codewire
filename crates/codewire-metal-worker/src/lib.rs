@@ -18,6 +18,7 @@ pub mod dm_thin;
 pub use codewire_metal_types::{
     epoch_watermark, error, migration, overlay, session, tunnel_slab, types,
 };
+pub mod erofs_nvme_cache;
 pub mod erofs_peer;
 #[cfg(target_os = "linux")]
 pub(crate) mod fs_guard;

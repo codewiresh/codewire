@@ -687,7 +687,30 @@ async fn concurrent_peer_layer_fetches_commit_atomically_without_corruption() {
         fs::read(local_erofs.join(format!("{digest}.erofs"))).unwrap(),
         payload
     );
+    assert_eq!(
+        fs::read_to_string(crate::erofs_nvme_cache::erofs_sidecar_path(
+            &local_erofs,
+            &digest
+        ))
+        .unwrap(),
+        sha
+    );
     assert_no_temp_files(&local_erofs);
+
+    // Tampering with the peer's sidecar causes open_verified_layer to fail closed.
+    let store = ErofsPeerStore::new();
+    let bad_sidecar = local_dir.path().join("bad.sha256");
+    fs::write(&bad_sidecar, "0".repeat(64)).unwrap();
+    fs::set_permissions(&bad_sidecar, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::rename(
+        &bad_sidecar,
+        crate::erofs_nvme_cache::erofs_sidecar_path(&local_erofs, &digest),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.open_verified_layer(&local_erofs, &digest, MAX_PEER_EROFS_LAYER_BYTES),
+        Err(WorkerError::NotFound(_))
+    ));
 
     server_task.abort();
 }

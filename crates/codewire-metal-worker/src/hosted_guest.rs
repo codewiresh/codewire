@@ -45,6 +45,7 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::Notify;
 
 use crate::ch_api::{self, DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
+use crate::erofs_nvme_cache::NvmeErofsLayerCache;
 use crate::error::WorkerError;
 use crate::hosted_guest_golden::{
     ActiveKeyLeaseGuard, ActiveKeyLeases, BoundedLruKeys, CW_METAL_EROFS_CACHE_MAX_BYTES_ENV,
@@ -61,18 +62,20 @@ use crate::hosted_guest_launcher::{
     stop_supervisor_child_with_timeout,
 };
 use crate::hosted_guest_oci_layer_singleflight::{
-    ErofsLayerSingleflight, MAX_SCHEDULER_HINT_CACHED_OCI_IMAGES,
-    collect_bounded_cached_oci_images, is_erofs_layer_cached, resolve_zot_erofs_layer_keys,
+    MAX_SCHEDULER_HINT_CACHED_OCI_IMAGES, ZotErofsLayerPlan, collect_bounded_cached_oci_images,
+    resolve_zot_erofs_layer_plan,
 };
 use crate::hosted_guest_oci_preseed::{
-    OciPreseedConfig, OciPreseedState, head_zot_manifest_digest, run_bounded_parallel,
-    swap_oci_cache_dir,
+    OciPreseedConfig, OciPreseedState, head_zot_manifest_digest, remove_sealed_oci_cache_dir,
+    run_bounded_parallel, swap_oci_cache_dir,
 };
 use crate::hosted_guest_oci_pull::{
     CW_METAL_EROFS_LAYERS_ENABLED_ENV, ErofsPromotionPolicy, GoldenPullVmConfig, GoldenPullVmState,
-    PullExchangeError, WARM_PULL_VM_RETRY_BACKOFF, exchange_pull_supervisor_command,
-    parse_erofs_layers_enabled, promote_staged_erofs_layers, seal_golden_pull_bundle_for_publish,
-    stage_golden_pull_bundle_for_vm,
+    PullExchangeError, WARM_PULL_VM_RETRY_BACKOFF, admit_image_erofs_layers,
+    exchange_pull_supervisor_command, parse_erofs_layers_enabled,
+    promote_staged_erofs_layers_into_cache, seal_golden_pull_bundle_for_publish,
+    select_erofs_promotion_policy, stage_golden_pull_bundle_for_vm,
+    validate_sealed_per_image_erofs_dir,
 };
 use crate::hosted_guest_sleep::{
     HostedSupervisorLiveCommand, RuntimeLogStore, SupervisorLiveBridge,
@@ -1195,40 +1198,49 @@ struct OciImageCacheState {
     staging_root: PathBuf,
     uid_base: u32,
     in_flight: Mutex<HashMap<String, Arc<Notify>>>,
-    erofs_singleflight: ErofsLayerSingleflight,
+    erofs_cache: Arc<NvmeErofsLayerCache>,
     peer_erofs_fetcher: Mutex<crate::erofs_peer::PeerErofsFetcher>,
     zot_http_client: reqwest::Client,
     active_leases: ActiveKeyLeases,
     lru: Mutex<BoundedLruKeys>,
     ready_refs: Mutex<HashMap<String, String>>,
-    erofs_max_entries: usize,
-    erofs_max_bytes: u64,
     next_seq: AtomicU64,
 }
 
 impl OciImageCacheState {
     fn new(cache_root: PathBuf, staging_root: PathBuf, uid_base: u32, max_entries: usize) -> Self {
+        let erofs_dir = cache_root
+            .parent()
+            .unwrap_or(&cache_root)
+            .join("erofs-layer-cache");
         let state = Self {
             cache_root,
             staging_root,
             uid_base,
             in_flight: Mutex::new(HashMap::new()),
-            erofs_singleflight: ErofsLayerSingleflight::new(),
+            erofs_cache: Arc::new(NvmeErofsLayerCache::new(
+                erofs_dir,
+                codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_ENTRIES,
+                codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_BYTES,
+            )),
             peer_erofs_fetcher: Mutex::new(crate::erofs_peer::PeerErofsFetcher::default()),
             zot_http_client: reqwest::Client::new(),
             active_leases: ActiveKeyLeases::default(),
             lru: Mutex::new(BoundedLruKeys::new(max_entries)),
             ready_refs: Mutex::new(HashMap::new()),
-            erofs_max_entries: codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_ENTRIES,
-            erofs_max_bytes: codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_BYTES,
             next_seq: AtomicU64::new(0),
         };
         let rehydrated = state.rehydrate_from_disk();
-        if rehydrated > 0 {
+        let referenced = state.collect_referenced_erofs_layers();
+        let erofs_rehydrated = state.erofs_cache.rehydrate_from_disk(&referenced);
+        if rehydrated > 0 || erofs_rehydrated.rehydrated_entries > 0 {
             tracing::info!(
                 cache_root = %state.cache_root.display(),
                 rehydrated_entries = rehydrated,
-                "rehydrated OCI image cache LRU from disk"
+                erofs_rehydrated_entries = erofs_rehydrated.rehydrated_entries,
+                erofs_rehydrated_bytes = erofs_rehydrated.rehydrated_bytes,
+                erofs_quarantined = erofs_rehydrated.quarantined_corrupt,
+                "rehydrated OCI image and NVMe EROFS layer caches from disk"
             );
         }
         state
@@ -1259,9 +1271,7 @@ impl OciImageCacheState {
         };
         for evicted_key in &evicted {
             discovered_refs.remove(evicted_key);
-            let dir = self.dir_for_key(evicted_key);
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-            let _ = fs::remove_dir_all(&dir);
+            remove_sealed_oci_cache_dir(&self.dir_for_key(evicted_key));
         }
         {
             let mut refs = self
@@ -1332,11 +1342,9 @@ impl OciImageCacheState {
             return TierEvictionOutcome::default();
         }
         let referenced = self.collect_referenced_erofs_layers();
-        let stats = codewire_local_vmm::erofs_cache::evict_erofs_layer_cache_bytes(
-            &self.erofs_layer_cache_dir(),
-            &referenced,
-            target_reclaim_bytes,
-        );
+        let stats = self
+            .erofs_cache
+            .evict_bytes(&referenced, target_reclaim_bytes);
         TierEvictionOutcome {
             evicted_entries: stats.evicted_entries,
             reclaimed_bytes: stats.evicted_bytes,
@@ -1363,8 +1371,7 @@ impl OciImageCacheState {
                 .remove(&key);
             let dir = self.dir_for_key(&key);
             let bytes = dir_disk_bytes_no_follow(&dir);
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-            let _ = fs::remove_dir_all(&dir);
+            remove_sealed_oci_cache_dir(&dir);
             evicted_entries = evicted_entries.saturating_add(1);
             reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
         }
@@ -1372,11 +1379,7 @@ impl OciImageCacheState {
             let referenced = self.collect_referenced_erofs_layers();
             let remaining = target_reclaim_bytes.saturating_sub(reclaimed_bytes);
             if remaining > 0 {
-                let erofs_stats = codewire_local_vmm::erofs_cache::evict_erofs_layer_cache_bytes(
-                    &self.erofs_layer_cache_dir(),
-                    &referenced,
-                    remaining,
-                );
+                let erofs_stats = self.erofs_cache.evict_bytes(&referenced, remaining);
                 reclaimed_bytes = reclaimed_bytes.saturating_add(erofs_stats.evicted_bytes);
             }
         }
@@ -1387,8 +1390,14 @@ impl OciImageCacheState {
     }
 
     fn with_erofs_limits(mut self, max_entries: usize, max_bytes: u64) -> Self {
-        self.erofs_max_entries = max_entries.max(1);
-        self.erofs_max_bytes = max_bytes;
+        let erofs_dir = self.erofs_layer_cache_dir();
+        self.erofs_cache = Arc::new(NvmeErofsLayerCache::new(
+            erofs_dir,
+            max_entries.max(1),
+            max_bytes,
+        ));
+        let referenced = self.collect_referenced_erofs_layers();
+        let _ = self.erofs_cache.rehydrate_from_disk(&referenced);
         self
     }
 
@@ -1433,15 +1442,8 @@ impl OciImageCacheState {
         if parsed_rec != parsed_req {
             return None;
         }
-        let erofs_layer_disks = if record.erofs_layers.is_empty() {
-            Vec::new()
-        } else {
-            codewire_local_vmm::erofs_cache::admit_erofs_layer_disks(
-                &self.erofs_layer_cache_dir(),
-                &record.erofs_layers,
-            )
-            .ok()?
-        };
+        let erofs_layer_disks =
+            admit_image_erofs_layers(&dir, &self.erofs_cache, &record.erofs_layers).ok()?;
         self.lru
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1499,17 +1501,10 @@ impl OciImageCacheState {
             }
         }
         for evicted_key in &evicted {
-            let dir = self.dir_for_key(evicted_key);
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-            let _ = fs::remove_dir_all(&dir);
+            remove_sealed_oci_cache_dir(&self.dir_for_key(evicted_key));
         }
         let referenced_layers = self.collect_referenced_erofs_layers();
-        let stats = codewire_local_vmm::erofs_cache::evict_erofs_layer_cache(
-            &self.erofs_layer_cache_dir(),
-            &referenced_layers,
-            self.erofs_max_entries,
-            self.erofs_max_bytes,
-        );
+        let stats = self.erofs_cache.evict_to_bounds(&referenced_layers);
         if stats.evicted_entries > 0 {
             tracing::info!(
                 evicted_entries = stats.evicted_entries,
@@ -1532,20 +1527,39 @@ impl OciImageCacheState {
 ///   validating `record.json` so the pull UID can never TOCTOU-swap or poison
 ///   cached images for subsequent tenants, while per-VM hardlinks can share the
 ///   sealed RO `image.raw` inode directly without cloning/fsync (#8109).
+#[cfg(test)]
 fn seal_oci_cache_dir_for_publish(
     tmp_dir: &Path,
     expected_ref: &str,
     target_owner: Option<(u32, u32)>,
 ) -> Result<CustomImageDiskRecord, WorkerError> {
+    seal_oci_cache_dir_for_publish_inner(tmp_dir, expected_ref, target_owner, false)
+}
+
+fn seal_oci_cache_dir_for_publish_inner(
+    tmp_dir: &Path,
+    expected_ref: &str,
+    target_owner: Option<(u32, u32)>,
+    allow_per_image_erofs_dir: bool,
+) -> Result<CustomImageDiskRecord, WorkerError> {
     use std::os::fd::AsRawFd as _;
 
+    let allowlist: &[&str] = if allow_per_image_erofs_dir {
+        &[
+            "image.raw",
+            "record.json",
+            codewire_local_vmm::erofs_cache::STAGED_EROFS_LAYERS_DIR,
+        ]
+    } else {
+        &["image.raw", "record.json"]
+    };
     let (dir_fd, seen) = crate::fs_guard::seal_dir_tree_fd(
         tmp_dir,
         target_owner,
         0o500,
         0o444,
-        false,
-        Some(&["image.raw", "record.json"]),
+        allow_per_image_erofs_dir,
+        Some(allowlist),
     )?;
     if !seen.contains("image.raw") || !seen.contains("record.json") {
         return Err(WorkerError::Vmm(
@@ -1577,6 +1591,9 @@ fn seal_oci_cache_dir_for_publish(
             "sealed record.json image_reference {} does not match requested {}",
             record.image_reference, expected_ref
         )));
+    }
+    if allow_per_image_erofs_dir {
+        validate_sealed_per_image_erofs_dir(tmp_dir, &record.erofs_layers)?;
     }
     Ok(record)
 }
@@ -4016,30 +4033,36 @@ impl HostedGuestVmmBackend {
             .as_deref()
             .and_then(|k| self.golden_pull_vm.get_verified(k));
 
-        let erofs_requested = allow_shared_erofs_promotion
-            && parse_erofs_layers_enabled(
-                std::env::var(CW_METAL_EROFS_LAYERS_ENABLED_ENV)
-                    .ok()
-                    .as_deref(),
-            );
-        let erofs_cache_dir = self.oci_image_cache.erofs_layer_cache_dir();
-        // Coordinate per-layer-digest singleflight across concurrent OCI pulls
-        // BEFORE listing `erofs_cached_layers` so a sibling pull awaiting a
-        // shared base layer observes the freshly promoted `.erofs` blob and
-        // skips downloading/converting it. Only trusted preseed/allowlisted
-        // pulls with host-precomputed `planned_keys` may use or promote into
-        // the shared cross-tenant EROFS layer cache; untrusted tenant pulls
-        // fall back to isolated per-image `image.raw` ext4 disks.
+        let erofs_requested = parse_erofs_layers_enabled(
+            std::env::var(CW_METAL_EROFS_LAYERS_ENABLED_ENV)
+                .ok()
+                .as_deref(),
+        );
+        let erofs_cache = &self.oci_image_cache.erofs_cache;
+        let erofs_cache_dir = erofs_cache.cache_dir().to_path_buf();
+        // Resolve exact EROFS layer keys from the local Zot mirror (and peer
+        // workers when configured) BEFORE listing cached layers so concurrent
+        // pulls deduplicate shared base layers via singleflight and cold custom
+        // OCI creates hit verified local NVMe EROFS layers in front of Zot.
         let (planned_erofs_keys, _layer_singleflight_guard) = if erofs_requested {
+            let mut singleflight_keys = Vec::new();
             let mut planned_keys = match resolve_metal_oci_mirror_addr(&self.config).ok().flatten()
             {
                 Some(mirror_addr) => {
-                    resolve_zot_erofs_layer_keys(
+                    match resolve_zot_erofs_layer_plan(
                         &self.oci_image_cache.zot_http_client,
                         mirror_addr,
                         normalized_ref,
                     )
                     .await
+                    {
+                        ZotErofsLayerPlan::ExactDiffIdKeys(keys) => keys,
+                        ZotErofsLayerPlan::CompressedLayerFallback(keys) => {
+                            singleflight_keys = keys;
+                            Vec::new()
+                        }
+                        ZotErofsLayerPlan::Unavailable => Vec::new(),
+                    }
                 }
                 None => Vec::new(),
             };
@@ -4057,15 +4080,17 @@ impl HostedGuestVmmBackend {
                 }
                 expected_layer_sha256s = peer_rec.layer_sha256s;
             }
-            let guard = if !planned_keys.is_empty() {
-                let guard = self
-                    .oci_image_cache
-                    .erofs_singleflight
-                    .acquire_or_wait(&planned_keys, |layer_key| {
-                        is_erofs_layer_cached(&erofs_cache_dir, layer_key)
-                    })
+            let sf_targets = if !planned_keys.is_empty() {
+                &planned_keys
+            } else {
+                &singleflight_keys
+            };
+            let guard = if !sf_targets.is_empty() {
+                let guard = erofs_cache
+                    .singleflight()
+                    .acquire_or_wait(sf_targets, |layer_key| erofs_cache.is_cached(layer_key))
                     .await;
-                if peer_fetcher.is_enabled() {
+                if peer_fetcher.is_enabled() && !planned_keys.is_empty() {
                     let summary = peer_fetcher
                         .prewarm_layers_from_peers(
                             &planned_keys,
@@ -4093,17 +4118,15 @@ impl HostedGuestVmmBackend {
         } else {
             (Vec::new(), None)
         };
-        let erofs_enabled = erofs_requested && !planned_erofs_keys.is_empty();
-        let erofs_promotion_policy = if erofs_enabled {
-            ErofsPromotionPolicy::AllowPlanned(planned_erofs_keys.iter().cloned().collect())
-        } else {
-            ErofsPromotionPolicy::DenyUntrusted
-        };
+        let erofs_promotion_policy = select_erofs_promotion_policy(
+            erofs_requested,
+            allow_shared_erofs_promotion,
+            normalized_ref,
+            &planned_erofs_keys,
+        );
+        let erofs_enabled = !matches!(erofs_promotion_policy, ErofsPromotionPolicy::DenyUntrusted);
         let erofs_cached_layers = if erofs_enabled {
-            codewire_local_vmm::erofs_cache::list_cached_erofs_layers(
-                &erofs_cache_dir,
-                codewire_vmm_guest_probe::erofs_layer::MAX_CACHED_EROFS_LAYERS_HINT,
-            )
+            erofs_cache.filter_cached_layers(&planned_erofs_keys)
         } else {
             Vec::new()
         };
@@ -4281,34 +4304,38 @@ impl HostedGuestVmmBackend {
 
         match reply {
             HostedSupervisorReply::Pulled { .. } => {
-                // Promote any newly converted opaque `.erofs` layer blobs into
-                // the shared root-owned `0444` layer cache BEFORE sealing the
-                // image metadata directory (`image.raw` + `record.json`).
-                let promoted_erofs_layers = promote_staged_erofs_layers(
+                // Promote or isolate newly converted opaque `.erofs` layer blobs
+                // BEFORE sealing the image metadata directory (`image.raw` + `record.json`).
+                let promoted_erofs_layers = promote_staged_erofs_layers_into_cache(
                     &target_dir,
-                    &erofs_cache_dir,
+                    &self.oci_image_cache.erofs_cache,
                     Some((0, 0)),
                     &erofs_promotion_policy,
                 )?;
+                let allow_per_image_erofs_dir = matches!(
+                    erofs_promotion_policy,
+                    ErofsPromotionPolicy::IsolatePerImage(_)
+                );
                 // Verify non-symlink regular files, chown target_dir + files back
-                // to root (0:0), chmod 0500/0400, and validate record.json
+                // to root (0:0), chmod 0500/0444, and validate record.json
                 // strictly BEFORE publishing into the shared cache.
-                let sealed_record =
-                    seal_oci_cache_dir_for_publish(&target_dir, normalized_ref, Some((0, 0)))?;
-                let erofs_layer_disks = if sealed_record.erofs_layers.is_empty() {
-                    Vec::new()
-                } else {
-                    codewire_local_vmm::erofs_cache::admit_erofs_layer_disks(
-                        &erofs_cache_dir,
-                        &sealed_record.erofs_layers,
-                    )
-                    .map_err(|err| {
-                        WorkerError::Vmm(format!(
-                            "admit EROFS layer disks for {}: {err}",
-                            sealed_record.image_reference
-                        ))
-                    })?
-                };
+                let sealed_record = seal_oci_cache_dir_for_publish_inner(
+                    &target_dir,
+                    normalized_ref,
+                    Some((0, 0)),
+                    allow_per_image_erofs_dir,
+                )?;
+                let _ = admit_image_erofs_layers(
+                    &target_dir,
+                    &self.oci_image_cache.erofs_cache,
+                    &sealed_record.erofs_layers,
+                )
+                .map_err(|err| {
+                    WorkerError::Vmm(format!(
+                        "admit EROFS layer disks for {}: {err}",
+                        sealed_record.image_reference
+                    ))
+                })?;
                 let final_dir = self.oci_image_cache.dir_for_key(key);
                 if final_dir.exists()
                     && !replace_existing
@@ -4322,6 +4349,11 @@ impl HostedGuestVmmBackend {
                     &final_dir,
                     key,
                     seq,
+                )?;
+                let erofs_layer_disks = admit_image_erofs_layers(
+                    &final_dir,
+                    &self.oci_image_cache.erofs_cache,
+                    &sealed_record.erofs_layers,
                 )?;
                 tracing::info!(
                     image = %sealed_record.image_reference,
