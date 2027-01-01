@@ -3061,6 +3061,65 @@ class WorkspacePinCascadeTests(unittest.TestCase):
                 f"workspace_disk_image must not fingerprint runtime-only path {runtime_only}",
             )
 
+    def test_metal_worker_image_fingerprints_all_three_binaries(self) -> None:
+        def fingerprinted_paths(doc: dict) -> set[str]:
+            found: set[str] = set()
+            if isinstance(doc, dict):
+                for item in doc.get("files", []):
+                    if isinstance(item, dict) and isinstance(item.get("path"), str):
+                        found.add(item["path"])
+                if isinstance(doc.get("inputs"), dict):
+                    found |= fingerprinted_paths(doc["inputs"])
+            return found
+
+        tracked = subprocess.check_output(
+            ["git", "-C", str(REPOSITORY_ROOT), "ls-files", "-z"],
+        ).split(b"\0")
+        entries: dict[str, planner.IndexedPath] = {}
+        for raw_rel in tracked:
+            if not raw_rel:
+                continue
+            rel = raw_rel.decode("utf-8")
+            full = REPOSITORY_ROOT / rel
+            if full.is_symlink():
+                entries[rel] = planner.IndexedPath(
+                    rel, "symlink", 0o777, planner.sha256_bytes(os.readlink(full).encode())
+                )
+            elif full.is_file():
+                st = full.stat()
+                entries[rel] = planner.IndexedPath(
+                    rel, "file", st.st_mode & 0o777, planner.sha256_bytes(full.read_bytes())
+                )
+        tree_index = planner.TreeIndex(REPOSITORY_ROOT, _precomputed_entries=entries)
+        cache: dict = {}
+        universes: dict = {}
+        metal_fp = planner.artifact_fingerprint(
+            "metal_worker_image",
+            REPOSITORY_ROOT,
+            PRODUCTION_GRAPH,
+            None,
+            tree_index,
+            cache,
+            cargo_universes=universes,
+        )
+        dep_names = {
+            dep["artifact"]
+            for dep in metal_fp.document.get("dependencies", [])
+            if isinstance(dep, dict) and isinstance(dep.get("artifact"), str)
+        }
+        self.assertIn("deployments/docker/metal-worker.Dockerfile", fingerprinted_paths(metal_fp.document))
+        for dep_name, required_path in (
+            ("metal_worker_binary", "crates/codewire-metal-worker/src/main.rs"),
+            ("metal_holder_binary", "crates/codewire-metal-holder/src/main.rs"),
+            ("metal_vmm_shim_binary", "crates/codewire-metal-vmm-shim/src/main.rs"),
+        ):
+            self.assertIn(dep_name, dep_names)
+            self.assertIn(
+                required_path,
+                fingerprinted_paths(cache[dep_name].document),
+                f"{dep_name} must fingerprint {required_path}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

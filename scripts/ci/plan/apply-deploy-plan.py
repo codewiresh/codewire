@@ -26,7 +26,16 @@ DEV_RELEASE_ARTIFACT = "dev_release_tree"
 # Dev acceptance runs only from the exact promoted source, so a harness change
 # can be accepted only by promoting that exact source.
 DEV_ACCEPTANCE_ARTIFACT = "dev_acceptance_harness"
-DEPLOY_ARTIFACTS = (DEV_RELEASE_ARTIFACT, DEV_ACCEPTANCE_ARTIFACT, *RUNTIME_ARTIFACTS)
+# The bare-metal Talos worker image (#8109) ships cw-metal-worker,
+# cw-metal-holder, and cw-metal-vmm-shim and is delivered atomically in the
+# schemaVersion 2 OCI release manifest, so changes to it must select Dev delivery.
+METAL_WORKER_ARTIFACT = "metal_worker_image"
+DEPLOY_ARTIFACTS = (
+    DEV_RELEASE_ARTIFACT,
+    DEV_ACCEPTANCE_ARTIFACT,
+    METAL_WORKER_ARTIFACT,
+    *RUNTIME_ARTIFACTS,
+)
 # cw-egress is built and signed by Dev delivery's workflow but never delivered
 # by it, so it never selects a delivery: only its fingerprint, which keys the
 # image (private-docs designs/hosted-egress.md, "The image and its deployment").
@@ -35,8 +44,6 @@ EGRESS_ARTIFACT = "egress_image"
 POD_RUNTIME_ARTIFACT = "pod_runtime_image"
 # And the /dev/kvm device plugin's own image (#6202).
 KVM_DEVICE_PLUGIN_ARTIFACT = "kvm_device_plugin_image"
-# And the parallel bare-metal Talos worker image (#8109).
-METAL_WORKER_ARTIFACT = "metal_worker_image"
 # And the in-TEE SEV-SNP Trustee custody daemon image (#76).
 TRUSTEE_CUSTODY_ARTIFACT = "trustee_custody_image"
 # And the standard workspace disk (#5602), built on the KVM runner.
@@ -153,10 +160,12 @@ def trusted_outputs(path: Path, expected_head: str, expected_head_tree: str) -> 
     )
     release_state = states[DEV_RELEASE_ARTIFACT]
     acceptance_state = states[DEV_ACCEPTANCE_ARTIFACT]
+    metal_worker_state = states[METAL_WORKER_ARTIFACT]
     selected = (
         runtime_selected
         or release_state != "unaffected"
         or acceptance_state != "unaffected"
+        or metal_worker_state != "unaffected"
     )
     if not valid:
         reason = "baseline_invalid"
@@ -168,6 +177,8 @@ def trusted_outputs(path: Path, expected_head: str, expected_head_tree: str) -> 
         reason = "dev_release_affected"
     elif acceptance_state == "affected":
         reason = "dev_acceptance_affected"
+    elif metal_worker_state == "affected":
+        reason = "metal_worker_affected"
     else:
         reason = "artifacts_unaffected"
 

@@ -132,13 +132,13 @@ baseline. A missing, malformed, stale-head, absent-history, or non-ancestor
 candidate makes every artifact `unclassified`.
 
 `apply-deploy-plan.py` owns only the existing atomic runtime policy. It selects
-the complete five-image build, publication, and exact-source dispatch when any
-runtime image, the Dev release tree, or the Dev acceptance harness is `affected`
-or `unclassified`; it skips only when all of them are `unaffected`. promote-dev
-runs acceptance only from the exact promoted source, so a harness-only change
-(`dev_acceptance_affected`) is accepted only by promoting that source. The
-adapter does not inspect source paths, resolve external state, publish images,
-or authorize deployment.
+the complete build, publication, and exact-source dispatch when any runtime
+image, `metal_worker_image`, the Dev release tree, or the Dev acceptance harness
+is `affected` or `unclassified`; it skips only when all of them are `unaffected`.
+promote-dev runs acceptance only from the exact promoted source, so a
+harness-only change (`dev_acceptance_affected`) is accepted only by promoting
+that source. The adapter does not inspect source paths, resolve external state,
+publish images, or authorize deployment.
 
 Run the focused no-network tests and current-tree Cargo oracle with:
 

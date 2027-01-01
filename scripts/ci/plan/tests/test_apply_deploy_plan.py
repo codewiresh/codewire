@@ -19,7 +19,7 @@ RUNTIME_ARTIFACTS = (
     "services_image",
     "mesh_image",
 )
-ARTIFACTS = ("dev_release_tree", "dev_acceptance_harness", *RUNTIME_ARTIFACTS)
+ARTIFACTS = ("dev_release_tree", "dev_acceptance_harness", "metal_worker_image", *RUNTIME_ARTIFACTS)
 EGRESS_FINGERPRINT = "f" * 64
 POD_RUNTIME_FINGERPRINT = "a" * 64
 KVM_DEVICE_PLUGIN_FINGERPRINT = "c" * 64
@@ -75,7 +75,10 @@ def plan_document(
             else {"state": "unaffected", "head_fingerprint": KVM_DEVICE_PLUGIN_FINGERPRINT},
             "metal_worker_image": metal_worker
             if metal_worker is not None
-            else {"state": "unaffected", "head_fingerprint": METAL_WORKER_FINGERPRINT},
+            else {
+                "state": effective_states["metal_worker_image"],
+                "head_fingerprint": METAL_WORKER_FINGERPRINT,
+            },
             "trustee_custody_image": trustee_custody
             if trustee_custody is not None
             else {"state": "unaffected", "head_fingerprint": TRUSTEE_CUSTODY_FINGERPRINT},
@@ -146,7 +149,7 @@ class DeployPlanAdapterTests(unittest.TestCase):
             self.assertEqual(outputs[f"{artifact}_state"], "unaffected")
         self.assertEqual(
             outputs["matched_categories"],
-            "dev_release_tree:unaffected,dev_acceptance_harness:affected,"
+            "dev_release_tree:unaffected,dev_acceptance_harness:affected,metal_worker_image:unaffected,"
             + ",".join(f"{name}:unaffected" for name in RUNTIME_ARTIFACTS),
         )
 
@@ -303,19 +306,24 @@ class DeployPlanAdapterTests(unittest.TestCase):
         self.assertEqual(outputs["reason"], "plan_invalid")
         self.assertEqual(outputs["kvm_device_plugin_image_fingerprint"], "")
 
-    # The parallel bare-metal Talos worker image (#8109) is keyed the same way.
-    def test_the_metal_worker_fingerprint_is_passed_on_and_selects_nothing(self) -> None:
+    # The bare-metal Talos worker image (#8109) is delivered atomically in the
+    # schemaVersion 2 OCI release manifest, so changes to it select Dev delivery.
+    def test_an_affected_metal_worker_image_selects_dev_delivery(self) -> None:
         outputs, _ = self.apply(
             plan_document(metal_worker={"state": "affected", "head_fingerprint": "2" * 64})
         )
-        self.assertEqual(outputs["deploy_dev"], "false")
+        self.assertEqual(outputs["deploy_dev"], "true")
+        self.assertEqual(outputs["reason"], "metal_worker_affected")
+        self.assertEqual(outputs["metal_worker_image_state"], "affected")
         self.assertEqual(outputs["metal_worker_image_fingerprint"], "2" * 64)
-        self.assertNotIn("metal_worker_image", outputs["matched_categories"])
+        self.assertIn("metal_worker_image:affected", outputs["matched_categories"])
 
-    def test_no_metal_worker_fingerprint_builds_no_metal_worker_image(self) -> None:
+    def test_no_metal_worker_fingerprint_fails_closed_for_dev_delivery_and_builds_no_image(self) -> None:
         outputs, _ = self.apply(
             plan_document(metal_worker={"state": "unclassified", "head_fingerprint": None})
         )
+        self.assertEqual(outputs["deploy_dev"], "true")
+        self.assertEqual(outputs["reason"], "artifact_unclassified")
         self.assertEqual(outputs["metal_worker_image_fingerprint"], "")
 
     def test_a_malformed_metal_worker_fingerprint_fails_closed(self) -> None:
@@ -324,6 +332,14 @@ class DeployPlanAdapterTests(unittest.TestCase):
         )
         self.assertEqual(outputs["reason"], "plan_invalid")
         self.assertEqual(outputs["metal_worker_image_fingerprint"], "")
+
+    def test_plan_without_metal_worker_fact_fails_closed(self) -> None:
+        document = plan_document()
+        del document["artifacts"]["metal_worker_image"]
+        outputs, error = self.apply(document)
+        self.assertEqual(outputs["deploy_dev"], "true")
+        self.assertEqual(outputs["reason"], "plan_invalid")
+        self.assertIn("plan omits artifact metal_worker_image", error)
 
     # The in-TEE SEV-SNP Trustee custody daemon image (#76) is keyed the same way.
     def test_the_trustee_custody_fingerprint_is_passed_on_and_selects_nothing(self) -> None:

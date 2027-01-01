@@ -869,10 +869,46 @@
         "third_party/sqlx-sqlite-unused/**"
       ]
     },
+    "metal_holder_binary": {
+      "kind": "rust-package",
+      "manifest": "Cargo.toml",
+      "package": "codewire-metal-holder",
+      "lockfile": "Cargo.lock",
+      "profiles": [
+        "release",
+        "runtime"
+      ],
+      "release_targets": [
+        "host"
+      ],
+      "explicit_inputs": [
+        "rust-toolchain.toml",
+        "third_party/sqlx-sqlite-unused/**"
+      ]
+    },
+    "metal_vmm_shim_binary": {
+      "kind": "rust-package",
+      "manifest": "Cargo.toml",
+      "package": "codewire-metal-vmm-shim",
+      "lockfile": "Cargo.lock",
+      "profiles": [
+        "release",
+        "runtime"
+      ],
+      "release_targets": [
+        "host"
+      ],
+      "explicit_inputs": [
+        "rust-toolchain.toml",
+        "third_party/sqlx-sqlite-unused/**"
+      ]
+    },
     "metal_worker_image": {
       "kind": "composite",
       "dependencies": [
-        "metal_worker_binary"
+        "metal_worker_binary",
+        "metal_holder_binary",
+        "metal_vmm_shim_binary"
       ],
       "inputs": [
         "deployments/docker/metal-worker.Dockerfile",
