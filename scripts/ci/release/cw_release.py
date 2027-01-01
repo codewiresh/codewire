@@ -758,7 +758,7 @@ def _runtime_lock_files(platform, lock):
         spec(lock["initramfs"])
         if lock.get("virtiofsd") is not None:
             spec(lock["virtiofsd"], versioned=True)
-        if lock.get("wirevm") is not None:
+        if "wirevm" in lock:
             spec(lock["wirevm"], versioned=True)
         if "igvm" in lock:
             spec(lock["igvm"])
@@ -881,7 +881,7 @@ def check_cw_runtime_pack(lock_bytes, pack_bytes, target, revision, version=None
 def check_linux_runtime_files(platform, lock, blobs):
     """The Linux counterpart of check_macos_helper: what a Linux host runs.
 
-    Cloud Hypervisor and virtiofsd are static ELF executables of the target's
+    Cloud Hypervisor, virtiofsd and optional wirevm are static ELF executables of the target's
     architecture; the kernel is that architecture's boot image.
     """
     architecture = platform.rsplit("-", 1)[1]

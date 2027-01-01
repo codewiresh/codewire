@@ -11,9 +11,9 @@ in a fixed order with fixed owners and times, so the same files give the same
 bytes; its sha256 travels as a job output and the receiving job refuses any
 other. The inputs are codewire-local-vmm-smoke and the pod-runtime image's
 runtime: artifacts/ and artifacts.lock, with the modes cw installs them with
-(directories 0700, Cloud Hypervisor and virtiofsd 0500, every other file
-0400), each file checked against the lock. The disk is exactly the files
-workspace-disk.sh build writes. Unpacking takes only those names, regular
+(directories 0700, Cloud Hypervisor, virtiofsd and optional wirevm 0500, every
+other file 0400), each file checked against the lock. The disk is exactly the
+files workspace-disk.sh build writes. Unpacking takes only those names, regular
 files and directories, into a new directory.
 """
 
@@ -33,6 +33,7 @@ import threading
 from pathlib import Path
 
 EXECUTABLES = ("cloud_hypervisor", "virtiofsd")
+OPTIONAL_EXECUTABLES = ("wirevm",)
 DATA = ("kernel", "initramfs")
 OPTIONAL_DATA = ("igvm",)
 SMOKE = "codewire-local-vmm-smoke"
@@ -65,19 +66,22 @@ def lock_entries(runtime):
     require(path.stat().st_size <= MAX_LOCK, "artifacts.lock is too large")
     lock = json.loads(path.read_text())
     required_keys = {"schema_version", *EXECUTABLES, *DATA}
-    require(isinstance(lock, dict) and required_keys <= set(lock) <= required_keys | set(OPTIONAL_DATA),
-            "artifacts.lock is not Cloud Hypervisor, virtiofsd, the kernel, the guest root and optional IGVM")
+    allowed_keys = required_keys | set(OPTIONAL_EXECUTABLES) | set(OPTIONAL_DATA)
+    require(isinstance(lock, dict) and required_keys <= set(lock) <= allowed_keys,
+            "artifacts.lock is not Cloud Hypervisor, virtiofsd, optional wirevm, the kernel, the guest root and optional IGVM")
     entries = []
-    present_optional = tuple(key for key in OPTIONAL_DATA if key in lock)
-    for key in EXECUTABLES + DATA + present_optional:
+    present_optional_exec = tuple(key for key in OPTIONAL_EXECUTABLES if key in lock)
+    present_optional_data = tuple(key for key in OPTIONAL_DATA if key in lock)
+    all_exec = EXECUTABLES + present_optional_exec
+    for key in all_exec + DATA + present_optional_data:
         entry = lock[key]
         name = entry.get("path") if isinstance(entry, dict) else None
         require(isinstance(name, str) and name and "/" not in name and name not in (".", ".."),
                 f"the lock's {key} path is not one file name")
         require(isinstance(entry.get("sha256"), str) and HEX64.fullmatch(entry["sha256"]),
                 f"the lock's {key} sha256 is malformed")
-        require(isinstance(entry.get("size"), int) and entry["size"] >= 0, f"the lock's {key} size is malformed")
-        entries.append((key, name, entry["sha256"], entry["size"], 0o500 if key in EXECUTABLES else 0o400))
+        require(type(entry.get("size")) is int and entry["size"] >= 0, f"the lock's {key} size is malformed")
+        entries.append((key, name, entry["sha256"], entry["size"], 0o500 if key in all_exec else 0o400))
     return entries
 
 
@@ -105,7 +109,7 @@ def check_runtime(runtime, *, allow_sealed=False):
             "artifacts/ holds files the lock does not name, or misses one")
     for key, name, digest, size, wanted in entries:
         path = artifacts / name
-        sealed_wanted = 0o555 if key in EXECUTABLES else 0o444
+        sealed_wanted = 0o555 if wanted == 0o500 else 0o444
         allowed_modes = (wanted, sealed_wanted) if allow_sealed else (wanted,)
         require(path.is_file() and not path.is_symlink(), f"the {key} artifact is not a regular file")
         require(mode(path) in allowed_modes, f"the {key} artifact is not mode {wanted:o}")

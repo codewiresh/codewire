@@ -28,14 +28,20 @@ FILES = {"cloud_hypervisor": ("cloud-hypervisor", b"ch"), "virtiofsd": ("virtiof
          "kernel": ("vmlinux", b"kernel"), "initramfs": ("initramfs.cpio", b"root")}
 
 
-def runtime(root):
+def runtime(root, extra_files=None, lock_overrides=None):
     artifacts = root / "artifacts"
     artifacts.mkdir(parents=True)
     lock = {"schema_version": 1}
-    for key, (name, data) in FILES.items():
+    all_files = dict(FILES)
+    if extra_files:
+        all_files.update(extra_files)
+    exec_keys = (*wdi.EXECUTABLES, *wdi.OPTIONAL_EXECUTABLES)
+    for key, (name, data) in all_files.items():
         (artifacts / name).write_bytes(data)
-        (artifacts / name).chmod(0o500 if key in wdi.EXECUTABLES else 0o400)
+        (artifacts / name).chmod(0o500 if key in exec_keys else 0o400)
         lock[key] = {"path": name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+    if lock_overrides:
+        lock.update(lock_overrides)
     (root / "artifacts.lock").write_text(json.dumps(lock))
     (root / "artifacts.lock").chmod(0o400)
     artifacts.chmod(0o700)
@@ -90,6 +96,44 @@ class Inputs(Base):
         self.assertEqual(wdi.mode(self.work / "sealed-out" / "runtime"), 0o700)
         self.assertEqual(wdi.mode(self.work / "sealed-out" / "runtime" / "artifacts" / "cloud-hypervisor"), 0o500)
         self.assertEqual(wdi.mode(self.work / "sealed-out" / "runtime" / "artifacts" / "vmlinux"), 0o400)
+
+    def test_optional_wirevm_round_trips_private_and_sealed_as_executable(self):
+        extra = {"wirevm": ("wirevm", b"wirevm-bin")}
+        with_wirevm = runtime(self.work / "with-wirevm", extra_files=extra)
+        private_digest = wdi.pack_inputs(with_wirevm, self.smoke, self.work / "wirevm-private.tar")
+        wdi.unpack_inputs(self.work / "wirevm-private.tar", private_digest, self.work / "wirevm-out")
+        unpacked = self.work / "wirevm-out" / "runtime" / "artifacts" / "wirevm"
+        self.assertEqual(wdi.mode(unpacked), 0o500)
+        self.assertEqual(unpacked.read_bytes(), b"wirevm-bin")
+
+        sealed = runtime(self.work / "sealed-wirevm", extra_files=extra)
+        exec_keys = (*wdi.EXECUTABLES, *wdi.OPTIONAL_EXECUTABLES)
+        for key, (name, _) in {**FILES, **extra}.items():
+            (sealed / "artifacts" / name).chmod(0o555 if key in exec_keys else 0o444)
+        (sealed / "artifacts.lock").chmod(0o444)
+        (sealed / "artifacts").chmod(0o555)
+        sealed.chmod(0o555)
+        sealed_digest = wdi.pack_inputs(sealed, self.smoke, self.work / "wirevm-sealed.tar")
+        self.assertEqual(sealed_digest, private_digest)
+        wdi.unpack_inputs(self.work / "wirevm-sealed.tar", sealed_digest, self.work / "wirevm-sealed-out")
+        self.assertEqual(wdi.mode(self.work / "wirevm-sealed-out" / "runtime" / "artifacts" / "wirevm"), 0o500)
+
+        (with_wirevm / "artifacts" / "wirevm").chmod(0o400)
+        with self.assertRaisesRegex(wdi.Refused, "wirevm artifact is not mode 500"):
+            wdi.pack_inputs(with_wirevm, self.smoke, self.work / "wirevm-bad-mode.tar")
+
+    def test_explicit_null_wirevm_is_refused(self):
+        null_wirevm = runtime(self.work / "null-wirevm", lock_overrides={"wirevm": None})
+        with self.assertRaisesRegex(wdi.Refused, "wirevm path is not one file name"):
+            wdi.pack_inputs(null_wirevm, self.smoke, self.work / "null-wirevm.tar")
+
+    def test_unknown_lock_key_is_refused(self):
+        unknown = runtime(
+            self.work / "unknown-key",
+            lock_overrides={"unexpected": {"path": "unexpected", "sha256": "0" * 64, "size": 1}},
+        )
+        with self.assertRaisesRegex(wdi.Refused, "optional wirevm"):
+            wdi.pack_inputs(unknown, self.smoke, self.work / "unknown.tar")
 
     def test_another_tar_is_refused(self):
         digest = wdi.pack_inputs(self.runtime, self.smoke, self.work / "in.tar")

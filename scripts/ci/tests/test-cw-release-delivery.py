@@ -1091,6 +1091,57 @@ class LocalRuntimeTest(unittest.TestCase):
                 with self.assertRaisesRegex(release.ReleaseError, reason):
                     self.check(dist)
 
+    def test_linux_lock_optional_wirevm_accepts_valid_and_refuses_null_or_unknown_key(self):
+        base_doc = json.loads(release.local_runtime_paths(self.dist)[1].read_bytes())
+        # Without wirevm: base delivery validates.
+        self.assertNotIn("wirevm", base_doc["targets"]["linux-x86_64"]["lock"])
+        self.assertEqual(len(release.local_runtime_blobs(release.canonical(base_doc))), 22)
+
+        # With valid static x86_64 wirevm: document and delivery check pass.
+        wirevm_bin = fx.executable("x86_64-unknown-linux-musl", tag=b"wirevm")
+        dist = self.copy(self.dist, "-with-wirevm")
+
+        def add_wirevm(target, data=wirevm_bin):
+            target["lock"]["wirevm"] = {
+                "path": "wirevm",
+                "size": len(data),
+                "sha256": fx.digest(data),
+                "architecture": "x86_64",
+                "version": "v0.4.0",
+            }
+            return [data]
+
+        updated = self.runtime_with(dist, "linux-x86_64", add_wirevm)
+        self.assertEqual(len(release.local_runtime_blobs(updated)), 23)
+        self.assertIsNotNone(self.check(dist))
+
+        # Non-static wirevm is refused by check_linux_runtime_files.
+        bad_dist = self.copy(self.dist, "-dynamic-wirevm")
+        self.runtime_with(
+            bad_dist,
+            "linux-x86_64",
+            lambda target: add_wirevm(target, fx.executable("x86_64-unknown-linux-musl", static=False, tag=b"wirevm")),
+        )
+        with self.assertRaisesRegex(release.ReleaseError, "wirevm is not a static"):
+            self.check(bad_dist)
+
+        # Explicit null wirevm is refused (matches Rust present_versioned and pod-runtime-context.py).
+        null_doc = json.loads(release.canonical(base_doc))
+        null_doc["targets"]["linux-x86_64"]["lock"]["wirevm"] = None
+        with self.assertRaisesRegex(release.ReleaseError, "local runtime lock is invalid"):
+            release.local_runtime_blobs(release.canonical(null_doc))
+
+        # Unknown key in linux lock is refused fail-closed.
+        unknown_doc = json.loads(release.canonical(base_doc))
+        unknown_doc["targets"]["linux-x86_64"]["lock"]["unexpected"] = {
+            "path": "unexpected",
+            "size": 1,
+            "sha256": "0" * 64,
+            "architecture": "x86_64",
+        }
+        with self.assertRaisesRegex(release.ReleaseError, "local runtime lock is invalid"):
+            release.local_runtime_blobs(release.canonical(unknown_doc))
+
     def test_each_cw_runtime_holds_a_guest_cw_of_this_release(self):
         revision = json.loads(release.local_runtime_paths(self.dist)[1].read_bytes())["source_revision"]
         x86 = "x86_64-unknown-linux-musl"

@@ -206,11 +206,17 @@ ARTIFACT_BYTES = {"cloud-hypervisor": b"vmm", "virtiofsd": b"fs", "kernel": b"ke
 KEYS = {"cloud_hypervisor": "cloud-hypervisor", "virtiofsd": "virtiofsd", "kernel": "kernel", "initramfs": "initramfs"}
 
 
-def artifacts_lock(overrides=None):
+def artifacts_lock(overrides=None, extra_keys=None, lock_overrides=None):
     lock = {"schema_version": 1}
-    for key, name in KEYS.items():
-        data = (overrides or {}).get(name, ARTIFACT_BYTES[name])
+    all_keys = dict(KEYS)
+    if extra_keys:
+        all_keys.update(extra_keys)
+    sources = {**ARTIFACT_BYTES, **(overrides or {})}
+    for key, name in all_keys.items():
+        data = sources[name]
         lock[key] = {"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    if lock_overrides:
+        lock.update(lock_overrides)
     return REAL_RELEASE.canonical(lock)
 
 
@@ -283,6 +289,30 @@ class RuntimeTree(unittest.TestCase):
                                  "artifacts/cloud-hypervisor": 0o500, "artifacts/virtiofsd": 0o500,
                                  "artifacts/kernel": 0o400, "artifacts/initramfs": 0o400})
         self.assertEqual(self.release.packs, [(b"{}", b"pack", fmb.CW_TARGET, A)])
+
+    def test_optional_wirevm_is_checked_and_written_as_executable_0500(self):
+        artifacts = dict(ARTIFACT_BYTES, wirevm=b"wirevm-bin")
+        lock = artifacts_lock(overrides=artifacts, extra_keys={"wirevm": "wirevm"})
+        files = fmb.check_runtime(self.tree([tree_layer(runtime_entries(lock=lock, artifacts=artifacts))]), A)
+        modes = {name: mode for name, (_, mode) in files.items()}
+        self.assertEqual(modes["artifacts/wirevm"], 0o500)
+        directory = self.root / "written-wirevm"
+        fmb.write_runtime(directory, files, {"built_from": A})
+        self.assertEqual((directory / "artifacts/wirevm").stat().st_mode & 0o777, 0o500)
+        self.assertEqual((directory / "artifacts/wirevm").read_bytes(), b"wirevm-bin")
+        self.assertTrue(fmb.runtime_written_here(directory))
+
+    def test_explicit_null_wirevm_is_refused(self):
+        lock = artifacts_lock(lock_overrides={"wirevm": None})
+        with self.assertRaisesRegex(fmb.Refused, "wirevm path is not one file name"):
+            fmb.check_runtime(self.tree([tree_layer(runtime_entries(lock=lock))]), A)
+
+    def test_unknown_lock_key_is_refused(self):
+        lock = artifacts_lock(
+            lock_overrides={"unexpected": {"path": "unexpected", "size": 1, "sha256": "0" * 64}},
+        )
+        with self.assertRaisesRegex(fmb.Refused, "optional wirevm"):
+            fmb.check_runtime(self.tree([tree_layer(runtime_entries(lock=lock))]), A)
 
     def test_an_artifact_off_its_lock_is_refused(self):
         changed = dict(ARTIFACT_BYTES, kernel=b"other")
