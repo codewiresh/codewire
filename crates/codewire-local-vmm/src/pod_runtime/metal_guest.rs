@@ -686,6 +686,8 @@ async fn start_metal_hosted_vm(
         .join("state.raw");
     let use_direct_io = spec.workspace_block_device.is_some()
         || crate::fs_clone::state_disk_or_dir_supports_direct_io(&state_disk_path, &engine_root);
+    let hotplug_volumes_dir =
+        validate_vm_hotplug_volumes_dir(&engine_root, cfg.hotplug_volumes_dir.as_deref())?;
     let runner = runner
         .with_state_disk_direct(use_direct_io)
         .with_state_disk_io_uring(use_direct_io)
@@ -693,7 +695,7 @@ async fn start_metal_hosted_vm(
             cfg.disk_rate_limiter
                 .unwrap_or_else(crate::cloud_hypervisor::DiskRateLimiter::metal_default),
         ))
-        .with_hotplug_volumes_dir(cfg.hotplug_volumes_dir.clone());
+        .with_hotplug_volumes_dir(hotplug_volumes_dir);
     let runner_init_ms = t_runner_init.elapsed().as_millis();
 
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
@@ -940,6 +942,43 @@ pub async fn activate_metal_hosted_standby(
     activate_metal_hosted_standby_with_records(standby, cfg, spec, default_record_sink()).await
 }
 
+/// Validates that an optional `hotplug_volumes_dir` is strictly contained
+/// inside `engine_root` as a real non-symlink directory, preventing any caller
+/// from widening per-VM Landlock rules to a shared host directory (#9197).
+fn validate_vm_hotplug_volumes_dir(
+    engine_root: &Path,
+    hotplug_volumes_dir: Option<&Path>,
+) -> Result<Option<PathBuf>, PodRuntimeError> {
+    let Some(dir) = hotplug_volumes_dir else {
+        return Ok(None);
+    };
+    if !dir.is_absolute()
+        || !engine_root.is_absolute()
+        || dir.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::CurDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+        || !dir.starts_with(engine_root)
+        || dir == engine_root
+    {
+        return Err(PodRuntimeError::Setting(
+            "hotplug_volumes_dir must be strictly contained inside engine_root",
+        ));
+    }
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|_| PodRuntimeError::Setting("hotplug_volumes_dir must exist before VM launch"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(PodRuntimeError::Setting(
+            "hotplug_volumes_dir must be a real non-symlink directory",
+        ));
+    }
+    Ok(Some(dir.to_path_buf()))
+}
+
 /// Hotplugs persistent volumes onto a running warm standby or restored golden
 /// VM via Cloud Hypervisor `PUT /api/v1/vm.add-disk`, rolling back any already
 /// attached disks on error. When the guest is already prebooted
@@ -949,18 +988,17 @@ pub async fn activate_metal_hosted_standby(
 async fn hotplug_attach_extra_volumes(
     running: &RunningVm,
     cfg: &MetalHostedGuestConfig,
+    engine_root: &Path,
     extra_volumes: &[crate::cloud_hypervisor::ExtraVolumeDisk],
     is_prebooted: bool,
 ) -> Result<(), PodRuntimeError> {
     if extra_volumes.is_empty() {
         return Ok(());
     }
-    let volumes_dir = cfg
-        .hotplug_volumes_dir
-        .as_deref()
-        .ok_or(PodRuntimeError::Setting(
-            "hotplug_volumes_dir required for warm volume attach",
-        ))?;
+    let volumes_dir =
+        validate_vm_hotplug_volumes_dir(engine_root, cfg.hotplug_volumes_dir.as_deref())?.ok_or(
+            PodRuntimeError::Setting("hotplug_volumes_dir required for warm volume attach"),
+        )?;
     let mounts: Vec<codewire_vmm_guest_probe::volumes::HostedVolumeMount> = extra_volumes
         .iter()
         .map(|vol| codewire_vmm_guest_probe::volumes::HostedVolumeMount {
@@ -974,7 +1012,7 @@ async fn hotplug_attach_extra_volumes(
 
     let mut added_ids: Vec<String> = Vec::with_capacity(extra_volumes.len());
     for (idx, vol) in extra_volumes.iter().enumerate() {
-        if let Err(err) = running.api().add_volume_disk(vol, idx, volumes_dir).await {
+        if let Err(err) = running.api().add_volume_disk(vol, idx, &volumes_dir).await {
             for id in added_ids.iter().rev() {
                 let _ = running.api().remove_device(id).await;
             }
@@ -1034,8 +1072,14 @@ pub async fn activate_metal_hosted_standby_with_records(
     let t_hand_over = Instant::now();
     let prebooted = prebooted_claim_uid.is_some();
     if !spec.extra_volumes.is_empty()
-        && let Err(error) =
-            hotplug_attach_extra_volumes(&running, cfg, &spec.extra_volumes, prebooted).await
+        && let Err(error) = hotplug_attach_extra_volumes(
+            &running,
+            cfg,
+            &boot.engine_root,
+            &spec.extra_volumes,
+            prebooted,
+        )
+        .await
     {
         log_forwarder.abort();
         let _ = running.stop().await;
@@ -2344,6 +2388,8 @@ pub async fn boot_metal_hosted_standby_from_golden_snapshot(
         .join("state.raw");
     let use_direct_io = spec.workspace_block_device.is_some()
         || crate::fs_clone::state_disk_or_dir_supports_direct_io(&state_disk_path, &engine_root);
+    let hotplug_volumes_dir =
+        validate_vm_hotplug_volumes_dir(&engine_root, cfg.hotplug_volumes_dir.as_deref())?;
     let runner = runner
         .with_state_disk_direct(use_direct_io)
         .with_state_disk_io_uring(use_direct_io)
@@ -2351,7 +2397,7 @@ pub async fn boot_metal_hosted_standby_from_golden_snapshot(
             cfg.disk_rate_limiter
                 .unwrap_or_else(crate::cloud_hypervisor::DiskRateLimiter::metal_default),
         ))
-        .with_hotplug_volumes_dir(cfg.hotplug_volumes_dir.clone());
+        .with_hotplug_volumes_dir(hotplug_volumes_dir);
     let runner_init_ms = t_runner_init.elapsed().as_millis();
 
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
@@ -2577,6 +2623,8 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
         .join("state.raw");
     let use_direct_io = spec.workspace_block_device.is_some()
         || crate::fs_clone::state_disk_or_dir_supports_direct_io(&state_disk_path, &engine_root);
+    let hotplug_volumes_dir =
+        validate_vm_hotplug_volumes_dir(&engine_root, cfg.hotplug_volumes_dir.as_deref())?;
     let runner = runner
         .with_state_disk_direct(use_direct_io)
         .with_state_disk_io_uring(use_direct_io)
@@ -2584,7 +2632,7 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
             cfg.disk_rate_limiter
                 .unwrap_or_else(crate::cloud_hypervisor::DiskRateLimiter::metal_default),
         ))
-        .with_hotplug_volumes_dir(cfg.hotplug_volumes_dir.clone());
+        .with_hotplug_volumes_dir(hotplug_volumes_dir);
     let runner_init_ms = t_runner_init.elapsed().as_millis();
 
     let disk_bytes = u64::from(spec.disk_gib.max(2)) * 1024 * 1024 * 1024;
@@ -2685,7 +2733,8 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
     let network_worker_ms = network_worker_elapsed.as_millis();
     if !spec.extra_volumes.is_empty()
         && let Err(error) =
-            hotplug_attach_extra_volumes(&running, cfg, &spec.extra_volumes, true).await
+            hotplug_attach_extra_volumes(&running, cfg, &engine_root, &spec.extra_volumes, true)
+                .await
     {
         log_forwarder.abort();
         let _ = running.stop().await;
@@ -3585,5 +3634,39 @@ mod tests {
             );
         }
         assert_eq!(metal_unified_disk_bytes(0), metal_unified_disk_bytes(2));
+    }
+
+    #[test]
+    fn validate_vm_hotplug_volumes_dir_enforces_strict_engine_root_containment() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_root = dir.path().join("r/w0-abcd1234");
+        let shared_volumes = dir.path().join("volumes");
+        let private_volumes = engine_root.join("volumes");
+        std::fs::create_dir_all(&shared_volumes).unwrap();
+        std::fs::create_dir_all(&private_volumes).unwrap();
+
+        // None is always allowed.
+        assert_eq!(
+            validate_vm_hotplug_volumes_dir(&engine_root, None).unwrap(),
+            None
+        );
+        // Private <engine_root>/volumes is allowed.
+        assert_eq!(
+            validate_vm_hotplug_volumes_dir(&engine_root, Some(&private_volumes)).unwrap(),
+            Some(private_volumes.clone())
+        );
+        // Shared <state_root>/volumes outside engine_root is refused.
+        assert!(validate_vm_hotplug_volumes_dir(&engine_root, Some(&shared_volumes)).is_err());
+        // engine_root itself is refused.
+        assert!(validate_vm_hotplug_volumes_dir(&engine_root, Some(&engine_root)).is_err());
+        // Non-existent subdir is refused.
+        assert!(
+            validate_vm_hotplug_volumes_dir(&engine_root, Some(&engine_root.join("missing")))
+                .is_err()
+        );
+        // Symlink inside engine_root pointing to shared_volumes is refused.
+        let symlink_dir = engine_root.join("volumes-link");
+        std::os::unix::fs::symlink(&shared_volumes, &symlink_dir).unwrap();
+        assert!(validate_vm_hotplug_volumes_dir(&engine_root, Some(&symlink_dir)).is_err());
     }
 }

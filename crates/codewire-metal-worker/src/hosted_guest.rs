@@ -2932,11 +2932,10 @@ impl HostedGuestVmmBackend {
             })
             .await
             .clone();
-        // Persistent volumes bypass warm-standby and golden-restore fast paths
-        // (#8994) and attach via `--disk` on ColdBoot, where Cloud Hypervisor
-        // admits each attached disk file directly. Leaving `hotplug_volumes_dir`
-        // unset avoids exposing the shared `<state_root>/volumes` directory in
-        // per-VM Landlock rules.
+        // Never expose the shared `<state_root>/volumes` directory in per-VM
+        // Landlock rules. Eligible warm standbys and golden restores set
+        // `hotplug_volumes_dir` explicitly to their private per-VM
+        // `<engine_root>/volumes` directory (#9197).
         config.hotplug_volumes_dir = None;
         config
     }
@@ -4411,9 +4410,15 @@ impl HostedGuestVmmBackend {
         owner_uid: u32,
         engine_root: &Path,
         holder_backed: bool,
+        sync_stop: bool,
     ) {
-        stop_supervisor_child(child).await;
+        if sync_stop {
+            stop_supervisor_child_with_timeout(child, SUPERVISOR_STOP_TIMEOUT).await;
+        } else {
+            stop_supervisor_child(child).await;
+        }
         self.cleanup_uid_socket_root_for_vm(owner_uid, Some(holder_backed));
+        crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(engine_root);
         if let Some(pool) = &self.dm_thin {
             let _ = pool.remove_vm_volume(vm_id);
         }
@@ -4437,9 +4442,17 @@ impl HostedGuestVmmBackend {
                 "confidential SEV-SNP VMs must never restore from golden snapshots".into(),
             )));
         }
-        // Persistent volumes attach via `--disk` on ColdBoot rather than
-        // post-restore `PUT /api/v1/vm.add-disk` hotplug (#8966).
-        if !spec.extra_volumes.is_empty() {
+        let volumes_dir = self.state_root.join("volumes");
+        let warm_attach_volumes = !spec.extra_volumes.is_empty();
+        // Confidential SEV-SNP, dm-thin block devices, and non-regular /
+        // escaping volume paths fail closed to ColdBoot --disk.
+        if warm_attach_volumes
+            && !crate::hosted_guest_volumes::can_warm_attach_volumes(
+                spec,
+                &volumes_dir,
+                self.dm_thin.is_some(),
+            )
+        {
             return None;
         }
         let golden = self.golden_snapshots.as_ref()?;
@@ -4589,6 +4602,48 @@ impl HostedGuestVmmBackend {
             }
         };
 
+        let (hotplug_volumes_dir, staged_extra_volumes) = if warm_attach_volumes {
+            let hotplug_dir = match crate::hosted_guest_volumes::prepare_vm_hotplug_volumes_dir(
+                &engine_root,
+                spec.uid_slot.uid,
+                spec.uid_slot.gid,
+            ) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    tracing::warn!(
+                        vm_id = %spec.vm_id,
+                        error = %err,
+                        "failed to prepare per-VM hotplug volumes dir for golden restore; falling back to cold boot"
+                    );
+                    cleanup_dm_thin_on_err(&self.dm_thin);
+                    let _ = fs::remove_dir_all(&engine_root);
+                    return None;
+                }
+            };
+            match crate::hosted_guest_volumes::stage_warm_attach_volumes(
+                &spec.extra_volumes,
+                &volumes_dir,
+                &engine_root,
+                spec.uid_slot.uid,
+                spec.uid_slot.gid,
+            ) {
+                Ok(staged) => (Some(hotplug_dir), staged),
+                Err(err) => {
+                    tracing::warn!(
+                        vm_id = %spec.vm_id,
+                        error = %err,
+                        "failed to stage persistent volumes for golden restore; falling back to cold boot"
+                    );
+                    crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(&engine_root);
+                    cleanup_dm_thin_on_err(&self.dm_thin);
+                    let _ = fs::remove_dir_all(&engine_root);
+                    return None;
+                }
+            }
+        } else {
+            (None, Vec::new())
+        };
+
         let prebooted_claim_uid = manifest.prebooted_claim_uid.clone();
         let vm_spec = MetalHostedVmSpec {
             engine_root: engine_root.clone(),
@@ -4604,15 +4659,18 @@ impl HostedGuestVmmBackend {
             inline_binding,
             workspace_block_device,
             nested_kvm: spec.nested_kvm,
-            extra_volumes: crate::hosted_guest_volumes::to_extra_volume_disks(&spec.extra_volumes),
+            extra_volumes: staged_extra_volumes,
         };
+        let mut restore_config = self.config_for_workload_supervisor().await;
+        restore_config.hotplug_volumes_dir = hotplug_volumes_dir;
         let mut req_line = match serde_json::to_string(&HostedSupervisorCommand::RestoreGolden {
-            config: self.config_for_workload_supervisor().await,
+            config: restore_config,
             spec: vm_spec,
             manifest: Box::new(manifest),
         }) {
             Ok(line) => line,
             Err(err) => {
+                crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(&engine_root);
                 cleanup_dm_thin_on_err(&self.dm_thin);
                 let _ = fs::remove_dir_all(&engine_root);
                 return Some(Err(WorkerError::Vmm(format!(
@@ -4630,6 +4688,7 @@ impl HostedGuestVmmBackend {
         ) {
             Ok(child) => child,
             Err(err) => {
+                crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(&engine_root);
                 cleanup_dm_thin_on_err(&self.dm_thin);
                 let _ = fs::remove_dir_all(&engine_root);
                 return Some(Err(err));
@@ -4643,6 +4702,7 @@ impl HostedGuestVmmBackend {
                 spec.uid_slot.uid,
                 &engine_root,
                 holder_backed,
+                warm_attach_volumes,
             )
             .await;
             return Some(Err(WorkerError::Vmm("restore_golden stdin missing".into())));
@@ -4654,6 +4714,7 @@ impl HostedGuestVmmBackend {
                 spec.uid_slot.uid,
                 &engine_root,
                 holder_backed,
+                warm_attach_volumes,
             )
             .await;
             return Some(Err(WorkerError::Vmm(format!(
@@ -4667,6 +4728,7 @@ impl HostedGuestVmmBackend {
                 spec.uid_slot.uid,
                 &engine_root,
                 holder_backed,
+                warm_attach_volumes,
             )
             .await;
             return Some(Err(WorkerError::Vmm(format!(
@@ -4681,6 +4743,7 @@ impl HostedGuestVmmBackend {
                 spec.uid_slot.uid,
                 &engine_root,
                 holder_backed,
+                warm_attach_volumes,
             )
             .await;
             return Some(Err(WorkerError::Vmm(
@@ -4698,6 +4761,7 @@ impl HostedGuestVmmBackend {
             Ok(None) => {
                 let status = child.wait().await.ok();
                 self.cleanup_uid_socket_root_for_vm(spec.uid_slot.uid, Some(holder_backed));
+                crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(&engine_root);
                 cleanup_dm_thin_on_err(&self.dm_thin);
                 let _ = fs::remove_dir_all(&engine_root);
                 return Some(Err(WorkerError::Vmm(format!(
@@ -4713,6 +4777,7 @@ impl HostedGuestVmmBackend {
                     spec.uid_slot.uid,
                     &engine_root,
                     holder_backed,
+                    warm_attach_volumes,
                 )
                 .await;
                 return Some(Err(err));
@@ -4729,6 +4794,7 @@ impl HostedGuestVmmBackend {
             HostedSupervisorReply::Error { message } => {
                 let _ = child.wait().await;
                 self.cleanup_uid_socket_root_for_vm(spec.uid_slot.uid, Some(holder_backed));
+                crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(&engine_root);
                 cleanup_dm_thin_on_err(&self.dm_thin);
                 let _ = fs::remove_dir_all(&engine_root);
                 return Some(Err(WorkerError::Vmm(format!(
@@ -4743,6 +4809,7 @@ impl HostedGuestVmmBackend {
                     spec.uid_slot.uid,
                     &engine_root,
                     holder_backed,
+                    warm_attach_volumes,
                 )
                 .await;
                 return Some(Err(WorkerError::Vmm(format!(
@@ -4770,6 +4837,7 @@ impl HostedGuestVmmBackend {
                     spec.uid_slot.uid,
                     &engine_root,
                     holder_backed,
+                    warm_attach_volumes,
                 )
                 .await;
                 return Some(Err(err));
@@ -4794,6 +4862,7 @@ impl HostedGuestVmmBackend {
                 spec.uid_slot.uid,
                 &engine_root,
                 holder_backed,
+                warm_attach_volumes,
             )
             .await;
             return Some(Err(err));
@@ -4815,6 +4884,7 @@ impl HostedGuestVmmBackend {
                     spec.uid_slot.uid,
                     &engine_root,
                     holder_backed,
+                    warm_attach_volumes,
                 )
                 .await;
                 return Some(Err(err));
@@ -4832,6 +4902,7 @@ impl HostedGuestVmmBackend {
                 spec.uid_slot.uid,
                 &engine_root,
                 holder_backed,
+                warm_attach_volumes,
             )
             .await;
             return Some(Err(err));
@@ -4849,6 +4920,7 @@ impl HostedGuestVmmBackend {
                 spec.uid_slot.uid,
                 &engine_root,
                 holder_backed,
+                warm_attach_volumes,
             )
             .await;
             return None;
@@ -5814,6 +5886,30 @@ impl HostedGuestVmmBackend {
             None => None,
         };
 
+        let hotplug_volumes_dir = if self.dm_thin.is_none() {
+            match crate::hosted_guest_volumes::prepare_vm_hotplug_volumes_dir(
+                &engine_root,
+                uid,
+                gid,
+            ) {
+                Ok(dir) => Some(dir),
+                Err(err) => {
+                    teardown_standby_resources(
+                        None,
+                        engine_root,
+                        standby_cgroup,
+                        uid_slot,
+                        Arc::clone(&pool.uid_pool),
+                        cgroups,
+                    )
+                    .await;
+                    return Err((err, golden_key));
+                }
+            }
+        } else {
+            None
+        };
+
         let mut child = match self.spawn_standby_supervisor_process(
             shape,
             uid,
@@ -5884,14 +5980,16 @@ impl HostedGuestVmmBackend {
             nested_kvm,
             extra_volumes: Vec::new(),
         };
+        let mut standby_config = self.config_for_workload_supervisor().await;
+        standby_config.hotplug_volumes_dir = hotplug_volumes_dir;
         let command = match golden_manifest {
             Some(manifest) => HostedSupervisorCommand::StandbyFromGolden {
-                config: self.config_for_workload_supervisor().await,
+                config: standby_config,
                 standby: standby_spec,
                 manifest: Box::new(manifest),
             },
             None => HostedSupervisorCommand::Standby {
-                config: self.config_for_workload_supervisor().await,
+                config: standby_config,
                 standby: standby_spec,
             },
         };
@@ -6124,7 +6222,7 @@ impl HostedGuestVmmBackend {
         live
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     async fn activate_standby(
         &self,
         mut standby: StandbySupervisor,
@@ -6133,6 +6231,7 @@ impl HostedGuestVmmBackend {
         daemon_token: &str,
         egress_token: &str,
         inline_binding: Option<codewire_vmm_guest_probe::hosted_control::SignedInlineBinding>,
+        staged_extra_volumes: Vec<codewire_local_vmm::cloud_hypervisor::ExtraVolumeDisk>,
     ) -> Result<
         (
             SupervisorChild,
@@ -6164,7 +6263,7 @@ impl HostedGuestVmmBackend {
             inline_binding,
             workspace_block_device: None,
             nested_kvm: false,
-            extra_volumes: crate::hosted_guest_volumes::to_extra_volume_disks(&spec.extra_volumes),
+            extra_volumes: staged_extra_volumes,
         };
         let mut line = match serde_json::to_string(&HostedSupervisorActivate { spec: vm_spec }) {
             Ok(line) => line,
@@ -6780,6 +6879,14 @@ impl VmmBackend for HostedGuestVmmBackend {
 
         let (cold_boot_engine_root, cold_boot_uid, cold_boot_gid, allow_fresh_fast_paths) =
             self.resolve_cold_boot_target(&spec.vm_id, &spec.uid_slot);
+        if !allow_fresh_fast_paths {
+            // Defensively unlink any residual staged persistent-volume hard
+            // links inside `<engine_root>/volumes` when restarting into an
+            // existing `engine_root` (e.g. after an unclean VMM/worker exit),
+            // so detached or re-attached volumes never retain stale hard links
+            // or fail `fs_guard::chown_no_follow_if_root`.
+            crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(&cold_boot_engine_root);
+        }
 
         let cached_oci = match spec.image_ref.as_deref() {
             Some(raw_ref) if !raw_ref.trim().is_empty() => Some(
@@ -6802,20 +6909,29 @@ impl VmmBackend for HostedGuestVmmBackend {
             (None, None)
         };
 
-        // Fast paths (warm-pool standby & golden snapshot) apply only to fresh
-        // ColdBoot creates with no existing engine_root / state.raw and no
-        // attached persistent volumes. VMs with persistent volumes bypass both
-        // warm standby and golden restore and boot directly via ColdBoot so
-        // Cloud Hypervisor opens each volume via `--disk` at startup under its
-        // normal Landlock policy instead of hotplugging via `vm.add-disk`
-        // (#8966). Both warm-pool standbys and automatic content-addressed
-        // golden snapshots are keyed separately by `spec.nested_kvm` so
-        // `nested=on` and `nested=off` VMs never share state, while
-        // confidential SEV-SNP VMs already returned above. Warm-pool standbys
-        // require file-backed storage (`self.dm_thin.is_none()`), while
-        // content-addressed golden snapshots work on BOTH file-backed
-        // (`FICLONE`) and `dm-thin` (O(1) thin snapshot LV clone) nodes.
-        if should_use_fresh_fast_paths(spec, allow_fresh_fast_paths) {
+        // Fast paths (warm-pool standby & golden snapshot) apply to fresh
+        // ColdBoot creates with no existing engine_root / state.raw. Standard
+        // file-backed persistent volumes hot-attach via `PUT /api/v1/vm.add-disk`
+        // from each VM's private `<engine_root>/volumes` hard-link directory
+        // (preserving per-VM Landlock & UID isolation), while `dm-thin`,
+        // confidential SEV-SNP, and incompatible volume paths fail closed to
+        // ColdBoot `--disk` (#9197). Both warm-pool standbys and automatic
+        // content-addressed golden snapshots are keyed separately by
+        // `spec.nested_kvm` so `nested=on` and `nested=off` VMs never share
+        // state, while confidential SEV-SNP VMs already returned above.
+        let volumes_dir = self.state_root.join("volumes");
+        let warm_attach_volumes = !spec.extra_volumes.is_empty()
+            && crate::hosted_guest_volumes::can_warm_attach_volumes(
+                spec,
+                &volumes_dir,
+                self.dm_thin.is_some(),
+            );
+        if should_use_fresh_fast_paths(
+            spec,
+            allow_fresh_fast_paths,
+            &volumes_dir,
+            self.dm_thin.is_some(),
+        ) {
             if self.dm_thin.is_none() {
                 let requested_shape = WarmPoolShape {
                     vcpus: spec.resources.vcpus,
@@ -6838,172 +6954,409 @@ impl VmmBackend for HostedGuestVmmBackend {
                 if let Some(standby) =
                     self.take_warm_standby(&warm_key, effective_inline_binding.is_some())
                 {
-                    let base_shape = standby.base_shape;
-                    let needs_disk_grow = spec.resources.disk_gib > base_shape.disk_gib;
-                    let needs_resize = spec.resources.vcpus != base_shape.vcpus
-                        || spec.resources.memory_mib != base_shape.memory_mib
-                        || needs_disk_grow;
-                    let prebooted_claim_uid = standby.claim_uid.clone();
-                    let standby_claim_uid_shared = standby.claim_uid_shared;
-                    let activate_claim_uid = if standby_claim_uid_shared {
-                        claim_uid.as_str()
-                    } else {
-                        select_standby_activate_claim_uid(
-                            prebooted_claim_uid.as_deref(),
-                            claim_uid.as_str(),
-                            effective_inline_binding.is_some(),
-                            on_claim_uid_selected.as_ref(),
-                        )
-                    };
-                    let pre_resize_socket =
-                        needs_resize.then(|| standby.api_socket.clone()).flatten();
-                    let pre_standby_cgroup = standby.standby_cgroup.clone().or_else(|| {
-                        standby_holder_cgroup_handle(
-                            standby.child.holder_metadata().as_ref(),
-                            base_shape,
-                        )
-                    });
-                    let cgroups_for_resize = self.cgroup_manager();
                     let warm_uid_pool = self
                         .warm_pool
                         .as_ref()
                         .map(|pool| Arc::clone(&pool.uid_pool));
-                    let claim_res =
-                        crate::hosted_guest_warm_pool::claim_standby_resize_then_activate(
-                            standby,
-                            update_standby_cgroup_and_resize_for_claim(
-                                pre_standby_cgroup,
-                                cgroups_for_resize,
-                                pre_resize_socket.as_deref(),
+                    let standby_engine_root = standby.engine_root.clone();
+                    let staged_standby_volumes = if warm_attach_volumes {
+                        match crate::hosted_guest_volumes::stage_warm_attach_volumes(
+                            &spec.extra_volumes,
+                            &volumes_dir,
+                            &standby_engine_root,
+                            standby.uid_slot.uid,
+                            standby.uid_slot.gid,
+                        ) {
+                            Ok(staged) => Some((standby, staged)),
+                            Err(err) => {
+                                tracing::warn!(
+                                    vm_id = %spec.vm_id,
+                                    error = %err,
+                                    "failed to stage persistent volumes for warm standby; falling back to golden/cold boot"
+                                );
+                                if let Some(pool) = warm_uid_pool.clone() {
+                                    teardown_standby_resources(
+                                        Some(standby.child),
+                                        standby.engine_root,
+                                        standby.standby_cgroup,
+                                        standby.uid_slot,
+                                        pool,
+                                        self.cgroup_manager(),
+                                    )
+                                    .await;
+                                } else {
+                                    stop_supervisor_child_with_timeout(
+                                        standby.child,
+                                        SUPERVISOR_STOP_TIMEOUT,
+                                    )
+                                    .await;
+                                    let _ = fs::remove_dir_all(&standby.engine_root);
+                                }
+                                crate::hosted_guest_volumes::rollback_warm_attach_volumes(
+                                    &spec.extra_volumes,
+                                    &volumes_dir,
+                                    &standby_engine_root,
+                                    spec.uid_slot.uid,
+                                    spec.uid_slot.gid,
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        Some((standby, Vec::new()))
+                    };
+                    if let Some((standby, staged_extra_volumes)) = staged_standby_volumes {
+                        let base_shape = standby.base_shape;
+                        let needs_disk_grow = spec.resources.disk_gib > base_shape.disk_gib;
+                        let needs_resize = spec.resources.vcpus != base_shape.vcpus
+                            || spec.resources.memory_mib != base_shape.memory_mib
+                            || needs_disk_grow;
+                        let prebooted_claim_uid = standby.claim_uid.clone();
+                        let standby_claim_uid_shared = standby.claim_uid_shared;
+                        let activate_claim_uid = if standby_claim_uid_shared {
+                            claim_uid.as_str()
+                        } else {
+                            select_standby_activate_claim_uid(
+                                prebooted_claim_uid.as_deref(),
+                                claim_uid.as_str(),
+                                effective_inline_binding.is_some(),
+                                on_claim_uid_selected.as_ref(),
+                            )
+                        };
+                        let pre_resize_socket =
+                            needs_resize.then(|| standby.api_socket.clone()).flatten();
+                        let pre_standby_cgroup = standby.standby_cgroup.clone().or_else(|| {
+                            standby_holder_cgroup_handle(
+                                standby.child.holder_metadata().as_ref(),
                                 base_shape,
-                                spec.resources,
-                                UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
-                            ),
-                            |standby| {
-                                self.activate_standby(
-                                    standby,
-                                    spec,
-                                    activate_claim_uid,
-                                    &daemon_token,
-                                    &egress_token,
-                                    effective_inline_binding.clone(),
-                                )
-                            },
-                        )
-                        .await;
-                    match claim_res {
-                        Err(
-                            crate::hosted_guest_warm_pool::ClaimResizeOrActivateError::Resize {
+                            )
+                        });
+                        let cgroups_for_resize = self.cgroup_manager();
+                        let claim_res =
+                            crate::hosted_guest_warm_pool::claim_standby_resize_then_activate(
                                 standby,
-                                err,
-                            },
-                        ) => {
-                            if let Some(cb) = &on_claim_uid_selected {
-                                cb(&claim_uid);
-                            }
-                            if let Some(pool) = warm_uid_pool {
-                                teardown_standby_resources(
-                                    Some(standby.child),
-                                    standby.engine_root,
-                                    standby.standby_cgroup,
-                                    standby.uid_slot,
-                                    pool,
-                                    self.cgroup_manager(),
-                                )
-                                .await;
-                            } else {
-                                stop_supervisor_child(standby.child).await;
-                                let _ = fs::remove_dir_all(&standby.engine_root);
-                            }
-                            tracing::warn!(
-                                vm_id = %spec.vm_id,
-                                error = %err,
-                                "warm-pool standby cgroup/live resize failed; falling back to golden/cold boot"
-                            );
-                        }
-                        Err(
-                            crate::hosted_guest_warm_pool::ClaimResizeOrActivateError::Activate(
-                                err,
-                            ),
-                        ) => {
-                            if let Some(cb) = &on_claim_uid_selected {
-                                cb(&claim_uid);
-                            }
-                            tracing::warn!(
-                                vm_id = %spec.vm_id,
-                                error = %err,
-                                "warm-pool standby activation failed; falling back to golden/cold boot"
-                            );
-                        }
-                        Ok((
-                            updated_cg,
-                            (
-                                mut child,
-                                stdin,
-                                stdout,
-                                engine_root,
-                                uid_slot,
-                                standby_cgroup,
-                                pid,
-                                api_socket,
-                                vsock_socket,
-                                tokens_ack,
-                            ),
-                        )) => {
-                            let owner_uid = uid_slot.uid;
-                            let post_resize_res: Result<
-                                Option<crate::cgroup::CgroupHandle>,
-                                WorkerError,
-                            > = if needs_resize && pre_resize_socket.is_none() {
-                                resize_standby_for_claim(
-                                    &api_socket,
+                                update_standby_cgroup_and_resize_for_claim(
+                                    pre_standby_cgroup,
+                                    cgroups_for_resize,
+                                    pre_resize_socket.as_deref(),
                                     base_shape,
                                     spec.resources,
                                     UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
-                                )
-                                .await
-                                .map(|()| updated_cg.or(standby_cgroup.clone()))
-                            } else {
-                                Ok(updated_cg.or(standby_cgroup.clone()))
-                            };
-                            match post_resize_res {
-                                Err(err) => {
-                                    if let Some(cb) = &on_claim_uid_selected {
-                                        cb(&claim_uid);
-                                    }
-                                    if let Some(pool) = warm_uid_pool {
-                                        teardown_standby_resources(
-                                            Some(child),
-                                            engine_root,
-                                            standby_cgroup,
-                                            uid_slot,
-                                            pool,
-                                            self.cgroup_manager(),
-                                        )
-                                        .await;
-                                    } else {
-                                        stop_supervisor_child(child).await;
-                                        let _ = fs::remove_dir_all(&engine_root);
-                                    }
-                                    tracing::warn!(
-                                        vm_id = %spec.vm_id,
-                                        error = %err,
-                                        "warm-pool standby cgroup/live resize failed; falling back to golden/cold boot"
+                                ),
+                                |standby| {
+                                    self.activate_standby(
+                                        standby,
+                                        spec,
+                                        activate_claim_uid,
+                                        &daemon_token,
+                                        &egress_token,
+                                        effective_inline_binding.clone(),
+                                        staged_extra_volumes,
+                                    )
+                                },
+                            )
+                            .await;
+                        match claim_res {
+                            Err(
+                                crate::hosted_guest_warm_pool::ClaimResizeOrActivateError::Resize {
+                                    standby,
+                                    err,
+                                },
+                            ) => {
+                                if let Some(cb) = &on_claim_uid_selected {
+                                    cb(&claim_uid);
+                                }
+                                if let Some(pool) = warm_uid_pool {
+                                    teardown_standby_resources(
+                                        Some(standby.child),
+                                        standby.engine_root,
+                                        standby.standby_cgroup,
+                                        standby.uid_slot,
+                                        pool,
+                                        self.cgroup_manager(),
+                                    )
+                                    .await;
+                                } else {
+                                    stop_supervisor_child_with_timeout(
+                                        standby.child,
+                                        SUPERVISOR_STOP_TIMEOUT,
+                                    )
+                                    .await;
+                                    let _ = fs::remove_dir_all(&standby.engine_root);
+                                }
+                                if warm_attach_volumes {
+                                    crate::hosted_guest_volumes::rollback_warm_attach_volumes(
+                                        &spec.extra_volumes,
+                                        &volumes_dir,
+                                        &standby_engine_root,
+                                        spec.uid_slot.uid,
+                                        spec.uid_slot.gid,
                                     );
                                 }
-                                Ok(effective_standby_cgroup) => {
-                                    let uid_socket_base = self.uid_socket_base_for_child(&child);
-                                    let (api_socket, vsock_socket, vsock_root) =
-                                        match validate_supervisor_ready(
-                                            &engine_root,
-                                            &uid_socket_base,
-                                            owner_uid,
-                                            pid,
-                                            &api_socket,
-                                            &vsock_socket,
-                                            child.holder_metadata().is_none(),
-                                        ) {
-                                            Ok(paths) => paths,
+                                tracing::warn!(
+                                    vm_id = %spec.vm_id,
+                                    error = %err,
+                                    "warm-pool standby cgroup/live resize failed; falling back to golden/cold boot"
+                                );
+                            }
+                            Err(
+                                crate::hosted_guest_warm_pool::ClaimResizeOrActivateError::Activate(
+                                    err,
+                                ),
+                            ) => {
+                                if let Some(cb) = &on_claim_uid_selected {
+                                    cb(&claim_uid);
+                                }
+                                if warm_attach_volumes {
+                                    crate::hosted_guest_volumes::rollback_warm_attach_volumes(
+                                        &spec.extra_volumes,
+                                        &volumes_dir,
+                                        &standby_engine_root,
+                                        spec.uid_slot.uid,
+                                        spec.uid_slot.gid,
+                                    );
+                                }
+                                tracing::warn!(
+                                    vm_id = %spec.vm_id,
+                                    error = %err,
+                                    "warm-pool standby activation failed; falling back to golden/cold boot"
+                                );
+                            }
+                            Ok((
+                                updated_cg,
+                                (
+                                    mut child,
+                                    stdin,
+                                    stdout,
+                                    engine_root,
+                                    uid_slot,
+                                    standby_cgroup,
+                                    pid,
+                                    api_socket,
+                                    vsock_socket,
+                                    tokens_ack,
+                                ),
+                            )) => {
+                                let owner_uid = uid_slot.uid;
+                                let post_resize_res: Result<
+                                    Option<crate::cgroup::CgroupHandle>,
+                                    WorkerError,
+                                > = if needs_resize && pre_resize_socket.is_none() {
+                                    resize_standby_for_claim(
+                                        &api_socket,
+                                        base_shape,
+                                        spec.resources,
+                                        UNIVERSAL_CLAIM_RESIZE_TIMEOUT,
+                                    )
+                                    .await
+                                    .map(|()| updated_cg.or(standby_cgroup.clone()))
+                                } else {
+                                    Ok(updated_cg.or(standby_cgroup.clone()))
+                                };
+                                match post_resize_res {
+                                    Err(err) => {
+                                        if let Some(cb) = &on_claim_uid_selected {
+                                            cb(&claim_uid);
+                                        }
+                                        if let Some(pool) = warm_uid_pool {
+                                            teardown_standby_resources(
+                                                Some(child),
+                                                engine_root,
+                                                standby_cgroup,
+                                                uid_slot,
+                                                pool,
+                                                self.cgroup_manager(),
+                                            )
+                                            .await;
+                                        } else {
+                                            stop_supervisor_child_with_timeout(
+                                                child,
+                                                SUPERVISOR_STOP_TIMEOUT,
+                                            )
+                                            .await;
+                                            let _ = fs::remove_dir_all(&engine_root);
+                                        }
+                                        if warm_attach_volumes {
+                                            crate::hosted_guest_volumes::rollback_warm_attach_volumes(
+                                                &spec.extra_volumes,
+                                                &volumes_dir,
+                                                &standby_engine_root,
+                                                spec.uid_slot.uid,
+                                                spec.uid_slot.gid,
+                                            );
+                                        }
+                                        tracing::warn!(
+                                            vm_id = %spec.vm_id,
+                                            error = %err,
+                                            "warm-pool standby cgroup/live resize failed; falling back to golden/cold boot"
+                                        );
+                                    }
+                                    Ok(effective_standby_cgroup) => {
+                                        let uid_socket_base =
+                                            self.uid_socket_base_for_child(&child);
+                                        let (api_socket, vsock_socket, vsock_root) =
+                                            match validate_supervisor_ready(
+                                                &engine_root,
+                                                &uid_socket_base,
+                                                owner_uid,
+                                                pid,
+                                                &api_socket,
+                                                &vsock_socket,
+                                                child.holder_metadata().is_none(),
+                                            ) {
+                                                Ok(paths) => paths,
+                                                Err(err) => {
+                                                    if let Some(cb) = &on_claim_uid_selected {
+                                                        cb(&claim_uid);
+                                                    }
+                                                    if let Some(pool) = warm_uid_pool {
+                                                        let teardown_cgroup =
+                                                            if child.holder_metadata().is_some() {
+                                                                standby_cgroup
+                                                            } else {
+                                                                effective_standby_cgroup
+                                                            };
+                                                        teardown_standby_resources(
+                                                            Some(child),
+                                                            engine_root,
+                                                            teardown_cgroup,
+                                                            uid_slot,
+                                                            pool,
+                                                            self.cgroup_manager(),
+                                                        )
+                                                        .await;
+                                                    } else {
+                                                        stop_supervisor_child_with_timeout(
+                                                            child,
+                                                            SUPERVISOR_STOP_TIMEOUT,
+                                                        )
+                                                        .await;
+                                                        let _ = fs::remove_dir_all(&engine_root);
+                                                    }
+                                                    if warm_attach_volumes {
+                                                        crate::hosted_guest_volumes::rollback_warm_attach_volumes(
+                                                            &spec.extra_volumes,
+                                                            &volumes_dir,
+                                                            &standby_engine_root,
+                                                            spec.uid_slot.uid,
+                                                            spec.uid_slot.gid,
+                                                        );
+                                                    }
+                                                    return Err(err);
+                                                }
+                                            };
+                                        // Adopt the standby's existing cgroup in-place
+                                        // whenever one was provisioned and updated to
+                                        // `spec.resources`, avoiding cross-cgroup PID
+                                        // migration on the warm-claim hot path. Fall
+                                        // back to PID migration only when no standby
+                                        // cgroup exists.
+                                        let adopted_cgroup = if let Some(adopted_cg) =
+                                            effective_standby_cgroup
+                                        {
+                                            Some(adopted_cg)
+                                        } else if let Some(holder_meta) = child.holder_metadata() {
+                                            // Holder-backed standby already lives inside its
+                                            // holder-owned cgroup (`<holder_cgroup_root>/vm-<id>`);
+                                            // adopt its path for telemetry and skip worker-local
+                                            // PID migration.
+                                            holder_meta.cgroup_path.map(|path| {
+                                                crate::cgroup::CgroupHandle {
+                                                    path,
+                                                    cpu_quota_us: u64::from(spec.resources.vcpus)
+                                                        .saturating_mul(
+                                                            crate::cgroup::DEFAULT_CPU_PERIOD_US,
+                                                        ),
+                                                    cpu_period_us:
+                                                        crate::cgroup::DEFAULT_CPU_PERIOD_US,
+                                                    memory_max_bytes:
+                                                        crate::cgroup::cgroup_memory_max_bytes(
+                                                            spec.resources.memory_mib,
+                                                        ),
+                                                    pids_max: crate::cgroup::DEFAULT_VMM_PIDS_MAX,
+                                                }
+                                            })
+                                        } else {
+                                            if let Some(target_cgroup_path) =
+                                                spec.cgroup_path.as_deref()
+                                            {
+                                                let mut required_pids = vec![pid];
+                                                if let Some(sup_pid) = child.id()
+                                                    && sup_pid != pid
+                                                {
+                                                    required_pids.push(sup_pid);
+                                                }
+                                                let optional_pids: Vec<u32> =
+                                                    child.vmm_launcher_pid().into_iter().collect();
+                                                let target_cg_owned =
+                                                    target_cgroup_path.to_path_buf();
+                                                let migrate_res = tokio::task::spawn_blocking(
+                                                    move || {
+                                                        crate::cgroup::migrate_standby_into_vm_cgroup(
+                                                            None,
+                                                            &target_cg_owned,
+                                                            &required_pids,
+                                                            &optional_pids,
+                                                        )
+                                                    },
+                                                )
+                                                .await
+                                                .map_err(|err| {
+                                                    WorkerError::Cgroup(format!(
+                                                        "warm-pool cgroup migration task failed: {err}"
+                                                    ))
+                                                })
+                                                .and_then(|res| res);
+                                                if let Err(err) = migrate_res {
+                                                    if let Some(cb) = &on_claim_uid_selected {
+                                                        cb(&claim_uid);
+                                                    }
+                                                    if let Some(pool) = warm_uid_pool {
+                                                        teardown_standby_resources(
+                                                            Some(child),
+                                                            engine_root,
+                                                            None,
+                                                            uid_slot,
+                                                            pool,
+                                                            self.cgroup_manager(),
+                                                        )
+                                                        .await;
+                                                    } else {
+                                                        stop_supervisor_child_with_timeout(
+                                                            child,
+                                                            SUPERVISOR_STOP_TIMEOUT,
+                                                        )
+                                                        .await;
+                                                        let _ = fs::remove_dir_all(&engine_root);
+                                                    }
+                                                    if warm_attach_volumes {
+                                                        crate::hosted_guest_volumes::rollback_warm_attach_volumes(
+                                                            &spec.extra_volumes,
+                                                            &volumes_dir,
+                                                            &standby_engine_root,
+                                                            spec.uid_slot.uid,
+                                                            spec.uid_slot.gid,
+                                                        );
+                                                    }
+                                                    return Err(err);
+                                                }
+                                            }
+                                            None
+                                        };
+                                        let live = SupervisorLiveBridge::spawn(
+                                            spec.vm_id.clone(),
+                                            stdin,
+                                            stdout,
+                                            Arc::clone(&self.runtime_logs),
+                                        );
+                                        let disk_resize_res = if needs_disk_grow {
+                                            let target_disk_bytes =
+                                                unified_state_disk_bytes(spec.resources.disk_gib);
+                                            live.resize_state_filesystem(target_disk_bytes).await
+                                        } else {
+                                            Ok(())
+                                        };
+                                        match disk_resize_res {
                                             Err(err) => {
                                                 if let Some(cb) = &on_claim_uid_selected {
                                                     cb(&claim_uid);
@@ -7011,9 +7364,9 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                 if let Some(pool) = warm_uid_pool {
                                                     let teardown_cgroup =
                                                         if child.holder_metadata().is_some() {
-                                                            standby_cgroup
+                                                            None
                                                         } else {
-                                                            effective_standby_cgroup
+                                                            adopted_cgroup
                                                         };
                                                     teardown_standby_resources(
                                                         Some(child),
@@ -7025,230 +7378,136 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                     )
                                                     .await;
                                                 } else {
-                                                    stop_supervisor_child(child).await;
+                                                    stop_supervisor_child_with_timeout(
+                                                        child,
+                                                        SUPERVISOR_STOP_TIMEOUT,
+                                                    )
+                                                    .await;
                                                     let _ = fs::remove_dir_all(&engine_root);
                                                 }
-                                                return Err(err);
-                                            }
-                                        };
-                                    // Adopt the standby's existing cgroup in-place
-                                    // whenever one was provisioned and updated to
-                                    // `spec.resources`, avoiding cross-cgroup PID
-                                    // migration on the warm-claim hot path. Fall
-                                    // back to PID migration only when no standby
-                                    // cgroup exists.
-                                    let adopted_cgroup = if let Some(adopted_cg) =
-                                        effective_standby_cgroup
-                                    {
-                                        Some(adopted_cg)
-                                    } else if let Some(holder_meta) = child.holder_metadata() {
-                                        // Holder-backed standby already lives inside its
-                                        // holder-owned cgroup (`<holder_cgroup_root>/vm-<id>`);
-                                        // adopt its path for telemetry and skip worker-local
-                                        // PID migration.
-                                        holder_meta.cgroup_path.map(|path| {
-                                            crate::cgroup::CgroupHandle {
-                                                path,
-                                                cpu_quota_us: u64::from(spec.resources.vcpus)
-                                                    .saturating_mul(
-                                                        crate::cgroup::DEFAULT_CPU_PERIOD_US,
-                                                    ),
-                                                cpu_period_us: crate::cgroup::DEFAULT_CPU_PERIOD_US,
-                                                memory_max_bytes:
-                                                    crate::cgroup::cgroup_memory_max_bytes(
-                                                        spec.resources.memory_mib,
-                                                    ),
-                                                pids_max: crate::cgroup::DEFAULT_VMM_PIDS_MAX,
-                                            }
-                                        })
-                                    } else {
-                                        if let Some(target_cgroup_path) =
-                                            spec.cgroup_path.as_deref()
-                                        {
-                                            let mut required_pids = vec![pid];
-                                            if let Some(sup_pid) = child.id()
-                                                && sup_pid != pid
-                                            {
-                                                required_pids.push(sup_pid);
-                                            }
-                                            let optional_pids: Vec<u32> =
-                                                child.vmm_launcher_pid().into_iter().collect();
-                                            let target_cg_owned = target_cgroup_path.to_path_buf();
-                                            let migrate_res = tokio::task::spawn_blocking(
-                                                move || {
-                                                    crate::cgroup::migrate_standby_into_vm_cgroup(
-                                                        None,
-                                                        &target_cg_owned,
-                                                        &required_pids,
-                                                        &optional_pids,
-                                                    )
-                                                },
-                                            )
-                                            .await
-                                            .map_err(|err| {
-                                                WorkerError::Cgroup(format!(
-                                                    "warm-pool cgroup migration task failed: {err}"
-                                                ))
-                                            })
-                                            .and_then(|res| res);
-                                            if let Err(err) = migrate_res {
-                                                if let Some(cb) = &on_claim_uid_selected {
-                                                    cb(&claim_uid);
+                                                if warm_attach_volumes {
+                                                    crate::hosted_guest_volumes::rollback_warm_attach_volumes(
+                                                        &spec.extra_volumes,
+                                                        &volumes_dir,
+                                                        &standby_engine_root,
+                                                        spec.uid_slot.uid,
+                                                        spec.uid_slot.gid,
+                                                    );
                                                 }
+                                                tracing::warn!(
+                                                    vm_id = %spec.vm_id,
+                                                    base_disk_gib = base_shape.disk_gib,
+                                                    target_disk_gib = spec.resources.disk_gib,
+                                                    error = %err,
+                                                    "warm-pool standby guest online resize2fs failed; falling back to golden/cold boot"
+                                                );
+                                            }
+                                            Ok(())
+                                                if standby_claim_uid_shared
+                                                    && !tokens_ack.inline_bound =>
+                                            {
                                                 if let Some(pool) = warm_uid_pool {
+                                                    let teardown_cgroup =
+                                                        if child.holder_metadata().is_some() {
+                                                            None
+                                                        } else {
+                                                            adopted_cgroup
+                                                        };
                                                     teardown_standby_resources(
                                                         Some(child),
                                                         engine_root,
-                                                        None,
+                                                        teardown_cgroup,
                                                         uid_slot,
                                                         pool,
                                                         self.cgroup_manager(),
                                                     )
                                                     .await;
                                                 } else {
-                                                    stop_supervisor_child(child).await;
+                                                    stop_supervisor_child_with_timeout(
+                                                        child,
+                                                        SUPERVISOR_STOP_TIMEOUT,
+                                                    )
+                                                    .await;
                                                     let _ = fs::remove_dir_all(&engine_root);
                                                 }
-                                                return Err(err);
-                                            }
-                                        }
-                                        None
-                                    };
-                                    let live = SupervisorLiveBridge::spawn(
-                                        spec.vm_id.clone(),
-                                        stdin,
-                                        stdout,
-                                        Arc::clone(&self.runtime_logs),
-                                    );
-                                    let disk_resize_res = if needs_disk_grow {
-                                        let target_disk_bytes =
-                                            unified_state_disk_bytes(spec.resources.disk_gib);
-                                        live.resize_state_filesystem(target_disk_bytes).await
-                                    } else {
-                                        Ok(())
-                                    };
-                                    match disk_resize_res {
-                                        Err(err) => {
-                                            if let Some(cb) = &on_claim_uid_selected {
-                                                cb(&claim_uid);
-                                            }
-                                            if let Some(pool) = warm_uid_pool {
-                                                let teardown_cgroup =
-                                                    if child.holder_metadata().is_some() {
-                                                        None
-                                                    } else {
-                                                        adopted_cgroup
-                                                    };
-                                                teardown_standby_resources(
-                                                    Some(child),
-                                                    engine_root,
-                                                    teardown_cgroup,
-                                                    uid_slot,
-                                                    pool,
-                                                    self.cgroup_manager(),
-                                                )
-                                                .await;
-                                            } else {
-                                                stop_supervisor_child(child).await;
-                                                let _ = fs::remove_dir_all(&engine_root);
-                                            }
-                                            tracing::warn!(
-                                                vm_id = %spec.vm_id,
-                                                base_disk_gib = base_shape.disk_gib,
-                                                target_disk_gib = spec.resources.disk_gib,
-                                                error = %err,
-                                                "warm-pool standby guest online resize2fs failed; falling back to golden/cold boot"
-                                            );
-                                        }
-                                        Ok(())
-                                            if standby_claim_uid_shared
-                                                && !tokens_ack.inline_bound =>
-                                        {
-                                            if let Some(pool) = warm_uid_pool {
-                                                let teardown_cgroup =
-                                                    if child.holder_metadata().is_some() {
-                                                        None
-                                                    } else {
-                                                        adopted_cgroup
-                                                    };
-                                                teardown_standby_resources(
-                                                    Some(child),
-                                                    engine_root,
-                                                    teardown_cgroup,
-                                                    uid_slot,
-                                                    pool,
-                                                    self.cgroup_manager(),
-                                                )
-                                                .await;
-                                            } else {
-                                                stop_supervisor_child(child).await;
-                                                let _ = fs::remove_dir_all(&engine_root);
-                                            }
-                                            tracing::warn!(
-                                                vm_id = %spec.vm_id,
-                                                "golden-backed warm standby did not complete inline binding; refusing shared prebooted claim_uid and falling back to cold boot"
-                                            );
-                                        }
-                                        Ok(()) => {
-                                            let claim_uid_override =
-                                                finalize_standby_claim_uid_override(
-                                                    prebooted_claim_uid,
-                                                    tokens_ack.inline_bound,
-                                                    on_claim_uid_selected.as_ref(),
+                                                if warm_attach_volumes {
+                                                    crate::hosted_guest_volumes::rollback_warm_attach_volumes(
+                                                        &spec.extra_volumes,
+                                                        &volumes_dir,
+                                                        &standby_engine_root,
+                                                        spec.uid_slot.uid,
+                                                        spec.uid_slot.gid,
+                                                    );
+                                                }
+                                                tracing::warn!(
+                                                    vm_id = %spec.vm_id,
+                                                    "golden-backed warm standby did not complete inline binding; refusing shared prebooted claim_uid and falling back to cold boot"
                                                 );
-                                            let effective_claim_uid = claim_uid_override
-                                                .as_deref()
-                                                .unwrap_or(claim_uid.as_str());
-                                            let handle = VmmHandle { pid, api_socket };
-                                            let log_buf = child.log_buffer();
-                                            log_buf.push_line(
-                                                b"metal-v2: vm ready (mode=warm-standby)",
-                                            );
-                                            self.vm_logs.attach(&spec.vm_id, log_buf);
-                                            self.standby_uid_slots
-                                                .lock()
-                                                .unwrap_or_else(PoisonError::into_inner)
-                                                .insert(spec.vm_id.clone(), uid_slot);
-                                            self.engine_roots
-                                                .lock()
-                                                .unwrap_or_else(PoisonError::into_inner)
-                                                .insert(
-                                                    spec.vm_id.clone(),
-                                                    (engine_root, owner_uid),
+                                            }
+                                            Ok(()) => {
+                                                let claim_uid_override =
+                                                    finalize_standby_claim_uid_override(
+                                                        prebooted_claim_uid,
+                                                        tokens_ack.inline_bound,
+                                                        on_claim_uid_selected.as_ref(),
+                                                    );
+                                                let effective_claim_uid = claim_uid_override
+                                                    .as_deref()
+                                                    .unwrap_or(claim_uid.as_str());
+                                                let handle = VmmHandle { pid, api_socket };
+                                                let log_buf = child.log_buffer();
+                                                log_buf.push_line(
+                                                    b"metal-v2: vm ready (mode=warm-standby)",
                                                 );
-                                            child.disarm_drop_teardown();
-                                            self.vms
-                                                .lock()
-                                                .unwrap_or_else(PoisonError::into_inner)
-                                                .insert(
-                                                    spec.vm_id.clone(),
-                                                    ActiveHostedVm {
-                                                        child,
-                                                        vmm_pid: pid,
-                                                        vsock_root,
-                                                        vsock_socket,
-                                                        owner_uid,
-                                                        live,
-                                                        has_attached_volumes: false,
-                                                    },
+                                                self.vm_logs.attach(&spec.vm_id, log_buf);
+                                                self.standby_uid_slots
+                                                    .lock()
+                                                    .unwrap_or_else(PoisonError::into_inner)
+                                                    .insert(spec.vm_id.clone(), uid_slot);
+                                                self.engine_roots
+                                                    .lock()
+                                                    .unwrap_or_else(PoisonError::into_inner)
+                                                    .insert(
+                                                        spec.vm_id.clone(),
+                                                        (engine_root, owner_uid),
+                                                    );
+                                                child.disarm_drop_teardown();
+                                                self.vms
+                                                    .lock()
+                                                    .unwrap_or_else(PoisonError::into_inner)
+                                                    .insert(
+                                                        spec.vm_id.clone(),
+                                                        ActiveHostedVm {
+                                                            child,
+                                                            vmm_pid: pid,
+                                                            vsock_root,
+                                                            vsock_socket,
+                                                            owner_uid,
+                                                            live,
+                                                            has_attached_volumes:
+                                                                warm_attach_volumes,
+                                                        },
+                                                    );
+                                                tracing::info!(
+                                                    vm_id = %spec.vm_id,
+                                                    claim_uid = %effective_claim_uid,
+                                                    inline_bound = tokens_ack.inline_bound,
+                                                    warm_volumes = spec.extra_volumes.len(),
+                                                    ?shape,
+                                                    ?requested_shape,
+                                                    resized_on_claim = needs_resize,
+                                                    adopted_standby_cgroup =
+                                                        adopted_cgroup.is_some(),
+                                                    "claimed pre-booted warm-pool standby VM"
                                                 );
-                                            tracing::info!(
-                                                vm_id = %spec.vm_id,
-                                                claim_uid = %effective_claim_uid,
-                                                inline_bound = tokens_ack.inline_bound,
-                                                ?shape,
-                                                ?requested_shape,
-                                                resized_on_claim = needs_resize,
-                                                adopted_standby_cgroup = adopted_cgroup.is_some(),
-                                                "claimed pre-booted warm-pool standby VM"
-                                            );
-                                            return Ok(crate::vmm::VmmLaunchOutcome {
-                                                handle,
-                                                claim_uid_override,
-                                                tokens_ack,
-                                                inline_binding_fallback: capability_fallback,
-                                                adopted_cgroup,
-                                            });
+                                                return Ok(crate::vmm::VmmLaunchOutcome {
+                                                    handle,
+                                                    claim_uid_override,
+                                                    tokens_ack,
+                                                    inline_binding_fallback: capability_fallback,
+                                                    adopted_cgroup,
+                                                });
+                                            }
                                         }
                                     }
                                 }
@@ -7719,6 +7978,12 @@ impl VmmBackend for HostedGuestVmmBackend {
         } else {
             None
         };
+        let tracked_root = self
+            .engine_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .map(|(engine_root, _)| engine_root.clone());
         if let Some(active) = active {
             let hibernate_armed = active.live.is_hibernate_armed();
             let timeout = if hibernate_armed {
@@ -7755,6 +8020,15 @@ impl VmmBackend for HostedGuestVmmBackend {
                     .await?;
             }
             self.cleanup_uid_socket_root_for_vm(adopted.owner_uid, Some(true));
+        }
+        // Unlink any staged persistent-volume hard links inside
+        // `<engine_root>/volumes` synchronously after VMM exit while
+        // preserving `engine_root` itself for subsequent restart, so canonical
+        // volume `st_nlink` drops back to 1 immediately and detached or
+        // re-attached volumes never retain stale hard links or fail
+        // `fs_guard::chown_no_follow_if_root`.
+        if let Some(ref engine_root) = tracked_root {
+            crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(engine_root);
         }
         Ok(())
     }
@@ -7831,6 +8105,13 @@ impl VmmBackend for HostedGuestVmmBackend {
         }
         self.runtime_logs.remove(vm_id);
         self.vm_logs.remove(vm_id);
+        // Unlink any staged persistent-volume hard links inside
+        // `<engine_root>/volumes` synchronously after VMM exit and before
+        // moving `engine_root` to trash or detaching volumes so canonical
+        // volume `nlink` drops back to 1 immediately.
+        if let Some((ref engine_root, _)) = tracked_root {
+            crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(engine_root);
+        }
         // Atomically move the VM's engine_root into `<state_root>/trash/<uuid>`
         // synchronously before returning (and before `uid_slot` is released) so
         // immediate slot reuse can never observe prior tenant state. Only
@@ -9276,6 +9557,194 @@ mod tests {
                 )
                 .exists()
         );
+    }
+
+    #[tokio::test]
+    async fn stop_and_existing_engine_root_launch_unlink_staged_volumes_and_allow_reattach() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = dir.path().join("state");
+        let volumes_dir = state_root.join("volumes");
+        fs::create_dir_all(&volumes_dir).unwrap();
+        let backend = HostedGuestVmmBackend::new_for_test(&state_root);
+
+        let slot = crate::uid_pool::UidSlot {
+            slot_index: 0,
+            uid: 200_000,
+            gid: 200_000,
+        };
+        let (engine_root, _, _, _) = backend.resolve_cold_boot_target("vm-stop-vol", &slot);
+        let state_disk = codewire_local_vmm::pod_runtime::metal_guest::metal_hosted_state_disk_path(
+            &engine_root,
+        );
+        fs::create_dir_all(state_disk.parent().unwrap()).unwrap();
+        fs::write(&state_disk, b"persisted-vm-state").unwrap();
+        backend
+            .engine_roots
+            .lock()
+            .unwrap()
+            .insert("vm-stop-vol".to_owned(), (engine_root.clone(), slot.uid));
+
+        let canonical_vol = volumes_dir.join("vol-stop-test.raw");
+        fs::write(&canonical_vol, b"persistent-volume-data").unwrap();
+        assert_eq!(fs::symlink_metadata(&canonical_vol).unwrap().nlink(), 1);
+
+        let vol = crate::vmm::VmmExtraVolume {
+            volume_id: "vol-stop-test".to_owned(),
+            host_path: canonical_vol.clone(),
+            serial: "vol-stop-test".to_owned(),
+            mount_path: "/data".to_owned(),
+            read_only: false,
+            direct_io: false,
+        };
+
+        // Stage the volume as warm-attach does: st_nlink becomes 2 and
+        // `chown_no_follow_if_root` refuses the hard-linked canonical file.
+        crate::hosted_guest_volumes::prepare_vm_hotplug_volumes_dir(
+            &engine_root,
+            slot.uid,
+            slot.gid,
+        )
+        .unwrap();
+        let staged = crate::hosted_guest_volumes::stage_warm_attach_volumes(
+            std::slice::from_ref(&vol),
+            &volumes_dir,
+            &engine_root,
+            slot.uid,
+            slot.gid,
+        )
+        .unwrap();
+        assert_eq!(staged.len(), 1);
+        assert!(staged[0].path.exists());
+        assert_eq!(fs::symlink_metadata(&canonical_vol).unwrap().nlink(), 2);
+        let err = crate::fs_guard::chown_no_follow_if_root(&canonical_vol, slot.uid, slot.gid)
+            .expect_err("chown_no_follow_if_root must reject canonical volume while nlink == 2");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // 1. `stop()` must preserve `engine_root` and `state.raw`, unlink the
+        //    staged hard link, drop canonical `st_nlink` back to 1, and allow
+        //    subsequent `chown_no_follow_if_root` + re-attach to succeed.
+        let handle = VmmHandle {
+            pid: 999_999,
+            api_socket: dir.path().join("nonexistent-ch.sock"),
+        };
+        backend.stop("vm-stop-vol", &handle).await.unwrap();
+
+        assert!(
+            !staged[0].path.exists(),
+            "stop() must unlink staged hard link inside <engine_root>/volumes"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&canonical_vol).unwrap().nlink(),
+            1,
+            "canonical volume st_nlink must return to 1 after stop()"
+        );
+        assert_eq!(fs::read(&canonical_vol).unwrap(), b"persistent-volume-data");
+        assert_eq!(fs::read(&state_disk).unwrap(), b"persisted-vm-state");
+        assert!(
+            backend
+                .engine_roots
+                .lock()
+                .unwrap()
+                .contains_key("vm-stop-vol"),
+            "stop() must preserve engine_roots entry for subsequent restart"
+        );
+        crate::fs_guard::chown_no_follow_if_root(&canonical_vol, slot.uid, slot.gid)
+            .expect("chown_no_follow_if_root must succeed once stop() drops st_nlink to 1");
+
+        // Re-attaching the volume into a second VM's engine_root succeeds.
+        let other_engine_root = state_root.join("r/1-reattach");
+        fs::create_dir_all(&other_engine_root).unwrap();
+        crate::hosted_guest_volumes::prepare_vm_hotplug_volumes_dir(
+            &other_engine_root,
+            200_001,
+            200_001,
+        )
+        .unwrap();
+        let reattached = crate::hosted_guest_volumes::stage_warm_attach_volumes(
+            std::slice::from_ref(&vol),
+            &volumes_dir,
+            &other_engine_root,
+            200_001,
+            200_001,
+        )
+        .expect("re-attaching volume after stop() must succeed");
+        assert_eq!(fs::symlink_metadata(&canonical_vol).unwrap().nlink(), 2);
+        crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(&other_engine_root);
+        assert!(!reattached[0].path.exists());
+        assert_eq!(fs::symlink_metadata(&canonical_vol).unwrap().nlink(), 1);
+
+        // 2. Defensively on restart into an existing `engine_root`, `launch()`
+        //    must unlink any residual staged hard link left behind by an
+        //    unclean exit so canonical `st_nlink` returns to 1 and re-attach
+        //    succeeds.
+        let residual_staged = crate::hosted_guest_volumes::stage_warm_attach_volumes(
+            std::slice::from_ref(&vol),
+            &volumes_dir,
+            &engine_root,
+            slot.uid,
+            slot.gid,
+        )
+        .unwrap();
+        assert!(residual_staged[0].path.exists());
+        assert_eq!(fs::symlink_metadata(&canonical_vol).unwrap().nlink(), 2);
+
+        let vm_state_dir = dir.path().join("vm-stop-vol-state");
+        fs::create_dir_all(vm_state_dir.join("credentials")).unwrap();
+        fs::write(vm_state_dir.join("credentials/daemon.token"), "daemon-tok").unwrap();
+        fs::write(vm_state_dir.join("credentials/egress.token"), "egress-tok").unwrap();
+        fs::write(vm_state_dir.join("claim.uid"), "claim-uid-stop").unwrap();
+
+        let restart_spec = VmmLaunchSpec {
+            vm_id: "vm-stop-vol".to_owned(),
+            vm_state_dir,
+            resources: crate::types::VmResources {
+                vcpus: 1,
+                memory_mib: 1024,
+                disk_gib: 20,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            uid_slot: slot,
+            kernel_path: PathBuf::from("/opt/codewire/vmlinux"),
+            disk_path: PathBuf::from("/opt/codewire/rootfs"),
+            snapshot_dir: None,
+            netns_path: None,
+            cgroup_path: None,
+            image_ref: None,
+            restore_generation: None,
+            inline_binding: None,
+            confidential: None,
+            nested_kvm: false,
+            extra_volumes: vec![vol.clone()],
+        };
+        // Launch proceeds past `resolve_cold_boot_target` (defensively cleaning
+        // `<engine_root>/volumes`) before failing to spawn the nonexistent test
+        // supervisor binary.
+        let _ = backend.launch(&restart_spec).await;
+
+        assert!(
+            !residual_staged[0].path.exists(),
+            "launch() into an existing engine_root must defensively unlink residual staged hard links"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&canonical_vol).unwrap().nlink(),
+            1,
+            "canonical volume st_nlink must return to 1 on restart into existing engine_root"
+        );
+        crate::fs_guard::chown_no_follow_if_root(&canonical_vol, slot.uid, slot.gid)
+            .expect("chown_no_follow_if_root must succeed after defensive launch() cleanup");
+        let reattached_after_restart = crate::hosted_guest_volumes::stage_warm_attach_volumes(
+            std::slice::from_ref(&vol),
+            &volumes_dir,
+            &other_engine_root,
+            200_001,
+            200_001,
+        )
+        .expect("re-attach after defensive launch() cleanup must succeed");
+        crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(&other_engine_root);
+        assert!(!reattached_after_restart[0].path.exists());
+        assert_eq!(fs::symlink_metadata(&canonical_vol).unwrap().nlink(), 1);
     }
 
     #[test]
@@ -11101,10 +11570,20 @@ mod tests {
     }
 
     #[test]
-    fn fresh_fast_paths_bypass_warm_and_golden_when_extra_volumes_present() {
+    fn fresh_fast_paths_admit_valid_file_volumes_and_fail_closed_on_incompatible_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let volumes_dir = dir.path().join("volumes");
+        fs::create_dir_all(&volumes_dir).unwrap();
+        let vol_file = volumes_dir.join("vol-1.raw");
+        fs::write(&vol_file, b"ext4").unwrap();
+        let outside_file = dir.path().join("outside.raw");
+        fs::write(&outside_file, b"no").unwrap();
+        let symlink_file = volumes_dir.join("vol-link.raw");
+        std::os::unix::fs::symlink(&outside_file, &symlink_file).unwrap();
+
         let mut spec = VmmLaunchSpec {
             vm_id: "sbx-vol-fast-path".to_owned(),
-            vm_state_dir: PathBuf::from("/var/lib/cw-metal-worker/vms/sbx-vol-fast-path"),
+            vm_state_dir: dir.path().join("vms/sbx-vol-fast-path"),
             uid_slot: crate::uid_pool::UidSlot {
                 slot_index: 0,
                 uid: 200_000,
@@ -11128,23 +11607,84 @@ mod tests {
             nested_kvm: false,
             extra_volumes: Vec::new(),
         };
-        assert!(should_use_fresh_fast_paths(&spec, true));
-        assert!(!should_use_fresh_fast_paths(&spec, false));
+        assert!(should_use_fresh_fast_paths(
+            &spec,
+            true,
+            &volumes_dir,
+            false
+        ));
+        assert!(!should_use_fresh_fast_paths(
+            &spec,
+            false,
+            &volumes_dir,
+            false
+        ));
 
+        // Valid regular file inside <state_root>/volumes is admitted for warm hot-attach.
         spec.extra_volumes.push(crate::vmm::VmmExtraVolume {
             volume_id: "vol-1".to_owned(),
-            host_path: PathBuf::from("/var/lib/cw-metal-worker/volumes/vol-1.raw"),
+            host_path: vol_file,
             serial: "CWVOL0".to_owned(),
             mount_path: "/mnt/data".to_owned(),
             read_only: false,
             direct_io: true,
         });
-        assert!(!should_use_fresh_fast_paths(&spec, true));
+        assert!(should_use_fresh_fast_paths(
+            &spec,
+            true,
+            &volumes_dir,
+            false
+        ));
+
+        // dm-thin fails closed to ColdBoot --disk.
+        assert!(!should_use_fresh_fast_paths(
+            &spec,
+            true,
+            &volumes_dir,
+            true
+        ));
+
+        // Confidential SEV-SNP fails closed to ColdBoot.
+        let mut conf_spec = spec.clone();
+        conf_spec.confidential = Some(crate::confidential::ConfidentialVmmSpec {
+            igvm_path: PathBuf::from("/opt/codewire/stage0.igvm"),
+            host_data_hex: "a".repeat(64),
+            init_data_disk_path: dir.path().join("init.raw"),
+        });
+        assert!(!should_use_fresh_fast_paths(
+            &conf_spec,
+            true,
+            &volumes_dir,
+            false
+        ));
+
+        // Symlink and escaping volume paths fail closed to ColdBoot --disk.
+        let mut sym_spec = spec.clone();
+        sym_spec.extra_volumes[0].host_path = symlink_file;
+        assert!(!should_use_fresh_fast_paths(
+            &sym_spec,
+            true,
+            &volumes_dir,
+            false
+        ));
+        let mut esc_spec = spec;
+        esc_spec.extra_volumes[0].host_path = outside_file;
+        assert!(!should_use_fresh_fast_paths(
+            &esc_spec,
+            true,
+            &volumes_dir,
+            false
+        ));
     }
 
     #[tokio::test]
-    async fn try_restore_golden_snapshot_bypasses_when_extra_volumes_present() {
+    async fn try_restore_golden_snapshot_fails_closed_for_incompatible_volumes() {
         let dir = tempfile::tempdir().unwrap();
+        let volumes_dir = dir.path().join("volumes");
+        fs::create_dir_all(&volumes_dir).unwrap();
+        let outside = dir.path().join("outside.raw");
+        fs::write(&outside, b"no").unwrap();
+
         let preseed_cfg = OciPreseedConfig::from_lookup(|_| None);
         let backend = make_preseed_test_backend(dir.path(), preseed_cfg, None, None);
         let spec = VmmLaunchSpec {
@@ -11173,7 +11713,7 @@ mod tests {
             nested_kvm: false,
             extra_volumes: vec![crate::vmm::VmmExtraVolume {
                 volume_id: "vol-1".to_owned(),
-                host_path: dir.path().join("volumes/vol-1.raw"),
+                host_path: outside,
                 serial: "CWVOL0".to_owned(),
                 mount_path: "/mnt/data".to_owned(),
                 read_only: false,
@@ -12226,14 +12766,26 @@ mod tests {
 }
 
 /// Returns `true` iff a launch is eligible for the fresh warm-standby and
-/// golden-snapshot fast paths. VMs with attached persistent volumes always
-/// bypass both fast paths and boot via `ColdBoot` so Cloud Hypervisor attaches
-/// each volume at startup via `--disk` (#8966).
-fn should_use_fresh_fast_paths(spec: &VmmLaunchSpec, allow_fresh_fast_paths: bool) -> bool {
+/// golden-snapshot fast paths. File-backed persistent volumes hot-attach via
+/// per-VM `<engine_root>/volumes` hard links (`PUT /api/v1/vm.add-disk`), while
+/// confidential SEV-SNP, `dm-thin`, and incompatible volume paths fail closed
+/// to `ColdBoot --disk` (#9197).
+fn should_use_fresh_fast_paths(
+    spec: &VmmLaunchSpec,
+    allow_fresh_fast_paths: bool,
+    volumes_dir: &Path,
+    dm_thin_enabled: bool,
+) -> bool {
     matches!(spec.launch_mode, LaunchMode::ColdBoot)
         && allow_fresh_fast_paths
         && spec.restore_generation.is_none()
-        && spec.extra_volumes.is_empty()
+        && spec.confidential.is_none()
+        && (spec.extra_volumes.is_empty()
+            || crate::hosted_guest_volumes::can_warm_attach_volumes(
+                spec,
+                volumes_dir,
+                dm_thin_enabled,
+            ))
 }
 
 /// Probes the staged `pod-runtime` `cw` binary once via `cw __hosted-capabilities`.

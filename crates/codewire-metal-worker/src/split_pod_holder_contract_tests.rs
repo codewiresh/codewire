@@ -1284,3 +1284,238 @@ async fn contract_f_split_pod_hibernate_teardown_preserves_launcher_state_for_re
         .teardown_vm(vm_id, Some(0))
         .expect("cleanup restored vm");
 }
+
+/// Contract (g): Split-Pod holder warm-standby `virtio-blk` persistent volume
+/// hot-attach (`PUT /api/v1/vm.add-disk`) and synchronous teardown cleanup
+/// (#9197).
+///
+/// Proves end-to-end across a real `cw-metal-holder` UDS server + `VolumeStore`
+/// + `ChApiClient::add_volume_disk` that:
+/// 1. Persistent volumes are hard-linked into the standby's private
+///    `<engine_root>/volumes/<id>.raw` directory (never exposing shared
+///    `<state_root>/volumes` to `vm.add-disk` or Landlock).
+/// 2. `ChApiClient::add_volume_disk` accepts `<engine_root>/volumes/<id>.raw`
+///    and rejects `<state_root>/volumes/<id>.raw` outside the per-VM boundary.
+/// 3. Writes through the hot-attached path persist to canonical
+///    `<state_root>/volumes/<id>.raw` (same inode, `nlink == 2`).
+/// 4. On holder `TeardownVm` + `cleanup_staged_warm_attach_volumes` +
+///    `VolumeStore::detach_all_for_vm`, the holder exits cleanly, the per-VM
+///    hard link is unlinked synchronously (`nlink == 1`), canonical bytes stay
+///    intact, and the volume can immediately be reattached to a second VM.
+#[tokio::test]
+async fn split_pod_holder_warm_volume_hot_attach_and_teardown_cleanup() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let fx = SplitPodHolderFixture::start();
+    let state_root = fx.dir.path().join("state");
+    std::fs::create_dir_all(&state_root).expect("create state_root");
+
+    let store = crate::volumes::VolumeStore::new(&state_root, None).expect("init VolumeStore");
+    store
+        .ensure_volume(&crate::volumes::EnsureVolumeRequest {
+            volume_id: "vol-hot-1".to_owned(),
+            organization_id: "org-test".to_owned(),
+            size_gib: 1,
+            source_volume_id: None,
+        })
+        .expect("ensure persistent volume");
+
+    let vm1_state_dir = state_root.join("vms/vm-hot-1");
+    std::fs::create_dir_all(&vm1_state_dir).expect("create vm1 state dir");
+    let uid = crate::fs_guard::current_euid();
+    let prepared = store
+        .attach_for_vm(
+            "vm-hot-1",
+            &vm1_state_dir,
+            0,
+            "vol-hot-1",
+            "org-test",
+            1,
+            "CWVOL0",
+            "/mnt/data",
+            false,
+            uid,
+            uid,
+        )
+        .expect("attach volume to vm-hot-1");
+    let canonical_path = state_root.join("volumes/vol-hot-1.raw");
+    assert_eq!(prepared.host_path, canonical_path);
+    assert_eq!(
+        std::fs::symlink_metadata(&canonical_path)
+            .expect("canonical stat")
+            .nlink(),
+        1
+    );
+
+    // Spawn a real holder-mode warm standby with its own private engine_root
+    // and private `<engine_root>/volumes` directory.
+    let standby_engine_root = state_root.join("r/w0-hotvol1");
+    std::fs::create_dir_all(&standby_engine_root).expect("create standby engine_root");
+    let hotplug_dir =
+        crate::hosted_guest_volumes::prepare_vm_hotplug_volumes_dir(&standby_engine_root, uid, uid)
+            .expect("prepare per-VM hotplug volumes dir");
+
+    let holder_vm_id = "standby-hot-vol-1";
+    let (_pid, _cg_path, _returned_id) = fx.spawn_standby(
+        holder_vm_id,
+        VmResources {
+            vcpus: UNIVERSAL_WARM_POOL_BASE_SHAPE.vcpus,
+            memory_mib: UNIVERSAL_WARM_POOL_BASE_SHAPE.memory_mib,
+            disk_gib: UNIVERSAL_WARM_POOL_BASE_SHAPE.disk_gib,
+        },
+    );
+
+    let extra_volumes = vec![crate::vmm::VmmExtraVolume {
+        volume_id: prepared.volume_id.clone(),
+        host_path: prepared.host_path.clone(),
+        serial: prepared.serial.clone(),
+        mount_path: prepared.mount_path.clone(),
+        read_only: prepared.read_only,
+        direct_io: prepared.direct_io,
+    }];
+    let staged = crate::hosted_guest_volumes::stage_warm_attach_volumes(
+        &extra_volumes,
+        &state_root.join("volumes"),
+        &standby_engine_root,
+        uid,
+        uid,
+    )
+    .expect("stage persistent volume into private standby hotplug dir");
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0].path, hotplug_dir.join("vol-hot-1.raw"));
+    assert_eq!(
+        std::fs::symlink_metadata(&canonical_path)
+            .expect("canonical stat after stage")
+            .nlink(),
+        2,
+        "staged hard link must share inode with canonical volume"
+    );
+
+    // Serve a mock Cloud Hypervisor API socket capturing `PUT /api/v1/vm.add-disk`.
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&standby_engine_root, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod standby engine_root 0700");
+    let ch_api_sock = standby_engine_root.join("ch-api.sock");
+    let listener = UnixListener::bind(&ch_api_sock).expect("bind mock CH API socket");
+    std::fs::set_permissions(&ch_api_sock, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod mock CH API socket 0600");
+    let captured_req = Arc::new(Mutex::new(String::new()));
+    let captured_req_bg = Arc::clone(&captured_req);
+    let server_task = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            *captured_req_bg.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+
+    let ch_client =
+        codewire_local_vmm::ch_api::ChApiClient::new(&ch_api_sock).expect("create ChApiClient");
+    // Fail-closed: attempting to hotplug the shared `<state_root>/volumes` path
+    // against the per-VM `<engine_root>/volumes` allowlist must be refused.
+    let shared_disk = codewire_local_vmm::cloud_hypervisor::ExtraVolumeDisk {
+        path: canonical_path.clone(),
+        serial: "CWVOL0".to_owned(),
+        mount_path: "/mnt/data".to_owned(),
+        read_only: false,
+        direct: false,
+    };
+    assert!(
+        ch_client
+            .add_volume_disk(&shared_disk, 0, &hotplug_dir)
+            .await
+            .is_err(),
+        "vm.add-disk must reject canonical shared-dir path outside per-VM hotplug dir"
+    );
+
+    // Hot-attaching the staged per-VM hard-linked path succeeds.
+    ch_client
+        .add_volume_disk(&staged[0], 0, &hotplug_dir)
+        .await
+        .expect("vm.add-disk must accept staged per-VM volume path");
+    server_task.await.expect("mock CH server task");
+
+    let req_text = captured_req.lock().unwrap().clone();
+    assert!(
+        req_text.starts_with("PUT /api/v1/vm.add-disk HTTP/1.1\r\n"),
+        "expected PUT /api/v1/vm.add-disk request, got: {req_text}"
+    );
+    assert!(
+        req_text.contains(&staged[0].path.to_string_lossy().into_owned()),
+        "vm.add-disk payload must reference per-VM staged volume path"
+    );
+    assert!(
+        req_text.contains("\"lock_granularity\":\"Full\""),
+        "vm.add-disk payload must preserve lock_granularity=Full"
+    );
+
+    // Simulate guest block writes via the staged hard-linked path.
+    {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&staged[0].path)
+            .expect("open staged volume for write");
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(b"HOT-ATTACH-PERSISTED").unwrap();
+        f.sync_all().unwrap();
+    }
+
+    // Teardown holder VM, synchronously clean up staged hard links, and detach.
+    fx.bridge
+        .teardown_vm(holder_vm_id, Some(0))
+        .expect("teardown holder standby");
+    assert!(
+        fx.bridge
+            .adopt_inventory()
+            .expect("adopt_inventory after teardown")
+            .vms
+            .is_empty(),
+        "holder inventory must be empty after teardown"
+    );
+    crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(&standby_engine_root);
+    assert!(
+        !staged[0].path.exists(),
+        "staged per-VM hard link must be unlinked synchronously on teardown"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&canonical_path)
+            .expect("canonical stat after teardown")
+            .nlink(),
+        1,
+        "canonical volume nlink must drop back to 1 after teardown cleanup"
+    );
+    store.detach_all_for_vm("vm-hot-1");
+
+    // Reattach immediately to a second VM and verify persisted bytes survived.
+    let vm2_state_dir = state_root.join("vms/vm-hot-2");
+    std::fs::create_dir_all(&vm2_state_dir).expect("create vm2 state dir");
+    let reattached = store
+        .attach_for_vm(
+            "vm-hot-2",
+            &vm2_state_dir,
+            0,
+            "vol-hot-1",
+            "org-test",
+            1,
+            "CWVOL0",
+            "/mnt/data",
+            false,
+            uid,
+            uid,
+        )
+        .expect("reattach volume to vm-hot-2 after teardown");
+    let mut persisted = [0u8; 20];
+    {
+        use std::io::Read as _;
+        std::fs::File::open(&reattached.host_path)
+            .expect("open reattached volume")
+            .read_exact(&mut persisted)
+            .expect("read persisted bytes");
+    }
+    assert_eq!(&persisted, b"HOT-ATTACH-PERSISTED");
+    store.detach_all_for_vm("vm-hot-2");
+}

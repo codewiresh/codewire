@@ -1,24 +1,42 @@
 //! Warm-attach helpers for persistent volumes on `metal-v2` warm standbys and
-//! golden snapshot restores (#8109).
+//! golden snapshot restores (#8109, #9197).
 //!
 //! Security boundary:
 //! - Confidential SEV-SNP VMs and `dm-thin` block-device volumes never enter
 //!   the warm `vm.add-disk` path (fail-closed fallback to `ColdBoot`).
-//! - Every volume file must live strictly inside `<state_root>/volumes` (mode
-//!   `0711` non-listable) and be a regular non-symlink file.
+//! - The shared `<state_root>/volumes` directory is never exposed in any VM's
+//!   `--landlock-rules`. Instead, each eligible warm standby or golden-restore
+//!   VM gets its own private `<engine_root>/volumes` directory (mode `0700`,
+//!   owned by the VM's unique `(uid, gid)`), and each attached volume file is
+//!   staged into `<engine_root>/volumes/<volume_id>.raw` via an O(1) XFS
+//!   hard link sharing the same inode as `<state_root>/volumes/<volume_id>.raw`.
+//! - Every canonical volume file must live strictly inside `<state_root>/volumes`
+//!   (mode `0711` non-listable) and be a regular non-symlink file.
 //! - When a warm standby (running under its own disjoint `standby.uid`) claims
-//!   a VM with attached volumes, ownership of those volume files is atomically
-//!   re-assigned to `(standby.uid, standby.uid)` via `O_NOFOLLOW` `fchown` and
-//!   restored back to `(spec.uid_slot.uid, spec.uid_slot.gid)` if activation
-//!   fails and falls back to golden restore or `ColdBoot`.
+//!   a VM with attached volumes, ownership of the staged volume inode is
+//!   atomically re-assigned to `(standby.uid, standby.gid)` via `O_NOFOLLOW`
+//!   `fchown`. On activation failure or teardown, staged hard links inside
+//!   `<engine_root>/volumes` are unlinked synchronously (dropping `nlink` back
+//!   to 1 without touching canonical volume data) and, on fallback, ownership
+//!   is restored back to `(spec.uid_slot.uid, spec.uid_slot.gid)`.
 
 use std::fs;
-use std::path::{Component, Path};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::{Component, Path, PathBuf};
 
 use codewire_local_vmm::cloud_hypervisor::ExtraVolumeDisk;
 
 use crate::error::WorkerError;
 use crate::vmm::{VmmExtraVolume, VmmLaunchSpec};
+
+/// Per-VM subdirectory inside `engine_root` pre-allowed in Landlock for
+/// `PUT /api/v1/vm.add-disk` hot-attach of staged persistent volumes.
+pub(crate) const HOTPLUG_VOLUMES_SUBDIR: &str = "volumes";
+
+/// Returns the per-VM private hotplug volumes directory (`<engine_root>/volumes`).
+pub(crate) fn vm_hotplug_volumes_dir(engine_root: &Path) -> PathBuf {
+    engine_root.join(HOTPLUG_VOLUMES_SUBDIR)
+}
 
 /// Returns `true` iff `spec`'s persistent volumes are eligible for warm
 /// hotplug attach via Cloud Hypervisor `PUT /api/v1/vm.add-disk` on a warm
@@ -29,11 +47,10 @@ use crate::vmm::{VmmExtraVolume, VmmLaunchSpec};
 /// - `spec.confidential.is_some()` (SEV-SNP forbids persistent volumes and
 ///   `--landlock-rules`),
 /// - `dm_thin_enabled` is `true` (`dm-thin` `/dev/<vg>/...` symlinks to
-///   `/dev/dm-N` are outside the narrow `<state_root>/volumes` Landlock rule),
+///   `/dev/dm-N` cannot be hard-linked into `<engine_root>/volumes`),
 /// - `volumes_dir` is non-absolute or contains traversal components,
-/// - any volume path escapes `volumes_dir`, contains traversal components, or
-///   is a symlink / non-regular file.
-#[allow(dead_code)]
+/// - any volume path escapes `volumes_dir`, contains traversal components,
+///   has an invalid `volume_id`, or is a symlink / non-regular file.
 pub(crate) fn can_warm_attach_volumes(
     spec: &VmmLaunchSpec,
     volumes_dir: &Path,
@@ -45,9 +62,184 @@ pub(crate) fn can_warm_attach_volumes(
     if !is_safe_absolute_dir(volumes_dir) {
         return false;
     }
-    spec.extra_volumes
-        .iter()
-        .all(|vol| is_valid_warm_attach_volume_path(&vol.host_path, volumes_dir))
+    spec.extra_volumes.iter().all(|vol| {
+        crate::volumes::validate_volume_id(&vol.volume_id).is_ok()
+            && is_valid_warm_attach_volume_path(&vol.host_path, volumes_dir)
+    })
+}
+
+/// Creates the per-VM private hotplug volumes directory (`<engine_root>/volumes`,
+/// mode `0700`, owned by `uid:gid`), failing closed if the path already exists
+/// or `engine_root` is unsafe.
+pub(crate) fn prepare_vm_hotplug_volumes_dir(
+    engine_root: &Path,
+    uid: u32,
+    gid: u32,
+) -> Result<PathBuf, WorkerError> {
+    if !is_safe_absolute_dir(engine_root) {
+        return Err(WorkerError::InvalidRequest(format!(
+            "refusing to prepare hotplug volumes dir inside unsafe engine_root {}",
+            engine_root.display()
+        )));
+    }
+    let hotplug_dir = vm_hotplug_volumes_dir(engine_root);
+    fs::create_dir(&hotplug_dir).map_err(|err| {
+        WorkerError::Vmm(format!(
+            "create per-VM hotplug volumes dir {}: {err}",
+            hotplug_dir.display()
+        ))
+    })?;
+    if let Err(err) = fs::set_permissions(&hotplug_dir, fs::Permissions::from_mode(0o700)) {
+        let _ = fs::remove_dir(&hotplug_dir);
+        return Err(WorkerError::Vmm(format!(
+            "chmod per-VM hotplug volumes dir {}: {err}",
+            hotplug_dir.display()
+        )));
+    }
+    if let Err(err) = crate::fs_guard::chown_no_follow_if_root(&hotplug_dir, uid, gid) {
+        let _ = fs::remove_dir(&hotplug_dir);
+        return Err(WorkerError::Vmm(format!(
+            "chown per-VM hotplug volumes dir {} to {uid}:{gid}: {err}",
+            hotplug_dir.display()
+        )));
+    }
+    Ok(hotplug_dir)
+}
+
+/// Stages each persistent volume into `<engine_root>/volumes/<volume_id>.raw`
+/// via an O(1) hard link and assigns inode ownership to `(uid, gid)`.
+///
+/// On any validation, hard-link (`EXDEV`, `EEXIST`, etc.), or `chown` error,
+/// unlinks every already-staged hard link inside `<engine_root>/volumes` before
+/// returning `Err` so no partial links leak.
+pub(crate) fn stage_warm_attach_volumes(
+    volumes: &[VmmExtraVolume],
+    volumes_dir: &Path,
+    engine_root: &Path,
+    uid: u32,
+    gid: u32,
+) -> Result<Vec<ExtraVolumeDisk>, WorkerError> {
+    if !is_safe_absolute_dir(volumes_dir) || !is_safe_absolute_dir(engine_root) {
+        return Err(WorkerError::InvalidRequest(
+            "refusing to stage warm-attach volumes with unsafe directory paths".into(),
+        ));
+    }
+    let hotplug_dir = vm_hotplug_volumes_dir(engine_root);
+    let dir_meta = fs::symlink_metadata(&hotplug_dir).map_err(|err| {
+        WorkerError::Vmm(format!(
+            "inspect per-VM hotplug volumes dir {}: {err}",
+            hotplug_dir.display()
+        ))
+    })?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(WorkerError::InvalidRequest(format!(
+            "per-VM hotplug volumes path {} is not a real directory",
+            hotplug_dir.display()
+        )));
+    }
+    if crate::fs_guard::is_effective_root() && dir_meta.uid() != uid {
+        return Err(WorkerError::InvalidRequest(format!(
+            "per-VM hotplug volumes dir {} owner uid {} does not match expected uid {uid}",
+            hotplug_dir.display(),
+            dir_meta.uid()
+        )));
+    }
+
+    let mut staged_paths: Vec<PathBuf> = Vec::with_capacity(volumes.len());
+    let mut staged_disks: Vec<ExtraVolumeDisk> = Vec::with_capacity(volumes.len());
+    for vol in volumes {
+        if let Err(err) = crate::volumes::validate_volume_id(&vol.volume_id) {
+            unlink_staged_paths(&staged_paths);
+            return Err(err);
+        }
+        if !is_valid_warm_attach_volume_path(&vol.host_path, volumes_dir) {
+            unlink_staged_paths(&staged_paths);
+            return Err(WorkerError::InvalidRequest(format!(
+                "refusing to stage volume path {} outside {}",
+                vol.host_path.display(),
+                volumes_dir.display()
+            )));
+        }
+        let staged_path = hotplug_dir.join(format!("{}.raw", vol.volume_id));
+        // Re-own the canonical volume while `nlink == 1` (strictly before
+        // creating the per-VM hard link) so `chown_no_follow_if_root`'s
+        // anti-aliasing guard stays intact.
+        if let Err(err) = crate::fs_guard::chown_no_follow_if_root(&vol.host_path, uid, gid) {
+            unlink_staged_paths(&staged_paths);
+            return Err(WorkerError::Vmm(format!(
+                "chown warm-attach volume {} to {uid}:{gid}: {err}",
+                vol.host_path.display()
+            )));
+        }
+        if let Err(err) = fs::hard_link(&vol.host_path, &staged_path) {
+            unlink_staged_paths(&staged_paths);
+            return Err(WorkerError::Vmm(format!(
+                "hard-link warm-attach volume {} into {}: {err}",
+                vol.host_path.display(),
+                staged_path.display()
+            )));
+        }
+        staged_paths.push(staged_path.clone());
+        staged_disks.push(ExtraVolumeDisk {
+            path: staged_path,
+            serial: vol.serial.clone(),
+            mount_path: vol.mount_path.clone(),
+            read_only: vol.read_only,
+            direct: vol.direct_io,
+        });
+    }
+    Ok(staged_disks)
+}
+
+fn unlink_staged_paths(paths: &[PathBuf]) {
+    for path in paths {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Synchronously unlinks every staged regular-file hard link inside
+/// `<engine_root>/volumes` without following symlinks or touching canonical
+/// volume files in `<state_root>/volumes`.
+pub(crate) fn cleanup_staged_warm_attach_volumes(engine_root: &Path) {
+    let hotplug_dir = vm_hotplug_volumes_dir(engine_root);
+    let Ok(dir_meta) = fs::symlink_metadata(&hotplug_dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&hotplug_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Rolls back staged warm-attach volumes after a failed warm-standby or
+/// golden-restore attempt: unlinks staged per-VM hard links and restores
+/// canonical volume ownership back to `(restore_uid, restore_gid)` so the
+/// fallback path can open each volume under its own UID.
+pub(crate) fn rollback_warm_attach_volumes(
+    volumes: &[VmmExtraVolume],
+    volumes_dir: &Path,
+    engine_root: &Path,
+    restore_uid: u32,
+    restore_gid: u32,
+) {
+    cleanup_staged_warm_attach_volumes(engine_root);
+    let _ = reown_warm_attach_volumes(volumes, volumes_dir, restore_uid, restore_gid);
 }
 
 fn is_safe_absolute_dir(path: &Path) -> bool {
@@ -84,29 +276,12 @@ fn is_valid_warm_attach_volume_path(host_path: &Path, volumes_dir: &Path) -> boo
     }
 }
 
-/// Converts worker [`VmmExtraVolume`] entries into `codewire-local-vmm`
-/// [`ExtraVolumeDisk`] descriptors.
-pub(crate) fn to_extra_volume_disks(volumes: &[VmmExtraVolume]) -> Vec<ExtraVolumeDisk> {
-    volumes
-        .iter()
-        .map(|vol| ExtraVolumeDisk {
-            path: vol.host_path.clone(),
-            serial: vol.serial.clone(),
-            mount_path: vol.mount_path.clone(),
-            read_only: vol.read_only,
-            direct: vol.direct_io,
-        })
-        .collect()
-}
-
 /// Re-assigns ownership of every volume file in `volumes` (strictly verified
 /// to live inside `volumes_dir` as regular non-symlink files) to `(uid, gid)`.
 ///
-/// Used when a warm standby running under `standby.uid` claims a VM whose
-/// volumes were initially `chown`ed to `spec.uid_slot.uid`, and to restore
-/// ownership back to `spec.uid_slot.uid` if warm activation fails and falls
-/// back to golden restore or `ColdBoot`.
-#[allow(dead_code)]
+/// Used to restore canonical ownership back to `(spec.uid_slot.uid,
+/// spec.uid_slot.gid)` if warm-standby activation fails and falls back to
+/// golden restore or `ColdBoot`.
 pub(crate) fn reown_warm_attach_volumes(
     volumes: &[VmmExtraVolume],
     volumes_dir: &Path,
@@ -235,5 +410,96 @@ mod tests {
             &volumes_dir,
             false
         ));
+    }
+
+    #[test]
+    fn stage_hard_links_volumes_into_private_engine_root_rolls_back_on_error_and_cleans_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let volumes_dir = tmp.path().join("volumes");
+        let engine_root = tmp.path().join("r/w0-abcd1234");
+        fs::create_dir_all(&volumes_dir).unwrap();
+        fs::create_dir_all(&engine_root).unwrap();
+
+        let vol1_canonical = volumes_dir.join("vol-one.raw");
+        let vol2_canonical = volumes_dir.join("vol-two.raw");
+        fs::write(&vol1_canonical, b"VOLUME-ONE-DATA").unwrap();
+        fs::write(&vol2_canonical, b"VOLUME-TWO-DATA").unwrap();
+
+        let uid = crate::fs_guard::current_euid();
+        let gid = uid;
+        let hotplug_dir = prepare_vm_hotplug_volumes_dir(&engine_root, uid, gid).unwrap();
+        assert_eq!(hotplug_dir, engine_root.join("volumes"));
+        assert_eq!(
+            fs::symlink_metadata(&hotplug_dir).unwrap().mode() & 0o777,
+            0o700
+        );
+        // Second prepare fails closed on AlreadyExists.
+        assert!(prepare_vm_hotplug_volumes_dir(&engine_root, uid, gid).is_err());
+
+        let vol1 = VmmExtraVolume {
+            volume_id: "vol-one".into(),
+            host_path: vol1_canonical.clone(),
+            serial: "CWVOL0".into(),
+            mount_path: "/mnt/one".into(),
+            read_only: false,
+            direct_io: true,
+        };
+        let vol2 = VmmExtraVolume {
+            volume_id: "vol-two".into(),
+            host_path: vol2_canonical.clone(),
+            serial: "CWVOL1".into(),
+            mount_path: "/mnt/two".into(),
+            read_only: true,
+            direct_io: false,
+        };
+
+        // Partial staging failure (second entry is a duplicate volume_id) rolls
+        // back the first staged hard link so nlink returns to 1.
+        let mut dup_vol = vol1.clone();
+        dup_vol.serial = "CWVOL1".into();
+        dup_vol.mount_path = "/mnt/dup".into();
+        assert!(
+            stage_warm_attach_volumes(
+                &[vol1.clone(), dup_vol],
+                &volumes_dir,
+                &engine_root,
+                uid,
+                gid
+            )
+            .is_err()
+        );
+        assert!(!hotplug_dir.join("vol-one.raw").exists());
+        assert_eq!(fs::symlink_metadata(&vol1_canonical).unwrap().nlink(), 1);
+
+        // Happy path: both volumes hard-linked into private <engine_root>/volumes.
+        let staged = stage_warm_attach_volumes(
+            &[vol1.clone(), vol2.clone()],
+            &volumes_dir,
+            &engine_root,
+            uid,
+            gid,
+        )
+        .unwrap();
+        assert_eq!(staged.len(), 2);
+        assert_eq!(staged[0].path, hotplug_dir.join("vol-one.raw"));
+        assert_eq!(staged[1].path, hotplug_dir.join("vol-two.raw"));
+        let canonical_meta = fs::symlink_metadata(&vol1_canonical).unwrap();
+        let staged_meta = fs::symlink_metadata(&staged[0].path).unwrap();
+        assert_eq!(canonical_meta.ino(), staged_meta.ino());
+        assert_eq!(canonical_meta.dev(), staged_meta.dev());
+        assert_eq!(canonical_meta.nlink(), 2);
+
+        // Writes through the staged path persist directly to the canonical volume.
+        fs::write(&staged[0].path, b"MUTATED-VIA-HOTPLUG").unwrap();
+        assert_eq!(fs::read(&vol1_canonical).unwrap(), b"MUTATED-VIA-HOTPLUG");
+
+        // Rollback unlinks staged links without deleting canonical volume data.
+        rollback_warm_attach_volumes(&[vol1, vol2], &volumes_dir, &engine_root, uid, gid);
+        assert!(!staged[0].path.exists());
+        assert!(!staged[1].path.exists());
+        assert_eq!(fs::symlink_metadata(&vol1_canonical).unwrap().nlink(), 1);
+        assert_eq!(fs::symlink_metadata(&vol2_canonical).unwrap().nlink(), 1);
+        assert_eq!(fs::read(&vol1_canonical).unwrap(), b"MUTATED-VIA-HOTPLUG");
+        assert_eq!(fs::read(&vol2_canonical).unwrap(), b"VOLUME-TWO-DATA");
     }
 }
