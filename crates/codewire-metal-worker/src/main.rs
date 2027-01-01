@@ -710,19 +710,6 @@ async fn run_worker() -> anyhow::Result<()> {
     let net_egress_config =
         codewire_metal_worker::net_egress::parse_network_egress_config_from_env()
             .context("configure per-VM network egress shaping")?;
-    let net_egress = Arc::new(
-        codewire_metal_worker::net_egress::NetworkEgressShaper::new_linux(net_egress_config)
-            .context("initialize per-VM network egress shaper")?,
-    );
-    tracing::info!(
-        rate_mbps = net_egress_config.limits.rate_mbps,
-        ceiling_mbps = net_egress_config.limits.ceiling_mbps,
-        burst_bytes = net_egress_config.limits.burst_bytes,
-        latency_ms = net_egress_config.limits.latency_ms,
-        fail_closed = net_egress_config.fail_closed,
-        enabled = net_egress_config.enabled,
-        "configured per-VM TC network egress bandwidth shaping"
-    );
 
     let mut tap_config = TapIsolationConfig::for_node(&config.node_name);
     tap_config.node_ip = tap_node_ip;
@@ -775,6 +762,30 @@ async fn run_worker() -> anyhow::Result<()> {
         }
         None => None,
     };
+
+    let net_egress = Arc::new(match holder_bridge.as_ref() {
+        Some(holder) => {
+            codewire_metal_worker::net_egress::NetworkEgressShaper::new_linux_with_holder(
+                net_egress_config,
+                Arc::clone(holder),
+            )
+            .context("initialize per-VM network egress shaper (holder-delegated)")?
+        }
+        None => {
+            codewire_metal_worker::net_egress::NetworkEgressShaper::new_linux(net_egress_config)
+                .context("initialize per-VM network egress shaper")?
+        }
+    });
+    tracing::info!(
+        rate_mbps = net_egress_config.limits.rate_mbps,
+        ceiling_mbps = net_egress_config.limits.ceiling_mbps,
+        burst_bytes = net_egress_config.limits.burst_bytes,
+        latency_ms = net_egress_config.limits.latency_ms,
+        fail_closed = net_egress_config.fail_closed,
+        enabled = net_egress_config.enabled,
+        holder_delegated = holder_bridge.is_some(),
+        "configured per-VM TC network egress bandwidth shaping"
+    );
 
     let mut linux_cgroups =
         LinuxCgroupV2Manager::new(cgroup_root).with_state_root(config.state_root.clone());

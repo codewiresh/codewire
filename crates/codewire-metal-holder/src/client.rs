@@ -10,11 +10,12 @@ pub mod linux {
     use crate::error::HolderError;
     use crate::protocol::{
         AdoptInventoryResponse, BindVsockApiRequest, BindVsockApiResponse,
-        DEFAULT_TEARDOWN_GRACE_MS, HealthResponse, HolderRequest, HolderResponse,
-        MAX_TEARDOWN_GRACE_MS, MemoryTelemetryResponse, ReattachFdsRequest, ReattachFdsResponse,
-        SignalVmRequest, SignalVmResponse, SpawnVmRequest, SpawnVmResponse, TeardownVmRequest,
-        TeardownVmResponse, UpdateCgroupRequest, UpdateCgroupResponse, VmSignal, VmStatusRequest,
-        VmStatusResponse,
+        ClearVmEgressShapingRequest, ClearVmEgressShapingResponse, DEFAULT_TEARDOWN_GRACE_MS,
+        HealthResponse, HolderRequest, HolderResponse, MAX_TEARDOWN_GRACE_MS,
+        MemoryTelemetryResponse, ReattachFdsRequest, ReattachFdsResponse,
+        SetVmEgressShapingRequest, SetVmEgressShapingResponse, SignalVmRequest, SignalVmResponse,
+        SpawnVmRequest, SpawnVmResponse, TeardownVmRequest, TeardownVmResponse,
+        UpdateCgroupRequest, UpdateCgroupResponse, VmSignal, VmStatusRequest, VmStatusResponse,
     };
     use crate::wire::linux as wire_linux;
 
@@ -171,6 +172,30 @@ pub mod linux {
             match self.call(&HolderRequest::UpdateCgroup(req))?.0 {
                 HolderResponse::UpdateCgroup(resp) => Ok(resp),
                 other => Err(unexpected_response("UpdateCgroup", other)),
+            }
+        }
+
+        /// RPC 11: `SetVmEgressShaping` — install or update per-VM UID-scoped
+        /// `cls_bpf` + `act_police` egress policing in the holder Pod's netns.
+        pub fn set_vm_egress_shaping(
+            &mut self,
+            req: SetVmEgressShapingRequest,
+        ) -> Result<SetVmEgressShapingResponse, HolderError> {
+            match self.call(&HolderRequest::SetVmEgressShaping(req))?.0 {
+                HolderResponse::SetVmEgressShaping(resp) => Ok(resp),
+                other => Err(unexpected_response("SetVmEgressShaping", other)),
+            }
+        }
+
+        /// RPC 12: `ClearVmEgressShaping` — remove a single VM's UID-scoped
+        /// `cls_bpf` + `act_police` egress filter from the holder Pod's netns.
+        pub fn clear_vm_egress_shaping(
+            &mut self,
+            req: ClearVmEgressShapingRequest,
+        ) -> Result<ClearVmEgressShapingResponse, HolderError> {
+            match self.call(&HolderRequest::ClearVmEgressShaping(req))?.0 {
+                HolderResponse::ClearVmEgressShaping(resp) => Ok(resp),
+                other => Err(unexpected_response("ClearVmEgressShaping", other)),
             }
         }
 

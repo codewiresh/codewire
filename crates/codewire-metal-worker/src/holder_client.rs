@@ -18,10 +18,12 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use codewire_metal_holder::error::HolderError;
 use codewire_metal_holder::protocol::{
-    AdoptInventoryResponse, BindVsockApiRequest, BindVsockApiResponse, CgroupLimits, ErrorCode,
-    HealthResponse, MemoryTelemetryResponse, ProcessSpec, ReattachFdsResponse, SignalVmResponse,
-    SpawnVmRequest, SpawnVmResponse, TeardownVmResponse, UpdateCgroupRequest, UpdateCgroupResponse,
-    VmRole, VmSignal, VmStatusResponse,
+    AdoptInventoryResponse, BindVsockApiRequest, BindVsockApiResponse, CgroupLimits,
+    ClearVmEgressShapingRequest, ClearVmEgressShapingResponse, ErrorCode, HealthResponse,
+    MemoryTelemetryResponse, ProcessSpec, ReattachFdsResponse, SetVmEgressShapingRequest,
+    SetVmEgressShapingResponse, SignalVmResponse, SpawnVmRequest, SpawnVmResponse,
+    TeardownVmResponse, UpdateCgroupRequest, UpdateCgroupResponse, VmRole, VmSignal,
+    VmStatusResponse,
 };
 
 use crate::api_proxy::host_api_proxy_socket_path;
@@ -385,6 +387,35 @@ impl HolderBridge {
                 Err(err)
             }
         }
+    }
+
+    /// RPC 11: `SetVmEgressShaping` — install or update per-VM UID-scoped
+    /// `cls_bpf` + `act_police` egress policing in `cw-metal-holder`'s Pod netns.
+    pub fn set_vm_egress_shaping(
+        &self,
+        owner_uid: u32,
+        rate_bytes_per_sec: u64,
+        burst_bytes: u32,
+        ifname: Option<String>,
+    ) -> Result<SetVmEgressShapingResponse, WorkerError> {
+        let req = SetVmEgressShapingRequest {
+            owner_uid,
+            rate_bytes_per_sec,
+            burst_bytes,
+            ifname,
+        };
+        self.with_client_retry(|client| client.set_vm_egress_shaping(req.clone()))
+    }
+
+    /// RPC 12: `ClearVmEgressShaping` — remove a single VM's UID-scoped
+    /// `cls_bpf` + `act_police` egress filter from `cw-metal-holder`'s Pod netns.
+    pub fn clear_vm_egress_shaping(
+        &self,
+        owner_uid: u32,
+        ifname: Option<String>,
+    ) -> Result<ClearVmEgressShapingResponse, WorkerError> {
+        let req = ClearVmEgressShapingRequest { owner_uid, ifname };
+        self.with_client_retry(|client| client.clear_vm_egress_shaping(req.clone()))
     }
 
     /// Query the holder's finite cgroup v2 `memory.max` ceiling in MiB,

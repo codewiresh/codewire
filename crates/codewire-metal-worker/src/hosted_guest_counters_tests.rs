@@ -72,6 +72,7 @@ fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
         holder: None,
         adopted_vms: Mutex::new(HashMap::new()),
         aborted_launch_teardowns: Arc::default(),
+        egress_interface: None,
     }
 }
 
@@ -1303,4 +1304,99 @@ sleep 30
         "dropping consumed staged_volumes_guard must be a no-op (no double-rollback)"
     );
     crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(&standby_engine_root);
+}
+
+#[test]
+fn hosted_guest_vmm_backend_tap_interface_exposes_host_egress_uid_for_adopted_and_active_vms() {
+    use crate::holder_client::HolderVmMetadata;
+    use crate::vmm::{AdoptedVmmRegistration, VmTapInterface};
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Without an egress interface configured, tap_interface returns None.
+    let unconfigured = test_hosted_backend(tmp.path());
+    unconfigured.register_adopted_vm(
+        "vm-adopted-no-iface",
+        AdoptedVmmRegistration {
+            metadata: HolderVmMetadata {
+                holder_vm_token: "tok-1".into(),
+                holder_vm_id: None,
+                supervisor_pid: 41001,
+                supervisor_start_ticks: 100,
+                launcher_pid: None,
+                launcher_start_ticks: None,
+                cgroup_path: None,
+            },
+            vmm_pid: 41002,
+            engine_root: Some(tmp.path().to_path_buf()),
+            vsock_socket: tmp.path().join("vsock.sock"),
+            owner_uid: 200_010,
+        },
+    );
+    assert_eq!(unconfigured.tap_interface("vm-adopted-no-iface"), None);
+
+    // 2. With egress_interface configured (e.g. Pod eth0), tap_interface
+    //    exposes HostEgressUid for adopted VMs and None for unknown VMs.
+    let backend = test_hosted_backend(tmp.path()).with_egress_interface(Some("eth0".to_owned()));
+    assert_eq!(backend.egress_interface(), Some("eth0"));
+    assert_eq!(backend.tap_interface("vm-unknown"), None);
+
+    backend.register_adopted_vm(
+        "vm-adopted-prod",
+        AdoptedVmmRegistration {
+            metadata: HolderVmMetadata {
+                holder_vm_token: "tok-2".into(),
+                holder_vm_id: None,
+                supervisor_pid: 42001,
+                supervisor_start_ticks: 200,
+                launcher_pid: None,
+                launcher_start_ticks: None,
+                cgroup_path: None,
+            },
+            vmm_pid: 42002,
+            engine_root: Some(tmp.path().to_path_buf()),
+            vsock_socket: tmp.path().join("vsock-2.sock"),
+            owner_uid: 200_042,
+        },
+    );
+    assert_eq!(
+        backend.tap_interface("vm-adopted-prod"),
+        Some(VmTapInterface::HostEgressUid {
+            ifname: "eth0".to_owned(),
+            owner_uid: 200_042,
+        })
+    );
+
+    // 3. In split-Pod holder mode, tap_interface exposes HostEgressUid with an
+    //    empty ifname so cw-metal-holder discovers the outbound netdev inside
+    //    its own Pod netns rather than assuming the worker Pod's netdev name.
+    let holder = Arc::new(crate::holder_client::HolderBridge::for_test(
+        tmp.path().join("holder.sock"),
+    ));
+    let holder_backend = test_hosted_backend(tmp.path()).with_holder(holder);
+    holder_backend.register_adopted_vm(
+        "vm-holder-prod",
+        AdoptedVmmRegistration {
+            metadata: HolderVmMetadata {
+                holder_vm_token: "tok-3".into(),
+                holder_vm_id: None,
+                supervisor_pid: 43001,
+                supervisor_start_ticks: 300,
+                launcher_pid: None,
+                launcher_start_ticks: None,
+                cgroup_path: None,
+            },
+            vmm_pid: 43002,
+            engine_root: Some(tmp.path().to_path_buf()),
+            vsock_socket: tmp.path().join("vsock-3.sock"),
+            owner_uid: 200_099,
+        },
+    );
+    assert_eq!(
+        holder_backend.tap_interface("vm-holder-prod"),
+        Some(VmTapInterface::HostEgressUid {
+            ifname: String::new(),
+            owner_uid: 200_099,
+        })
+    );
 }

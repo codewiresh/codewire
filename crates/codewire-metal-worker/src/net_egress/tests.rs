@@ -1,8 +1,14 @@
 use std::sync::Arc;
 
 use super::linux::{
-    FQ_CODEL_LEAF_HANDLE, TBF_CHILD_PARENT, TBF_ROOT_HANDLE, TC_H_ROOT, build_del_root_qdisc_msg,
-    build_fq_codel_leaf_qdisc_msg, build_tbf_root_qdisc_msg, parse_netlink_ack,
+    BPF_FUNC_GET_SOCKET_UID, ETH_P_ALL, HOST_EGRESS_UID_FILTER_PRIO, TAP_EGRESS_FILTER_HANDLE,
+    TAP_EGRESS_FILTER_PRIO, TC_H_CLSACT_EGRESS, TC_H_CLSACT_HANDLE, TC_H_CLSACT_INGRESS,
+    TC_H_CLSACT_PARENT, TC_H_ROOT, TC_POLICE_SHOT, build_clsact_qdisc_msg,
+    build_del_host_egress_uid_police_filter_msg, build_del_tap_ingress_police_filter_msg,
+    build_host_egress_uid_police_filter_msg_with_psched,
+    build_tap_ingress_police_filter_msg_with_psched, burst_bytes_to_psched_ticks,
+    compile_uid_match_cls_bpf, encode_tc_police, host_egress_uid_filter_handle,
+    parse_default_route_interface, parse_netlink_ack, parse_psched_params, tc_filter_info,
 };
 use super::{
     CW_METAL_NET_EGRESS_BURST_BYTES_ENV, CW_METAL_NET_EGRESS_CEILING_MBPS_ENV,
@@ -257,62 +263,601 @@ fn shaper_fail_closed_vs_degraded_semantics_on_kernel_error() {
 }
 
 #[test]
-fn netlink_tbf_and_fq_codel_messages_encode_expected_headers_and_handles() {
+fn netlink_tap_ingress_police_targets_guest_to_host_egress_not_root_ingress() {
     let shaping = NetworkEgressLimits::default().tier_scaled(resources(4));
+    let psched = (1_000, 64, 1_000_000);
 
-    let tbf = build_tbf_root_qdisc_msg(7, shaping, 11).unwrap();
-    assert_eq!(tbf.len() % 4, 0);
-    // nlmsghdr.nlmsg_len matches buffer length; type = RTM_NEWQDISC (36); seq = 11.
+    // 1. clsact qdisc message uses TC_H_CLSACT_HANDLE / TC_H_CLSACT_PARENT (never TC_H_ROOT).
+    let clsact = build_clsact_qdisc_msg(7, 11).unwrap();
+    assert_eq!(clsact.len() % 4, 0);
     assert_eq!(
-        u32::from_ne_bytes(tbf[0..4].try_into().unwrap()) as usize,
-        tbf.len()
+        u32::from_ne_bytes(clsact[0..4].try_into().unwrap()) as usize,
+        clsact.len()
     );
-    assert_eq!(u16::from_ne_bytes(tbf[4..6].try_into().unwrap()), 36);
-    assert_eq!(u32::from_ne_bytes(tbf[8..12].try_into().unwrap()), 11);
-    // tcmsg: ifindex = 7, handle = 1:0, parent = TC_H_ROOT.
-    assert_eq!(i32::from_ne_bytes(tbf[20..24].try_into().unwrap()), 7);
+    assert_eq!(u16::from_ne_bytes(clsact[4..6].try_into().unwrap()), 36); // RTM_NEWQDISC
+    assert_eq!(u32::from_ne_bytes(clsact[8..12].try_into().unwrap()), 11);
+    assert_eq!(i32::from_ne_bytes(clsact[20..24].try_into().unwrap()), 7);
     assert_eq!(
-        u32::from_ne_bytes(tbf[24..28].try_into().unwrap()),
-        TBF_ROOT_HANDLE
+        u32::from_ne_bytes(clsact[24..28].try_into().unwrap()),
+        TC_H_CLSACT_HANDLE
     );
-    assert_eq!(
-        u32::from_ne_bytes(tbf[28..32].try_into().unwrap()),
-        TC_H_ROOT
-    );
-    assert!(tbf.windows(4).any(|w| w == b"tbf\0"));
+    let clsact_parent = u32::from_ne_bytes(clsact[28..32].try_into().unwrap());
+    assert_eq!(clsact_parent, TC_H_CLSACT_PARENT);
+    assert_ne!(clsact_parent, TC_H_ROOT);
+    assert!(clsact.windows(7).any(|w| w == b"clsact\0"));
 
-    let fq = build_fq_codel_leaf_qdisc_msg(7, shaping, 12).unwrap();
-    assert_eq!(fq.len() % 4, 0);
+    // 2. TAP egress policing attaches on TC_H_CLSACT_INGRESS (guest -> host)
+    //    using matchall + act_police, never TC_H_ROOT (host -> guest).
+    let filter = build_tap_ingress_police_filter_msg_with_psched(7, shaping, 12, psched).unwrap();
+    assert_eq!(filter.len() % 4, 0);
     assert_eq!(
-        u32::from_ne_bytes(fq[0..4].try_into().unwrap()) as usize,
-        fq.len()
+        u32::from_ne_bytes(filter[0..4].try_into().unwrap()) as usize,
+        filter.len()
     );
-    assert_eq!(u16::from_ne_bytes(fq[4..6].try_into().unwrap()), 36);
+    assert_eq!(u16::from_ne_bytes(filter[4..6].try_into().unwrap()), 44); // RTM_NEWTFILTER
+    assert_eq!(i32::from_ne_bytes(filter[20..24].try_into().unwrap()), 7);
     assert_eq!(
-        u32::from_ne_bytes(fq[24..28].try_into().unwrap()),
-        FQ_CODEL_LEAF_HANDLE
+        u32::from_ne_bytes(filter[24..28].try_into().unwrap()),
+        TAP_EGRESS_FILTER_HANDLE
     );
+    let filter_parent = u32::from_ne_bytes(filter[28..32].try_into().unwrap());
+    assert_eq!(filter_parent, TC_H_CLSACT_INGRESS);
+    assert_ne!(filter_parent, TC_H_ROOT);
     assert_eq!(
-        u32::from_ne_bytes(fq[28..32].try_into().unwrap()),
-        TBF_CHILD_PARENT
+        u32::from_ne_bytes(filter[32..36].try_into().unwrap()),
+        tc_filter_info(TAP_EGRESS_FILTER_PRIO, ETH_P_ALL)
     );
-    assert!(fq.windows(9).any(|w| w == b"fq_codel\0"));
+    assert!(filter.windows(9).any(|w| w == b"matchall\0"));
+    assert!(filter.windows(7).any(|w| w == b"police\0"));
+    assert!(!filter.windows(4).any(|w| w == b"tbf\0"));
 
-    let del = build_del_root_qdisc_msg(7, 13).unwrap();
-    assert_eq!(del.len(), 36);
-    assert_eq!(u16::from_ne_bytes(del[4..6].try_into().unwrap()), 37);
+    // 3. Delete removes only the TAP ingress filter (leaves clsact intact).
+    let del = build_del_tap_ingress_police_filter_msg(7, 13).unwrap();
+    assert_eq!(del.len() % 4, 0);
+    assert_eq!(u16::from_ne_bytes(del[4..6].try_into().unwrap()), 45); // RTM_DELTFILTER
     assert_eq!(
         u32::from_ne_bytes(del[24..28].try_into().unwrap()),
-        TBF_ROOT_HANDLE
+        TAP_EGRESS_FILTER_HANDLE
     );
     assert_eq!(
         u32::from_ne_bytes(del[28..32].try_into().unwrap()),
-        TC_H_ROOT
+        TC_H_CLSACT_INGRESS
     );
 
-    // Reject ifindex == 0 cleanly.
-    assert!(build_tbf_root_qdisc_msg(0, shaping, 1).is_err());
-    assert!(build_del_root_qdisc_msg(0, 1).is_err());
+    // 4. Reject ifindex == 0 cleanly.
+    assert!(build_clsact_qdisc_msg(0, 1).is_err());
+    assert!(build_tap_ingress_police_filter_msg_with_psched(0, shaping, 1, psched).is_err());
+    assert!(build_del_tap_ingress_police_filter_msg(0, 1).is_err());
+}
+
+#[test]
+fn netlink_host_egress_uid_police_targets_clsact_egress_with_per_uid_bpf() {
+    let shaping = NetworkEgressLimits::default().tier_scaled(resources(2));
+    let psched = (1_000, 64, 1_000_000);
+    let owner_uid = 200_042;
+
+    let insns = compile_uid_match_cls_bpf(owner_uid);
+    assert_eq!(insns.len(), 6);
+    assert_eq!(insns[0].code, 0x85); // BPF_CALL
+    assert_eq!(insns[0].imm, BPF_FUNC_GET_SOCKET_UID);
+    assert_eq!(insns[1].imm, owner_uid as i32);
+    assert_eq!(insns[2].imm, -1); // match -> invoke TCA_BPF_ACT police
+    assert_eq!(insns[4].imm, 0); // no match -> skip police
+
+    let filter =
+        build_host_egress_uid_police_filter_msg_with_psched(3, owner_uid, 17, shaping, 21, psched)
+            .unwrap();
+    assert_eq!(filter.len() % 4, 0);
+    assert_eq!(u16::from_ne_bytes(filter[4..6].try_into().unwrap()), 44); // RTM_NEWTFILTER
+    assert_eq!(i32::from_ne_bytes(filter[20..24].try_into().unwrap()), 3);
+    assert_eq!(
+        u32::from_ne_bytes(filter[24..28].try_into().unwrap()),
+        host_egress_uid_filter_handle(owner_uid)
+    );
+    assert_eq!(
+        u32::from_ne_bytes(filter[28..32].try_into().unwrap()),
+        TC_H_CLSACT_EGRESS
+    );
+    assert_eq!(
+        u32::from_ne_bytes(filter[32..36].try_into().unwrap()),
+        tc_filter_info(HOST_EGRESS_UID_FILTER_PRIO, ETH_P_ALL)
+    );
+    assert!(filter.windows(4).any(|w| w == b"bpf\0"));
+    assert!(filter.windows(7).any(|w| w == b"police\0"));
+
+    let del = build_del_host_egress_uid_police_filter_msg(3, owner_uid, 22).unwrap();
+    assert_eq!(u16::from_ne_bytes(del[4..6].try_into().unwrap()), 45); // RTM_DELTFILTER
+    assert_eq!(
+        u32::from_ne_bytes(del[24..28].try_into().unwrap()),
+        host_egress_uid_filter_handle(owner_uid)
+    );
+    assert_eq!(
+        u32::from_ne_bytes(del[28..32].try_into().unwrap()),
+        TC_H_CLSACT_EGRESS
+    );
+
+    // Police struct encodes TC_POLICE_SHOT, exact burst ticks, and rate.
+    let police = encode_tc_police(shaping, psched);
+    assert_eq!(
+        i32::from_ne_bytes(police[4..8].try_into().unwrap()),
+        TC_POLICE_SHOT
+    );
+    // 2 MiB at 500 Mbps (62.5 MB/s) with 15,625,000 ticks/sec = 524,288 ticks.
+    assert_eq!(
+        u32::from_ne_bytes(police[12..16].try_into().unwrap()),
+        524_288
+    );
+    assert_eq!(
+        burst_bytes_to_psched_ticks(shaping.burst_bytes, shaping.rate_bytes_per_sec, psched),
+        524_288
+    );
+}
+
+#[test]
+fn psched_and_default_route_parsers_handle_standard_linux_procfs() {
+    assert_eq!(
+        parse_psched_params("000003e8 00000040 000f4240 3b9aca00\n"),
+        Some((1_000, 64, 1_000_000))
+    );
+    assert_eq!(parse_psched_params("invalid"), None);
+
+    let route_table = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+lo\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0
+eth0\t00000000\t0102A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0
+eth0\t0002A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+";
+    assert_eq!(
+        parse_default_route_interface(route_table).as_deref(),
+        Some("eth0")
+    );
+
+    let no_default = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+eth0\t0002A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+";
+    assert_eq!(parse_default_route_interface(no_default), None);
+}
+
+#[tokio::test]
+async fn live_vm_launch_path_supports_shared_host_egress_uid_isolation() {
+    use crate::cgroup::InMemoryCgroupManager;
+    use crate::manager::{MetalVmManager, WorkerConfig};
+    use crate::netns::InMemoryNetnsManager;
+    use crate::types::{CreateVmRequest, LaunchMode, ResizeVmRequest};
+    use crate::vmm::{InProcessVmmBackend, VmTapInterface};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = WorkerConfig {
+        node_name: "metal-egress-host-uid".into(),
+        state_root: tmp.path().join("state"),
+        snapshot_root: tmp.path().join("snapshots"),
+        kernel_path: tmp.path().join("vmlinux"),
+        total_vcpus: 32,
+        total_memory_mib: 32_768,
+        max_vms: 32,
+        uid_base: 200_000,
+    };
+    let tc_backend = Arc::new(InMemoryTcBackend::new());
+    let shaper = Arc::new(
+        NetworkEgressShaper::new(
+            NetworkEgressConfig::default(),
+            Arc::clone(&tc_backend) as Arc<dyn super::TcQdiscBackend>,
+        )
+        .unwrap(),
+    );
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    // Two VMs sharing host Pod uplink ifindex 2 under distinct owner UIDs.
+    vmm.set_tap_interface(
+        "vm-host-uid-1",
+        VmTapInterface::HostEgressUidIfIndex {
+            ifindex: 2,
+            owner_uid: 200_001,
+        },
+    );
+    vmm.set_tap_interface(
+        "vm-host-uid-2",
+        VmTapInterface::HostEgressUidIfIndex {
+            ifindex: 2,
+            owner_uid: 200_002,
+        },
+    );
+
+    let manager = MetalVmManager::new(
+        cfg,
+        Arc::new(InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        vmm,
+    )
+    .unwrap()
+    .with_net_egress_shaper(shaper);
+
+    let make_req = |vm_id: &str, vcpus: u32| CreateVmRequest {
+        vm_id: vm_id.into(),
+        environment_id: format!("env-{vm_id}"),
+        organization_id: "org-host-uid".into(),
+        claim_uid: format!("claim-{vm_id}"),
+        operation_generation: 1,
+        resources: resources(vcpus),
+        dedicated_cpu: false,
+        launch_mode: LaunchMode::ColdBoot,
+        daemon_token: "d-tok".into(),
+        egress_token: "e-tok".into(),
+        sandbox_api_token: None,
+        image_digest: None,
+        image_ref: None,
+        tenant_vni: None,
+        virtual_ip: None,
+        migration_epoch: None,
+        inline_binding: None,
+        confidential: None,
+        nested_kvm: false,
+        volumes: Vec::new(),
+        vmm_backend: Default::default(),
+    };
+
+    manager
+        .create_vm(make_req("vm-host-uid-1", 2))
+        .await
+        .unwrap();
+    manager
+        .create_vm(make_req("vm-host-uid-2", 4))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        tc_backend
+            .installed_for_host_uid(2, 200_001)
+            .unwrap()
+            .rate_mbps,
+        500
+    );
+    assert_eq!(
+        tc_backend
+            .installed_for_host_uid(2, 200_002)
+            .unwrap()
+            .rate_mbps,
+        1_000
+    );
+    assert!(
+        manager
+            .render_metrics()
+            .unwrap()
+            .contains(&format!("{NET_EGRESS_KERNEL_QDISCS_METRIC} 2"))
+    );
+
+    // Resizing vm-1 updates only UID 200_001's filter; vm-2 stays at 1000 Mbps.
+    manager
+        .resize_vm(
+            "vm-host-uid-1",
+            ResizeVmRequest {
+                vcpus: 8,
+                memory_mib: 2048,
+                expected_incarnation_uid: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tc_backend
+            .installed_for_host_uid(2, 200_001)
+            .unwrap()
+            .rate_mbps,
+        2_000
+    );
+    assert_eq!(
+        tc_backend
+            .installed_for_host_uid(2, 200_002)
+            .unwrap()
+            .rate_mbps,
+        1_000
+    );
+
+    // Destroying vm-1 removes only UID 200_001's filter; vm-2 remains shaped.
+    manager.destroy_vm("vm-host-uid-1").await.unwrap();
+    assert!(tc_backend.installed_for_host_uid(2, 200_001).is_none());
+    assert_eq!(
+        tc_backend
+            .installed_for_host_uid(2, 200_002)
+            .unwrap()
+            .rate_mbps,
+        1_000
+    );
+
+    manager.destroy_vm("vm-host-uid-2").await.unwrap();
+    assert_eq!(tc_backend.installed_count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_kernel_netns_tap_ingress_police_shapes_guest_to_host_not_root() {
+    use std::process::Command;
+
+    const CHILD_ENV: &str = "CW_NET_EGRESS_TEST_IN_UNSHARED_NETNS";
+
+    // Re-exec this single test inside an isolated unprivileged user+net
+    // namespace via `unshare -rn` so the multi-threaded test runner never
+    // mutates the host netns or calls `unshare(CLONE_NEWUSER)` while
+    // multi-threaded.
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let exe = std::env::current_exe().expect("resolve current test binary");
+        let output = match Command::new("unshare")
+            .args(["-rn", "--"])
+            .arg(&exe)
+            .args([
+                "--exact",
+                "net_egress::tests::linux_kernel_netns_tap_ingress_police_shapes_guest_to_host_not_root",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => panic!("spawn unshare -rn: {err}"),
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("Operation not permitted")
+                || stderr.contains("Permission denied")
+                || stderr.contains("unshare failed")
+            {
+                // Skip cleanly in sandboxes that deny unprivileged userns.
+                return;
+            }
+            panic!(
+                "unshared netns test failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                stderr
+            );
+        }
+        return;
+    }
+
+    // Create a dummy interface standing in for a VM TAP device.
+    let status = Command::new("ip")
+        .args(["link", "add", "cwtap0", "type", "dummy"])
+        .status()
+        .expect("spawn ip link add");
+    assert!(status.success(), "ip link add failed: {status}");
+
+    let ifindex = super::linux::resolve_ifindex("cwtap0").expect("resolve_ifindex(cwtap0)");
+
+    let shaping_2 = NetworkEgressLimits::default().tier_scaled(resources(2));
+    super::linux::install_tap_egress_police(ifindex, shaping_2)
+        .expect("install_tap_egress_police (2 vCPU)");
+
+    // Verify `tc` sees our matchall+police filter on INGRESS (guest -> host)
+    // with the exact 500Mbit rate and 2Mb burst.
+    let ingress_out = Command::new("tc")
+        .args(["filter", "show", "dev", "cwtap0", "ingress"])
+        .output()
+        .expect("tc filter show ingress");
+    let ingress_txt = String::from_utf8_lossy(&ingress_out.stdout);
+    assert!(
+        ingress_txt.contains("matchall")
+            && ingress_txt.contains("police")
+            && ingress_txt.contains("500Mbit"),
+        "expected matchall+police 500Mbit on TAP ingress, got:\n{ingress_txt}"
+    );
+
+    // Verify NO root tbf shaping qdisc was installed (host -> guest unshaped).
+    let qdisc_out = Command::new("tc")
+        .args(["qdisc", "show", "dev", "cwtap0"])
+        .output()
+        .expect("tc qdisc show");
+    let qdisc_txt = String::from_utf8_lossy(&qdisc_out.stdout);
+    assert!(
+        qdisc_txt.contains("clsact"),
+        "expected clsact qdisc, got:\n{qdisc_txt}"
+    );
+    assert!(
+        !qdisc_txt.contains("tbf"),
+        "unexpected root tbf qdisc on TAP (would shape host->guest):\n{qdisc_txt}"
+    );
+
+    // Verify no egress filter was installed on TAP (host -> guest unshaped).
+    let egress_out = Command::new("tc")
+        .args(["filter", "show", "dev", "cwtap0", "egress"])
+        .output()
+        .expect("tc filter show egress");
+    let egress_txt = String::from_utf8_lossy(&egress_out.stdout);
+    assert!(
+        !egress_txt.contains("police"),
+        "unexpected police filter on TAP egress (host->guest):\n{egress_txt}"
+    );
+
+    // Verify in-place resize update replaces rate to 2000Mbit cleanly.
+    let shaping_8 = NetworkEgressLimits::default().tier_scaled(resources(8));
+    super::linux::install_tap_egress_police(ifindex, shaping_8)
+        .expect("install_tap_egress_police (8 vCPU resize)");
+    let resized_out = Command::new("tc")
+        .args(["filter", "show", "dev", "cwtap0", "ingress"])
+        .output()
+        .expect("tc filter show resized");
+    let resized_txt = String::from_utf8_lossy(&resized_out.stdout);
+    assert!(
+        resized_txt.contains("2Gbit") || resized_txt.contains("2000Mbit"),
+        "expected resized 2Gbit police on TAP ingress, got:\n{resized_txt}"
+    );
+
+    // Verify removal deletes our ingress filter cleanly while keeping clsact.
+    super::linux::remove_tap_egress_police(ifindex).expect("remove_tap_egress_police");
+    let after_del = Command::new("tc")
+        .args(["filter", "show", "dev", "cwtap0", "ingress"])
+        .output()
+        .expect("tc filter show after del");
+    let after_txt = String::from_utf8_lossy(&after_del.stdout);
+    assert!(
+        !after_txt.contains("police"),
+        "expected police filter removed after detach, got:\n{after_txt}"
+    );
+}
+
+#[test]
+fn update_vm_cleans_up_filter_on_concurrent_detach_vm_and_detach_kernel_tap() {
+    use std::sync::Mutex;
+
+    struct RacingTcBackend {
+        inner: InMemoryTcBackend,
+        on_install: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl super::TcQdiscBackend for RacingTcBackend {
+        fn install_qdisc(
+            &self,
+            ifindex: u32,
+            shaping: super::EffectiveEgressShaping,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.install_qdisc(ifindex, shaping)?;
+            if let Some(hook) = self.on_install.lock().unwrap().take() {
+                hook();
+            }
+            Ok(())
+        }
+
+        fn remove_qdisc(&self, ifindex: u32) -> Result<(), crate::error::WorkerError> {
+            self.inner.remove_qdisc(ifindex)
+        }
+
+        fn install_host_egress_uid(
+            &self,
+            ifindex: u32,
+            owner_uid: u32,
+            shaping: super::EffectiveEgressShaping,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner
+                .install_host_egress_uid(ifindex, owner_uid, shaping)?;
+            if let Some(hook) = self.on_install.lock().unwrap().take() {
+                hook();
+            }
+            Ok(())
+        }
+
+        fn remove_host_egress_uid(
+            &self,
+            ifindex: u32,
+            owner_uid: u32,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.remove_host_egress_uid(ifindex, owner_uid)
+        }
+    }
+
+    // 1. Concurrent detach_vm during update_vm must clean up the freshly
+    //    installed filter and return NotFound (zero leaked filters).
+    let backend = Arc::new(RacingTcBackend {
+        inner: InMemoryTcBackend::new(),
+        on_install: Mutex::new(None),
+    });
+    let shaper = Arc::new(
+        NetworkEgressShaper::new(
+            NetworkEgressConfig::default(),
+            Arc::clone(&backend) as Arc<dyn super::TcQdiscBackend>,
+        )
+        .unwrap(),
+    );
+    shaper.attach_vm("vm-race-detach", resources(2)).unwrap();
+    shaper
+        .attach_vm_host_egress_uid("vm-race-detach", 2, 200_101)
+        .unwrap();
+    assert_eq!(backend.inner.installed_count(), 1);
+
+    let shaper_for_hook = Arc::clone(&shaper);
+    *backend.on_install.lock().unwrap() = Some(Box::new(move || {
+        shaper_for_hook.detach_vm("vm-race-detach");
+    }));
+
+    let err = shaper
+        .update_vm("vm-race-detach", resources(8))
+        .expect_err("update_vm must return NotFound when detached mid-flight");
+    assert!(
+        matches!(err, crate::error::WorkerError::NotFound(_)),
+        "expected NotFound, got {err:?}"
+    );
+    assert_eq!(
+        backend.inner.installed_count(),
+        0,
+        "stale filter installed during racing update_vm must be removed"
+    );
+
+    // 2. Concurrent detach_vm_kernel_tap (stop_vm) during update_vm must clean
+    //    up the freshly installed filter while updating the retained policy.
+    shaper.attach_vm("vm-race-stop", resources(2)).unwrap();
+    shaper.attach_vm_kernel_tap("vm-race-stop", 77).unwrap();
+    let shaper_for_stop = Arc::clone(&shaper);
+    *backend.on_install.lock().unwrap() = Some(Box::new(move || {
+        shaper_for_stop.detach_vm_kernel_tap("vm-race-stop");
+    }));
+
+    let updated = shaper.update_vm("vm-race-stop", resources(8)).unwrap();
+    assert_eq!(updated.rate_mbps, 2_000);
+    assert_eq!(
+        backend.inner.installed_count(),
+        0,
+        "stale filter installed during racing stop_vm must be removed"
+    );
+    let state = shaper.attached_for("vm-race-stop").unwrap();
+    assert!(!state.kernel_attached);
+    assert_eq!(state.shaping.rate_mbps, 2_000);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn holder_tc_backend_delegates_egress_rpcs_across_holder_sock() {
+    use codewire_metal_holder::peer_auth::PeerAuthPolicy;
+    use codewire_metal_holder::server::linux::{HolderConfig, HolderServer};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("holder.sock");
+    // SAFETY: `geteuid` takes no pointers and always returns the process EUID.
+    let uid = unsafe { libc::geteuid() };
+    let mut server = HolderServer::bind(HolderConfig {
+        socket_path: sock_path.clone(),
+        cgroup_root: None,
+        peer_auth: PeerAuthPolicy::for_uid(uid),
+    })
+    .expect("bind HolderServer");
+    let shutdown = server.shutdown_handle().expect("shutdown handle");
+    let handle = std::thread::spawn(move || {
+        let _ = server.run();
+    });
+
+    let bridge = Arc::new(
+        crate::holder_client::HolderBridge::connect(sock_path).expect("connect HolderBridge"),
+    );
+
+    // 1. Validation over holder.sock rejects owner_uid == 0 fail-closed.
+    let err = bridge
+        .set_vm_egress_shaping(0, 62_500_000, 2 * 1024 * 1024, Some("eth0".to_owned()))
+        .expect_err("holder must reject owner_uid == 0");
+    assert!(err.to_string().contains("owner_uid must be > 0"), "{err}");
+
+    // 2. ClearVmEgressShaping on a missing interface succeeds idempotently.
+    let cleared = bridge
+        .clear_vm_egress_shaping(200_777, Some("cw_nonexist0".to_owned()))
+        .expect("ClearVmEgressShaping on absent iface must be idempotent");
+    assert_eq!(cleared.owner_uid, 200_777);
+    assert!(!cleared.removed);
+
+    // 3. HolderTcBackend routes attach_vm_host_egress_uid_by_name across
+    //    holder.sock and surfaces holder-side interface errors fail-closed.
+    let shaper = NetworkEgressShaper::new_linux_with_holder(
+        NetworkEgressConfig::default(),
+        Arc::clone(&bridge),
+    )
+    .unwrap();
+    shaper.attach_vm("vm-holder-rpc", resources(2)).unwrap();
+    let attach_err = shaper
+        .attach_vm_host_egress_uid_by_name("vm-holder-rpc", "cw_nonexist0", 200_777)
+        .expect_err("missing iface in holder netns must fail closed");
+    assert!(
+        attach_err.to_string().contains("cw_nonexist0"),
+        "expected holder error naming cw_nonexist0, got: {attach_err}"
+    );
+
+    shutdown.trigger().expect("trigger shutdown");
+    handle.join().expect("join HolderServer thread");
 }
 
 #[test]

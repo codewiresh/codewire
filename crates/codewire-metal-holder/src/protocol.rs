@@ -412,6 +412,99 @@ pub struct MemoryTelemetryResponse {
     pub vms: Vec<VmCgroupMemoryStats>,
 }
 
+/// Validate an optional Linux network interface name (`1..=15` ASCII graphic
+/// bytes, matching `IFNAMSIZ - 1`).
+pub fn validate_ifname(ifname: &str) -> Result<(), HolderError> {
+    if ifname.is_empty() || ifname.len() > 15 {
+        return Err(HolderError::InvalidRequest(format!(
+            "ifname length {} out of range 1..=15",
+            ifname.len()
+        )));
+    }
+    if !ifname.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(HolderError::InvalidRequest(format!(
+            "ifname contains invalid characters: {ifname:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Request to install or update per-VM UID-scoped TC egress policing inside
+/// `cw-metal-holder`'s Pod network namespace (`TC_H_CLSACT_EGRESS`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetVmEgressShapingRequest {
+    pub owner_uid: u32,
+    pub rate_bytes_per_sec: u64,
+    pub burst_bytes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ifname: Option<String>,
+}
+
+impl SetVmEgressShapingRequest {
+    /// Reject UID 0, zero rates/bursts, or malformed interface names before
+    /// touching kernel TC state.
+    pub fn validate(&self) -> Result<(), HolderError> {
+        if self.owner_uid == 0 {
+            return Err(HolderError::InvalidRequest(
+                "owner_uid must be > 0 for per-VM TC egress shaping".to_owned(),
+            ));
+        }
+        if self.rate_bytes_per_sec == 0 {
+            return Err(HolderError::InvalidRequest(
+                "rate_bytes_per_sec must be > 0".to_owned(),
+            ));
+        }
+        if self.burst_bytes == 0 {
+            return Err(HolderError::InvalidRequest(
+                "burst_bytes must be > 0".to_owned(),
+            ));
+        }
+        if let Some(name) = &self.ifname {
+            validate_ifname(name)?;
+        }
+        Ok(())
+    }
+}
+
+/// Reply returned by `SetVmEgressShaping`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetVmEgressShapingResponse {
+    pub ifname: String,
+    pub ifindex: u32,
+    pub owner_uid: u32,
+}
+
+/// Request to remove a single VM's UID-scoped TC egress filter from
+/// `cw-metal-holder`'s Pod network namespace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearVmEgressShapingRequest {
+    pub owner_uid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ifname: Option<String>,
+}
+
+impl ClearVmEgressShapingRequest {
+    /// Reject UID 0 or malformed interface names.
+    pub fn validate(&self) -> Result<(), HolderError> {
+        if self.owner_uid == 0 {
+            return Err(HolderError::InvalidRequest(
+                "owner_uid must be > 0 for per-VM TC egress shaping".to_owned(),
+            ));
+        }
+        if let Some(name) = &self.ifname {
+            validate_ifname(name)?;
+        }
+        Ok(())
+    }
+}
+
+/// Reply returned by `ClearVmEgressShaping`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearVmEgressShapingResponse {
+    pub owner_uid: u32,
+    pub removed: bool,
+}
+
 /// Structured error codes returned over `holder.sock`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -548,6 +641,8 @@ pub enum HolderRequest {
     VmStatus(VmStatusRequest),
     BindVsockApi(BindVsockApiRequest),
     UpdateCgroup(UpdateCgroupRequest),
+    SetVmEgressShaping(SetVmEgressShapingRequest),
+    ClearVmEgressShaping(ClearVmEgressShapingRequest),
 }
 
 /// Response envelope returned over `holder.sock`.
@@ -564,6 +659,8 @@ pub enum HolderResponse {
     VmStatus(VmStatusResponse),
     BindVsockApi(BindVsockApiResponse),
     UpdateCgroup(UpdateCgroupResponse),
+    SetVmEgressShaping(SetVmEgressShapingResponse),
+    ClearVmEgressShaping(ClearVmEgressShapingResponse),
     Error { code: ErrorCode, message: String },
 }
 
@@ -695,5 +792,59 @@ mod tests {
             cpu_weight: Some(200),
         };
         assert!(valid.validate().is_ok());
+    }
+
+    #[test]
+    fn egress_shaping_rpc_validation_and_json_roundtrip() {
+        let valid_set = SetVmEgressShapingRequest {
+            owner_uid: 200_042,
+            rate_bytes_per_sec: 62_500_000,
+            burst_bytes: 2 * 1024 * 1024,
+            ifname: Some("eth0".to_owned()),
+        };
+        assert!(valid_set.validate().is_ok());
+
+        let zero_uid = SetVmEgressShapingRequest {
+            owner_uid: 0,
+            ..valid_set.clone()
+        };
+        assert!(zero_uid.validate().is_err());
+
+        let zero_rate = SetVmEgressShapingRequest {
+            rate_bytes_per_sec: 0,
+            ..valid_set.clone()
+        };
+        assert!(zero_rate.validate().is_err());
+
+        let zero_burst = SetVmEgressShapingRequest {
+            burst_bytes: 0,
+            ..valid_set.clone()
+        };
+        assert!(zero_burst.validate().is_err());
+
+        let too_long_ifname = SetVmEgressShapingRequest {
+            ifname: Some("abcdefghijklmnop".to_owned()),
+            ..valid_set.clone()
+        };
+        assert!(too_long_ifname.validate().is_err());
+
+        let req = HolderRequest::SetVmEgressShaping(valid_set);
+        let decoded: HolderRequest =
+            serde_json::from_slice(&serde_json::to_vec(&req).unwrap()).unwrap();
+        assert_eq!(req, decoded);
+
+        let clear = ClearVmEgressShapingRequest {
+            owner_uid: 200_042,
+            ifname: None,
+        };
+        assert!(clear.validate().is_ok());
+        assert!(
+            ClearVmEgressShapingRequest {
+                owner_uid: 0,
+                ifname: None,
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

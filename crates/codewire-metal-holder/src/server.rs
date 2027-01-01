@@ -24,11 +24,14 @@ pub mod linux {
     use crate::peer_auth::{PeerAuthPolicy, linux as peer_auth_linux};
     use crate::procfs;
     use crate::protocol::{
-        AdoptInventoryResponse, AdoptedVmEntry, DEFAULT_TEARDOWN_GRACE_MS, ErrorCode, FdDescriptor,
+        AdoptInventoryResponse, AdoptedVmEntry, ClearVmEgressShapingRequest,
+        ClearVmEgressShapingResponse, DEFAULT_TEARDOWN_GRACE_MS, ErrorCode, FdDescriptor,
         HealthResponse, HolderRequest, HolderResponse, MAX_TEARDOWN_GRACE_MS,
         MemoryTelemetryResponse, PROTOCOL_VERSION, ProcessSpec, ReattachFdsResponse,
-        SignalVmResponse, SpawnVmRequest, SpawnVmResponse, TeardownVmResponse, VmRole, VmSignal,
+        SetVmEgressShapingRequest, SetVmEgressShapingResponse, SignalVmResponse, SpawnVmRequest,
+        SpawnVmResponse, TeardownVmResponse, VmRole, VmSignal,
     };
+    use crate::tc_egress;
     use crate::wire::linux as wire_linux;
 
     const TOKEN_LISTENER: u64 = 1;
@@ -675,8 +678,51 @@ pub mod linux {
                     Ok(resp) => (HolderResponse::UpdateCgroup(resp), Vec::new()),
                     Err(err) => (error_to_response(err), Vec::new()),
                 },
+                HolderRequest::SetVmEgressShaping(req) => {
+                    match self.handle_set_vm_egress_shaping(req) {
+                        Ok(resp) => (HolderResponse::SetVmEgressShaping(resp), Vec::new()),
+                        Err(err) => (error_to_response(err), Vec::new()),
+                    }
+                }
+                HolderRequest::ClearVmEgressShaping(req) => {
+                    match self.handle_clear_vm_egress_shaping(req) {
+                        Ok(resp) => (HolderResponse::ClearVmEgressShaping(resp), Vec::new()),
+                        Err(err) => (error_to_response(err), Vec::new()),
+                    }
+                }
             };
             self.send_client_reply(token, stream, &response, outgoing_fds);
+        }
+
+        fn handle_set_vm_egress_shaping(
+            &self,
+            req: SetVmEgressShapingRequest,
+        ) -> Result<SetVmEgressShapingResponse, HolderError> {
+            req.validate()?;
+            let (ifname, ifindex) = tc_egress::install_host_egress_uid_for_iface(
+                req.ifname.as_deref(),
+                req.owner_uid,
+                req.rate_bytes_per_sec,
+                req.burst_bytes,
+            )?;
+            Ok(SetVmEgressShapingResponse {
+                ifname,
+                ifindex,
+                owner_uid: req.owner_uid,
+            })
+        }
+
+        fn handle_clear_vm_egress_shaping(
+            &self,
+            req: ClearVmEgressShapingRequest,
+        ) -> Result<ClearVmEgressShapingResponse, HolderError> {
+            req.validate()?;
+            let removed =
+                tc_egress::remove_host_egress_uid_for_iface(req.ifname.as_deref(), req.owner_uid)?;
+            Ok(ClearVmEgressShapingResponse {
+                owner_uid: req.owner_uid,
+                removed,
+            })
         }
 
         fn handle_spawn_vm(&mut self, req: SpawnVmRequest) -> Result<SpawnVmResponse, HolderError> {

@@ -724,12 +724,23 @@ impl CloudHypervisorArgs {
     }
 }
 
-/// Kernel TAP interface identifier exposed by a [`VmmBackend`] for per-VM TC
+/// Kernel network interface target exposed by a [`VmmBackend`] for per-VM TC
 /// egress bandwidth shaping (`net_egress::attach_vm_kernel_tap*`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VmTapInterface {
+    /// Dedicated per-VM TAP device identified by kernel `ifindex`.
+    /// Shapes TAP **ingress** (`TC_H_CLSACT_INGRESS`, i.e., `guest -> host` VM
+    /// egress) rather than `TC_H_ROOT` (`host -> guest` VM ingress).
     IfIndex(u32),
+    /// Dedicated per-VM TAP device identified by interface name.
     IfName(String),
+    /// Shared host/Pod outbound netdev (e.g. `eth0`) used by hosted-guest VMs
+    /// whose per-VM `__network-worker` runs in the Pod netns under `owner_uid`.
+    /// Shapes outbound **egress** (`TC_H_CLSACT_EGRESS`) filtered to
+    /// `owner_uid`.
+    HostEgressUid { ifname: String, owner_uid: u32 },
+    /// Same as [`Self::HostEgressUid`] with a pre-resolved kernel `ifindex`.
+    HostEgressUidIfIndex { ifindex: u32, owner_uid: u32 },
 }
 
 /// Handle to a running VMM process managed by a [`VmmBackend`].

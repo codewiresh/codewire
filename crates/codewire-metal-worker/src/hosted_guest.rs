@@ -2330,6 +2330,9 @@ pub struct HostedGuestVmmBackend {
     /// `SupervisorChild::drop` so `ProvisioningGuard::drop` defers
     /// `VolumeStore::detach_all_for_vm` until the dying VMM exits.
     aborted_launch_teardowns: crate::hosted_guest_launcher::AbortedLaunchTeardownMap,
+    /// Host/Pod outbound network interface (e.g. `eth0`) used for per-VM
+    /// UID-scoped kernel TC egress policing (`TC_H_CLSACT_EGRESS`).
+    egress_interface: Option<String>,
 }
 
 type HashMapEntry = HashMap<String, ActiveHostedVm>;
@@ -2631,7 +2634,20 @@ impl HostedGuestVmmBackend {
             holder: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
+            egress_interface: crate::net_egress::linux::discover_default_egress_interface(),
         }))
+    }
+
+    /// Override the host/Pod outbound network interface used by
+    /// [`VmmBackend::tap_interface`] for per-VM UID-scoped TC egress policing.
+    pub fn with_egress_interface(mut self, ifname: Option<String>) -> Self {
+        self.egress_interface = ifname.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    /// Return the configured host/Pod outbound network interface, if any.
+    pub fn egress_interface(&self) -> Option<&str> {
+        self.egress_interface.as_deref()
     }
 
     /// Attach a [`HolderBridge`](crate::holder_client::HolderBridge) so hosted-guest
@@ -2643,6 +2659,9 @@ impl HostedGuestVmmBackend {
     /// `PUT /api/v1/vm.resize` hotplugs guest vCPUs, RAM, and disk (#9191, #9192).
     pub fn with_holder(mut self, holder: Arc<crate::holder_client::HolderBridge>) -> Self {
         self.holder = Some(holder);
+        if std::env::var_os(crate::net_egress::CW_METAL_NET_EGRESS_IFACE_ENV).is_none() {
+            self.egress_interface = None;
+        }
         self
     }
 
@@ -5719,6 +5738,7 @@ impl HostedGuestVmmBackend {
             holder: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
+            egress_interface: None,
         }
     }
 
@@ -8728,6 +8748,30 @@ impl VmmBackend for HostedGuestVmmBackend {
         crate::vmm::CloudHypervisorArgs::derive_confinement_posture(&ch_bin, spec, Some(io_limits))
     }
 
+    fn tap_interface(&self, vm_id: &str) -> Option<crate::vmm::VmTapInterface> {
+        let ifname = match self.egress_interface.as_deref() {
+            Some(name) => name.to_owned(),
+            // In split-Pod holder mode, `cw-metal-holder` resolves its own
+            // Pod netns default egress netdev when `ifname` is empty.
+            None if self.holder.is_some() => String::new(),
+            None => return None,
+        };
+        let owner_uid = self
+            .vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .map(|active| active.owner_uid)
+            .or_else(|| {
+                self.adopted_vms
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(vm_id)
+                    .map(|adopted| adopted.owner_uid)
+            })?;
+        Some(crate::vmm::VmTapInterface::HostEgressUid { ifname, owner_uid })
+    }
+
     fn supervisor_pid(&self, vm_id: &str) -> Option<u32> {
         self.vms
             .lock()
@@ -9794,6 +9838,7 @@ mod tests {
             holder: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
+            egress_interface: None,
         };
 
         // Fresh VM on empty slot gets a unique per-incarnation path under
@@ -10005,6 +10050,7 @@ mod tests {
             holder: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
+            egress_interface: None,
         };
 
         let slot = crate::uid_pool::UidSlot {
@@ -11353,6 +11399,7 @@ mod tests {
             holder: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
+            egress_interface: None,
         };
         let conf_spec = VmmLaunchSpec {
             vm_id: "sbx-conf-1".to_owned(),
@@ -12039,6 +12086,7 @@ mod tests {
             holder: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
+            egress_interface: None,
         }
     }
 

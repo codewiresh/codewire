@@ -1796,9 +1796,9 @@ impl MetalVmManager {
         &self.net_egress
     }
 
-    /// Attach kernel TC `tbf` + `fq_codel` shaping to `vm_id`'s TAP interface
-    /// on the live VM network launch/restart/adoption path when TC shaping is
-    /// enabled and the VMM backend exposes a kernel TAP interface.
+    /// Attach kernel TC egress policing to `vm_id`'s TAP or host-side egress
+    /// interface on the live VM launch/restart/adoption path when TC shaping is
+    /// enabled and the VMM backend exposes an egress interface target.
     pub(crate) fn attach_vm_net_egress_kernel_tap(&self, vm_id: &str) -> Result<(), WorkerError> {
         if !self.net_egress.is_enabled() {
             return Ok(());
@@ -1813,6 +1813,12 @@ impl MetalVmManager {
             crate::vmm::VmTapInterface::IfName(ifname) => {
                 self.net_egress.attach_vm_kernel_tap_by_name(vm_id, &ifname)
             }
+            crate::vmm::VmTapInterface::HostEgressUid { ifname, owner_uid } => self
+                .net_egress
+                .attach_vm_host_egress_uid_by_name(vm_id, &ifname, owner_uid),
+            crate::vmm::VmTapInterface::HostEgressUidIfIndex { ifindex, owner_uid } => self
+                .net_egress
+                .attach_vm_host_egress_uid(vm_id, ifindex, owner_uid),
         }
     }
 

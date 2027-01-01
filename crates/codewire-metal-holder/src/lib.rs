@@ -9,4 +9,5 @@ pub mod procfs;
 pub mod protocol;
 pub mod rlimit;
 pub mod server;
+pub mod tc_egress;
 pub mod wire;
