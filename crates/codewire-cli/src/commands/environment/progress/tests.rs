@@ -314,11 +314,7 @@ fn a_create_shows_its_stages_and_leaves_the_servers_bookkeeping_to_cw_logs() {
         .collect();
     assert_eq!(
         stages,
-        [
-            "Request accepted",
-            "Starting the sandbox",
-            "Configuring environment",
-        ],
+        ["Creating VM", "Connecting to VM", "Configuring workspace",],
         "{shown}"
     );
     for internal in [
@@ -608,7 +604,7 @@ fn clone_progress_fixture_updates_one_live_line_on_a_terminal() {
     assert_eq!(
         permanent_lines(&rendered),
         [
-            "  ✓ Request accepted  21s",
+            "  ✓ Creating VM  21s",
             "    ✓ Cloned repository 1 of 2  3s",
             "    ✓ Cloned repository 2 of 2  2s",
             "  ✓ Cloning repositories  5s",
@@ -986,7 +982,7 @@ fn a_container_that_could_not_start_fails_the_sandbox_start_not_the_open_wait() 
     assert!(failure.sandbox_start);
     assert_eq!(
         output(view),
-        format!("  ◐ Starting the sandbox\n  ✗ Starting the sandbox: {told}  1m 12s\n")
+        format!("  ◐ Connecting to VM\n  ✗ Starting the sandbox: {told}  1m 12s\n")
     );
     assert_eq!(failure.into_error("env-1").to_string(), told);
 }
@@ -1053,8 +1049,8 @@ async fn follow_resumes_after_the_last_row_when_the_stream_fails() {
     assert_eq!(cursor.as_deref(), Some("log-3"));
     assert_eq!(
         output(view),
-        "  ◐ Request accepted\n\
-         \x20 ✓ Request accepted  20s\n\
+        "  ◐ Creating VM\n\
+         \x20 ✓ Creating VM  20s\n\
          \x20 ! Log stream interrupted (connection reset); resuming, attempt 1 of 3\n"
     );
 }
@@ -1095,9 +1091,9 @@ async fn follow_resumes_silently_when_the_call_deadline_rotates_a_healthy_stream
     );
     assert_eq!(
         output(view),
-        "  ◐ Request accepted\n\
+        "  ◐ Creating VM\n\
          \x20 ! Log stream interrupted (deadline exceeded); resuming, attempt 1 of 3\n\
-         \x20 ✓ Request accepted  30s\n"
+         \x20 ✓ Creating VM  30s\n"
     );
 }
 
@@ -1325,14 +1321,14 @@ async fn create_fails_when_setup_stops_without_a_failed_row() {
     .unwrap_err();
     assert_eq!(
         format!("{error:#}"),
-        "stopped at stage \"Configuring environment\": environment env-1 setup failed: sync workspace env: timed out (see `cw logs env-1 --setup`)"
+        "stopped at stage \"Configuring workspace\": environment env-1 setup failed: sync workspace env: timed out (see `cw logs env-1 --setup`)"
     );
     // The stage that was running is closed with a cross, not left open.
     let rendered = output(view);
     assert!(
         rendered
             .lines()
-            .any(|line| line.starts_with("  ✗ Configuring environment  ") && line.ends_with("ms")),
+            .any(|line| line.starts_with("  ✗ Configuring workspace  ") && line.ends_with("ms")),
         "{rendered}"
     );
 }
@@ -1562,7 +1558,7 @@ async fn live_start_never_flashes_daemon_wait_when_daemon_is_ready_before_comple
     assert_eq!(
         permanent_lines(&rendered),
         [
-            "  ✓ Starting the sandbox  170ms",
+            "  ✓ Connecting to VM  170ms",
             "  ✓ Start complete",
             "  ✓ Workspace daemon ready",
         ]
@@ -1667,7 +1663,7 @@ async fn start_fails_naming_the_open_server_stage_when_the_environment_leaves() 
     .unwrap_err();
     assert_eq!(
         format!("{error:#}"),
-        "stopped at stage \"Starting the sandbox\": environment env-1 became stopping before its start finished"
+        "stopped at stage \"Connecting to VM\": environment env-1 became stopping before its start finished"
     );
 }
 
@@ -2083,7 +2079,7 @@ fn pod_start_timing_header_is_drawn_once_per_pod_on_a_terminal() {
     assert_eq!(
         permanent_lines(&output(view)),
         [
-            "  ✓ Starting the sandbox  10s",
+            "  ✓ Connecting to VM  10s",
             "    · Cold start",
             "    ✓ Placed on a node  4.0s",
             "    ✓ Containers started  5.0s",
@@ -2165,10 +2161,7 @@ fn warm_start_renders_a_single_starting_the_sandbox_line_without_pod_parts() {
 
     assert_eq!(
         permanent_lines(&output(view)),
-        [
-            "  ✓ Request accepted  200ms",
-            "  ✓ Starting the sandbox  1.2s",
-        ]
+        ["  ✓ Creating VM  200ms", "  ✓ Connecting to VM  1.2s",]
     );
 }
 
@@ -2248,8 +2241,8 @@ fn cold_start_renders_reason_and_plain_pod_parts_and_resume_omits_cold_header() 
     );
     assert_eq!(
         rendered,
-        "  ✓ Request accepted  200ms\n\
-         \x20 ✓ Starting the sandbox  16s\n\
+        "  ✓ Creating VM  200ms\n\
+         \x20 ✓ Connecting to VM  16s\n\
          \x20   · Cold start: no ready sandbox of this size\n\
          \x20   ✓ Placed on a node  4.0s\n\
          \x20     ✓ Disk provisioned  3.0s\n\
@@ -2657,9 +2650,9 @@ fn unclosed_create_claim_is_not_dropped_and_finalizing_accounts_for_wall_clock()
     assert_eq!(
         permanent_lines(&output(view)),
         vec![
-            "  ✓ Request accepted  435ms",
-            "  ✓ Starting the sandbox  569ms",
-            "  ✓ Configuring environment  359ms",
+            "  ✓ Creating VM  435ms",
+            "  ✓ Connecting to VM  569ms",
+            "  ✓ Configuring workspace  359ms",
             "  ✓ Finalizing  375ms",
         ]
     );
@@ -2707,12 +2700,12 @@ fn request_elapsed_is_folded_into_completed_create_claim_and_omits_tiny_finalizi
     let rendered = output(view);
     // Piped plain output has no ANSI escape sequences.
     assert!(!rendered.contains('\x1b'));
-    // 120ms RPC + 80ms server claim = 200ms Request accepted; 20ms remaining is
+    // 120ms RPC + 80ms server claim = 200ms Creating VM; 20ms remaining is
     // below FINALIZE_MIN_DURATION (50ms), so no noisy Finalizing row is added.
     assert_eq!(
         rendered,
-        "  ✓ Request accepted  200ms\n\
-         \x20 ✓ Starting the sandbox  500ms\n"
+        "  ✓ Creating VM  200ms\n\
+         \x20 ✓ Connecting to VM  500ms\n"
     );
 }
 
@@ -2800,8 +2793,86 @@ fn out_of_order_create_claim_completed_after_access_ready_never_prints_below() {
 
     assert_eq!(
         out.text(),
-        "  ◐ Request accepted\n\
-         \x20 ✓ Request accepted  120ms\n\
-         \x20 ✓ Starting the sandbox  280ms\n"
+        "  ◐ Creating VM\n\
+         \x20 ✓ Creating VM  120ms\n\
+         \x20 ✓ Connecting to VM  280ms\n"
+    );
+}
+
+#[test]
+fn setup_phase_uses_configuring_workspace_and_avoids_duplicate_starting_labels() {
+    let began = Instant::now();
+    let mut view = live_view(began);
+    let rows = [
+        row(
+            "1",
+            "create_claim",
+            "started",
+            "Creating sandbox",
+            "2026-09-29T10:00:00.000Z",
+            None,
+        ),
+        row(
+            "2",
+            "create_claim",
+            "completed",
+            "Creating sandbox",
+            "2026-09-29T10:00:00.200Z",
+            Some(json!({ "duration_ms": 200 })),
+        ),
+        row(
+            "3",
+            "wait_for_ready",
+            "started",
+            "Waiting for sandbox ready",
+            "2026-09-29T10:00:00.200Z",
+            None,
+        ),
+        row(
+            "4",
+            "access_ready",
+            "completed",
+            "SSH access ready",
+            "2026-09-29T10:00:00.700Z",
+            Some(json!({ "duration_ms": 500 })),
+        ),
+        row(
+            "5",
+            "setup",
+            "started",
+            "Setting up",
+            "2026-09-29T10:00:00.700Z",
+            None,
+        ),
+        row(
+            "6",
+            "setup",
+            "completed",
+            "Setting up",
+            "2026-09-29T10:00:01.000Z",
+            Some(json!({ "duration_ms": 300 })),
+        ),
+        complete_row("7"),
+    ];
+    for (offset, log) in rows.iter().enumerate() {
+        view.apply(
+            log,
+            began + Duration::from_millis((offset as u64 + 1) * 100),
+        )
+        .unwrap();
+    }
+    view.finish().unwrap();
+    let rendered = output(view);
+    assert_eq!(
+        permanent_lines(&rendered),
+        [
+            "  ✓ Creating VM  200ms",
+            "  ✓ Connecting to VM  500ms",
+            "  ✓ Configuring workspace  300ms",
+        ]
+    );
+    assert!(
+        !rendered.contains("Starting the sandbox"),
+        "create progress should not emit duplicate Starting stage labels: {rendered:?}"
     );
 }

@@ -77,7 +77,9 @@ use crate::presentation::{EnvironmentDaemonStatus, EnvironmentLog};
 const DAEMON_STAGE_KEY: &str = "cli:daemon_ready";
 const DAEMON_WAIT_LABEL: &str = "Waiting for the workspace daemon";
 const DAEMON_READY_LABEL: &str = "Workspace daemon ready";
-const REQUEST_ACCEPTED_LABEL: &str = "Request accepted";
+const CREATE_CLAIM_LABEL: &str = "Creating VM";
+const ACCESS_READY_LABEL: &str = "Connecting to VM";
+const CONFIGURE_WORKSPACE_LABEL: &str = "Configuring workspace";
 const FINALIZE_LABEL: &str = "Finalizing";
 /// Minimum unaccounted wall-clock gap before rendering a `Finalizing` row,
 /// avoiding noisy single-digit millisecond rows from formatting rounding.
@@ -199,12 +201,12 @@ pub(crate) struct StartProgress<W: Write> {
     /// name carries on its clock instead of starting again at 0 s.
     last_hidden: Option<OpenStage>,
     /// Client-observed `CreateEnvironment` RPC duration when the environment
-    /// was not yet `running` on return, folded into `Request accepted`.
+    /// was not yet `running` on return, folded into `Creating VM`.
     request_elapsed: Option<Duration>,
     /// Sum of top-level (`depth == 0`) completed stage durations rendered so
     /// far, used to report any remaining wall-clock overhead honestly.
     accounted: Duration,
-    /// Whether `Request accepted` (`create_claim`) has been rendered.
+    /// Whether `Creating VM` (`create_claim`) has been rendered.
     saw_request_accepted: bool,
 }
 
@@ -240,9 +242,9 @@ impl<W: Write> StartProgress<W> {
         }
     }
 
-    /// Attaches the client-observed `CreateEnvironment` RPC wait so `Request
-    /// accepted` includes network, auth, and admission time before server
-    /// stages begin.
+    /// Attaches the client-observed `CreateEnvironment` RPC wait so `Creating
+    /// VM` includes network, auth, and admission time before server stages
+    /// begin.
     pub(crate) fn with_request_elapsed(mut self, elapsed: Option<Duration>) -> Self {
         self.request_elapsed = elapsed;
         self
@@ -292,7 +294,7 @@ impl<W: Write> StartProgress<W> {
             .and_then(|metadata| metadata.get("start_path"))
             .and_then(Value::as_str);
         if !self.bookkeeping && pod_timing.is_some() && start_path == Some("warm") {
-            // A warm start is a single "Starting the sandbox" line with no
+            // A warm start is a single "Connecting to VM" line with no
             // pre-create pod breakdown (#6291).
             self.refresh()?;
             return Ok(None);
@@ -308,7 +310,7 @@ impl<W: Write> StartProgress<W> {
         }
         let mut failure = None;
         // Pod start timing is measured after access is ready, and its time is
-        // part of "Starting the sandbox". Create/start shows a cold-start line
+        // part of "Connecting to VM". Create/start shows a cold-start line
         // indented under that step (omitting warm starts above); `cw logs`
         // keeps the full server breakdown header.
         if let Some(pod_uid) = pod_timing
@@ -513,7 +515,7 @@ impl<W: Write> StartProgress<W> {
             self.saw_request_accepted = true;
             let text = format_duration(rpc_elapsed, true);
             self.status
-                .record(0, Some(Status::Done), REQUEST_ACCEPTED_LABEL, Some(&text))?;
+                .record(0, Some(Status::Done), CREATE_CLAIM_LABEL, Some(&text))?;
         }
         let total = now.saturating_duration_since(self.began);
         let remaining = total.saturating_sub(self.accounted);
@@ -626,7 +628,7 @@ impl<W: Write> StartProgress<W> {
             self.saw_request_accepted = true;
             let text = format_duration(rpc_elapsed, true);
             self.status
-                .record(0, Some(Status::Done), REQUEST_ACCEPTED_LABEL, Some(&text))?;
+                .record(0, Some(Status::Done), CREATE_CLAIM_LABEL, Some(&text))?;
         }
         Ok(())
     }
@@ -1170,7 +1172,7 @@ fn server_step(phase: &str) -> Option<&'static str> {
     setup::server_step(phase).map(|step| match step {
         ServerStep::DaemonWait => "Waiting for the workspace daemon",
         ServerStep::SandboxPrep => "Preparing the sandbox",
-        ServerStep::SandboxStart => SANDBOX_START_LABEL,
+        ServerStep::SandboxStart => ACCESS_READY_LABEL,
     })
 }
 
@@ -1276,7 +1278,7 @@ fn pod_breakdown_header(event: &EnvironmentLog) -> &'static str {
     }
 }
 
-/// The cold-start header line shown under "Starting the sandbox" on a cold
+/// The cold-start header line shown under "Connecting to VM" on a cold
 /// create (#6291). A resume (`start_path == "resume"`) is not a cold create
 /// and omits this line while still showing its pod stages indented.
 fn cold_start_header(event: &EnvironmentLog, start_path: Option<&str>) -> Option<String> {
@@ -1308,7 +1310,7 @@ fn cold_start_reason(metadata: Option<&Value>) -> Option<&'static str> {
 /// server's message (or a humanized phase name).
 fn phase_display_label(phase: &str) -> Option<&'static str> {
     match phase {
-        "create_claim" => Some("Request accepted"),
+        "create_claim" => Some(CREATE_CLAIM_LABEL),
         "confidential_capacity" => Some("Waiting for confidential capacity"),
         "confidential_storage_provision" => Some("Authorizing encrypted storage"),
         "confidential_vm_boot" => Some("Booting AMD SEV-SNP VM"),
@@ -1317,7 +1319,8 @@ fn phase_display_label(phase: &str) -> Option<&'static str> {
         "confidential_storage_format" => Some("Formatting encrypted workspace disk"),
         "confidential_image_verify" => Some("Verifying workspace rootfs"),
         "confidential_daemon_start" => Some("Starting workspace daemon"),
-        "access_ready" => Some(SANDBOX_START_LABEL),
+        "access_ready" => Some(ACCESS_READY_LABEL),
+        "setup" | "configure_environment" => Some(CONFIGURE_WORKSPACE_LABEL),
         "pod_created" => Some("Sandbox created"),
         "pod_scheduled" => Some("Placed on a node"),
         "pod_volume_provisioned" => Some("Disk provisioned"),
