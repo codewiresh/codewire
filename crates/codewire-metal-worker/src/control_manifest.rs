@@ -77,6 +77,17 @@ pub struct VmControlManifest {
     pub uid_slot: u32,
     pub uid: u32,
     pub gid: u32,
+    /// Actual unprivileged UID running the live VMM process when distinct from
+    /// `uid` (for example a claimed warm-pool standby running under its
+    /// warm-pool UID slot). Persisted so worker restarts verify `SO_PEERCRED`
+    /// and reserve/release the standby UID even against older holders whose
+    /// `AdoptInventory` omits `uid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmm_uid: Option<u32>,
+    /// Actual unprivileged GID running the live VMM process when distinct from
+    /// `gid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmm_gid: Option<u32>,
     pub cgroup_path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub netns_path: Option<PathBuf>,
@@ -120,6 +131,7 @@ impl VmControlManifest {
         dm_thin_lv: Option<String>,
         runtime_artifact_sha256: Option<String>,
         vsock_socket: Option<PathBuf>,
+        vmm_uid: Option<u32>,
         runtime_dir_name: Option<String>,
     ) -> Self {
         let ch_pid = vm.vmm.as_ref().map(|h| h.pid);
@@ -143,6 +155,11 @@ impl VmControlManifest {
             0
         } else {
             vm.balloon_target_mib
+        };
+
+        let (vmm_uid, vmm_gid) = match vmm_uid {
+            Some(owner_uid) if owner_uid != vm.uid_slot.uid => (Some(owner_uid), Some(owner_uid)),
+            _ => (None, None),
         };
 
         Self {
@@ -170,6 +187,8 @@ impl VmControlManifest {
             uid_slot: vm.uid_slot.slot_index,
             uid: vm.uid_slot.uid,
             gid: vm.uid_slot.gid,
+            vmm_uid,
+            vmm_gid,
             cgroup_path: vm.cgroup.path.clone(),
             netns_path,
             ch_api_socket,
@@ -215,6 +234,24 @@ impl VmControlManifest {
     /// (`holder_vm_id` for claimed warm standbys, `vm_id` otherwise).
     pub fn effective_holder_vm_id(&self) -> &str {
         self.holder_vm_id.as_deref().unwrap_or(&self.vm_id)
+    }
+
+    /// Effective unprivileged UID of the running VMM process (`vmm_uid` for
+    /// claimed warm standbys, `uid` otherwise).
+    pub const fn effective_vmm_uid(&self) -> u32 {
+        match self.vmm_uid {
+            Some(uid) => uid,
+            None => self.uid,
+        }
+    }
+
+    /// Effective unprivileged GID of the running VMM process (`vmm_gid` for
+    /// claimed warm standbys, `gid` otherwise).
+    pub const fn effective_vmm_gid(&self) -> u32 {
+        match self.vmm_gid {
+            Some(gid) => gid,
+            None => self.gid,
+        }
     }
 }
 

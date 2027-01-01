@@ -196,6 +196,14 @@ impl UidPool {
         true
     }
 
+    /// Returns `true` when `uid` falls within this pool's `[base, base + capacity)` range.
+    pub const fn contains_uid(&self, uid: u32) -> bool {
+        match uid.checked_sub(self.base) {
+            Some(slot_index) => slot_index < self.capacity,
+            None => false,
+        }
+    }
+
     /// Reserve the slot corresponding to `uid` if it falls within this pool's
     /// `[base, base + capacity)` range. Returns `Some(slot)` if reserved, or
     /// `None` when out of range or already allocated/quarantined.

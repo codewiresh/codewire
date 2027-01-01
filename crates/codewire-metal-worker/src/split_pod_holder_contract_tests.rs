@@ -1988,6 +1988,8 @@ async fn contract_i_adopted_vm_restores_attached_volumes_and_takes_sync_teardown
         uid_slot: 0,
         uid: 217_000,
         gid: 217_000,
+        vmm_uid: None,
+        vmm_gid: None,
         cgroup_path: spawned.cgroup_path.expect("holder cgroup path"),
         netns_path: None,
         ch_api_socket: Some(ch_api_socket),
@@ -3142,5 +3144,359 @@ async fn contract_k_mid_launch_cancel_failed_holder_teardown_quarantines_uid_and
             Err(WorkerError::Conflict(_))
         ),
         "second VM must see Conflict when holder teardown failed during mid-launch cancel"
+    );
+}
+
+/// Contract (l): a warm-claimed VM whose live VMM runs under a warm-pool
+/// standby UID (`210_025`, distinct from its regular UID slot `12` / `200_012`)
+/// MUST:
+/// 1. Persist `vmm_uid`/`vmm_gid` (`210_025`) in the worker-only control
+///    manifest alongside its regular `uid_slot` (`12` / `200_012`).
+/// 2. Re-adopt cleanly after `cw-metal-worker` restart even against an older
+///    `cw-metal-holder` whose `AdoptInventory` omits the standby UID,
+///    preserving `owner_uid == 210_025` for `SO_PEERCRED` verification (and
+///    rejecting any other UID), while reserving `210_025` in
+///    `warm_pool.uid_pool` (preventing standby UID collision) AND reserving
+///    regular slot `12` (`200_012`) in `manager.uid_pool`.
+/// 3. Refuse a colliding duplicate adoption targeting the same standby UID
+///    `210_025` fail-closed without corrupting the live VM.
+/// 4. Release BOTH standby UID `210_025` and regular slot `12` (`200_012`)
+///    cleanly on `destroy_vm` with zero leaks.
+/// 5. Backward-compatibly adopt a pre-fix legacy manifest on disk (no
+///    `vmm_uid`/`vmm_gid`) via its tamper-isolated `cw-210025` socket paths
+///    and upgrade the refreshed manifest on disk to persist `vmm_uid`.
+#[tokio::test]
+async fn contract_l_adopted_warm_standby_preserves_standby_uid_reserves_verifies_peercred_and_releases_on_delete()
+ {
+    use std::os::unix::net::UnixListener as StdUnixListener;
+
+    let fx = SplitPodHolderFixture::start();
+    let state_root = fx.dir.path().join("state-l");
+    std::fs::create_dir_all(state_root.join("vms")).expect("create vms dir");
+
+    let regular_slot = crate::uid_pool::UidSlot {
+        slot_index: 12,
+        uid: 200_012,
+        gid: 200_012,
+    };
+    let standby_uid: u32 = 210_025;
+    let vm_id = "vm-standby-uid-l";
+    let standby_holder_id = "standby-contract-uid-l";
+    let res = VmResources {
+        vcpus: 2,
+        memory_mib: 1_024,
+        disk_gib: 32,
+    };
+
+    // Spawn the live standby in the real split-Pod HolderServer under VmRole::Standby.
+    let (sup_pid, holder_cg, holder_token) = fx.spawn_standby(standby_holder_id, res);
+
+    // Prepare per-UID socket layout `<holder_s>/cw-210025/h/vms/v/{api.sock,vsock/vsock.sock}`
+    // matching HostedGuestVmmBackend's real production layout.
+    let sock_dir = fx.dir.path().join(format!("s/cw-{standby_uid}/h/vms/v"));
+    let vsock_dir = sock_dir.join("vsock");
+    std::fs::create_dir_all(&vsock_dir).expect("create vsock dir");
+    let ch_api_socket = sock_dir.join("api.sock");
+    let vsock_socket = vsock_dir.join("vsock.sock");
+
+    let vm_state_dir = state_root.join("vms").join(vm_id);
+    std::fs::create_dir_all(&vm_state_dir).expect("create vm state dir");
+    let self_uid = crate::fs_guard::current_euid();
+    let creds = crate::credentials::ScopedVmCredentials::materialize(
+        &vm_state_dir,
+        "daemon-tok-l",
+        "egress-tok-l",
+        self_uid,
+        self_uid,
+    )
+    .expect("materialize credentials");
+
+    // Helper: spawn a minimal Cloud Hypervisor `GET /api/v1/vm.info` responder
+    // serving `n` requests on `api_socket`.
+    let spawn_mock_vm_info = |api_socket: PathBuf, requests: usize| {
+        let _ = std::fs::remove_file(&api_socket);
+        let listener = StdUnixListener::bind(&api_socket).expect("bind mock ch api");
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read as _, Write as _};
+            let body = r#"{"state":"Running","memory_actual_size":1073741824}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            for _ in 0..requests {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0_u8; 512];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        })
+    };
+
+    // --- Part 1: Persist manifest with distinct standby vmm_uid (210_025) ---
+    let manifest_store =
+        crate::control_manifest::ControlManifestStore::new(&state_root).expect("manifest store");
+    let manifest = crate::control_manifest::VmControlManifest {
+        schema_version: crate::control_manifest::CONTROL_MANIFEST_SCHEMA_VERSION,
+        vm_id: vm_id.to_owned(),
+        environment_id: "env-standby-l".to_owned(),
+        organization_id: "org-standby-l".to_owned(),
+        claim_uid: "claim-standby-l".to_owned(),
+        pod_uid: "pod-standby-l".to_owned(),
+        incarnation_uid: None,
+        phase: VmPhase::Running,
+        launch_mode: LaunchMode::ColdBoot,
+        confidential: false,
+        nested_kvm: false,
+        migration_epoch: 1,
+        created_at: OffsetDateTime::now_utc(),
+        holder_vm_id: Some(standby_holder_id.to_owned()),
+        holder_vm_token: Some(holder_token.clone()),
+        supervisor_pid: Some(sup_pid),
+        supervisor_start_ticks: None,
+        launcher_pid: None,
+        launcher_start_ticks: None,
+        ch_pid: None,
+        ch_start_ticks: None,
+        uid_slot: regular_slot.slot_index,
+        uid: regular_slot.uid,
+        gid: regular_slot.gid,
+        vmm_uid: Some(standby_uid),
+        vmm_gid: Some(standby_uid),
+        cgroup_path: holder_cg.clone(),
+        netns_path: None,
+        ch_api_socket: Some(ch_api_socket.clone()),
+        vsock_socket: Some(vsock_socket.clone()),
+        disk_path: Some(vm_state_dir.join("workspace.raw")),
+        dm_thin_lv: None,
+        attached_volumes: Vec::new(),
+        runtime_artifact_sha256: None,
+        runtime_dir_name: Some("wstandbyuidl".to_owned()),
+        resources: res,
+        baseline_cpu_quota_us: u64::from(res.vcpus) * DEFAULT_CPU_PERIOD_US,
+        throttled_cpu_percent: None,
+        quarantined: false,
+        balloon_target_mib: 0,
+        direct_udp_port: None,
+        tenant_vni: 112,
+        virtual_ip: Ipv4Addr::new(10, 240, 0, 12),
+        credentials: creds.persisted_hashes(),
+    };
+    manifest_store
+        .write_atomic(&manifest)
+        .expect("persist standby-uid manifest");
+
+    // --- Part 2: Restart into Worker 2 with real HostedGuestVmmBackend + WarmPoolState ---
+    let warm_pool = Arc::new(WarmPoolState::new_for_test_with_capacity(210_000, 64));
+    let hosted_vmm = Arc::new(
+        HostedGuestVmmBackend::new_for_test(&state_root)
+            .with_holder(Arc::clone(&fx.bridge))
+            .with_test_warm_pool(Arc::clone(&warm_pool)),
+    );
+    let worker_2 = Arc::new(
+        MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-split-pod-contract-l".to_owned(),
+                state_root: state_root.clone(),
+                kernel_path: fx.dir.path().join("vmlinux"),
+                snapshot_root: fx.dir.path().join("snapshots-l"),
+                total_vcpus: 16,
+                total_memory_mib: 16_384,
+                max_vms: 64,
+                uid_base: 200_000,
+            },
+            Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::clone(&hosted_vmm) as Arc<dyn VmmBackend>,
+        )
+        .expect("worker_2")
+        .with_holder(Arc::clone(&fx.bridge)),
+    );
+
+    let ch_task = spawn_mock_vm_info(ch_api_socket.clone(), 1);
+    let report = worker_2
+        .adopt_from_holder()
+        .await
+        .expect("adopt_from_holder");
+    ch_task.await.expect("mock vm.info task");
+
+    assert_eq!(report.adopted_vms, vec![vm_id.to_owned()]);
+    assert!(
+        report.skipped_manifests.is_empty(),
+        "expected zero skipped manifests: {:?}",
+        report.skipped_manifests
+    );
+
+    // Adopted VmmBackend must resolve the standby UID (210_025), never 200_012.
+    let (_vsock_root, resolved_sock, resolved_owner_uid) = hosted_vmm
+        .vsock_socket(vm_id)
+        .expect("adopted VM must register vsock_socket");
+    assert_eq!(resolved_sock, vsock_socket);
+    assert_eq!(
+        resolved_owner_uid, standby_uid,
+        "adopted warm-claimed VM must retain standby UID 210025 instead of regular slot 200012"
+    );
+
+    // Standby UID 210_025 MUST be reserved in warm_pool.uid_pool so no newly
+    // spawned warm standby can ever collide with the adopted VM.
+    assert!(
+        warm_pool
+            .uid_pool()
+            .reserve_uid_if_in_range(standby_uid)
+            .is_none(),
+        "standby UID 210025 must remain reserved in warm_pool.uid_pool across restart"
+    );
+    // Regular slot 12 (200_012) MUST also remain reserved in manager.uid_pool.
+    assert!(
+        worker_2.uid_pool.reserve_slot(regular_slot).is_err(),
+        "regular uid_slot 12 (200012) must remain reserved while adopted VM is live"
+    );
+    // A colliding second VM attempting to reserve the same standby UID fails closed.
+    assert!(
+        hosted_vmm
+            .reserve_adopted_standby_uid("vm-colliding-l", standby_uid)
+            .is_err(),
+        "duplicate reservation of an in-use standby UID must fail closed"
+    );
+
+    // Refreshed control manifest on disk must persist vmm_uid/vmm_gid == 210_025.
+    let refreshed = manifest_store
+        .read(vm_id)
+        .expect("read refreshed manifest")
+        .expect("refreshed manifest must exist");
+    assert_eq!(refreshed.vmm_uid, Some(standby_uid));
+    assert_eq!(refreshed.vmm_gid, Some(standby_uid));
+    assert_eq!(refreshed.uid, regular_slot.uid);
+
+    // Verify live SO_PEERCRED enforcement on the adopted VM's vsock target:
+    // accepts the expected peer UID and rejects any mismatched UID.
+    let vsock_target = worker_2
+        .vm_vsock_target(vm_id)
+        .expect("resolve adopted VM vsock target");
+    assert_eq!(vsock_target.socket_path, vsock_socket);
+    let (client_stream, _server_stream) = tokio::net::UnixStream::pair().expect("unix stream pair");
+    crate::fs_guard::verify_unix_stream_peer_uid(&client_stream, vsock_target.expected_uid)
+        .expect("SO_PEERCRED must accept matching peer UID");
+    let mismatch_err = crate::fs_guard::verify_unix_stream_peer_uid(
+        &client_stream,
+        vsock_target.expected_uid.wrapping_add(1),
+    )
+    .expect_err("SO_PEERCRED must reject any mismatched peer UID");
+    assert!(
+        mismatch_err
+            .to_string()
+            .contains("Unix socket peer UID mismatch"),
+        "unexpected SO_PEERCRED error: {mismatch_err}"
+    );
+
+    // --- Part 3: Delete adopted VM and verify BOTH UIDs release cleanly ---
+    worker_2
+        .destroy_vm(vm_id)
+        .await
+        .expect("destroy adopted warm-claimed VM");
+
+    // Standby UID 210_025 MUST be cleanly released back to warm_pool.uid_pool.
+    let re_reserved_standby = warm_pool
+        .uid_pool()
+        .reserve_uid_if_in_range(standby_uid)
+        .expect("standby UID 210025 must be released cleanly on VM deletion");
+    assert_eq!(re_reserved_standby.uid, standby_uid);
+    warm_pool.uid_pool().release(re_reserved_standby);
+
+    // Regular UID slot 12 (200_012) MUST also be cleanly released (no leak).
+    let re_reserved_regular = worker_2
+        .uid_pool
+        .reserve_slot(regular_slot)
+        .expect("regular uid_slot 12 (200012) must be released cleanly on VM deletion");
+    assert_eq!(re_reserved_regular, regular_slot);
+    worker_2.uid_pool.release(re_reserved_regular);
+
+    let inv_after_destroy = fx
+        .bridge
+        .adopt_inventory()
+        .expect("inventory after destroy");
+    assert!(
+        inv_after_destroy.vms.is_empty(),
+        "holder must have zero VMs remaining after destroy: {:?}",
+        inv_after_destroy.vms
+    );
+
+    // --- Part 4: Backward compatibility with pre-fix legacy manifest (no vmm_uid) ---
+    let legacy_vm_id = "vm-standby-legacy-l";
+    let legacy_holder_id = "standby-contract-legacy-l";
+    let (legacy_sup_pid, legacy_cg, legacy_token) = fx.spawn_standby(legacy_holder_id, res);
+    let legacy_state_dir = state_root.join("vms").join(legacy_vm_id);
+    std::fs::create_dir_all(&legacy_state_dir).expect("create legacy vm dir");
+    let legacy_creds = crate::credentials::ScopedVmCredentials::materialize(
+        &legacy_state_dir,
+        "daemon-tok-legacy",
+        "egress-tok-legacy",
+        self_uid,
+        self_uid,
+    )
+    .expect("materialize legacy credentials");
+
+    let legacy_manifest = crate::control_manifest::VmControlManifest {
+        vm_id: legacy_vm_id.to_owned(),
+        holder_vm_id: Some(legacy_holder_id.to_owned()),
+        holder_vm_token: Some(legacy_token),
+        supervisor_pid: Some(legacy_sup_pid),
+        vmm_uid: None,
+        vmm_gid: None,
+        cgroup_path: legacy_cg,
+        disk_path: Some(legacy_state_dir.join("workspace.raw")),
+        credentials: legacy_creds.persisted_hashes(),
+        ..manifest
+    };
+    manifest_store
+        .write_atomic(&legacy_manifest)
+        .expect("persist legacy manifest without vmm_uid");
+
+    let ch_task_legacy = spawn_mock_vm_info(ch_api_socket, 1);
+    let legacy_report = worker_2
+        .adopt_from_holder()
+        .await
+        .expect("adopt legacy standby manifest");
+    ch_task_legacy.await.expect("mock legacy vm.info task");
+    assert_eq!(legacy_report.adopted_vms, vec![legacy_vm_id.to_owned()]);
+
+    // Legacy manifest recovery MUST reconstruct owner_uid == 210_025, reserve it,
+    // and upgrade the refreshed manifest on disk to persist vmm_uid == Some(210_025).
+    assert_eq!(
+        hosted_vmm.vsock_socket(legacy_vm_id).map(|(_, _, uid)| uid),
+        Some(standby_uid),
+        "legacy pre-fix manifest must recover standby UID 210025 from cw-210025 socket path"
+    );
+    assert!(
+        warm_pool
+            .uid_pool()
+            .reserve_uid_if_in_range(standby_uid)
+            .is_none(),
+        "legacy adopted standby UID 210025 must be reserved in warm_pool.uid_pool"
+    );
+    let upgraded = manifest_store
+        .read(legacy_vm_id)
+        .expect("read upgraded manifest")
+        .expect("upgraded manifest must exist");
+    assert_eq!(
+        upgraded.vmm_uid,
+        Some(standby_uid),
+        "refreshed manifest after legacy adoption must persist vmm_uid"
+    );
+
+    worker_2
+        .destroy_vm(legacy_vm_id)
+        .await
+        .expect("destroy legacy adopted VM");
+    assert!(
+        warm_pool
+            .uid_pool()
+            .reserve_uid_if_in_range(standby_uid)
+            .is_some(),
+        "legacy adopted standby UID 210025 must release cleanly on VM deletion"
+    );
+    assert!(
+        worker_2.uid_pool.reserve_slot(regular_slot).is_ok(),
+        "legacy adopted regular uid_slot 12 must release cleanly on VM deletion"
     );
 }

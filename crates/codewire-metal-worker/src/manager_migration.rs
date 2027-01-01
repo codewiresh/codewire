@@ -373,13 +373,14 @@ impl MetalVmManager {
                 disk_stats = pass1.finish_pass2(&source_disk_path).await?;
             }
 
+            let (source_uid, source_gid) = self.effective_vmm_uid_gid(vm_id, &uid_slot);
             run_source_transfer(
                 self.vmm.as_ref(),
                 vm_id,
                 &handle,
                 &vm_state_dir,
-                uid_slot.uid,
-                uid_slot.gid,
+                source_uid,
+                source_gid,
                 &destination_url,
                 req.stream_key_hex.as_deref(),
                 stream_ctx,
@@ -676,6 +677,7 @@ impl MetalVmManager {
             let _ = self.netns.destroy(&vm_netns);
         }
         managed.credentials.wipe();
+        self.vmm.on_vm_cgroup_destroyed(vm_id, cgroup_destroyed);
         if cgroup_destroyed {
             self.uid_pool.release(managed.uid_slot);
         } else {

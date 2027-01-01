@@ -52,6 +52,8 @@ fn sample_manifest(
         uid_slot: 3,
         uid: 200_003,
         gid: 200_003,
+        vmm_uid: None,
+        vmm_gid: None,
         cgroup_path: PathBuf::from(format!("/sys/fs/cgroup/cw-metal-worker.slice/vm-{vm_id}")),
         netns_path: Some(state_root.join("netns").join(vm_id)),
         ch_api_socket: Some(state_root.join("r/3-abcd1234/ch.sock")),
@@ -648,5 +650,217 @@ async fn control_manifest_persists_runtime_dir_name_from_vmm_volume_root() {
         persisted.runtime_dir_name.as_deref(),
         Some("wdeadbeef1234"),
         "control manifest must persist the VM's actual runtime_dir_name"
+    );
+}
+
+#[test]
+fn vmm_uid_round_trips_and_deserializes_legacy_manifests_without_vmm_uid() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_root = tmp.path();
+    let vm_dir = state_root.join("vms/sbx-vmm-uid");
+    fs::create_dir_all(&vm_dir).unwrap();
+    let creds = ScopedVmCredentials::materialize_with_sandbox_api_token(
+        &vm_dir,
+        "daemon-secret",
+        "egress-secret",
+        None,
+        crate::fs_guard::current_euid(),
+        crate::fs_guard::current_euid(),
+    )
+    .unwrap();
+    let store = ControlManifestStore::new(state_root).unwrap();
+
+    // 1. Persisted standby vmm_uid/vmm_gid distinct from regular uid_slot round-trips.
+    let mut manifest = sample_manifest(state_root, "sbx-vmm-uid", VmPhase::Running, &creds, None);
+    manifest.uid_slot = 12;
+    manifest.uid = 200_012;
+    manifest.gid = 200_012;
+    manifest.vmm_uid = Some(210_025);
+    manifest.vmm_gid = Some(210_025);
+    store.write_atomic(&manifest).unwrap();
+
+    let loaded = store.read("sbx-vmm-uid").unwrap().expect("manifest");
+    assert_eq!(loaded.uid, 200_012);
+    assert_eq!(loaded.vmm_uid, Some(210_025));
+    assert_eq!(loaded.vmm_gid, Some(210_025));
+    assert_eq!(loaded.effective_vmm_uid(), 210_025);
+    assert_eq!(loaded.effective_vmm_gid(), 210_025);
+
+    // 2. Legacy manifest JSON on disk without `vmm_uid`/`vmm_gid` still parses cleanly.
+    let mut raw: serde_json::Value = serde_json::to_value(&loaded).unwrap();
+    let obj = raw.as_object_mut().unwrap();
+    obj.remove("vmm_uid");
+    obj.remove("vmm_gid");
+    let legacy: VmControlManifest = serde_json::from_value(raw).unwrap();
+    assert_eq!(legacy.vmm_uid, None);
+    assert_eq!(legacy.vmm_gid, None);
+    assert_eq!(legacy.effective_vmm_uid(), 200_012);
+    assert_eq!(legacy.effective_vmm_gid(), 200_012);
+}
+
+#[tokio::test]
+async fn create_vm_persists_distinct_standby_vmm_uid_in_control_manifest() {
+    struct StandbyUidVmm {
+        inner: InProcessVmmBackend,
+        vsock_root: PathBuf,
+        vsock_socket: PathBuf,
+        standby_uid: u32,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::vmm::VmmBackend for StandbyUidVmm {
+        async fn launch(
+            &self,
+            spec: &crate::vmm::VmmLaunchSpec,
+        ) -> Result<crate::vmm::VmmHandle, crate::error::WorkerError> {
+            self.inner.launch(spec).await
+        }
+        async fn stop(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.stop(vm_id, handle).await
+        }
+        async fn destroy(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.destroy(vm_id, handle).await
+        }
+        async fn pause(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.pause(vm_id, handle).await
+        }
+        async fn resume(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.resume(vm_id, handle).await
+        }
+        async fn snapshot(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+            destination: &Path,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.snapshot(vm_id, handle, destination).await
+        }
+        async fn receive_migration(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+            destination_url: &crate::ch_api::MigrationTransportUrl,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner
+                .receive_migration(vm_id, handle, destination_url)
+                .await
+        }
+        async fn send_migration(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+            destination_url: &crate::ch_api::MigrationTransportUrl,
+        ) -> Result<crate::vmm::MigrationTransferStats, crate::error::WorkerError> {
+            self.inner
+                .send_migration(vm_id, handle, destination_url)
+                .await
+        }
+        async fn counters(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+        ) -> Result<crate::ch_api::VmCounters, crate::error::WorkerError> {
+            self.inner.counters(vm_id, handle).await
+        }
+        fn verify_pagemap(&self) -> Result<bool, crate::error::WorkerError> {
+            self.inner.verify_pagemap()
+        }
+        fn requires_existing_artifact_paths(&self) -> bool {
+            false
+        }
+        fn vsock_socket(&self, _vm_id: &str) -> Option<(PathBuf, PathBuf, u32)> {
+            Some((
+                self.vsock_root.clone(),
+                self.vsock_socket.clone(),
+                self.standby_uid,
+            ))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_root = tmp.path().to_path_buf();
+    let vsock_root = state_root.join("s/cw-210025/h/vms/v/vsock");
+    let vsock_socket = vsock_root.join("vsock.sock");
+    let cfg = WorkerConfig {
+        node_name: "metal-vmm-uid".to_owned(),
+        state_root: state_root.clone(),
+        kernel_path: state_root.join("vmlinux"),
+        snapshot_root: state_root.join("snapshots"),
+        total_vcpus: 16,
+        total_memory_mib: 16_384,
+        max_vms: 32,
+        uid_base: 200_000,
+    };
+    let manager = MetalVmManager::new(
+        cfg,
+        Arc::new(InMemoryCgroupManager::default()),
+        Arc::new(InMemoryNetnsManager::default()),
+        Arc::new(StandbyUidVmm {
+            inner: InProcessVmmBackend::default(),
+            vsock_root,
+            vsock_socket: vsock_socket.clone(),
+            standby_uid: 210_025,
+        }),
+    )
+    .unwrap();
+
+    manager
+        .create_vm(CreateVmRequest {
+            vm_id: "sbx-standby-uid-1".to_owned(),
+            environment_id: "env-standby-uid".to_owned(),
+            organization_id: "org-standby-uid".to_owned(),
+            claim_uid: "claim-standby-uid".to_owned(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 1024,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            image_digest: None,
+            image_ref: None,
+            daemon_token: "daemon-tok".to_owned(),
+            egress_token: "egress-tok".to_owned(),
+            sandbox_api_token: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            dedicated_cpu: false,
+            inline_binding: None,
+            confidential: None,
+            nested_kvm: false,
+            volumes: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let persisted = manager
+        .control_manifests()
+        .read("sbx-standby-uid-1")
+        .unwrap()
+        .expect("manifest must exist");
+    assert_eq!(persisted.uid_slot, 0);
+    assert_eq!(persisted.uid, 200_000);
+    assert_eq!(persisted.vmm_uid, Some(210_025));
+    assert_eq!(persisted.vmm_gid, Some(210_025));
+    assert_eq!(
+        persisted.vsock_socket.as_deref(),
+        Some(vsock_socket.as_path())
     );
 }

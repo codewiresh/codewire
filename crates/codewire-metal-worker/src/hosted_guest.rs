@@ -988,6 +988,11 @@ pub(crate) struct WarmPoolState {
 impl WarmPoolState {
     #[cfg(test)]
     pub(crate) fn new_for_test(uid_base: u32) -> Self {
+        Self::new_for_test_with_capacity(uid_base, 16)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_capacity(uid_base: u32, capacity: u32) -> Self {
         Self {
             targets: Vec::new(),
             universal_enabled: true,
@@ -1007,10 +1012,15 @@ impl WarmPoolState {
             paused: std::sync::atomic::AtomicBool::new(false),
             refill_notify: Notify::new(),
             uid_pool: Arc::new(
-                crate::uid_pool::UidPool::new(uid_base, 16).expect("test warm pool uid_pool"),
+                crate::uid_pool::UidPool::new(uid_base, capacity).expect("test warm pool uid_pool"),
             ),
             next_seq: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uid_pool(&self) -> &crate::uid_pool::UidPool {
+        &self.uid_pool
     }
 
     pub(crate) fn allocate_standby_engine_root_name(&self) -> String {
@@ -5710,6 +5720,12 @@ impl HostedGuestVmmBackend {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_warm_pool(mut self, pool: Arc<WarmPoolState>) -> Self {
+        self.warm_pool = Some(pool);
+        self
+    }
+
     pub(crate) fn prepare_engine_root_dir(
         &self,
         engine_root: &Path,
@@ -8717,6 +8733,38 @@ impl VmmBackend for HostedGuestVmmBackend {
             })
     }
 
+    fn reserve_adopted_standby_uid(&self, vm_id: &str, uid: u32) -> Result<(), WorkerError> {
+        let Some(pool) = self.warm_pool.as_ref() else {
+            return Ok(());
+        };
+        if !pool.uid_pool.contains_uid(uid) {
+            return Ok(());
+        }
+        let Some(slot) = pool.uid_pool.reserve_uid_if_in_range(uid) else {
+            return Err(WorkerError::InvalidRequest(format!(
+                "adopted standby uid {uid} is already in use or quarantined in warm_pool"
+            )));
+        };
+        self.standby_uid_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(vm_id.to_owned(), slot);
+        Ok(())
+    }
+
+    fn quarantine_adopted_standby_uid(&self, vm_id: &str, uid: u32) {
+        {
+            let mut slots = self
+                .standby_uid_slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if slots.get(vm_id).is_some_and(|slot| slot.uid == uid) {
+                slots.remove(vm_id);
+            }
+        }
+        self.quarantine_standby_uid(uid);
+    }
+
     fn register_adopted_vm(&self, vm_id: &str, adopted: crate::vmm::AdoptedVmmRegistration) {
         let vsock_root = adopted
             .vsock_socket
@@ -8730,13 +8778,21 @@ impl VmmBackend for HostedGuestVmmBackend {
                 .insert(vm_id.to_owned(), (engine_root, adopted.owner_uid));
         }
         if let Some(pool) = self.warm_pool.as_ref() {
-            if let Some(slot) = pool.uid_pool.reserve_uid_if_in_range(adopted.owner_uid) {
-                self.standby_uid_slots
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(vm_id.to_owned(), slot);
-            } else {
-                pool.uid_pool.quarantine_uid_if_in_range(adopted.owner_uid);
+            let already_reserved = self
+                .standby_uid_slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(vm_id)
+                .is_some_and(|slot| slot.uid == adopted.owner_uid);
+            if !already_reserved {
+                if let Some(slot) = pool.uid_pool.reserve_uid_if_in_range(adopted.owner_uid) {
+                    self.standby_uid_slots
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(vm_id.to_owned(), slot);
+                } else {
+                    pool.uid_pool.quarantine_uid_if_in_range(adopted.owner_uid);
+                }
             }
         }
         self.adopted_vms

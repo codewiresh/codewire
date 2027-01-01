@@ -988,6 +988,18 @@ pub trait VmmBackend: Send + Sync {
     fn holder_vm_metadata(&self, _vm_id: &str) -> Option<crate::holder_client::HolderVmMetadata> {
         None
     }
+    /// Reserve `uid` in the backend's warm-pool standby UID allocator for an
+    /// adopted live VM before committing it into the manager registry.
+    /// Returns `Err` (fail-closed) when `uid` falls inside the warm-pool range
+    /// and is already in use or quarantined.
+    fn reserve_adopted_standby_uid(&self, _vm_id: &str, _uid: u32) -> Result<(), WorkerError> {
+        Ok(())
+    }
+    /// Undo a prior [`Self::reserve_adopted_standby_uid`] reservation and
+    /// quarantine `uid` when adoption fails after reserving the standby UID.
+    fn quarantine_adopted_standby_uid(&self, _vm_id: &str, uid: u32) {
+        self.quarantine_standby_uid(uid);
+    }
     /// Register a live VM adopted from `cw-metal-holder` during worker startup
     /// so subsequent `vsock_socket`, `holder_vm_metadata`, `stop`, and `destroy`
     /// calls resolve the adopted process cleanly.

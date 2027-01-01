@@ -596,9 +596,21 @@ pub struct VmInfoSummary {
 /// Query Cloud Hypervisor `GET /api/v1/vm.info` for live VM state and actual
 /// plugged guest memory size.
 pub async fn vm_info(api_socket: &Path, timeout: Duration) -> Result<VmInfoSummary, WorkerError> {
-    let body = get_json(api_socket, "/api/v1/vm.info", timeout).await?;
-    serde_json::from_slice(&body)
-        .map_err(|err| WorkerError::Vmm(format!("decode vm.info JSON: {err}")))
+    let (info, _) = vm_info_with_peer_uid(api_socket, timeout).await?;
+    Ok(info)
+}
+
+/// Query Cloud Hypervisor `GET /api/v1/vm.info` and return both the decoded
+/// summary and the kernel-authenticated `SO_PEERCRED` peer UID of the live
+/// Cloud Hypervisor process serving `api_socket` (on Linux).
+pub async fn vm_info_with_peer_uid(
+    api_socket: &Path,
+    timeout: Duration,
+) -> Result<(VmInfoSummary, Option<u32>), WorkerError> {
+    let (body, peer_uid) = get_json_with_peer_uid(api_socket, "/api/v1/vm.info", timeout).await?;
+    let info = serde_json::from_slice(&body)
+        .map_err(|err| WorkerError::Vmm(format!("decode vm.info JSON: {err}")))?;
+    Ok((info, peer_uid))
 }
 
 /// Poll `GET /api/v1/vm.info` until `memory_actual_size >= min_ram_bytes`,
@@ -705,6 +717,15 @@ async fn get_json(
     path: &str,
     timeout: Duration,
 ) -> Result<Vec<u8>, WorkerError> {
+    let (body, _) = get_json_with_peer_uid(api_socket, path, timeout).await?;
+    Ok(body)
+}
+
+async fn get_json_with_peer_uid(
+    api_socket: &Path,
+    path: &str,
+    timeout: Duration,
+) -> Result<(Vec<u8>, Option<u32>), WorkerError> {
     tokio::time::timeout(timeout, send_http_inner(api_socket, "GET", path, None))
         .await
         .map_err(|_| {
@@ -739,7 +760,7 @@ async fn send_http_inner(
     method: &str,
     path: &str,
     body: Option<&[u8]>,
-) -> Result<Vec<u8>, WorkerError> {
+) -> Result<(Vec<u8>, Option<u32>), WorkerError> {
     let close_after = matches!(path, "/api/v1/vm.shutdown" | "/api/v1/vmm.shutdown");
     let connection_hdr = if close_after { "close" } else { "keep-alive" };
 
@@ -781,6 +802,11 @@ async fn send_http_inner(
         (raw, reusable, fresh)
     };
 
+    #[cfg(target_os = "linux")]
+    let peer_uid = stream.peer_cred().ok().map(|cred| cred.uid());
+    #[cfg(not(target_os = "linux"))]
+    let peer_uid = None;
+
     if close_after {
         evict_pooled_stream(api_socket);
         drop(stream);
@@ -794,7 +820,7 @@ async fn send_http_inner(
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
             .map_or(&[][..], |idx| &raw[idx + 4..]);
-        return Ok(body.to_vec());
+        return Ok((body.to_vec(), peer_uid));
     }
     let body_preview = extract_body_preview(&raw);
     Err(WorkerError::Vmm(format!(

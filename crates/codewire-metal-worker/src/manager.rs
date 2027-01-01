@@ -1061,6 +1061,19 @@ impl MetalVmManager {
         &self.control_manifests
     }
 
+    pub(crate) fn effective_vmm_uid_gid(&self, vm_id: &str, uid_slot: &UidSlot) -> (u32, u32) {
+        if let Some((_, _, owner_uid)) = self.vmm.vsock_socket(vm_id) {
+            let owner_gid = if owner_uid == uid_slot.uid {
+                uid_slot.gid
+            } else {
+                owner_uid
+            };
+            (owner_uid, owner_gid)
+        } else {
+            (uid_slot.uid, uid_slot.gid)
+        }
+    }
+
     pub(crate) fn snapshot_control_manifest(
         &self,
         vm: &ManagedVm,
@@ -1070,10 +1083,13 @@ impl MetalVmManager {
             .dm_thin
             .as_ref()
             .and_then(|_| crate::dm_thin::vm_lv_name(&vm.record.vm_id).ok());
-        let vsock_socket = self
-            .vmm
-            .vsock_socket(&vm.record.vm_id)
-            .map(|(_, sock, _)| sock);
+        let (vsock_socket, vmm_uid) = match self.vmm.vsock_socket(&vm.record.vm_id) {
+            Some((_, sock, owner_uid)) => (
+                Some(sock),
+                (owner_uid != vm.uid_slot.uid).then_some(owner_uid),
+            ),
+            None => (None, None),
+        };
         let runtime_dir_name = self
             .vmm
             .vm_volume_root(&vm.record.vm_id)
@@ -1089,6 +1105,7 @@ impl MetalVmManager {
             dm_thin_lv,
             self.runtime_artifact_sha256.clone(),
             vsock_socket,
+            vmm_uid,
             runtime_dir_name,
         )
     }
@@ -1408,6 +1425,11 @@ impl MetalVmManager {
             .vsock_socket(vm_id)
             .map(|(_, sock, uid)| (sock, uid))
             .unwrap_or_else(|| (vm_state_dir.join("vsock.sock"), uid_slot.uid));
+        let owner_gid = if owner_uid == uid_slot.uid {
+            uid_slot.gid
+        } else {
+            owner_uid
+        };
 
         // When `cw-metal-holder` owns this VM, attach to its `SCM_RIGHTS`
         // listening FD for `<vsock_socket>_7785` (binding it on the holder
@@ -1419,11 +1441,6 @@ impl MetalVmManager {
             && let Some(holder_meta) = self.vmm.holder_vm_metadata(vm_id)
         {
             let holder_id = holder_meta.effective_holder_vm_id(vm_id);
-            let owner_gid = if owner_uid == uid_slot.uid {
-                uid_slot.gid
-            } else {
-                owner_uid
-            };
             let socket_path = crate::api_proxy::host_api_proxy_socket_path(&vsock_socket);
             let mut listener_fd = holder
                 .reattach_fds(holder_id)
@@ -1504,7 +1521,7 @@ impl MetalVmManager {
             vm_id,
             &vsock_socket,
             owner_uid,
-            uid_slot.gid,
+            owner_gid,
             host_token,
         ) {
             Ok(handle) => Some(handle),
@@ -3988,6 +4005,7 @@ impl MetalVmManager {
 
         // Stage inside the VM's Landlock-admitted state directory so the
         // confined VMM can write snapshot files without widening Landlock.
+        let (vmm_uid, vmm_gid) = self.effective_vmm_uid_gid(vm_id, &uid_slot);
         let staging_dir = {
             let vm_state_dir = vm_state_dir.clone();
             let snapshot_id = req.snapshot_id.clone();
@@ -3999,7 +4017,7 @@ impl MetalVmManager {
                 chown_if_root(&staging_parent, 0, 0)?;
                 fs::set_permissions(&staging_parent, fs::Permissions::from_mode(0o700))
                     .map_err(WorkerError::Io)?;
-                chown_if_root(&staging_parent, uid_slot.uid, uid_slot.gid)?;
+                chown_if_root(&staging_parent, vmm_uid, vmm_gid)?;
 
                 let staging_dir = staging_parent.join(&snapshot_id);
                 if staging_dir.exists() {
@@ -4008,7 +4026,7 @@ impl MetalVmManager {
                 fs::create_dir(&staging_dir).map_err(WorkerError::Io)?;
                 fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700))
                     .map_err(WorkerError::Io)?;
-                chown_if_root(&staging_dir, uid_slot.uid, uid_slot.gid)?;
+                chown_if_root(&staging_dir, vmm_uid, vmm_gid)?;
                 Ok(staging_dir)
             })
             .await

@@ -175,8 +175,18 @@ impl MetalVmManager {
                         "skipping unadoptable workload manifest; quarantining UID and cleaning up stale manifest + holder VM"
                     );
                     // Never release a live holder VM's UID back to UidPool;
-                    // quarantine it so no new tenant can collide with it.
+                    // quarantine all candidate UIDs (regular slot, persisted
+                    // vmm_uid, manifest socket-path UID, and holder proc UID)
+                    // so no new tenant or warm standby can collide with it.
                     self.uid_pool.quarantine_uid_if_in_range(manifest.uid);
+                    if let Some(vmm_uid) = manifest.vmm_uid {
+                        self.uid_pool.quarantine_uid_if_in_range(vmm_uid);
+                        self.vmm.quarantine_standby_uid(vmm_uid);
+                    }
+                    for sock_uid in manifest_socket_uids(&manifest, self.config.uid_base) {
+                        self.uid_pool.quarantine_uid_if_in_range(sock_uid);
+                        self.vmm.quarantine_standby_uid(sock_uid);
+                    }
                     if let Some(proc_uid) = entry_uid {
                         self.uid_pool.quarantine_uid_if_in_range(proc_uid);
                         self.vmm.quarantine_standby_uid(proc_uid);
@@ -336,9 +346,15 @@ impl MetalVmManager {
             manager: &'a MetalVmManager,
             vm_id: String,
             armed: bool,
+            reserved_standby_uid: Option<u32>,
         }
         impl Drop for AdoptionSlotGuard<'_> {
             fn drop(&mut self) {
+                if let Some(standby_uid) = self.reserved_standby_uid.take() {
+                    self.manager
+                        .vmm
+                        .quarantine_adopted_standby_uid(&self.vm_id, standby_uid);
+                }
                 if !self.armed {
                     return;
                 }
@@ -370,6 +386,7 @@ impl MetalVmManager {
             manager: self,
             vm_id: manifest.vm_id.clone(),
             armed: true,
+            reserved_standby_uid: None,
         };
 
         if let Some(expected_token) = manifest.holder_vm_token.as_deref()
@@ -404,7 +421,7 @@ impl MetalVmManager {
             .clone()
             .unwrap_or_else(|| vm_state_dir.join("ch.sock"));
 
-        let vm_info = ch_api::vm_info(&ch_api_socket, vm_info_timeout)
+        let (vm_info, ch_peer_uid) = ch_api::vm_info_with_peer_uid(&ch_api_socket, vm_info_timeout)
             .await
             .map_err(|err| {
                 format!(
@@ -427,16 +444,53 @@ impl MetalVmManager {
             }
         };
 
-        // Re-reserve UID slot before inserting into the live registry so new
-        // VMs can never collide with an adopted tenant's UID/GID.
         let uid_slot = UidSlot {
             slot_index: manifest.uid_slot,
             uid: manifest.uid,
             gid: manifest.gid,
         };
+        #[cfg(target_os = "linux")]
+        let enforce_peer_uid =
+            crate::fs_guard::is_effective_root() && self.vmm.requires_existing_artifact_paths();
+        #[cfg(not(target_os = "linux"))]
+        let enforce_peer_uid = false;
+
+        let (owner_uid, owner_gid) = match resolve_adopted_vmm_owner_uid(
+            manifest,
+            entry,
+            uid_slot,
+            self.config.uid_base,
+            ch_peer_uid,
+            enforce_peer_uid,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some(peer_uid) = ch_peer_uid {
+                    self.uid_pool.quarantine_uid_if_in_range(peer_uid);
+                    self.vmm.quarantine_standby_uid(peer_uid);
+                }
+                return Err(err);
+            }
+        };
+
+        // Re-reserve both the regular UID slot (owning guest_ip_for_slot and
+        // vm_state_dir) and, when distinct, the warm-pool standby UID BEFORE
+        // allocating network/FD resources or committing to the live registry so
+        // neither regular VMs nor newly refilled standbys can collide with this
+        // adopted VM's UID/GID.
         self.uid_pool
             .reserve_slot(uid_slot)
             .map_err(|err| format!("reserve adopted uid_slot {}: {err}", manifest.uid_slot))?;
+        if owner_uid != uid_slot.uid {
+            if let Err(err) = self
+                .vmm
+                .reserve_adopted_standby_uid(&manifest.vm_id, owner_uid)
+            {
+                self.uid_pool.quarantine(uid_slot);
+                return Err(format!("reserve adopted standby uid {owner_uid}: {err}"));
+            }
+            adoption_slot.reserved_standby_uid = Some(owner_uid);
+        }
 
         // Enforce AMD SEV-SNP confidential invariants unconditionally on
         // re-adoption: direct_udp = None, balloon_target_mib = 0, api_proxy = None.
@@ -475,19 +529,6 @@ impl MetalVmManager {
             ScopedVmCredentials::from_persisted_hashes(&vm_state_dir, manifest.credentials.clone());
 
         let holder_vm_id_effective = entry.vm_id.clone();
-        let owner_uid = if entry.vm_id != manifest.vm_id {
-            entry
-                .uid
-                .filter(|&uid| uid >= self.config.uid_base)
-                .unwrap_or(uid_slot.uid)
-        } else {
-            uid_slot.uid
-        };
-        let owner_gid = if owner_uid == uid_slot.uid {
-            uid_slot.gid
-        } else {
-            owner_uid
-        };
 
         // Re-attach live holder-owned FDs (log pipes + vsock.sock_7785) via
         // SCM_RIGHTS without disrupting guest connections.
@@ -729,6 +770,7 @@ impl MetalVmManager {
             }
             shard.insert(manifest.vm_id.clone(), ShardSlot::Ready(Box::new(managed)));
             adoption_slot.armed = false;
+            adoption_slot.reserved_standby_uid = None;
         }
         // Register adopted VMM paths BEFORE snapshotting the refreshed manifest
         // so `self.vmm.vsock_socket(&vm_id)` preserves the real per-UID
@@ -862,6 +904,188 @@ impl MetalVmManager {
         }
         flushed
     }
+}
+
+/// Parse the unprivileged per-VM UID from a hosted-guest socket path shaped
+/// `<socket_base>/cw-<uid>/.../<socket>` (only considering parent directory
+/// components so a socket filename can never match).
+fn parse_uid_from_socket_path(path: &std::path::Path, uid_base: u32) -> Option<u32> {
+    for ancestor in path.ancestors().skip(1) {
+        let Some(name) = ancestor.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(raw_uid) = name.strip_prefix("cw-") else {
+            continue;
+        };
+        if !raw_uid.is_empty() && raw_uid.bytes().all(|b| b.is_ascii_digit()) {
+            let uid = raw_uid.parse::<u32>().ok()?;
+            return (uid >= uid_base).then_some(uid);
+        }
+    }
+    None
+}
+
+fn manifest_socket_uids(manifest: &VmControlManifest, uid_base: u32) -> Vec<u32> {
+    let mut uids = Vec::new();
+    for path in [
+        manifest.vsock_socket.as_deref(),
+        manifest.ch_api_socket.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(uid) = parse_uid_from_socket_path(path, uid_base)
+            && !uids.contains(&uid)
+        {
+            uids.push(uid);
+        }
+    }
+    uids
+}
+
+/// Fail-closed resolution of the actual `(owner_uid, owner_gid)` running the
+/// adopted VMM process across `cw-metal-worker` restarts.
+///
+/// Cross-checks every available trusted signal:
+/// - `manifest.vmm_uid` (worker-only `0600 root:root` control manifest),
+/// - `entry.uid` (from `cw-metal-holder`'s `AdoptInventory`),
+/// - `cw-<uid>` parent directory in tamper-isolated manifest socket paths
+///   (backward-compatibility recovery for pre-fix manifests paired with older
+///   `OnDelete` holders whose `AdoptInventory` omits `uid`), and
+/// - kernel `SO_PEERCRED` UID observed on the live `ch_api_socket` when
+///   running as root with real artifacts (`enforce_peer_uid == true`).
+fn resolve_adopted_vmm_owner_uid(
+    manifest: &VmControlManifest,
+    entry: &AdoptedVmEntry,
+    uid_slot: UidSlot,
+    uid_base: u32,
+    ch_peer_uid: Option<u32>,
+    enforce_peer_uid: bool,
+) -> Result<(u32, u32), String> {
+    let is_standby_backed = entry.vm_id != manifest.vm_id
+        || manifest.holder_vm_id.is_some()
+        || entry.role == VmRole::Standby;
+
+    if let Some(m_uid) = manifest.vmm_uid
+        && m_uid < uid_base
+    {
+        return Err(format!(
+            "manifest vmm_uid {m_uid} is below uid_base {uid_base}"
+        ));
+    }
+    if let Some(m_gid) = manifest.vmm_gid {
+        if manifest.vmm_uid.is_none() {
+            return Err("manifest sets vmm_gid without vmm_uid".to_owned());
+        }
+        if m_gid < uid_base {
+            return Err(format!(
+                "manifest vmm_gid {m_gid} is below uid_base {uid_base}"
+            ));
+        }
+    }
+
+    if enforce_peer_uid
+        && let Some(raw_holder_uid) = entry.uid
+        && raw_holder_uid < uid_base
+    {
+        return Err(format!(
+            "holder reported privileged or out-of-range uid {raw_holder_uid} (uid_base={uid_base})"
+        ));
+    }
+    let holder_uid = entry.uid.filter(|&uid| uid >= uid_base);
+
+    let ch_sock_uid = manifest
+        .ch_api_socket
+        .as_deref()
+        .and_then(|p| parse_uid_from_socket_path(p, uid_base));
+    let vsock_sock_uid = manifest
+        .vsock_socket
+        .as_deref()
+        .and_then(|p| parse_uid_from_socket_path(p, uid_base));
+    if let (Some(ch_u), Some(vsock_u)) = (ch_sock_uid, vsock_sock_uid)
+        && ch_u != vsock_u
+    {
+        return Err(format!(
+            "manifest ch_api_socket uid {ch_u} disagrees with vsock_socket uid {vsock_u}"
+        ));
+    }
+    let manifest_sock_uid = vsock_sock_uid.or(ch_sock_uid);
+
+    if let (Some(m_uid), Some(h_uid)) = (manifest.vmm_uid, holder_uid)
+        && m_uid != h_uid
+    {
+        return Err(format!(
+            "adopted VMM UID mismatch: manifest.vmm_uid={m_uid}, holder.uid={h_uid}"
+        ));
+    }
+    if let (Some(m_uid), Some(s_uid)) = (manifest.vmm_uid, manifest_sock_uid)
+        && m_uid != s_uid
+    {
+        return Err(format!(
+            "adopted VMM UID mismatch: manifest.vmm_uid={m_uid}, socket_path_uid={s_uid}"
+        ));
+    }
+    if let (Some(h_uid), Some(s_uid)) = (holder_uid, manifest_sock_uid)
+        && h_uid != s_uid
+    {
+        return Err(format!(
+            "adopted VMM UID mismatch: holder.uid={h_uid}, socket_path_uid={s_uid}"
+        ));
+    }
+
+    let owner_uid = if let Some(resolved) = manifest.vmm_uid.or(holder_uid).or(manifest_sock_uid) {
+        if !is_standby_backed && manifest.vmm_uid.is_none() && resolved != uid_slot.uid {
+            return Err(format!(
+                "non-standby adopted VMM UID mismatch: expected uid_slot.uid={}, got {resolved}",
+                uid_slot.uid
+            ));
+        }
+        resolved
+    } else if is_standby_backed {
+        if enforce_peer_uid {
+            match ch_peer_uid {
+                Some(peer_uid) if peer_uid >= uid_base => peer_uid,
+                Some(peer_uid) => {
+                    return Err(format!(
+                        "claimed warm standby ch_api socket peer UID {peer_uid} is below uid_base {uid_base}"
+                    ));
+                }
+                None => {
+                    return Err(
+                        "claimed warm standby missing verified VMM UID in manifest, holder inventory, and ch_api socket"
+                            .to_owned(),
+                    );
+                }
+            }
+        } else {
+            uid_slot.uid
+        }
+    } else {
+        uid_slot.uid
+    };
+
+    if enforce_peer_uid {
+        match ch_peer_uid {
+            Some(peer_uid) if peer_uid == owner_uid => {}
+            Some(peer_uid) => {
+                return Err(format!(
+                    "adopted VMM ch_api socket peer UID mismatch: expected {owner_uid}, got {peer_uid}"
+                ));
+            }
+            None => {
+                return Err("failed reading SO_PEERCRED from adopted VMM ch_api socket".to_owned());
+            }
+        }
+    }
+
+    let owner_gid = if let Some(m_gid) = manifest.vmm_gid {
+        m_gid
+    } else if owner_uid == uid_slot.uid {
+        uid_slot.gid
+    } else {
+        owner_uid
+    };
+    Ok((owner_uid, owner_gid))
 }
 
 fn verify_process_identity(
@@ -1008,5 +1232,236 @@ fn attach_reattached_api_proxy(
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+    use std::path::PathBuf;
+
+    use codewire_metal_holder::protocol::{AdoptedVmEntry, VmRole};
+    use time::OffsetDateTime;
+
+    use super::{parse_uid_from_socket_path, resolve_adopted_vmm_owner_uid};
+    use crate::control_manifest::{CONTROL_MANIFEST_SCHEMA_VERSION, VmControlManifest};
+    use crate::credentials::{PersistedCredentialHashes, SaltedTokenHash};
+    use crate::types::{LaunchMode, VmPhase, VmResources};
+    use crate::uid_pool::UidSlot;
+
+    fn standby_manifest(vmm_uid: Option<u32>, socket_uid: Option<u32>) -> VmControlManifest {
+        let sock_prefix =
+            socket_uid.map(|uid| format!("/var/lib/cw-metal-holder/s/cw-{uid}/h/vms/v"));
+        VmControlManifest {
+            schema_version: CONTROL_MANIFEST_SCHEMA_VERSION,
+            vm_id: "vm-standby-1".to_owned(),
+            environment_id: "env-1".to_owned(),
+            organization_id: "org-1".to_owned(),
+            claim_uid: "claim-1".to_owned(),
+            pod_uid: "pod-1".to_owned(),
+            incarnation_uid: None,
+            phase: VmPhase::Running,
+            launch_mode: LaunchMode::ColdBoot,
+            confidential: false,
+            nested_kvm: false,
+            migration_epoch: 1,
+            created_at: OffsetDateTime::now_utc(),
+            holder_vm_id: Some("standby-abc123".to_owned()),
+            holder_vm_token: Some("hvm-tok-1".to_owned()),
+            supervisor_pid: Some(100),
+            supervisor_start_ticks: Some(10),
+            launcher_pid: Some(101),
+            launcher_start_ticks: Some(11),
+            ch_pid: Some(102),
+            ch_start_ticks: Some(12),
+            uid_slot: 12,
+            uid: 200_012,
+            gid: 200_012,
+            vmm_uid,
+            vmm_gid: vmm_uid,
+            cgroup_path: PathBuf::from("/sys/fs/cgroup/vm-standby-abc123"),
+            netns_path: None,
+            ch_api_socket: sock_prefix
+                .as_ref()
+                .map(|p| PathBuf::from(format!("{p}/api.sock"))),
+            vsock_socket: sock_prefix
+                .as_ref()
+                .map(|p| PathBuf::from(format!("{p}/vsock/vsock.sock"))),
+            disk_path: None,
+            dm_thin_lv: None,
+            attached_volumes: Vec::new(),
+            runtime_artifact_sha256: None,
+            runtime_dir_name: Some("wabc123456789".to_owned()),
+            resources: VmResources {
+                vcpus: 2,
+                memory_mib: 1024,
+                disk_gib: 32,
+            },
+            baseline_cpu_quota_us: 200_000,
+            throttled_cpu_percent: None,
+            quarantined: false,
+            balloon_target_mib: 0,
+            direct_udp_port: None,
+            tenant_vni: 10,
+            virtual_ip: Ipv4Addr::new(10, 240, 0, 12),
+            credentials: PersistedCredentialHashes {
+                daemon_token: SaltedTokenHash::from_plaintext("daemon-tok"),
+                egress_token: SaltedTokenHash::from_plaintext("egress-tok"),
+                sandbox_api_token: None,
+            },
+        }
+    }
+
+    fn standby_entry(uid: Option<u32>) -> AdoptedVmEntry {
+        AdoptedVmEntry {
+            vm_id: "standby-abc123".to_owned(),
+            holder_vm_token: "hvm-tok-1".to_owned(),
+            role: VmRole::Standby,
+            supervisor_pid: 100,
+            supervisor_start_ticks: 10,
+            launcher_pid: Some(101),
+            launcher_start_ticks: Some(11),
+            ch_pid: Some(102),
+            ch_start_ticks: Some(12),
+            uid,
+            cgroup_path: None,
+            direct_udp_port: None,
+            has_vsock_api_fd: false,
+            has_log_fds: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        }
+    }
+
+    #[test]
+    fn parse_uid_from_socket_path_matches_only_cw_numeric_parent_dir() {
+        assert_eq!(
+            parse_uid_from_socket_path(
+                std::path::Path::new(
+                    "/var/lib/cw-metal-holder/s/cw-210025/abcd/vms/v/vsock/vsock.sock"
+                ),
+                200_000,
+            ),
+            Some(210_025)
+        );
+        assert_eq!(
+            parse_uid_from_socket_path(
+                std::path::Path::new("/var/lib/cw-metal-worker/netns/cw-vm-123/vsock.sock"),
+                200_000,
+            ),
+            None
+        );
+        assert_eq!(
+            parse_uid_from_socket_path(std::path::Path::new("/tmp/cw-0/vsock.sock"), 200_000,),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_adopted_vmm_owner_uid_covers_persisted_legacy_and_fail_closed_cases() {
+        let regular_slot = UidSlot {
+            slot_index: 12,
+            uid: 200_012,
+            gid: 200_012,
+        };
+
+        // 1. Persisted vmm_uid succeeds even when an older OnDelete holder omits entry.uid.
+        let m_persisted = standby_manifest(Some(210_025), Some(210_025));
+        let e_old_holder = standby_entry(None);
+        assert_eq!(
+            resolve_adopted_vmm_owner_uid(
+                &m_persisted,
+                &e_old_holder,
+                regular_slot,
+                200_000,
+                Some(210_025),
+                true,
+            ),
+            Ok((210_025, 210_025))
+        );
+
+        // 2. Legacy pre-fix manifest (vmm_uid=None) + old holder (entry.uid=None)
+        //    recovers 210025 from tamper-isolated cw-<uid> socket path and verifies SO_PEERCRED.
+        let m_legacy = standby_manifest(None, Some(210_025));
+        assert_eq!(
+            resolve_adopted_vmm_owner_uid(
+                &m_legacy,
+                &e_old_holder,
+                regular_slot,
+                200_000,
+                Some(210_025),
+                true,
+            ),
+            Ok((210_025, 210_025))
+        );
+
+        // 3. Mismatched SO_PEERCRED fails closed (never accepts regular slot 200012 or wrong UID).
+        let err = resolve_adopted_vmm_owner_uid(
+            &m_persisted,
+            &e_old_holder,
+            regular_slot,
+            200_000,
+            Some(200_012),
+            true,
+        )
+        .expect_err("SO_PEERCRED mismatch must fail closed");
+        assert!(err.contains("peer UID mismatch"), "unexpected err: {err}");
+
+        // 4. Conflicting manifest.vmm_uid vs holder entry.uid fails closed.
+        let e_conflict = standby_entry(Some(210_099));
+        let err = resolve_adopted_vmm_owner_uid(
+            &m_persisted,
+            &e_conflict,
+            regular_slot,
+            200_000,
+            Some(210_025),
+            true,
+        )
+        .expect_err("conflicting manifest and holder UIDs must fail closed");
+        assert!(
+            err.contains("manifest.vmm_uid=210025"),
+            "unexpected err: {err}"
+        );
+
+        // 5. Privileged vmm_uid=0 fails closed.
+        let m_root = standby_manifest(Some(0), None);
+        let err = resolve_adopted_vmm_owner_uid(
+            &m_root,
+            &e_old_holder,
+            regular_slot,
+            200_000,
+            Some(0),
+            true,
+        )
+        .expect_err("privileged vmm_uid=0 must fail closed");
+        assert!(err.contains("below uid_base"), "unexpected err: {err}");
+
+        // 6. Conflicting ch_api_socket vs vsock_socket cw-<uid> paths fail closed.
+        let mut m_split_socks = standby_manifest(None, Some(210_025));
+        m_split_socks.vsock_socket = Some(PathBuf::from(
+            "/var/lib/cw-metal-holder/s/cw-210099/h/vms/v/vsock/vsock.sock",
+        ));
+        let err = resolve_adopted_vmm_owner_uid(
+            &m_split_socks,
+            &e_old_holder,
+            regular_slot,
+            200_000,
+            Some(210_025),
+            true,
+        )
+        .expect_err("disagreeing ch_api_socket and vsock_socket UIDs must fail closed");
+        assert!(err.contains("disagrees"), "unexpected err: {err}");
+
+        // 7. Missing SO_PEERCRED on root enforcement fails closed.
+        let err = resolve_adopted_vmm_owner_uid(
+            &m_persisted,
+            &e_old_holder,
+            regular_slot,
+            200_000,
+            None,
+            true,
+        )
+        .expect_err("missing SO_PEERCRED under root enforcement must fail closed");
+        assert!(err.contains("SO_PEERCRED"), "unexpected err: {err}");
     }
 }
