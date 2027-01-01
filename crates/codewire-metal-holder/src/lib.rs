@@ -4,6 +4,8 @@
 pub mod cgroup;
 pub mod client;
 pub mod error;
+pub mod hotswap;
+pub mod init_protocol;
 pub mod peer_auth;
 pub mod procfs;
 pub mod protocol;

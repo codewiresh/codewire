@@ -515,6 +515,9 @@ pub enum ErrorCode {
     CgroupFailed,
     SpawnFailed,
     PeerAuthDenied,
+    SignatureRejected,
+    UpgradeRolledBack,
+    UpgradeUnavailable,
     Internal,
 }
 
@@ -627,6 +630,28 @@ pub struct UpdateCgroupResponse {
     pub cgroup_path: Option<PathBuf>,
 }
 
+/// Request to hot-swap PID 2 `cw-metal-holder` to a cryptographically signed
+/// candidate binary staged in `runtime-cache/<sha256>/` without killing any
+/// live VMM children.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotUpgradeRequest {
+    pub binary_sha256: String,
+    pub candidate_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_hex: Option<String>,
+}
+
+/// Reply returned by `HotUpgrade` after new PID 2 completes its `READY`
+/// handshake and takes over `holder.sock`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotUpgradeResponse {
+    pub upgraded: bool,
+    pub old_pid: u32,
+    pub new_pid: u32,
+    pub binary_sha256: String,
+    pub cutover_ms: u64,
+}
+
 /// Request envelope spoken over `holder.sock`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "payload", rename_all = "snake_case")]
@@ -643,6 +668,7 @@ pub enum HolderRequest {
     UpdateCgroup(UpdateCgroupRequest),
     SetVmEgressShaping(SetVmEgressShapingRequest),
     ClearVmEgressShaping(ClearVmEgressShapingRequest),
+    HotUpgrade(HotUpgradeRequest),
 }
 
 /// Response envelope returned over `holder.sock`.
@@ -661,6 +687,7 @@ pub enum HolderResponse {
     UpdateCgroup(UpdateCgroupResponse),
     SetVmEgressShaping(SetVmEgressShapingResponse),
     ClearVmEgressShaping(ClearVmEgressShapingResponse),
+    HotUpgrade(HotUpgradeResponse),
     Error { code: ErrorCode, message: String },
 }
 

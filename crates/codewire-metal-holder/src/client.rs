@@ -11,8 +11,8 @@ pub mod linux {
     use crate::protocol::{
         AdoptInventoryResponse, BindVsockApiRequest, BindVsockApiResponse,
         ClearVmEgressShapingRequest, ClearVmEgressShapingResponse, DEFAULT_TEARDOWN_GRACE_MS,
-        HealthResponse, HolderRequest, HolderResponse, MAX_TEARDOWN_GRACE_MS,
-        MemoryTelemetryResponse, ReattachFdsRequest, ReattachFdsResponse,
+        HealthResponse, HolderRequest, HolderResponse, HotUpgradeRequest, HotUpgradeResponse,
+        MAX_TEARDOWN_GRACE_MS, MemoryTelemetryResponse, ReattachFdsRequest, ReattachFdsResponse,
         SetVmEgressShapingRequest, SetVmEgressShapingResponse, SignalVmRequest, SignalVmResponse,
         SpawnVmRequest, SpawnVmResponse, TeardownVmRequest, TeardownVmResponse,
         UpdateCgroupRequest, UpdateCgroupResponse, VmSignal, VmStatusRequest, VmStatusResponse,
@@ -196,6 +196,18 @@ pub mod linux {
             match self.call(&HolderRequest::ClearVmEgressShaping(req))?.0 {
                 HolderResponse::ClearVmEgressShaping(resp) => Ok(resp),
                 other => Err(unexpected_response("ClearVmEgressShaping", other)),
+            }
+        }
+
+        /// RPC 13: `HotUpgrade` — verify and hot-swap PID 2 `cw-metal-holder`
+        /// via `cw-holder-init` without killing any VMM children.
+        pub fn hot_upgrade(
+            &mut self,
+            req: HotUpgradeRequest,
+        ) -> Result<HotUpgradeResponse, HolderError> {
+            match self.call(&HolderRequest::HotUpgrade(req))?.0 {
+                HolderResponse::HotUpgrade(resp) => Ok(resp),
+                other => Err(unexpected_response("HotUpgrade", other)),
             }
         }
 

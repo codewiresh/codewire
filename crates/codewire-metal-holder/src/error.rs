@@ -29,6 +29,15 @@ pub enum HolderError {
     #[error("process spawn error: {0}")]
     Spawn(String),
 
+    #[error("release signature verification rejected: {0}")]
+    SignatureRejected(String),
+
+    #[error("hot-upgrade rolled back: {0}")]
+    UpgradeRolledBack(String),
+
+    #[error("hot-upgrade unavailable: {0}")]
+    UpgradeUnavailable(String),
+
     #[error("message size {len} exceeds maximum {max} bytes")]
     MessageTooLarge { len: usize, max: usize },
 

@@ -1,12 +1,14 @@
 //! Synchronous, zero-Tokio `epoll` server for `cw-metal-holder`.
 
 #[cfg(target_os = "linux")]
+mod hotswap;
+
+#[cfg(target_os = "linux")]
 pub mod linux {
     use std::collections::{HashMap, VecDeque};
     use std::fs;
     use std::io;
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
-    use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
@@ -21,6 +23,7 @@ pub mod linux {
 
     use crate::cgroup;
     use crate::error::HolderError;
+    use crate::init_protocol::linux as ip_linux;
     use crate::peer_auth::{PeerAuthPolicy, linux as peer_auth_linux};
     use crate::procfs;
     use crate::protocol::{
@@ -34,11 +37,13 @@ pub mod linux {
     use crate::tc_egress;
     use crate::wire::linux as wire_linux;
 
-    const TOKEN_LISTENER: u64 = 1;
-    const TOKEN_SHUTDOWN: u64 = 2;
-    const TOKEN_TEARDOWN_DONE: u64 = 3;
-    const TOKEN_PIDFD_BASE: u64 = 1 << 20;
-    const TOKEN_CLIENT_BASE: u64 = 1 << 40;
+    use super::hotswap::InitBridge;
+
+    pub(super) const TOKEN_LISTENER: u64 = 1;
+    pub(super) const TOKEN_SHUTDOWN: u64 = 2;
+    pub(super) const TOKEN_TEARDOWN_DONE: u64 = 3;
+    pub(super) const TOKEN_PIDFD_BASE: u64 = 1 << 20;
+    pub(super) const TOKEN_CLIENT_BASE: u64 = 1 << 40;
     const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
     const TEARDOWN_WORKER_THREADS: usize = 8;
 
@@ -76,34 +81,52 @@ pub mod linux {
         }
     }
 
-    struct TrackedProcess {
-        child: Child,
-        pid: u32,
-        start_ticks: u64,
-        pidfd: OwnedFd,
-        epoll_token: u64,
+    pub(super) struct TrackedProcess {
+        pub(super) child: Option<Child>,
+        pub(super) pid: u32,
+        pub(super) start_ticks: u64,
+        pub(super) pidfd: OwnedFd,
+        pub(super) epoll_token: u64,
     }
 
-    struct HeldVm {
-        vm_id: String,
-        holder_vm_token: String,
-        role: VmRole,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        supervisor: TrackedProcess,
-        launcher: Option<TrackedProcess>,
-        cgroup_path: Option<PathBuf>,
-        direct_udp_port: Option<u16>,
-        vsock_api_socket_path: Option<PathBuf>,
-        vsock_api_listener: Option<OwnedFd>,
-        stdin_write: Option<OwnedFd>,
-        stdout_read: Option<OwnedFd>,
-        stderr_read: Option<OwnedFd>,
-        runtime_artifact_sha256: Option<String>,
-        image_disk_build_id: Option<String>,
+    impl TrackedProcess {
+        fn try_check_exited(&mut self) -> bool {
+            if let Some(child) = &mut self.child {
+                matches!(child.try_wait(), Ok(Some(_)))
+            } else {
+                !procfs::is_proc_alive_with_start_ticks(self.pid, self.start_ticks)
+            }
+        }
+
+        fn take_reapable_child(&mut self) -> Option<Child> {
+            let mut child = self.child.take()?;
+            match child.try_wait() {
+                Ok(Some(_)) => None,
+                _ => Some(child),
+            }
+        }
     }
 
-    struct PendingTeardown {
+    pub(super) struct HeldVm {
+        pub(super) vm_id: String,
+        pub(super) holder_vm_token: String,
+        pub(super) role: VmRole,
+        pub(super) uid: Option<u32>,
+        pub(super) gid: Option<u32>,
+        pub(super) supervisor: TrackedProcess,
+        pub(super) launcher: Option<TrackedProcess>,
+        pub(super) cgroup_path: Option<PathBuf>,
+        pub(super) direct_udp_port: Option<u16>,
+        pub(super) vsock_api_socket_path: Option<PathBuf>,
+        pub(super) vsock_api_listener: Option<OwnedFd>,
+        pub(super) stdin_write: Option<OwnedFd>,
+        pub(super) stdout_read: Option<OwnedFd>,
+        pub(super) stderr_read: Option<OwnedFd>,
+        pub(super) runtime_artifact_sha256: Option<String>,
+        pub(super) image_disk_build_id: Option<String>,
+    }
+
+    pub(super) struct PendingTeardown {
         vm_id: String,
         client: Option<(u64, UnixStream)>,
         supervisor: TrackedProcess,
@@ -115,19 +138,19 @@ pub mod linux {
         deadline: Instant,
     }
 
-    enum PidfdRole {
+    pub(super) enum PidfdRole {
         Supervisor,
         Launcher,
     }
 
-    struct TeardownFinalizeJob {
-        vm_id: String,
-        client: Option<(u64, UnixStream)>,
-        exited_cleanly: bool,
-        supervisor_to_reap: Option<Child>,
-        launcher_to_reap: Option<Child>,
-        cgroup_path: Option<PathBuf>,
-        vsock_api_socket_path: Option<PathBuf>,
+    pub(super) struct TeardownFinalizeJob {
+        pub(super) vm_id: String,
+        pub(super) client: Option<(u64, UnixStream)>,
+        pub(super) exited_cleanly: bool,
+        pub(super) supervisor_to_reap: Option<Child>,
+        pub(super) launcher_to_reap: Option<Child>,
+        pub(super) cgroup_path: Option<PathBuf>,
+        pub(super) vsock_api_socket_path: Option<PathBuf>,
     }
 
     struct TeardownCompleted {
@@ -145,14 +168,14 @@ pub mod linux {
     /// Bounded background worker pool that executes blocking child `wait()`
     /// reaps and cgroup drain/removal off the single-threaded `epoll` loop,
     /// waking `epoll` via an `eventfd` when client replies are ready.
-    struct TeardownPool {
+    pub(super) struct TeardownPool {
         queue: Arc<(Mutex<TeardownQueueState>, Condvar)>,
         completed: Arc<Mutex<VecDeque<TeardownCompleted>>>,
         workers: Vec<thread::JoinHandle<()>>,
     }
 
     impl TeardownPool {
-        fn new(done_eventfd: OwnedFd) -> Result<Self, HolderError> {
+        pub(super) fn new(done_eventfd: OwnedFd) -> Result<Self, HolderError> {
             let queue = Arc::new((
                 Mutex::new(TeardownQueueState {
                     jobs: VecDeque::new(),
@@ -203,7 +226,7 @@ pub mod linux {
             })
         }
 
-        fn submit(&self, job: TeardownFinalizeJob) {
+        pub(super) fn submit(&self, job: TeardownFinalizeJob) {
             let (lock, cvar) = &*self.queue;
             let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
             state.jobs.push_back(job);
@@ -303,21 +326,23 @@ pub mod linux {
     /// Synchronous single-threaded `epoll` server that owns VM process groups
     /// across `cw-metal-worker` restarts.
     pub struct HolderServer {
-        config: HolderConfig,
-        effective_cgroup_root: Option<PathBuf>,
-        listener: UnixListener,
-        epoll_fd: OwnedFd,
-        shutdown_fd: OwnedFd,
-        teardown_done_fd: OwnedFd,
-        teardown_pool: TeardownPool,
-        started_at: Instant,
-        next_client_token: u64,
-        next_pidfd_token: u64,
-        next_vm_seq: u64,
-        clients: HashMap<u64, UnixStream>,
-        vms: HashMap<String, HeldVm>,
-        pending_teardowns: HashMap<String, PendingTeardown>,
-        pidfd_index: HashMap<u64, (String, PidfdRole)>,
+        pub(super) config: HolderConfig,
+        pub(super) effective_cgroup_root: Option<PathBuf>,
+        pub(super) listener: UnixListener,
+        pub(super) epoll_fd: OwnedFd,
+        pub(super) shutdown_fd: OwnedFd,
+        pub(super) teardown_done_fd: OwnedFd,
+        pub(super) teardown_pool: TeardownPool,
+        pub(super) started_at: Instant,
+        pub(super) next_client_token: u64,
+        pub(super) next_pidfd_token: u64,
+        pub(super) next_vm_seq: u64,
+        pub(super) clients: HashMap<u64, UnixStream>,
+        pub(super) vms: HashMap<String, HeldVm>,
+        pub(super) pending_teardowns: HashMap<String, PendingTeardown>,
+        pub(super) pidfd_index: HashMap<u64, (String, PidfdRole)>,
+        pub(super) init_bridge: Option<InitBridge>,
+        pub(super) draining_for_hotswap: bool,
     }
 
     impl HolderServer {
@@ -330,10 +355,7 @@ pub mod linux {
             {
                 eprintln!("cw-metal-holder: best-effort oom_score_adj=-500 failed: {err}");
             }
-            if let Some(parent) = config.socket_path.parent() {
-                fs::create_dir_all(parent)?;
-                ensure_shared_socket_base_dir(parent)?;
-            }
+            let listener = ip_linux::bind_holder_listener(&config.socket_path)?;
             let effective_cgroup_root = match config.cgroup_root.as_deref() {
                 Some(root) => Some(cgroup::resolve_and_prepare_cgroup_root(
                     root,
@@ -341,20 +363,13 @@ pub mod linux {
                 )?),
                 None => None,
             };
-            if config.socket_path.exists() {
-                fs::remove_file(&config.socket_path)?;
-            }
-
-            let listener = UnixListener::bind(&config.socket_path)?;
-            fs::set_permissions(&config.socket_path, fs::Permissions::from_mode(0o600))?;
-            listener.set_nonblocking(true)?;
 
             let epoll_fd = epoll::create(CreateFlags::CLOEXEC).map_err(io::Error::from)?;
             let shutdown_fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
                 .map_err(io::Error::from)?;
             let teardown_done_fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
                 .map_err(io::Error::from)?;
-            let teardown_notify_fd = dup_fd_cloexec(teardown_done_fd.as_fd())?;
+            let teardown_notify_fd = ip_linux::dup_fd_cloexec(teardown_done_fd.as_fd())?;
             let teardown_pool = TeardownPool::new(teardown_notify_fd)?;
 
             epoll::add(
@@ -397,12 +412,14 @@ pub mod linux {
                 vms: HashMap::new(),
                 pending_teardowns: HashMap::new(),
                 pidfd_index: HashMap::new(),
+                init_bridge: None,
+                draining_for_hotswap: false,
             })
         }
 
         /// Return a [`ShutdownHandle`] that stops [`Self::run`] cleanly.
         pub fn shutdown_handle(&self) -> Result<ShutdownHandle, HolderError> {
-            let dup = dup_fd_cloexec(self.shutdown_fd.as_fd())?;
+            let dup = ip_linux::dup_fd_cloexec(self.shutdown_fd.as_fd())?;
             Ok(ShutdownHandle { event_fd: dup })
         }
 
@@ -447,7 +464,7 @@ pub mod linux {
                     }
                 }
                 self.poll_expired_teardowns();
-                if should_exit {
+                if should_exit || self.draining_for_hotswap {
                     break;
                 }
             }
@@ -514,7 +531,7 @@ pub mod linux {
             .is_ok()
         }
 
-        fn send_client_reply(
+        pub(super) fn send_client_reply(
             &mut self,
             token: u64,
             stream: UnixStream,
@@ -572,20 +589,16 @@ pub mod linux {
             match role {
                 PidfdRole::Supervisor => {
                     if let Some(mut vm) = self.vms.remove(&vm_id) {
+                        self.sync_init_state();
+                        self.remove_init_vm_fds(&vm_id);
                         // Best-effort epoll delete and non-blocking child reap.
                         let _ = epoll::delete(self.epoll_fd.as_fd(), vm.supervisor.pidfd.as_fd());
-                        let supervisor_to_reap = match vm.supervisor.child.try_wait() {
-                            Ok(Some(_)) => None,
-                            _ => Some(vm.supervisor.child),
-                        };
+                        let supervisor_to_reap = vm.supervisor.take_reapable_child();
                         let launcher_to_reap = if let Some(mut launcher) = vm.launcher.take() {
                             self.pidfd_index.remove(&launcher.epoll_token);
                             let _ = epoll::delete(self.epoll_fd.as_fd(), launcher.pidfd.as_fd());
                             send_pidfd_signal(&launcher.pidfd, launcher.pid, libc::SIGKILL);
-                            match launcher.child.try_wait() {
-                                Ok(Some(_)) => None,
-                                _ => Some(launcher.child),
-                            }
+                            launcher.take_reapable_child()
                         } else {
                             None
                         };
@@ -612,8 +625,9 @@ pub mod linux {
                         && let Some(mut launcher) = vm.launcher.take()
                     {
                         let _ = epoll::delete(self.epoll_fd.as_fd(), launcher.pidfd.as_fd());
-                        let _ = launcher.child.try_wait();
+                        let _ = launcher.try_check_exited();
                     }
+                    self.sync_init_state();
                 }
             }
         }
@@ -689,6 +703,10 @@ pub mod linux {
                         Ok(resp) => (HolderResponse::ClearVmEgressShaping(resp), Vec::new()),
                         Err(err) => (error_to_response(err), Vec::new()),
                     }
+                }
+                HolderRequest::HotUpgrade(req) => {
+                    self.handle_hot_upgrade(req, token, stream);
+                    return;
                 }
             };
             self.send_client_reply(token, stream, &response, outgoing_fds);
@@ -800,6 +818,7 @@ pub mod linux {
                     .push((env_var.clone(), sup_fd.as_raw_fd().to_string()));
             }
 
+            let bind_pdeathsig = self.init_bridge.is_none();
             let launcher = match req.launcher {
                 Some(mut spec) => {
                     if let Some(launch_fd) = launcher_pair_launch.as_ref() {
@@ -814,6 +833,7 @@ pub mod linux {
                         None,
                         launch_inherit_fd,
                         req.launcher_isolate_netns,
+                        bind_pdeathsig,
                     )
                     .and_then(|child| self.track_child(&req.vm_id, child, PidfdRole::Launcher))
                     {
@@ -837,6 +857,7 @@ pub mod linux {
                 stderr_write,
                 sup_inherit_fd,
                 false,
+                bind_pdeathsig,
             ) {
                 Ok(child) => child,
                 Err(err) => {
@@ -897,7 +918,10 @@ pub mod linux {
                 runtime_artifact_sha256: req.runtime_artifact_sha256,
                 image_disk_build_id: req.image_disk_build_id,
             };
+            let vm_id_for_sync = req.vm_id.clone();
             self.vms.insert(req.vm_id, held);
+            self.sync_init_state();
+            self.sync_init_vm_fds(&vm_id_for_sync);
             Ok(response)
         }
 
@@ -932,7 +956,7 @@ pub mod linux {
             }
             self.pidfd_index.insert(token, (vm_id.to_owned(), role));
             Ok(TrackedProcess {
-                child,
+                child: Some(child),
                 pid,
                 start_ticks,
                 pidfd,
@@ -964,12 +988,12 @@ pub mod linux {
             self.pidfd_index.remove(&proc.epoll_token);
             let _ = epoll::delete(self.epoll_fd.as_fd(), proc.pidfd.as_fd());
             send_pidfd_signal(&proc.pidfd, proc.pid, libc::SIGKILL);
-            if !matches!(proc.child.try_wait(), Ok(Some(_))) {
+            if let Some(child) = proc.take_reapable_child() {
                 self.teardown_pool.submit(TeardownFinalizeJob {
                     vm_id: String::new(),
                     client: None,
                     exited_cleanly: false,
-                    supervisor_to_reap: Some(proc.child),
+                    supervisor_to_reap: Some(child),
                     launcher_to_reap: None,
                     cgroup_path: None,
                     vsock_api_socket_path: None,
@@ -1100,6 +1124,9 @@ pub mod linux {
             )?;
             vm.vsock_api_listener = Some(listener);
             vm.vsock_api_socket_path = Some(req.vsock_api_socket_path);
+            let vm_id_for_sync = req.vm_id.clone();
+            self.sync_init_state();
+            self.sync_init_vm_fds(&vm_id_for_sync);
             Ok(crate::protocol::BindVsockApiResponse {
                 vm_id: req.vm_id,
                 bound: true,
@@ -1141,19 +1168,19 @@ pub mod linux {
             let mut fds = Vec::new();
 
             if let Some(stdin_fd) = &vm.stdin_write {
-                fds.push(dup_fd_cloexec(stdin_fd.as_fd())?);
+                fds.push(ip_linux::dup_fd_cloexec(stdin_fd.as_fd())?);
                 descriptors.push(FdDescriptor::SupervisorStdin);
             }
             if let Some(stdout_fd) = &vm.stdout_read {
-                fds.push(dup_fd_cloexec(stdout_fd.as_fd())?);
+                fds.push(ip_linux::dup_fd_cloexec(stdout_fd.as_fd())?);
                 descriptors.push(FdDescriptor::SupervisorStdout);
             }
             if let Some(stderr_fd) = &vm.stderr_read {
-                fds.push(dup_fd_cloexec(stderr_fd.as_fd())?);
+                fds.push(ip_linux::dup_fd_cloexec(stderr_fd.as_fd())?);
                 descriptors.push(FdDescriptor::SupervisorStderr);
             }
             if let Some(vsock_fd) = &vm.vsock_api_listener {
-                fds.push(dup_fd_cloexec(vsock_fd.as_fd())?);
+                fds.push(ip_linux::dup_fd_cloexec(vsock_fd.as_fd())?);
                 descriptors.push(FdDescriptor::VsockApiListener);
             }
 
@@ -1205,6 +1232,8 @@ pub mod linux {
                 self.send_client_reply(client_token, stream, &resp, Vec::new());
                 return;
             };
+            self.sync_init_state();
+            self.remove_init_vm_fds(vm_id);
 
             // Deregister the client UDS fd while parked in PendingTeardown or
             // TeardownFinalizeJob so a peer disconnect or timeout cannot busy-spin
@@ -1219,12 +1248,12 @@ pub mod linux {
             // and losing unflushed guest disk state.
             send_pidfd_signal(&vm.supervisor.pidfd, vm.supervisor.pid, libc::SIGTERM);
 
-            let sup_exited = matches!(vm.supervisor.child.try_wait(), Ok(Some(_)));
+            let sup_exited = vm.supervisor.try_check_exited();
             if sup_exited && let Some(launcher) = &vm.launcher {
                 send_pidfd_signal(&launcher.pidfd, launcher.pid, libc::SIGTERM);
             }
             let launch_exited = match &mut vm.launcher {
-                Some(launcher) => matches!(launcher.child.try_wait(), Ok(Some(_))),
+                Some(launcher) => launcher.try_check_exited(),
                 None => true,
             };
             if sup_exited {
@@ -1287,7 +1316,7 @@ pub mod linux {
                         // Best-effort epoll delete and child reap on pidfd readability.
                         let _ =
                             epoll::delete(self.epoll_fd.as_fd(), pending.supervisor.pidfd.as_fd());
-                        let _ = pending.supervisor.child.try_wait();
+                        let _ = pending.supervisor.try_check_exited();
                         pending.sup_exited = true;
                         // Now that the supervisor has exited (after completing
                         // hibernate checkpoint or clean shutdown), signal the
@@ -1297,7 +1326,7 @@ pub mod linux {
                             && let Some(launcher) = &mut pending.launcher
                         {
                             send_pidfd_signal(&launcher.pidfd, launcher.pid, libc::SIGTERM);
-                            if matches!(launcher.child.try_wait(), Ok(Some(_))) {
+                            if launcher.try_check_exited() {
                                 self.pidfd_index.remove(&launcher.epoll_token);
                                 let _ =
                                     epoll::delete(self.epoll_fd.as_fd(), launcher.pidfd.as_fd());
@@ -1313,7 +1342,7 @@ pub mod linux {
                         if let Some(launcher) = &mut pending.launcher {
                             // Best-effort epoll delete and child reap on pidfd readability.
                             let _ = epoll::delete(self.epoll_fd.as_fd(), launcher.pidfd.as_fd());
-                            let _ = launcher.child.try_wait();
+                            let _ = launcher.try_check_exited();
                         }
                         pending.launch_exited = true;
                     }
@@ -1359,12 +1388,12 @@ pub mod linux {
         }
 
         fn finalize_pending_teardown(&mut self, mut pending: PendingTeardown) {
-            if !pending.sup_exited && matches!(pending.supervisor.child.try_wait(), Ok(Some(_))) {
+            if !pending.sup_exited && pending.supervisor.try_check_exited() {
                 pending.sup_exited = true;
             }
             if !pending.launch_exited
                 && let Some(launcher) = &mut pending.launcher
-                && matches!(launcher.child.try_wait(), Ok(Some(_)))
+                && launcher.try_check_exited()
             {
                 pending.launch_exited = true;
             }
@@ -1380,18 +1409,18 @@ pub mod linux {
                     pending.supervisor.pid,
                     libc::SIGKILL,
                 );
-                Some(pending.supervisor.child)
+                pending.supervisor.child.take()
             } else {
                 None
             };
 
-            let launcher_to_reap = if let Some(launcher) = pending.launcher.take() {
+            let launcher_to_reap = if let Some(mut launcher) = pending.launcher.take() {
                 self.pidfd_index.remove(&launcher.epoll_token);
                 // Best-effort epoll delete before escalating or dropping pidfd.
                 let _ = epoll::delete(self.epoll_fd.as_fd(), launcher.pidfd.as_fd());
                 if !pending.launch_exited {
                     send_pidfd_signal(&launcher.pidfd, launcher.pid, libc::SIGKILL);
-                    Some(launcher.child)
+                    launcher.child.take()
                 } else {
                     None
                 }
@@ -1434,11 +1463,15 @@ pub mod linux {
 
     impl Drop for HolderServer {
         fn drop(&mut self) {
-            // Best-effort removal of holder.sock when the holder itself shuts down.
-            let _ = fs::remove_file(&self.config.socket_path);
+            // Only unlink holder.sock when running standalone. Under
+            // `cw-holder-init`, PID 1 owns the socket path across PID 2 swaps.
+            if self.init_bridge.is_none() {
+                let _ = fs::remove_file(&self.config.socket_path);
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_holder_child(
         spec: &ProcessSpec,
         cgroup_procs_raw_fd: Option<RawFd>,
@@ -1447,6 +1480,7 @@ pub mod linux {
         stderr_write: Option<OwnedFd>,
         inherit_raw_fd: Option<RawFd>,
         isolate_netns: bool,
+        bind_pdeathsig: bool,
     ) -> Result<Child, HolderError> {
         // SAFETY: `getpid` has no preconditions and cannot fail on Linux.
         let holder_pid = unsafe { libc::getpid() };
@@ -1582,10 +1616,10 @@ pub mod linux {
                 {
                     return Err(io::Error::last_os_error());
                 }
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                if bind_pdeathsig && libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                if libc::getppid() != holder_pid {
+                if bind_pdeathsig && libc::getppid() != holder_pid {
                     return Err(io::Error::from_raw_os_error(libc::ECHILD));
                 }
                 if libc::syscall(
@@ -1610,50 +1644,6 @@ pub mod linux {
         command
             .spawn()
             .map_err(|err| HolderError::Spawn(format!("spawn {}: {err}", spec.program.display())))
-    }
-
-    /// Ensures `<holder_socket_dir>/s` exists as a non-symlink directory that
-    /// satisfies `codewire_local_vmm::socket_dir`'s temporary-directory check:
-    /// root-owned sticky (`0o1777`) when running as root (with parent traversal
-    /// `o+x` so unprivileged per-VM UIDs can reach their `cw-<uid>` root while
-    /// `holder.sock` remains `0600`), or `0o700` in non-root test environments.
-    fn ensure_shared_socket_base_dir(holder_dir: &Path) -> Result<(), HolderError> {
-        use rustix::fs::{Mode, OFlags, fchmod, fstat, open};
-
-        // SAFETY: `geteuid` has no preconditions and cannot fail on Linux.
-        let is_root = unsafe { libc::geteuid() == 0 };
-        if is_root {
-            let parent_fd = open(
-                holder_dir,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|err| HolderError::Io(io::Error::from(err)))?;
-            let parent_stat =
-                fstat(&parent_fd).map_err(|err| HolderError::Io(io::Error::from(err)))?;
-            let current_mode = parent_stat.st_mode & 0o7777;
-            if current_mode & 0o001 == 0 {
-                fchmod(&parent_fd, Mode::from_raw_mode(current_mode | 0o011))
-                    .map_err(|err| HolderError::Io(io::Error::from(err)))?;
-            }
-        }
-
-        let base_dir = holder_dir.join("s");
-        match fs::create_dir(&base_dir) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(HolderError::Io(err)),
-        }
-        let base_fd = open(
-            &base_dir,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|err| HolderError::Io(io::Error::from(err)))?;
-        let target_mode = if is_root { 0o1777 } else { 0o700 };
-        fchmod(&base_fd, Mode::from_raw_mode(target_mode))
-            .map_err(|err| HolderError::Io(io::Error::from(err)))?;
-        Ok(())
     }
 
     fn bind_vsock_api_listener(
@@ -1745,22 +1735,11 @@ pub mod linux {
         unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
     }
 
-    fn dup_fd_cloexec(fd: BorrowedFd<'_>) -> Result<OwnedFd, HolderError> {
-        // SAFETY: `fcntl(F_DUPFD_CLOEXEC, 3)` duplicates a valid borrowed fd
-        // into a fresh `O_CLOEXEC` descriptor.
-        let new_fd = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
-        if new_fd < 0 {
-            return Err(HolderError::Io(io::Error::last_os_error()));
-        }
-        // SAFETY: `fcntl` returned a non-negative newly owned fd.
-        Ok(unsafe { OwnedFd::from_raw_fd(new_fd) })
-    }
-
-    fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {
+    pub(super) fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {
         let raw_pid = libc::c_int::try_from(pid)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pid overflow"))?;
         // SAFETY: `pidfd_open` takes a scalar PID and flags=0, returning a fresh
-        // `O_CLOEXEC` pidfd pinning the child.
+        // `O_CLOEXEC` pidfd pinning the process.
         let rc = unsafe { libc::syscall(libc::SYS_pidfd_open, raw_pid, 0_u32) };
         let fd = RawFd::try_from(rc)
             .ok()
@@ -1770,8 +1749,8 @@ pub mod linux {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    fn send_pidfd_signal(pidfd: &OwnedFd, _pid: u32, sig: libc::c_int) -> bool {
-        // SAFETY: `pidfd` pins our unreaped direct child; `siginfo` is null and
+    pub(super) fn send_pidfd_signal(pidfd: &OwnedFd, _pid: u32, sig: libc::c_int) -> bool {
+        // SAFETY: `pidfd` pins our tracked process; `siginfo` is null and
         // `flags` is 0 per `pidfd_send_signal(2)`. Never fall back to raw
         // `libc::kill(pid, sig)` on error (e.g. `ESRCH`), which would defeat
         // anti-PID-reuse guarantees as root.
@@ -1787,7 +1766,7 @@ pub mod linux {
         rc == 0
     }
 
-    fn error_to_response(err: HolderError) -> HolderResponse {
+    pub(super) fn error_to_response(err: HolderError) -> HolderResponse {
         let code = match &err {
             HolderError::InvalidRequest(_) => ErrorCode::InvalidRequest,
             HolderError::VmAlreadyExists(_) => ErrorCode::AlreadyExists,
@@ -1795,6 +1774,9 @@ pub mod linux {
             HolderError::Cgroup(_) => ErrorCode::CgroupFailed,
             HolderError::Spawn(_) => ErrorCode::SpawnFailed,
             HolderError::PeerAuthDenied(_) => ErrorCode::PeerAuthDenied,
+            HolderError::SignatureRejected(_) => ErrorCode::SignatureRejected,
+            HolderError::UpgradeRolledBack(_) => ErrorCode::UpgradeRolledBack,
+            HolderError::UpgradeUnavailable(_) => ErrorCode::UpgradeUnavailable,
             HolderError::Io(_)
             | HolderError::Protocol(_)
             | HolderError::MessageTooLarge { .. }
@@ -1810,6 +1792,7 @@ pub mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::os::unix::fs::PermissionsExt as _;
 
         #[test]
         fn send_pidfd_signal_does_not_fallback_to_raw_kill_on_exited_pidfd() {
@@ -1901,7 +1884,7 @@ pub mod linux {
                     uid: None,
                     gid: None,
                     supervisor: TrackedProcess {
-                        child,
+                        child: Some(child),
                         pid,
                         start_ticks: 1,
                         pidfd,
@@ -1934,9 +1917,11 @@ pub mod linux {
                 "expected HolderError::Cgroup, got: {err:?}"
             );
 
-            if let Some(mut held) = server.vms.remove("vm-no-cgroup") {
-                let _ = held.supervisor.child.kill();
-                let _ = held.supervisor.child.wait();
+            if let Some(mut held) = server.vms.remove("vm-no-cgroup")
+                && let Some(mut child) = held.supervisor.child.take()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
             }
         }
 
@@ -1953,8 +1938,8 @@ pub mod linux {
                 uid: Some(uid),
                 gid: Some(gid),
             };
-            let mut child =
-                spawn_holder_child(&spec, None, None, None, None, None, false).expect("spawn");
+            let mut child = spawn_holder_child(&spec, None, None, None, None, None, false, true)
+                .expect("spawn");
             let status =
                 fs::read_to_string(format!("/proc/{}/status", child.id())).expect("read status");
             let _ = child.kill();

@@ -114,11 +114,12 @@ RUN --mount=type=cache,id=codewire-metal-worker-cargo-registry,target=/usr/local
     codewire-rust-build cargo build --locked --profile "$CODEWIRE_RUST_PROFILE" \
       -p codewire-metal-worker --features hosted-guest --bin cw-metal-worker \
       -p codewire-metal-vmm-shim --bin cw-metal-vmm-shim \
-      -p codewire-metal-holder --bin cw-metal-holder \
+      -p codewire-metal-holder --bin cw-metal-holder --bin cw-holder-init \
     && mkdir -p /out \
     && cp "target/$CODEWIRE_RUST_PROFILE/cw-metal-worker" /out/cw-metal-worker \
     && cp "target/$CODEWIRE_RUST_PROFILE/cw-metal-vmm-shim" /out/cw-metal-vmm-shim \
-    && cp "target/$CODEWIRE_RUST_PROFILE/cw-metal-holder" /out/cw-metal-holder
+    && cp "target/$CODEWIRE_RUST_PROFILE/cw-metal-holder" /out/cw-metal-holder \
+    && cp "target/$CODEWIRE_RUST_PROFILE/cw-holder-init" /out/cw-holder-init
 
 FROM ${DEBIAN_IMAGE}
 RUN --mount=type=bind,from=debian-security-debs,source=/debs,target=/tmp/debs,readonly \
@@ -135,5 +136,6 @@ COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifi
 COPY --from=builder /out/cw-metal-worker /cw-metal-worker
 COPY --from=builder /out/cw-metal-vmm-shim /cw-metal-vmm-shim
 COPY --from=builder /out/cw-metal-holder /cw-metal-holder
+COPY --from=builder /out/cw-holder-init /cw-holder-init
 USER 65532:65532
 ENTRYPOINT ["/cw-metal-worker"]
