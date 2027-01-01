@@ -298,6 +298,7 @@ fn sample_req(vm_id: &str, org_id: &str, launch_mode: LaunchMode) -> CreateVmReq
         confidential: None,
         nested_kvm: false,
         volumes: Vec::new(),
+        vmm_backend: Default::default(),
     }
 }
 

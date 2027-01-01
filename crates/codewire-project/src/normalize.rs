@@ -41,6 +41,12 @@ pub(super) fn normalize_raw_project(raw: RawProject) -> Result<ProjectDocument, 
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
+    let vmm = raw
+        .vmm
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
     validate_workspace_input_destinations(&repositories, &mounts)?;
     let environment = normalize_environment("environment", present_values(raw.environment)?)?;
 
@@ -61,6 +67,7 @@ pub(super) fn normalize_raw_project(raw: RawProject) -> Result<ProjectDocument, 
             credentials,
             network,
             cache_scope,
+            vmm,
         },
         local: LocalProjectIntent {
             mounts,
@@ -206,7 +213,19 @@ pub(super) fn validate_project_spec(spec: &ProjectSpec) -> Result<(), ProjectErr
     if let Some(cache_scope) = &spec.cache_scope {
         validate_opt_in_cache_scope(cache_scope)?;
     }
+    if let Some(vmm) = &spec.vmm {
+        validate_vmm_backend(vmm)?;
+    }
     Ok(())
+}
+
+/// Validates an opt-in host VMM backend selector (`cloud-hypervisor` or
+/// `wirevm`).
+pub fn validate_vmm_backend(vmm: &str) -> Result<(), ProjectError> {
+    match vmm {
+        "cloud-hypervisor" | "wirevm" => Ok(()),
+        _ => invalid("vmm", "must be 'cloud-hypervisor' or 'wirevm'"),
+    }
 }
 
 /// Validates an opt-in sandbox `cache_scope` value (`user`, `shared`, or

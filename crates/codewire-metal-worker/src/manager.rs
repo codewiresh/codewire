@@ -2353,26 +2353,29 @@ impl MetalVmManager {
     }
 
     fn warm_credit_key_for(&self, req: &CreateVmRequest) -> Option<WarmStandbyCreditKey> {
-        (matches!(req.launch_mode, LaunchMode::ColdBoot) && req.confidential.is_none()).then(|| {
-            let effective_vcpus = Self::effective_burst_vcpus(
-                req.resources.vcpus,
-                req.dedicated_cpu,
-                self.cpu_burst_max_vcpus,
-                self.config.total_vcpus,
-            );
-            WarmStandbyCreditKey {
-                vcpus: effective_vcpus,
-                memory_mib: req.resources.memory_mib,
-                disk_gib: req.resources.disk_gib,
-                image_ref: req
-                    .image_ref
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                nested_kvm: req.nested_kvm,
-            }
-        })
+        (matches!(req.launch_mode, LaunchMode::ColdBoot)
+            && req.confidential.is_none()
+            && req.vmm_backend == crate::types::VmmBackend::CloudHypervisor)
+            .then(|| {
+                let effective_vcpus = Self::effective_burst_vcpus(
+                    req.resources.vcpus,
+                    req.dedicated_cpu,
+                    self.cpu_burst_max_vcpus,
+                    self.config.total_vcpus,
+                );
+                WarmStandbyCreditKey {
+                    vcpus: effective_vcpus,
+                    memory_mib: req.resources.memory_mib,
+                    disk_gib: req.resources.disk_gib,
+                    image_ref: req
+                        .image_ref
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    nested_kvm: req.nested_kvm,
+                }
+            })
     }
 
     /// Create or `MAP_PRIVATE` CoW-fork a confined VM on this metal node.
@@ -2951,6 +2954,7 @@ impl MetalVmManager {
             confidential: confidential_vmm.clone(),
             nested_kvm: req.nested_kvm,
             extra_volumes,
+            vmm_backend: req.vmm_backend,
         };
 
         let io_limits = self.disk_io_limits;
@@ -3043,6 +3047,7 @@ impl MetalVmManager {
             restore_generation,
             confidential: confidential_vmm.is_some(),
             nested_kvm: req.nested_kvm,
+            vmm_backend: req.vmm_backend,
             desired_resources: None,
             transport_zone: self.transport_zone.clone(),
             direct_udp_endpoint,
@@ -3339,6 +3344,7 @@ impl MetalVmManager {
                     confidential: vm.confidential.clone(),
                     nested_kvm: vm.record.nested_kvm,
                     extra_volumes: Vec::new(),
+                    vmm_backend: vm.record.vmm_backend,
                 },
                 vm.record.organization_id.clone(),
                 vm.cgroup.clone(),
@@ -5183,6 +5189,7 @@ mod tests {
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         };
 
         let mgr_task = Arc::clone(&manager);
@@ -5319,6 +5326,7 @@ mod tests {
                 confidential: None,
                 nested_kvm: false,
                 volumes: Vec::new(),
+                vmm_backend: Default::default(),
             })
             .await
             .expect("create sm VM");
@@ -5461,6 +5469,7 @@ mod tests {
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         };
 
         // Start create_vm, wait until vmm.launch() is active (so capacity, UID,
@@ -5620,6 +5629,7 @@ mod tests {
                 confidential: None,
                 nested_kvm: false,
                 volumes: Vec::new(),
+                vmm_backend: Default::default(),
             })
             .await
             .expect("create_vm must succeed");
@@ -5815,6 +5825,7 @@ mod tests {
                 confidential: None,
                 nested_kvm: false,
                 volumes: Vec::new(),
+                vmm_backend: Default::default(),
             })
             .await
             .unwrap();
@@ -5858,6 +5869,7 @@ mod tests {
                 confidential: None,
                 nested_kvm: false,
                 volumes: Vec::new(),
+                vmm_backend: Default::default(),
             })
             .await
             .unwrap();
@@ -5928,6 +5940,7 @@ mod tests {
                 confidential: None,
                 nested_kvm: false,
                 volumes: Vec::new(),
+                vmm_backend: Default::default(),
             })
             .await
             .unwrap();
@@ -6033,6 +6046,7 @@ mod tests {
                 confidential: None,
                 nested_kvm: false,
                 volumes: Vec::new(),
+                vmm_backend: Default::default(),
             })
             .await
             .unwrap();
@@ -6116,6 +6130,7 @@ mod tests {
                 confidential: None,
                 nested_kvm: false,
                 volumes: Vec::new(),
+                vmm_backend: Default::default(),
             })
             .await
             .unwrap();
@@ -6289,6 +6304,7 @@ mod tests {
                     confidential: None,
                     nested_kvm: false,
                     volumes: Vec::new(),
+                    vmm_backend: Default::default(),
                 })
                 .await
                 .unwrap();
@@ -6356,6 +6372,7 @@ mod tests {
                     confidential: None,
                     nested_kvm: false,
                     volumes: Vec::new(),
+                    vmm_backend: Default::default(),
                 })
                 .await
                 .expect("cooldown UID past max_vms must pass admission");
@@ -6412,6 +6429,7 @@ mod tests {
                 confidential: None,
                 nested_kvm: false,
                 volumes: Vec::new(),
+                vmm_backend: Default::default(),
             })
             .await
             .unwrap();
@@ -6508,6 +6526,7 @@ mod tests {
                 confidential: None,
                 nested_kvm: false,
                 volumes: Vec::new(),
+                vmm_backend: Default::default(),
             })
             .await
             .unwrap();
@@ -6587,6 +6606,7 @@ mod tests {
                 confidential: None,
                 nested_kvm: false,
                 volumes: Vec::new(),
+                vmm_backend: Default::default(),
             })
             .await
             .unwrap();
@@ -6742,6 +6762,7 @@ mod tests {
                 confidential: None,
                 nested_kvm: false,
                 volumes: Vec::new(),
+                vmm_backend: Default::default(),
             })
             .await
             .unwrap();
@@ -6903,6 +6924,7 @@ mod tests {
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         };
 
         // 1. Default off: warm credit key has nested_kvm = false and record.nested_kvm is false.
@@ -7253,6 +7275,7 @@ mod tests {
                 confidential: None,
                 nested_kvm: false,
                 volumes: Vec::new(),
+                vmm_backend: Default::default(),
             })
             .await
             .unwrap();
@@ -7643,6 +7666,7 @@ mod tests {
                 confidential: None,
                 nested_kvm: false,
                 volumes: Vec::new(),
+                vmm_backend: Default::default(),
             })
             .await
             .unwrap();

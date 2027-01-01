@@ -441,6 +441,7 @@ mod tests {
             }),
             nested_kvm: false,
             extra_volumes: volumes,
+            vmm_backend: Default::default(),
         }
     }
 

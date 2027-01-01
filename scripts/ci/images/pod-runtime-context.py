@@ -44,6 +44,7 @@ CW_TARGET = "x86_64-unknown-linux-musl"
 # The lock keys the pod runtime admits, and the mode cw installs each with
 # (crates/codewire-local-vmm/src/artifact.rs).
 EXECUTABLES = ("cloud_hypervisor", "virtiofsd")
+OPTIONAL_EXECUTABLES = ("wirevm",)
 DATA = ("kernel", "initramfs")
 OPTIONAL_DATA = ("igvm",)
 MAX_CW = 512 * 1024 * 1024
@@ -69,8 +70,8 @@ def runtime_target(runtime: Path) -> tuple[dict, str]:
     require("cw_runtime" in target, "the %s target has no sealed cw runtime" % PLATFORM)
     lock = target["lock"]
     required_keys = {"schema_version", *EXECUTABLES, *DATA}
-    require(required_keys <= set(lock) <= required_keys | set(OPTIONAL_DATA),
-            "the %s lock is not Cloud Hypervisor, virtiofsd, the kernel, the guest root and optional IGVM" % PLATFORM)
+    require(required_keys <= set(lock) <= required_keys | set(OPTIONAL_EXECUTABLES) | set(OPTIONAL_DATA),
+            "the %s lock is not Cloud Hypervisor, virtiofsd, optional wirevm, the kernel, the guest root and optional IGVM" % PLATFORM)
     return target, document["source_revision"]
 
 
@@ -125,13 +126,15 @@ def assemble(runtime: Path, cw: Path | None, output: Path) -> str:
     root.mkdir(mode=0o700)
     artifacts.mkdir(mode=0o700)
     lock = target["lock"]
-    present_optional = tuple(key for key in OPTIONAL_DATA if key in lock)
-    for key in EXECUTABLES + DATA + present_optional:
+    present_optional_exec = tuple(key for key in OPTIONAL_EXECUTABLES if key in lock)
+    present_optional_data = tuple(key for key in OPTIONAL_DATA if key in lock)
+    all_exec = EXECUTABLES + present_optional_exec
+    for key in all_exec + DATA + present_optional_data:
         entry = lock[key]
         name = entry["path"]
         require(isinstance(name, str) and name and "/" not in name and name not in (".", ".."),
                 "the lock's %s path is not one file name" % key)
-        copy_blob(runtime, entry, artifacts / name, 0o500 if key in EXECUTABLES else 0o400)
+        copy_blob(runtime, entry, artifacts / name, 0o500 if key in all_exec else 0o400)
     release.write_new(root / "artifacts.lock", release.canonical(lock), 0o400)
     copy_blob(runtime, target["cw_runtime"]["lock"], root / "cw-runtime.lock.json", 0o400)
     copy_blob(runtime, target["cw_runtime"]["pack"], root / "runtime.pack", 0o400)

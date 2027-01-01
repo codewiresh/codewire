@@ -164,6 +164,8 @@ pub struct VmmLaunchSpec {
     /// Optional persistent volume disks attached as extra `virtio-blk` devices
     /// (`CWVOL0..CWVOL3`). Forbidden when `confidential` is `Some(_)`.
     pub extra_volumes: Vec<VmmExtraVolume>,
+    /// Host VMM backend to launch (`cloud-hypervisor` default or `wirevm`).
+    pub vmm_backend: crate::types::VmmBackend,
 }
 
 /// Extra persistent volume disk attached to Cloud Hypervisor (`CWVOL0..CWVOL3`).
@@ -2336,6 +2338,7 @@ mod tests {
             confidential: None,
             nested_kvm: false,
             extra_volumes: Vec::new(),
+            vmm_backend: Default::default(),
         }
     }
 

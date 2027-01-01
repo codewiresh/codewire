@@ -186,6 +186,7 @@ fn sample_req(vm_id: &str, ip_last: u8) -> CreateVmRequest {
         confidential: None,
         nested_kvm: false,
         volumes: Vec::new(),
+        vmm_backend: Default::default(),
     }
 }
 

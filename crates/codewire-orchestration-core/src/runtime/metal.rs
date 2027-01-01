@@ -1005,6 +1005,11 @@ impl RuntimeClaims for MetalDriver {
         if confidential_spec.is_some() && !claim.volumes.is_empty() {
             bail!("persistent volumes are forbidden for confidential metal-v2 sandboxes");
         }
+        if confidential_spec.is_some()
+            && claim.vmm_backend == codewire_metal_types::types::VmmBackend::Wirevm
+        {
+            bail!("wirevm backend is forbidden for confidential metal-v2 sandboxes");
+        }
         if confidential_spec.is_some() && prepared_restore.is_some() {
             bail!("confidential metal-v2 sandboxes cannot restore from snapshots or checkpoints");
         }
@@ -1054,10 +1059,13 @@ impl RuntimeClaims for MetalDriver {
                     restore_generation: restore.restore_generation,
                 }
             }
-        } else if claim.nested_kvm || !claim.volumes.is_empty() {
-            // Default golden snapshots are captured without `nested=on` or
-            // extra persistent volumes; always cold-boot so default golden
-            // snapshots are never tainted or mismatched.
+        } else if claim.nested_kvm
+            || !claim.volumes.is_empty()
+            || claim.vmm_backend != codewire_metal_types::types::VmmBackend::CloudHypervisor
+        {
+            // Default golden snapshots are captured with Cloud Hypervisor
+            // without `nested=on` or extra persistent volumes; always cold-boot
+            // so default golden snapshots are never tainted or mismatched.
             LaunchMode::ColdBoot
         } else {
             match &self.config.default_golden_snapshot_id {
@@ -1149,6 +1157,7 @@ impl RuntimeClaims for MetalDriver {
             confidential: confidential_spec,
             nested_kvm: claim.nested_kvm,
             volumes: claim.volumes.clone(),
+            vmm_backend: claim.vmm_backend,
         };
 
         let attempt = if let Some((restore, local_node)) = portable_snapshot_restore {

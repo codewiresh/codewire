@@ -178,6 +178,8 @@ impl Drop for InlineBindingSpec {
     }
 }
 
+pub use codewire_metal_types::types::VmmBackend;
+
 /// Inputs for one environment-scoped SandboxClaim.
 #[derive(Debug, Clone, Default)]
 pub struct ClaimOpts {
@@ -224,6 +226,9 @@ pub struct ClaimOpts {
     pub inline_binding: Option<InlineBindingSpec>,
     /// Optional persistent volumes attached to this sandbox on `metal-v2`.
     pub volumes: Vec<codewire_metal_types::types::VmVolumeAttachment>,
+    /// Host VMM backend selected for this sandbox on `metal-v2`
+    /// (`cloud-hypervisor` default or `wirevm`).
+    pub vmm_backend: codewire_metal_types::types::VmmBackend,
     /// Optional hard node affinity (`home_node`) when attaching existing
     /// node-local persistent volumes on `metal-v2`.
     pub required_node: Option<String>,

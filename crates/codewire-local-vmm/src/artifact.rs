@@ -91,6 +91,11 @@ pub struct ArtifactLock {
     #[cfg(target_os = "linux")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtiofsd: Option<ExecutableArtifactSpec>,
+    /// Optional pure-Zig `wirevm` VMM executable staged alongside Cloud
+    /// Hypervisor for per-VM opt-in (`vmm = "wirevm"`). Omitted when absent.
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wirevm: Option<ExecutableArtifactSpec>,
     /// The signed Virtualization.framework helper. Its SHA-256 pins the exact
     /// signed bytes, so admission checks only its arm64 Mach-O header.
     #[cfg(target_os = "macos")]
@@ -327,6 +332,9 @@ pub struct AdmittedArtifacts {
     pub cloud_hypervisor: AdmittedArtifact,
     #[cfg(target_os = "linux")]
     pub virtiofsd: Option<AdmittedArtifact>,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wirevm: Option<AdmittedArtifact>,
     #[cfg(target_os = "macos")]
     pub vz_runner: AdmittedArtifact,
     #[cfg(target_os = "macos")]
@@ -359,6 +367,11 @@ impl AdmittedArtifacts {
             (None, None) => true,
             _ => false,
         };
+        let wirevm_ok = match (&self.wirevm, &lock.wirevm) {
+            (Some(a), Some(s)) => a.matches_spec(root, &s.artifact, true),
+            (None, None) => true,
+            _ => false,
+        };
         let igvm_ok = match (&self.igvm, &lock.igvm) {
             (Some(a), Some(s)) => a.matches_spec(root, s, false),
             (None, None) => true,
@@ -367,9 +380,24 @@ impl AdmittedArtifacts {
         self.cloud_hypervisor
             .matches_spec(root, &lock.cloud_hypervisor.artifact, true)
             && virtiofsd_ok
+            && wirevm_ok
             && self.kernel.matches_spec(root, &lock.kernel, false)
             && self.initramfs.matches_spec(root, &lock.initramfs, false)
             && igvm_ok
+    }
+
+    /// Returns a copy of these admitted artifacts with the staged `wirevm`
+    /// binary selected as the VMM executable. Fails closed when `wirevm` is
+    /// not staged in `artifacts.lock`.
+    #[cfg(target_os = "linux")]
+    pub fn with_wirevm_selected(&self) -> Result<Self, ArtifactError> {
+        let wirevm = self
+            .wirevm
+            .clone()
+            .ok_or(ArtifactError::MissingWirevmArtifact)?;
+        let mut selected = self.clone();
+        selected.cloud_hypervisor = wirevm;
+        Ok(selected)
     }
 
     /// The admitted data files, in the order of `ArtifactLock::data_files`.
@@ -388,6 +416,7 @@ impl AdmittedArtifacts {
         {
             let mut executables = vec![&self.cloud_hypervisor];
             executables.extend(&self.virtiofsd);
+            executables.extend(&self.wirevm);
             executables
         }
         #[cfg(target_os = "macos")]
@@ -418,6 +447,8 @@ impl AdmittedArtifacts {
             cloud_hypervisor: vmm,
             #[cfg(target_os = "linux")]
             virtiofsd: None,
+            #[cfg(target_os = "linux")]
+            wirevm: None,
             #[cfg(target_os = "macos")]
             vz_runner: vmm,
             #[cfg(target_os = "macos")]
@@ -589,6 +620,12 @@ pub enum ArtifactError {
     #[cfg(target_os = "linux")]
     #[error("virtiofsd lock must pin release {expected}")]
     WrongVirtiofsdRelease { expected: &'static str },
+    #[cfg(target_os = "linux")]
+    #[error("wirevm lock version must be a valid vMAJOR.MINOR[.PATCH] release")]
+    InvalidWirevmRelease,
+    #[cfg(target_os = "linux")]
+    #[error("wirevm VMM backend requested, but no wirevm binary is staged in artifacts.lock")]
+    MissingWirevmArtifact,
     #[error("artifact admission worker panicked")]
     AdmissionWorker,
     #[cfg(target_os = "linux")]
@@ -614,6 +651,7 @@ impl ArtifactLock {
         {
             let mut executables = vec![&self.cloud_hypervisor.artifact];
             executables.extend(self.virtiofsd.iter().map(|spec| &spec.artifact));
+            executables.extend(self.wirevm.iter().map(|spec| &spec.artifact));
             executables
         }
         #[cfg(target_os = "macos")]
@@ -667,6 +705,8 @@ impl ArtifactLock {
             },
             #[cfg(target_os = "linux")]
             virtiofsd: None,
+            #[cfg(target_os = "linux")]
+            wirevm: None,
             // The test tools are installed copies of the VMM bytes, and the
             // configuration a copy of the initramfs, under their own names.
             #[cfg(target_os = "macos")]
@@ -727,6 +767,7 @@ impl ArtifactLock {
         {
             let mut executables = vec![&mut self.cloud_hypervisor.artifact];
             executables.extend(self.virtiofsd.iter_mut().map(|spec| &mut spec.artifact));
+            executables.extend(self.wirevm.iter_mut().map(|spec| &mut spec.artifact));
             executables
         }
         #[cfg(target_os = "macos")]
@@ -767,6 +808,14 @@ impl ArtifactLock {
             return Err(ArtifactError::WrongVirtiofsdRelease {
                 expected: VIRTIOFSD_RELEASE,
             });
+        }
+        #[cfg(target_os = "linux")]
+        if self
+            .wirevm
+            .as_ref()
+            .is_some_and(|wirevm| !valid_release_version(&wirevm.version))
+        {
+            return Err(ArtifactError::InvalidWirevmRelease);
         }
         #[cfg(target_os = "linux")]
         if !valid_release_version(&self.cloud_hypervisor.version) {
@@ -897,7 +946,7 @@ impl ArtifactLock {
             // Hash and structurally validate all Linux runtime artifacts in
             // parallel across cores so per-VM runner startup avoids serializing
             // ~100+ MiB of SHA-256 reads on one thread.
-            let (cloud_hypervisor, virtiofsd, kernel, initramfs, igvm) =
+            let (cloud_hypervisor, virtiofsd, wirevm, kernel, initramfs, igvm) =
                 std::thread::scope(|scope| {
                     let ch_task = scope.spawn(|| {
                         let artifact = admit_one(&root, &self.cloud_hypervisor.artifact, true)?;
@@ -908,6 +957,17 @@ impl ArtifactLock {
                     });
                     let virtiofsd_task = scope.spawn(|| {
                         if let Some(spec) = &self.virtiofsd {
+                            let artifact = admit_one(&root, &spec.artifact, true)?;
+                            with_opened(&root, &artifact, |file| {
+                                validate_elf(file, artifact.path(), architecture)
+                            })?;
+                            Ok::<_, ArtifactError>(Some(artifact))
+                        } else {
+                            Ok(None)
+                        }
+                    });
+                    let wirevm_task = scope.spawn(|| {
+                        if let Some(spec) = &self.wirevm {
                             let artifact = admit_one(&root, &spec.artifact, true)?;
                             with_opened(&root, &artifact, |file| {
                                 validate_elf(file, artifact.path(), architecture)
@@ -944,6 +1004,9 @@ impl ArtifactLock {
                     let virtiofsd = virtiofsd_task
                         .join()
                         .map_err(|_| ArtifactError::AdmissionWorker)??;
+                    let wirevm = wirevm_task
+                        .join()
+                        .map_err(|_| ArtifactError::AdmissionWorker)??;
                     let kernel = kernel_task
                         .join()
                         .map_err(|_| ArtifactError::AdmissionWorker)??;
@@ -953,7 +1016,14 @@ impl ArtifactLock {
                     let igvm = igvm_task
                         .join()
                         .map_err(|_| ArtifactError::AdmissionWorker)??;
-                    Ok::<_, ArtifactError>((cloud_hypervisor, virtiofsd, kernel, initramfs, igvm))
+                    Ok::<_, ArtifactError>((
+                        cloud_hypervisor,
+                        virtiofsd,
+                        wirevm,
+                        kernel,
+                        initramfs,
+                        igvm,
+                    ))
                 })?;
 
             let ch_ver = verify_cloud_hypervisor_release(
@@ -966,11 +1036,18 @@ impl ArtifactLock {
                 }
                 Ok::<(), ArtifactError>(())
             };
-            tokio::try_join!(ch_ver, vfs_ver)?;
+            let wirevm_ver = async {
+                if let (Some(spec), Some(artifact)) = (&self.wirevm, &wirevm) {
+                    verify_wirevm_release(artifact.path(), &spec.version).await?;
+                }
+                Ok::<(), ArtifactError>(())
+            };
+            tokio::try_join!(ch_ver, vfs_ver, wirevm_ver)?;
 
             Ok(AdmittedArtifacts {
                 cloud_hypervisor,
                 virtiofsd,
+                wirevm,
                 kernel,
                 initramfs,
                 igvm,
@@ -1911,6 +1988,14 @@ async fn verify_virtiofsd_release(path: &Path, release: &str) -> Result<(), Arti
 }
 
 #[cfg(target_os = "linux")]
+async fn verify_wirevm_release(path: &Path, release: &str) -> Result<(), ArtifactError> {
+    verify_executable_version(path, |bytes| {
+        expected_wirevm_version_output_for(bytes, release)
+    })
+    .await
+}
+
+#[cfg(target_os = "linux")]
 async fn verify_executable_version(
     path: &Path,
     expected: impl FnOnce(&[u8]) -> bool,
@@ -1991,6 +2076,16 @@ fn expected_virtiofsd_version_output_for(bytes: &[u8], release: &str) -> bool {
     };
     let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     trimmed.strip_prefix(b"virtiofsd ") == Some(semver.as_bytes())
+}
+
+#[cfg(target_os = "linux")]
+fn expected_wirevm_version_output_for(bytes: &[u8], release: &str) -> bool {
+    let Some(semver) = release.strip_prefix('v') else {
+        return false;
+    };
+    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    trimmed.strip_prefix(b"wirevm ") == Some(semver.as_bytes())
+        || trimmed.strip_prefix(b"wirevm ") == Some(release.as_bytes())
 }
 
 #[cfg(all(target_os = "linux", test))]

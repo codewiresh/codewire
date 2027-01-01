@@ -392,6 +392,7 @@ fn create_req(vm_id: &str) -> CreateVmRequest {
         confidential: None,
         nested_kvm: false,
         volumes: Vec::new(),
+        vmm_backend: Default::default(),
     }
 }
 

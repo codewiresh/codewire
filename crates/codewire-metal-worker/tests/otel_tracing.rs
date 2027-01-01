@@ -104,6 +104,7 @@ async fn http_server_continues_traceparent_into_lifecycle_spans_and_leaks_no_sec
         confidential: None,
         nested_kvm: false,
         volumes: Vec::new(),
+        vmm_backend: Default::default(),
     };
     let create_resp = app
         .clone()

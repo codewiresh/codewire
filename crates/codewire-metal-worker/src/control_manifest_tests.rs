@@ -39,6 +39,7 @@ fn sample_manifest(
         launch_mode: LaunchMode::ColdBoot,
         confidential: false,
         nested_kvm: false,
+        vmm_backend: Default::default(),
         migration_epoch: 1,
         created_at: OffsetDateTime::now_utc(),
         holder_vm_id: None,
@@ -409,6 +410,7 @@ async fn manager_persists_control_manifest_across_phase_transitions_and_removes_
         confidential: None,
         nested_kvm: false,
         volumes: Vec::new(),
+        vmm_backend: Default::default(),
     };
 
     manager.create_vm(req).await.unwrap();
@@ -637,6 +639,7 @@ async fn control_manifest_persists_runtime_dir_name_from_vmm_volume_root() {
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .unwrap();
@@ -846,6 +849,7 @@ async fn create_vm_persists_distinct_standby_vmm_uid_in_control_manifest() {
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .unwrap();
@@ -862,5 +866,41 @@ async fn create_vm_persists_distinct_standby_vmm_uid_in_control_manifest() {
     assert_eq!(
         persisted.vsock_socket.as_deref(),
         Some(vsock_socket.as_path())
+    );
+}
+
+#[test]
+fn control_manifest_persists_vmm_backend_and_defaults_legacy_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vm_dir = tmp.path().join("vms/sbx-vmm-backend");
+    fs::create_dir_all(&vm_dir).unwrap();
+    let creds = ScopedVmCredentials::materialize_with_sandbox_api_token(
+        &vm_dir,
+        "daemon-secret",
+        "egress-secret",
+        None,
+        200_003,
+        200_003,
+    )
+    .unwrap();
+
+    let mut manifest = sample_manifest(
+        tmp.path(),
+        "sbx-vmm-backend",
+        VmPhase::Running,
+        &creds,
+        None,
+    );
+    manifest.vmm_backend = crate::types::VmmBackend::Wirevm;
+    let json = serde_json::to_string(&manifest).unwrap();
+    let roundtrip: VmControlManifest = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtrip.vmm_backend, crate::types::VmmBackend::Wirevm);
+
+    let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+    legacy.as_object_mut().unwrap().remove("vmm_backend");
+    let decoded_legacy: VmControlManifest = serde_json::from_value(legacy).unwrap();
+    assert_eq!(
+        decoded_legacy.vmm_backend,
+        crate::types::VmmBackend::CloudHypervisor
     );
 }

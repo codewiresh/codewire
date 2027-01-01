@@ -27,7 +27,7 @@ use crate::credentials::PersistedCredentialHashes;
 use crate::error::WorkerError;
 use crate::manager::ManagedVm;
 use crate::runtime_cache::is_valid_sha256_hex;
-use crate::types::{LaunchMode, VmPhase, VmResources, utc_rfc3339, validate_vm_id};
+use crate::types::{LaunchMode, VmPhase, VmResources, VmmBackend, utc_rfc3339, validate_vm_id};
 
 /// Current on-disk schema version for [`VmControlManifest`].
 pub const CONTROL_MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -54,6 +54,8 @@ pub struct VmControlManifest {
     pub launch_mode: LaunchMode,
     pub confidential: bool,
     pub nested_kvm: bool,
+    #[serde(default)]
+    pub vmm_backend: VmmBackend,
     pub migration_epoch: u64,
     #[serde(with = "utc_rfc3339")]
     pub created_at: OffsetDateTime,
@@ -174,6 +176,7 @@ impl VmControlManifest {
             launch_mode: vm.launch_mode.clone(),
             confidential: vm.record.confidential,
             nested_kvm: vm.record.nested_kvm,
+            vmm_backend: vm.record.vmm_backend,
             migration_epoch: vm.record.migration_epoch,
             created_at: vm.record.created_at,
             holder_vm_id: vm.holder_vm_id.clone(),

@@ -35,6 +35,8 @@ pub struct Environment {
     pub nested_kvm: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmm: Option<String>,
     pub name: Option<String>,
     pub state: String,
     pub desired_state: String,
@@ -621,6 +623,8 @@ pub struct CreateEnvironmentRequest {
     /// Optional opt-in shared build cache scope (`user`, `shared`, or `shared/<slug>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmm: Option<String>,
     pub project_spec: codewire_project::ProjectSpec,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_profile_revision: Option<u64>,

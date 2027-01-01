@@ -1499,6 +1499,7 @@ mod tests {
         let artifacts = AdmittedArtifacts {
             cloud_hypervisor: artifact("/artifacts/cloud-hypervisor"),
             virtiofsd: None,
+            wirevm: None,
             kernel: artifact("/artifacts/kernel"),
             initramfs: artifact("/artifacts/initramfs"),
             igvm: None,
@@ -2080,6 +2081,7 @@ mod tests {
         let artifacts = AdmittedArtifacts {
             cloud_hypervisor: artifact("/artifacts/cloud-hypervisor"),
             virtiofsd: None,
+            wirevm: None,
             kernel: artifact("/artifacts/kernel"),
             initramfs: artifact("/artifacts/initramfs"),
             igvm: None,
@@ -2161,6 +2163,7 @@ mod tests {
         let artifacts = AdmittedArtifacts {
             cloud_hypervisor: artifact("/artifacts/cloud-hypervisor"),
             virtiofsd: None,
+            wirevm: None,
             kernel: artifact("/artifacts/kernel"),
             initramfs: artifact("/artifacts/initramfs"),
             igvm: None,
@@ -2297,6 +2300,7 @@ mod tests {
         let artifacts = AdmittedArtifacts {
             cloud_hypervisor: artifact("/artifacts/cloud-hypervisor"),
             virtiofsd: None,
+            wirevm: None,
             kernel: artifact("/artifacts/kernel"),
             initramfs: artifact("/artifacts/initramfs"),
             igvm: None,
@@ -2379,6 +2383,7 @@ mod tests {
         let artifacts = AdmittedArtifacts {
             cloud_hypervisor: artifact("/artifacts/cloud-hypervisor"),
             virtiofsd: None,
+            wirevm: None,
             kernel: artifact("/artifacts/kernel"),
             initramfs: artifact("/artifacts/initramfs"),
             igvm: None,

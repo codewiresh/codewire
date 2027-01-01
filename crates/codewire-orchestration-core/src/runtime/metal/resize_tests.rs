@@ -437,6 +437,7 @@ async fn metal_driver_replace_member_fails_closed_for_confidential_vm() {
             confidential: Some(conf),
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("create confidential VM");

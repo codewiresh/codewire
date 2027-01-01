@@ -755,6 +755,7 @@ async fn admission_gate_fails_closed_above_85_pct_after_eviction_and_reports_dis
         confidential: None,
         nested_kvm: false,
         volumes: Vec::new(),
+        vmm_backend: Default::default(),
     };
 
     // 1. At 88% used: capacity advertises disk_pressured = true, create_vm refuses fail-closed.
@@ -892,6 +893,7 @@ async fn async_live_restore_and_capture_hydrate_enforce_nvme_admission_gate() {
         confidential: None,
         nested_kvm: false,
         volumes: Vec::new(),
+        vmm_backend: Default::default(),
     };
     let err = mgr
         .create_vm_for_http_with_sync(async_restore_req, false)

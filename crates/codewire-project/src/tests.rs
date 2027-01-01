@@ -1150,3 +1150,21 @@ fn cache_scope_accepts_opt_in_values_and_rejects_protected_or_traversal() {
         );
     }
 }
+
+#[test]
+fn vmm_backend_accepts_known_values_and_rejects_unknown() {
+    for valid in ["cloud-hypervisor", "wirevm"] {
+        let yaml = format!("version: 1\nvmm: {valid}\n");
+        let document =
+            parse_project_yaml(&yaml).unwrap_or_else(|e| panic!("vmm {valid} rejected: {e}"));
+        assert_eq!(document.spec.vmm.as_deref(), Some(valid));
+        let json = serde_json::to_string(&document.spec).expect("serialize spec");
+        let reparsed: ProjectSpec = serde_json::from_str(&json).expect("deserialize spec");
+        assert_eq!(reparsed.vmm.as_deref(), Some(valid));
+    }
+    let err = parse_project_yaml("version: 1\nvmm: unknown-vmm\n").unwrap_err();
+    assert!(matches!(
+        err,
+        ProjectError::InvalidField { field: "vmm", .. }
+    ));
+}

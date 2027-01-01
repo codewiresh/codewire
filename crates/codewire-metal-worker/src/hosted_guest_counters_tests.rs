@@ -35,6 +35,7 @@ fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
         disk_rate_limiter: None,
         hotplug_volumes_dir: None,
         host_tailnet_enabled: false,
+        use_wirevm: false,
     };
     HostedGuestVmmBackend {
         state_root: state_root.to_path_buf(),
@@ -227,6 +228,7 @@ fn sample_uffd_launch_spec(root: &std::path::Path, vm_id: &str) -> crate::vmm::V
         confidential: None,
         nested_kvm: false,
         extra_volumes: Vec::new(),
+        vmm_backend: Default::default(),
     }
 }
 

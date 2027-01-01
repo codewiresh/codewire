@@ -1064,6 +1064,7 @@ async fn exec_daemon_stream_uses_pooled_h2_exec_tunnel_for_standard_and_refuses_
             confidential: Some(conf),
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("create confidential VM");
@@ -1268,6 +1269,7 @@ async fn exec_daemon_stream_falls_back_on_400_unsupported_exec_and_fails_closed_
             confidential: Some(conf),
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("create confidential VM");

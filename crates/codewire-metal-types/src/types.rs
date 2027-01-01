@@ -143,6 +143,34 @@ pub enum LaunchMode {
     },
 }
 
+/// Host VMM backend selected for a Metal V2 sandbox.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VmmBackend {
+    #[default]
+    CloudHypervisor,
+    Wirevm,
+}
+
+impl VmmBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CloudHypervisor => "cloud-hypervisor",
+            Self::Wirevm => "wirevm",
+        }
+    }
+
+    pub fn parse_opt(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("cloud-hypervisor") => Ok(Self::CloudHypervisor),
+            Some("wirevm") => Ok(Self::Wirevm),
+            Some(other) => Err(format!(
+                "unsupported vmm backend '{other}'; expected 'cloud-hypervisor' or 'wirevm'"
+            )),
+        }
+    }
+}
+
 /// Request sent by `MetalDriver` to create or CoW-fork a VM on a metal worker.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CreateVmRequest {
@@ -203,6 +231,10 @@ pub struct CreateVmRequest {
     /// Forbidden when `confidential` is `Some(_)`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<VmVolumeAttachment>,
+    /// Host VMM backend to launch for this VM (`cloud-hypervisor` default or
+    /// `wirevm`). Forbidden when `confidential` is `Some(_)`.
+    #[serde(default)]
+    pub vmm_backend: VmmBackend,
 }
 
 /// Persistent volume mount specification passed in [`CreateVmRequest`].
@@ -351,6 +383,9 @@ pub struct VmRecord {
     /// True when this VM was explicitly provisioned with opt-in nested KVM.
     #[serde(default)]
     pub nested_kvm: bool,
+    /// Host VMM backend running this VM (`cloud-hypervisor` or `wirevm`).
+    #[serde(default)]
+    pub vmm_backend: VmmBackend,
     /// Pending desired resources staged via `POST /v1/vms/{vm_id}/desired-size`
     /// or `POST /v1/vms/{vm_id}/grow-disk` to be applied on the next start or
     /// member replacement (#8550).
@@ -939,6 +974,7 @@ mod tests {
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         };
         let create_dbg = format!("{create:?}");
         assert!(!create_dbg.contains("super-secret-daemon-token"));
@@ -991,5 +1027,28 @@ mod tests {
             serde_json::to_string(&from_some).unwrap(),
             r#"{"required":"2026-06-19T12:00:00Z","optional":"2026-06-19T12:30:00Z"}"#
         );
+    }
+
+    #[test]
+    fn vmm_backend_round_trips_and_parses_strictly() {
+        assert_eq!(VmmBackend::default(), VmmBackend::CloudHypervisor);
+        assert_eq!(
+            VmmBackend::parse_opt(None).unwrap(),
+            VmmBackend::CloudHypervisor
+        );
+        assert_eq!(
+            VmmBackend::parse_opt(Some("cloud-hypervisor")).unwrap(),
+            VmmBackend::CloudHypervisor
+        );
+        assert_eq!(
+            VmmBackend::parse_opt(Some("wirevm")).unwrap(),
+            VmmBackend::Wirevm
+        );
+        assert!(VmmBackend::parse_opt(Some("unknown")).is_err());
+
+        let json = serde_json::to_string(&VmmBackend::Wirevm).unwrap();
+        assert_eq!(json, r#""wirevm""#);
+        let parsed: VmmBackend = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, VmmBackend::Wirevm);
     }
 }

@@ -121,6 +121,11 @@ pub struct MetalHostedGuestConfig {
     /// confidential SEV-SNP guests.
     #[serde(default)]
     pub host_tailnet_enabled: bool,
+    /// When `true`, select the optional staged `wirevm` VMM binary from
+    /// `artifacts.lock` instead of `cloud-hypervisor`. Fails closed when
+    /// `wirevm` is not staged. Always `false` for confidential SEV-SNP guests.
+    #[serde(default)]
+    pub use_wirevm: bool,
 }
 
 /// Parent-admitted immutable runtime artifacts and `cw-runtime` catalog disk
@@ -215,6 +220,12 @@ pub async fn pre_admit_metal_hosted_runtime_with_pvh_cache(
         tokio::try_join!(artifacts_fut, cw_runtime_fut, cw_bin_fut)?;
     let ch_stamp = crate::host::process::hash_executable_path(artifacts.cloud_hypervisor.path())
         .map_err(crate::RunnerError::from)?;
+    let mut executable_digests = vec![cw_bin_stamp, ch_stamp];
+    if let Some(wirevm) = &artifacts.wirevm {
+        let wirevm_stamp = crate::host::process::hash_executable_path(wirevm.path())
+            .map_err(crate::RunnerError::from)?;
+        executable_digests.push(wirevm_stamp);
+    }
     let cw_runtime_timestamps = cw_runtime_disk.admitted_timestamps.ok_or_else(|| {
         PodRuntimeError::from(std::io::Error::other(
             "pre-admitted cw-runtime disk missing verified timestamps",
@@ -251,7 +262,7 @@ pub async fn pre_admit_metal_hosted_runtime_with_pvh_cache(
         cw_runtime_root,
         cw_runtime_disk,
         cw_runtime_timestamps,
-        executable_digests: vec![cw_bin_stamp, ch_stamp],
+        executable_digests,
         pvh_kernel_path,
     })
 }
@@ -623,6 +634,7 @@ async fn init_metal_hosted_runner(
     engine_root: &Path,
     paths: &PodPaths,
     pre_admitted: Option<&PreAdmittedMetalRuntime>,
+    use_wirevm: bool,
 ) -> Result<(CloudHypervisorRunner, String), PodRuntimeError> {
     let pre_cw_disk = pre_admitted.map(|pre| {
         let mut disk = pre.cw_runtime_disk.clone();
@@ -650,9 +662,16 @@ async fn init_metal_hosted_runner(
             for stamp in &pre.executable_digests {
                 crate::host::process::seed_executable_digest_cache(stamp);
             }
+            let selected_artifacts = if use_wirevm {
+                pre.artifacts
+                    .with_wirevm_selected()
+                    .map_err(crate::RunnerError::from)?
+            } else {
+                pre.artifacts.clone()
+            };
             let runner = CloudHypervisorRunner::from_admitted(
                 engine_root.to_path_buf(),
-                pre.artifacts.clone(),
+                selected_artifacts,
             )?
             .with_cw_runtime_root(cw_runtime_root)?
             .with_admitted_cw_runtime_disk(admitted_cw_runtime)
@@ -666,12 +685,25 @@ async fn init_metal_hosted_runner(
             return Ok((runner, catalog));
         }
     }
-    let runner = CloudHypervisorRunner::new(RunnerConfig {
-        state_root: engine_root.to_path_buf(),
-        artifact_root: paths.artifact_root.clone(),
-        artifact_lock: paths.artifact_lock.clone(),
-    })
-    .await?
+    let runner = if use_wirevm {
+        let artifact_lock = crate::artifact::ArtifactLock::read(&paths.artifact_lock)
+            .map_err(crate::RunnerError::from)?;
+        let admitted = artifact_lock
+            .admit(&paths.artifact_root)
+            .await
+            .map_err(crate::RunnerError::from)?;
+        let selected = admitted
+            .with_wirevm_selected()
+            .map_err(crate::RunnerError::from)?;
+        CloudHypervisorRunner::from_admitted(engine_root.to_path_buf(), selected)?
+    } else {
+        CloudHypervisorRunner::new(RunnerConfig {
+            state_root: engine_root.to_path_buf(),
+            artifact_root: paths.artifact_root.clone(),
+            artifact_lock: paths.artifact_lock.clone(),
+        })
+        .await?
+    }
     .with_cw_runtime_root(cw_runtime_root)?
     .with_admitted_cw_runtime_disk(admitted_cw_runtime)
     .with_isolate_vmm_netns(true)
@@ -715,8 +747,13 @@ async fn start_metal_hosted_vm(
     };
 
     let t_runner_init = Instant::now();
-    let (runner, catalog) =
-        init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let (runner, catalog) = init_metal_hosted_runner(
+        &engine_root,
+        &paths,
+        cfg.pre_admitted_runtime.as_ref(),
+        cfg.use_wirevm,
+    )
+    .await?;
     let state_disk_path = engine_root
         .join("vms")
         .join(POD_VM_ID.to_string())
@@ -1471,8 +1508,13 @@ pub async fn boot_metal_warm_oci_pull_vm(
         ..PodPaths::default()
     };
 
-    let (runner, catalog) =
-        init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let (runner, catalog) = init_metal_hosted_runner(
+        &engine_root,
+        &paths,
+        cfg.pre_admitted_runtime.as_ref(),
+        cfg.use_wirevm,
+    )
+    .await?;
     let vcpus = u8::try_from(spec.vcpus.clamp(1, 64)).unwrap_or(2);
     let memory_mib = spec.memory_mib.max(1024);
     let t_boot = Instant::now();
@@ -1559,8 +1601,13 @@ pub async fn capture_metal_golden_oci_pull_vm(
         ..PodPaths::default()
     };
 
-    let (runner, catalog) =
-        init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let (runner, catalog) = init_metal_hosted_runner(
+        &engine_root,
+        &paths,
+        cfg.pre_admitted_runtime.as_ref(),
+        cfg.use_wirevm,
+    )
+    .await?;
     let vcpus = u8::try_from(spec.vcpus.clamp(1, 8)).unwrap_or(4);
     let memory_mib = spec.memory_mib.clamp(512, 4_096);
     let t_capture = Instant::now();
@@ -1615,8 +1662,13 @@ pub async fn pull_metal_oci_image_from_golden(
         ..PodPaths::default()
     };
 
-    let (runner, catalog) =
-        init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let (runner, catalog) = init_metal_hosted_runner(
+        &engine_root,
+        &paths,
+        cfg.pre_admitted_runtime.as_ref(),
+        cfg.use_wirevm,
+    )
+    .await?;
     let request = build_metal_oci_pull_request(cfg, spec, catalog)?;
     let t_pull = Instant::now();
     let admitted = runner
@@ -1655,8 +1707,13 @@ pub async fn pull_metal_oci_image(
         ..PodPaths::default()
     };
 
-    let (runner, catalog) =
-        init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let (runner, catalog) = init_metal_hosted_runner(
+        &engine_root,
+        &paths,
+        cfg.pre_admitted_runtime.as_ref(),
+        cfg.use_wirevm,
+    )
+    .await?;
     let request = build_metal_oci_pull_request(cfg, spec, catalog)?;
     let t_pull = Instant::now();
     let admitted = runner
@@ -2477,8 +2534,13 @@ pub async fn boot_metal_hosted_standby_from_golden_snapshot(
     };
 
     let t_runner_init = Instant::now();
-    let (runner, catalog) =
-        init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let (runner, catalog) = init_metal_hosted_runner(
+        &engine_root,
+        &paths,
+        cfg.pre_admitted_runtime.as_ref(),
+        cfg.use_wirevm,
+    )
+    .await?;
     let state_disk_path = engine_root
         .join("vms")
         .join(POD_VM_ID.to_string())
@@ -2716,8 +2778,13 @@ pub async fn boot_metal_hosted_from_golden_snapshot_with_records(
     };
 
     let t_runner_init = Instant::now();
-    let (runner, catalog) =
-        init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let (runner, catalog) = init_metal_hosted_runner(
+        &engine_root,
+        &paths,
+        cfg.pre_admitted_runtime.as_ref(),
+        cfg.use_wirevm,
+    )
+    .await?;
     let state_disk_path = engine_root
         .join("vms")
         .join(POD_VM_ID.to_string())
@@ -2971,6 +3038,7 @@ mod tests {
             disk_rate_limiter: None,
             hotplug_volumes_dir: None,
             host_tailnet_enabled: false,
+            use_wirevm: false,
         }
     }
 
@@ -3639,6 +3707,7 @@ mod tests {
             inline_binding_pubkey: Some(pubkey.clone()),
             hotplug_volumes_dir: None,
             host_tailnet_enabled: false,
+            use_wirevm: false,
         };
         let spec = MetalHostedVmSpec {
             engine_root: dir.path().join("engine"),

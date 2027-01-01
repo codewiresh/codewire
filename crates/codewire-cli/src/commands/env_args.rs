@@ -134,6 +134,12 @@ pub(crate) struct EnvCreateArgs {
     #[arg(long, value_parser = ["standard", "gvisor", "confidential"], help = "Product isolation tier")]
     pub(crate) isolation: Option<String>,
     #[arg(
+        long,
+        value_parser = ["cloud-hypervisor", "wirevm"],
+        help = "Host VMM backend for Metal V2 sandboxes (default: cloud-hypervisor)"
+    )]
+    pub(crate) vmm: Option<String>,
+    #[arg(
         long = "reserved-cpu",
         visible_alias = "dedicated-cpu",
         conflicts_with = "on",

@@ -201,6 +201,7 @@ impl MetalVmManager {
                 confidential: None,
                 nested_kvm: vm.record.nested_kvm,
                 extra_volumes: Vec::new(),
+                vmm_backend: vm.record.vmm_backend,
             };
             (
                 handle,
@@ -1103,6 +1104,7 @@ mod tests {
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("create_vm");

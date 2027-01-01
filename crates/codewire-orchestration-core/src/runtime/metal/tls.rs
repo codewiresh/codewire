@@ -526,6 +526,7 @@ mod tests {
             restore_generation: None,
             confidential: false,
             nested_kvm: false,
+            vmm_backend: Default::default(),
             desired_resources: None,
             transport_zone: None,
             direct_udp_endpoint: None,

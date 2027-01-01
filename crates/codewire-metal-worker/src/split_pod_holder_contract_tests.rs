@@ -562,6 +562,7 @@ async fn contract_b_live_resize_on_claimed_holder_standby_routes_via_update_cgro
         restore_generation: None,
         confidential: false,
         nested_kvm: false,
+        vmm_backend: Default::default(),
         desired_resources: None,
         transport_zone: None,
         direct_udp_endpoint: None,
@@ -1975,6 +1976,7 @@ async fn contract_i_adopted_vm_restores_attached_volumes_and_takes_sync_teardown
         launch_mode: LaunchMode::ColdBoot,
         confidential: false,
         nested_kvm: false,
+        vmm_backend: Default::default(),
         migration_epoch: 1,
         created_at: OffsetDateTime::now_utc(),
         holder_vm_id: None,
@@ -2645,6 +2647,7 @@ async fn contract_j_mid_launch_cancel_defers_volume_detach_until_dying_vmm_relea
             serial: "CWVOL0".to_owned(),
             read_only: false,
         }],
+        vmm_backend: Default::default(),
     };
 
     let mgr_bg = Arc::clone(&manager_2);
@@ -3248,6 +3251,7 @@ async fn contract_l_adopted_warm_standby_preserves_standby_uid_reserves_verifies
         launch_mode: LaunchMode::ColdBoot,
         confidential: false,
         nested_kvm: false,
+        vmm_backend: Default::default(),
         migration_epoch: 1,
         created_at: OffsetDateTime::now_utc(),
         holder_vm_id: Some(standby_holder_id.to_owned()),

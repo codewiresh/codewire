@@ -308,6 +308,7 @@ async fn host_telemetry_and_containment_endpoints_enforce_cgroup_and_tap_lockdow
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .unwrap();
@@ -632,6 +633,7 @@ async fn tunnel_daemon_auto_wakes_paused_vm_and_rejects_stopped_vm() {
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("create vm");
@@ -873,6 +875,7 @@ async fn volume_http_crud_fork_rwo_lock_and_confidential_rejection() {
         confidential,
         nested_kvm: false,
         volumes: vec![vol_attach.clone()],
+        vmm_backend: Default::default(),
     };
 
     // Confidential VM with persistent volume fails closed (400 Bad Request).
@@ -1153,6 +1156,7 @@ async fn exec_tunnel_refuses_confidential_vm_and_routes_standard_vm() {
             confidential: Some(conf),
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("create confidential VM");
@@ -1306,6 +1310,7 @@ async fn get_vm_logs_enforces_auth_tail_byte_cap_and_fail_closed_vm_id() {
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("create VM");
@@ -1687,6 +1692,7 @@ async fn h2_tunnel_cancellation_closes_idle_guest_vsock_promptly() {
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("create VM");

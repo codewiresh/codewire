@@ -711,6 +711,7 @@ impl MetalVmManager {
             restore_generation: None,
             confidential: is_confidential,
             nested_kvm: manifest.nested_kvm,
+            vmm_backend: manifest.vmm_backend,
             transport_zone: self.transport_zone.clone(),
             direct_udp_endpoint,
         };
@@ -1264,6 +1265,7 @@ mod tests {
             launch_mode: LaunchMode::ColdBoot,
             confidential: false,
             nested_kvm: false,
+            vmm_backend: Default::default(),
             migration_epoch: 1,
             created_at: OffsetDateTime::now_utc(),
             holder_vm_id: Some("standby-abc123".to_owned()),

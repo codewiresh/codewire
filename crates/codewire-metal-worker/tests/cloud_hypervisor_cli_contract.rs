@@ -72,6 +72,7 @@ fn base_spec(launch_mode: LaunchMode) -> VmmLaunchSpec {
         confidential: None,
         nested_kvm: false,
         extra_volumes: Vec::new(),
+        vmm_backend: Default::default(),
     }
 }
 

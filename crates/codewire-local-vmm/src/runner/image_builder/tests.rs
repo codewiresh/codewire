@@ -199,6 +199,7 @@ fn build_work_sockets_pass_image_build_vm_config_validation() {
     let artifacts = AdmittedArtifacts {
         cloud_hypervisor: AdmittedArtifact::for_test("/opt/codewire/cloud-hypervisor"),
         virtiofsd: None,
+        wirevm: None,
         kernel: AdmittedArtifact::for_test("/opt/codewire/vmlinux"),
         initramfs: AdmittedArtifact::for_test("/opt/codewire/initramfs.cpio"),
         igvm: None,

@@ -79,6 +79,7 @@ fn confidential_create_req(vm_id: &str) -> CreateVmRequest {
         confidential: Some(conf),
         nested_kvm: false,
         volumes: Vec::new(),
+        vmm_backend: Default::default(),
     }
 }
 
@@ -118,6 +119,7 @@ fn sample_conf_vmm_spec(launch_mode: LaunchMode) -> VmmLaunchSpec {
         }),
         nested_kvm: false,
         extra_volumes: Vec::new(),
+        vmm_backend: Default::default(),
     }
 }
 

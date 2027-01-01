@@ -73,6 +73,7 @@ fn sample_claim(org_id: &str, env_id: &str) -> ClaimOpts {
         sync_live_restore: false,
         inline_binding: None,
         volumes: Vec::new(),
+        vmm_backend: Default::default(),
         required_node: None,
         metal_snapshot_r2_download: None,
     }
@@ -119,6 +120,7 @@ fn sample_vm_record(node_name: &str, vm_id: &str, env_id: &str, org_id: &str) ->
         restore_generation: None,
         confidential: false,
         nested_kvm: false,
+        vmm_backend: Default::default(),
         desired_resources: None,
         transport_zone: None,
         direct_udp_endpoint: None,

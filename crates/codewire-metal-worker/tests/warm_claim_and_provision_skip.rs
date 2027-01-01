@@ -169,6 +169,7 @@ fn create_req(vm_id: &str) -> CreateVmRequest {
         confidential: None,
         nested_kvm: false,
         volumes: Vec::new(),
+        vmm_backend: Default::default(),
     }
 }
 
@@ -297,6 +298,7 @@ fn admission_gate_allows_missing_disk_raw_when_host_disk_artifact_disabled_and_r
         confidential: None,
         nested_kvm: false,
         extra_volumes: Vec::new(),
+        vmm_backend: Default::default(),
     };
 
     // Missing `disk.raw` inside `vm_state_dir` is admitted when the backend

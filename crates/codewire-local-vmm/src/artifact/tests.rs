@@ -1238,3 +1238,40 @@ fn require_guest_checkpoint_abi_rejects_missing_marker_and_defaults_false_for_le
     );
     artifacts_legacy.require_guest_checkpoint_abi().unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wirevm_selection_fails_closed_when_absent_and_selects_when_present() {
+    let mut artifacts = AdmittedArtifacts::for_test(
+        AdmittedArtifact::for_test("/unused/cloud-hypervisor"),
+        AdmittedArtifact::for_test("/unused/kernel"),
+        AdmittedArtifact::for_test("/unused/initramfs"),
+    );
+    assert!(matches!(
+        artifacts.with_wirevm_selected(),
+        Err(ArtifactError::MissingWirevmArtifact)
+    ));
+
+    artifacts.wirevm = Some(AdmittedArtifact::for_test("/unused/wirevm"));
+    let selected = artifacts.with_wirevm_selected().unwrap();
+    assert_eq!(
+        selected.cloud_hypervisor.path(),
+        Path::new("/unused/wirevm")
+    );
+    assert!(expected_wirevm_version_output_for(
+        b"wirevm 0.1.0\n",
+        "v0.1.0"
+    ));
+    assert!(expected_wirevm_version_output_for(
+        b"wirevm v0.1.0\n",
+        "v0.1.0"
+    ));
+    assert!(!expected_wirevm_version_output_for(
+        b"wirevm 0.2.0\n",
+        "v0.1.0"
+    ));
+    assert!(!expected_wirevm_version_output_for(
+        b"cloud-hypervisor v55.0\n",
+        "v0.1.0"
+    ));
+}

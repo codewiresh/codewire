@@ -2420,6 +2420,7 @@ impl HostedGuestVmmBackend {
             .ok()
             .flatten()
             .is_some(),
+            use_wirevm: false,
         };
         resolve_metal_oci_mirror_addr(&config)
             .map_err(|err| anyhow!("configure OCI mirror address: {err}"))?;
@@ -5681,6 +5682,7 @@ impl HostedGuestVmmBackend {
             disk_rate_limiter: None,
             hotplug_volumes_dir: None,
             host_tailnet_enabled: false,
+            use_wirevm: false,
         };
         Self {
             state_root: state_root.to_path_buf(),
@@ -6940,6 +6942,22 @@ impl HostedGuestVmmBackend {
             .join("cloud-hypervisor")
     }
 
+    fn vmm_binary_for(&self, backend: crate::types::VmmBackend) -> Result<PathBuf, WorkerError> {
+        match backend {
+            crate::types::VmmBackend::CloudHypervisor => Ok(self.cloud_hypervisor_binary()),
+            crate::types::VmmBackend::Wirevm => {
+                let path = self.config.runtime_root.join("artifacts").join("wirevm");
+                if !path.is_file() {
+                    return Err(WorkerError::Vmm(format!(
+                        "wirevm backend requested, but {} is not staged on this node",
+                        path.display()
+                    )));
+                }
+                Ok(path)
+            }
+        }
+    }
+
     #[tracing::instrument(
         name = "metal_worker.vmm_launch_confidential",
         level = "debug",
@@ -7175,11 +7193,17 @@ impl VmmBackend for HostedGuestVmmBackend {
             ));
         }
 
+        if spec.vmm_backend == crate::types::VmmBackend::Wirevm && spec.confidential.is_some() {
+            return Err(WorkerError::Vmm(
+                "wirevm backend does not support confidential AMD SEV-SNP guests".into(),
+            ));
+        }
+
         if matches!(spec.launch_mode, LaunchMode::UffdLazyWake { .. }) {
-            let ch_binary = self.cloud_hypervisor_binary();
+            let vmm_binary = self.vmm_binary_for(spec.vmm_backend)?;
             let handle = self
                 .bare_uffd_vms
-                .launch_bare_uffd_vmm(&ch_binary, spec)
+                .launch_bare_uffd_vmm(&vmm_binary, spec)
                 .await?;
             return Ok(crate::vmm::VmmLaunchOutcome {
                 handle,
@@ -7191,10 +7215,10 @@ impl VmmBackend for HostedGuestVmmBackend {
         }
 
         if matches!(spec.launch_mode, LaunchMode::ReceiveMigration) {
-            let ch_binary = self.cloud_hypervisor_binary();
+            let vmm_binary = self.vmm_binary_for(spec.vmm_backend)?;
             let handle = self
                 .bare_uffd_vms
-                .launch_bare_receive_migration_vmm(&ch_binary, spec)
+                .launch_bare_receive_migration_vmm(&vmm_binary, spec)
                 .await?;
             return Ok(crate::vmm::VmmLaunchOutcome {
                 handle,
@@ -8080,8 +8104,10 @@ impl VmmBackend for HostedGuestVmmBackend {
                 .collect(),
             pre_resized_state_disk: false,
         };
+        let mut cold_boot_cfg = self.config_for_workload_supervisor().await;
+        cold_boot_cfg.use_wirevm = spec.vmm_backend == crate::types::VmmBackend::Wirevm;
         let mut req_line = serde_json::to_string(&HostedSupervisorCommand::ColdBoot {
-            config: self.config_for_workload_supervisor().await,
+            config: cold_boot_cfg,
             spec: vm_spec,
         })
         .map_err(|err| WorkerError::Vmm(format!("encode hosted supervisor request: {err}")))?;
@@ -9709,6 +9735,7 @@ mod tests {
             disk_rate_limiter: None,
             hotplug_volumes_dir: None,
             host_tailnet_enabled: false,
+            use_wirevm: false,
         };
         let key = compute_golden_snapshot_key_for_image(&config, 1, 1024, 120, None).unwrap();
         let custom_key = compute_golden_snapshot_key_for_image(
@@ -9899,6 +9926,7 @@ mod tests {
             confidential: None,
             nested_kvm: false,
             extra_volumes: Vec::new(),
+            vmm_backend: Default::default(),
         };
         assert!(
             backend
@@ -9942,6 +9970,7 @@ mod tests {
             disk_rate_limiter: None,
             hotplug_volumes_dir: None,
             host_tailnet_enabled: false,
+            use_wirevm: false,
         };
         let backend = HostedGuestVmmBackend {
             state_root: state_root.clone(),
@@ -10196,6 +10225,7 @@ mod tests {
             confidential: None,
             nested_kvm: false,
             extra_volumes: vec![vol.clone()],
+            vmm_backend: Default::default(),
         };
         // Launch proceeds past `resolve_cold_boot_target` (defensively cleaning
         // `<engine_root>/volumes`) before failing to spawn the nonexistent test
@@ -11283,6 +11313,7 @@ mod tests {
             disk_rate_limiter: None,
             hotplug_volumes_dir: None,
             host_tailnet_enabled: false,
+            use_wirevm: false,
         };
         let backend = HostedGuestVmmBackend {
             state_root: state_root.clone(),
@@ -11352,6 +11383,7 @@ mod tests {
             }),
             nested_kvm: false,
             extra_volumes: Vec::new(),
+            vmm_backend: Default::default(),
         };
         let err = backend
             .try_restore_golden_snapshot(
@@ -11813,6 +11845,7 @@ mod tests {
             disk_rate_limiter: None,
             hotplug_volumes_dir: None,
             host_tailnet_enabled: false,
+            use_wirevm: false,
         };
         let spec = MetalHostedVmSpec {
             engine_root: PathBuf::from("/var/lib/cw-metal-worker/r/0"),
@@ -11962,6 +11995,7 @@ mod tests {
             disk_rate_limiter: None,
             hotplug_volumes_dir: None,
             host_tailnet_enabled: false,
+            use_wirevm: false,
         };
         let state_root = dir.join("state");
         fs::create_dir_all(&state_root).unwrap();
@@ -12321,6 +12355,7 @@ mod tests {
             confidential: None,
             nested_kvm: false,
             extra_volumes: Vec::new(),
+            vmm_backend: Default::default(),
         };
         assert!(should_use_fresh_fast_paths(
             &spec,
@@ -12434,6 +12469,7 @@ mod tests {
                 read_only: false,
                 direct_io: true,
             }],
+            vmm_backend: Default::default(),
         };
         let result = backend
             .try_restore_golden_snapshot(&spec, "claim-1", "tok-d", "tok-e", None, None, None, None)
@@ -12593,6 +12629,7 @@ mod tests {
                 confidential: None,
                 nested_kvm: false,
                 extra_volumes: Vec::new(),
+                vmm_backend: Default::default(),
             };
             let result = backend
                 .try_restore_golden_snapshot(
@@ -13478,6 +13515,46 @@ mod tests {
             .map(|(s, _, _, nested)| (*s, *nested));
         assert_eq!(last_queued, Some((small_disk, false)));
     }
+
+    #[test]
+    fn wirevm_bypasses_ch_fresh_fast_paths() {
+        let mut spec = VmmLaunchSpec {
+            vm_id: "vm-wirevm-test".to_owned(),
+            vm_state_dir: PathBuf::from("/tmp/vm-wirevm-test"),
+            uid_slot: crate::uid_pool::UidSlot {
+                slot_index: 0,
+                uid: 60_000,
+                gid: 60_000,
+            },
+            resources: crate::types::VmResources {
+                vcpus: 2,
+                memory_mib: 1024,
+                disk_gib: 10,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            kernel_path: PathBuf::from("/unused/vmlinux"),
+            disk_path: PathBuf::from("/unused/disk.raw"),
+            snapshot_dir: None,
+            netns_path: None,
+            cgroup_path: None,
+            image_ref: None,
+            restore_generation: None,
+            inline_binding: None,
+            confidential: None,
+            nested_kvm: false,
+            extra_volumes: Vec::new(),
+            vmm_backend: crate::types::VmmBackend::CloudHypervisor,
+        };
+        let volumes_dir = Path::new("/unused/volumes");
+        assert!(should_use_fresh_fast_paths(&spec, true, volumes_dir, false));
+        spec.vmm_backend = crate::types::VmmBackend::Wirevm;
+        assert!(!should_use_fresh_fast_paths(
+            &spec,
+            true,
+            volumes_dir,
+            false
+        ));
+    }
 }
 
 /// Returns `true` iff a launch is eligible for the fresh warm-standby and
@@ -13495,6 +13572,7 @@ fn should_use_fresh_fast_paths(
         && allow_fresh_fast_paths
         && spec.restore_generation.is_none()
         && spec.confidential.is_none()
+        && spec.vmm_backend == crate::types::VmmBackend::CloudHypervisor
         && (spec.extra_volumes.is_empty()
             || crate::hosted_guest_volumes::can_warm_attach_volumes(
                 spec,

@@ -170,6 +170,7 @@ async fn seed_vm_directly(manager: &MetalVmManager, vm_id: &str, vcpus: u32, mem
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("seed VM directly on worker");
@@ -585,6 +586,7 @@ fn confidential_vm_request(vm_id: &str) -> CreateVmRequest {
         confidential: Some(conf),
         nested_kvm: false,
         volumes: Vec::new(),
+        vmm_backend: Default::default(),
     }
 }
 
@@ -723,6 +725,7 @@ async fn two_node_scheduler_spreads_same_org_across_hosts_even_when_peer_has_oth
                 confidential: None,
                 nested_kvm: false,
                 volumes: Vec::new(),
+                vmm_backend: Default::default(),
             })
             .await
             .expect("seed other-org VM on node-a");
@@ -1152,6 +1155,7 @@ async fn spawn_inline_cap_mock_worker(
                         restore_generation: None,
                         confidential: false,
                         nested_kvm: false,
+                        vmm_backend: Default::default(),
                         desired_resources: None,
                         transport_zone: None,
                         direct_udp_endpoint: None,

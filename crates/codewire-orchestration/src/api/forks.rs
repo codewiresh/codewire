@@ -195,6 +195,7 @@ fn build_target_project_spec(
         credentials,
         network: None,
         cache_scope: None,
+        vmm: overrides.and_then(|spec| spec.vmm.clone()),
     };
     target_spec.validate().map_err(|error| {
         coded_owned(

@@ -354,6 +354,9 @@ pub(crate) fn merge_project_spec_defaults(
     if explicit.cache_scope.is_none() {
         explicit.cache_scope = defaults.cache_scope.clone();
     }
+    if explicit.vmm.is_none() {
+        explicit.vmm = defaults.vmm.clone();
+    }
     // Secret sources and provider capability are authority, not convenience
     // defaults. Detection, repository configuration, and presets may fill
     // workload configuration, but only the explicit environment request may
@@ -2327,6 +2330,7 @@ fn build_plain_inserted_environment_with_selection(
         budget_exceeded_at: None,
         desktop_wallpaper: p.body.desktop_wallpaper,
         cache_scope: p.body.cache_scope.clone(),
+        vmm: p.body.project_spec.vmm.clone(),
         volumes: Vec::new(),
         total_running_seconds: row.try_get("total_running_seconds")?,
         created_at: format_time(row.try_get("created_at")?),

@@ -484,6 +484,7 @@ async fn uffd_lazy_wake_launch_mode_enforces_vmm_guardrails() {
         confidential: None,
         nested_kvm: false,
         extra_volumes: Vec::new(),
+        vmm_backend: Default::default(),
     };
     let built =
         CloudHypervisorArgs::build(Path::new("/usr/bin/cloud-hypervisor"), &spec).expect("args");
@@ -528,6 +529,7 @@ async fn uffd_lazy_wake_launch_mode_enforces_vmm_guardrails() {
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("create UFFD lazy wake VM");
@@ -617,6 +619,7 @@ async fn cross_node_http_peer_uffd_wake_fetches_verified_chunks_and_enforces_ten
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect_err("cross-tenant peer wake must be refused");
@@ -657,6 +660,7 @@ async fn cross_node_http_peer_uffd_wake_fetches_verified_chunks_and_enforces_ten
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("same-tenant cross-node UFFD wake");

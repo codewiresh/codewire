@@ -102,6 +102,7 @@ pub fn from_proto(
         credentials,
         network,
         cache_scope: value.cache_scope.filter(|scope| !scope.is_empty()),
+        vmm: value.vmm.filter(|vmm| !vmm.is_empty()),
     };
     spec.validate()?;
     Ok(spec)
@@ -184,6 +185,7 @@ pub fn to_proto(value: project::ProjectSpec) -> proto::ProjectSpec {
         credentials: credentials.into(),
         network: network.into(),
         cache_scope: value.cache_scope,
+        vmm: value.vmm,
         ..Default::default()
     }
 }

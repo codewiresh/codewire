@@ -364,8 +364,13 @@ pub async fn boot_metal_hosted_confidential_vm(
         ..PodPaths::default()
     };
 
-    let (runner, catalog) =
-        init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let (runner, catalog) = init_metal_hosted_runner(
+        &engine_root,
+        &paths,
+        cfg.pre_admitted_runtime.as_ref(),
+        false,
+    )
+    .await?;
 
     let (image_disk, hosted_workspace_init) = if workspace_mode {
         let pod_settings = PodSettings {
@@ -610,6 +615,7 @@ codewire_cw_runtime_catalog_sha256 = \"11111111111111111111111111111111111111111
             disk_rate_limiter: None,
             hotplug_volumes_dir: None,
             host_tailnet_enabled: true,
+            use_wirevm: false,
         };
         let settings =
             build_confidential_hosted_settings(&cfg, "claim-uid-1").expect("confidential settings");

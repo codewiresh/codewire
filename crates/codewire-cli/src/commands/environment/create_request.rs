@@ -246,6 +246,11 @@ pub(crate) fn env_create_request_from_source(
     if let Some(ref scope) = cache_scope {
         codewire_project::validate_opt_in_cache_scope(scope).context("invalid --cache-scope")?;
     }
+    let vmm = trimmed_optional(args.vmm.clone()).map(|v| v.to_ascii_lowercase());
+    if let Some(ref backend) = vmm {
+        codewire_project::validate_vmm_backend(backend).context("invalid --vmm")?;
+        project_spec.vmm = Some(backend.clone());
+    }
     project_spec.validate()?;
     Ok((
         CreateEnvironmentRequest {
@@ -261,6 +266,7 @@ pub(crate) fn env_create_request_from_source(
             max_cost_nano_usd,
             budget_action,
             cache_scope,
+            vmm,
             region: trimmed_optional(args.region.clone()),
             network_access: args.network_access.map(|a| a.as_str().to_owned()),
             allow_spawn: args.allow_spawn,

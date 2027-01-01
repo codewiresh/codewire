@@ -360,6 +360,7 @@ fn cloud_hypervisor_args_enable_direct_io_uring_and_600_mib_limiter_for_block_di
         confidential: None,
         nested_kvm: false,
         extra_volumes: Vec::new(),
+        vmm_backend: Default::default(),
     };
 
     let built =
@@ -442,6 +443,7 @@ fn admission_gate_admits_configured_dm_thin_vg_and_refuses_escapes() {
         confidential: None,
         nested_kvm: false,
         extra_volumes: Vec::new(),
+        vmm_backend: Default::default(),
     };
 
     let io_limits = DiskIoLimits::default();
@@ -550,6 +552,7 @@ async fn manager_provisions_and_cleans_up_dm_thin_lv_with_fallback_when_unconfig
         confidential: None,
         nested_kvm: false,
         volumes: Vec::new(),
+        vmm_backend: Default::default(),
     };
     manager.create_vm(req).await.expect("create dm-thin VM");
     assert!(exec.has_lv("cw-vm-sbx-dmthin-1"));
@@ -582,6 +585,7 @@ async fn manager_provisions_and_cleans_up_dm_thin_lv_with_fallback_when_unconfig
         confidential: None,
         nested_kvm: false,
         volumes: Vec::new(),
+        vmm_backend: Default::default(),
     };
     manager
         .create_vm(fork_req)
@@ -638,6 +642,7 @@ async fn manager_provisions_and_cleans_up_dm_thin_lv_with_fallback_when_unconfig
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("create file-backed fallback VM");

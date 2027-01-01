@@ -330,6 +330,7 @@ impl MetalDriver {
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: codewire_metal_types::types::VmmBackend::CloudHypervisor,
         };
 
         let url = format!("{}/v1/vms", target_ep.base_url.trim_end_matches('/'));

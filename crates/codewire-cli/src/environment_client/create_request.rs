@@ -56,6 +56,7 @@ pub(super) fn proto_create_environment_request(
         max_cost_nano_usd: request.max_cost_nano_usd,
         budget_action: request.budget_action.clone(),
         cache_scope: request.cache_scope.clone(),
+        vmm: request.vmm.clone(),
         tailscale: request
             .tailscale
             .as_ref()
@@ -107,6 +108,7 @@ pub(super) fn create_environment_request_from_proto(
             .budget_action
             .filter(|action| !action.trim().is_empty()),
         cache_scope: value.cache_scope.filter(|scope| !scope.is_empty()),
+        vmm: value.vmm.filter(|vmm| !vmm.is_empty()),
         project_spec,
         expected_profile_revision: value.expected_profile_revision,
         confirm_personal_credentials: value.confirm_personal_credentials,

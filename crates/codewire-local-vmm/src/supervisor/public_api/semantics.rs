@@ -149,6 +149,8 @@ const ENVIRONMENT_FIELDS: &[FieldSemantics] = &[
     field(71, "budget_action", ZERO),
     field(72, "cumulative_cost_nano_usd", ZERO),
     field(73, "budget_exceeded_at", ZERO),
+    // Hosted Metal V2 per-sandbox VMM backend selector (`cloud-hypervisor` or `wirevm`); local VMs report default.
+    field(74, "vmm", ZERO),
 ];
 
 pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[

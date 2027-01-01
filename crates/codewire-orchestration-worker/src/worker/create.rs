@@ -305,6 +305,14 @@ pub fn environment_claim_opts(
     let nested_kvm = env.runtime_profile == RUNTIME_PROFILE_METAL_V2
         && env.isolation_tier != "confidential"
         && env.nested_kvm_enabled;
+    let vmm_backend = if env.runtime_profile == RUNTIME_PROFILE_METAL_V2
+        && env.isolation_tier != "confidential"
+    {
+        codewire_orchestration_core::sandbox::VmmBackend::parse_opt(env.project_spec.vmm.as_deref())
+            .unwrap_or_default()
+    } else {
+        codewire_orchestration_core::sandbox::VmmBackend::CloudHypervisor
+    };
     ClaimOpts {
         environment_id: env_id.to_string(),
         org_id: env.org_id.clone(),
@@ -323,6 +331,7 @@ pub fn environment_claim_opts(
         dedicated_cpu: env.dedicated_cpu,
         nested_kvm,
         image_ref: custom_metal_image_ref,
+        vmm_backend,
         ..Default::default()
     }
 }

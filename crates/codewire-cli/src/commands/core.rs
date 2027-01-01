@@ -946,6 +946,7 @@ pub(crate) fn env_create_request_from_init_args(
         no_docker: false,
         nested_kvm: false,
         isolation: args.isolation.clone(),
+        vmm: None,
         reserved_cpu: false,
         region: None,
         repo_flags: args.repo_flags.clone(),

@@ -380,6 +380,7 @@ async fn worker_blocks_unverified_target_unpause_and_permanently_fences_source_e
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("create source VM");
@@ -611,6 +612,7 @@ async fn transfer_failure_rolls_back_source_and_prepare_failure_cleans_target() 
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("create source vm");
@@ -1025,6 +1027,7 @@ async fn commit_migration_refuses_unpause_when_local_overlay_lags_behind_target_
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("create source");
@@ -1412,6 +1415,7 @@ async fn encrypted_cross_node_stream_migration_end_to_end_and_nonblocking_prepar
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("create source VM");
@@ -1570,6 +1574,7 @@ async fn encrypted_stream_migration_fails_closed_on_missing_or_wrong_key_and_abo
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("create source VM");
@@ -1814,6 +1819,7 @@ async fn nested_kvm_vm_refuses_transfer_and_quiesce_without_killing_or_fencing()
             confidential: None,
             nested_kvm: true,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("create nested_kvm VM");
@@ -1917,6 +1923,7 @@ async fn fenced_epochs_persist_across_worker_restart_and_reject_stale_attest_and
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .unwrap();
@@ -1981,6 +1988,7 @@ async fn fenced_epochs_persist_across_worker_restart_and_reject_stale_attest_and
                 confidential: None,
                 nested_kvm: false,
                 volumes: Vec::new(),
+                vmm_backend: Default::default(),
             })
             .await,
         Err(WorkerError::StaleEpoch {
@@ -2017,6 +2025,7 @@ async fn fenced_epochs_persist_across_worker_restart_and_reject_stale_attest_and
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .unwrap();

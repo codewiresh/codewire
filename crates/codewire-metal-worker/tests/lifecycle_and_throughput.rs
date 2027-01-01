@@ -73,6 +73,7 @@ fn sample_create_req(idx: u32) -> CreateVmRequest {
         confidential: None,
         nested_kvm: false,
         volumes: Vec::new(),
+        vmm_backend: Default::default(),
     }
 }
 

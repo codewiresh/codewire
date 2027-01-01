@@ -128,6 +128,8 @@ pub struct Environment {
     pub desktop_wallpaper: EnvironmentDesktopWallpaper,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vmm: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volumes: Vec<super::volumes::EnvironmentVolumeMountInput>,
     pub total_running_seconds: i32,
@@ -265,6 +267,7 @@ pub(crate) const ENV_SELECT_COLS: &str = concat!(
     e.max_cost_nano_usd, e.budget_action, e.cumulative_cost_nano_usd, e.budget_exceeded_at,
     e.desktop_wallpaper,
     e.cache_scope,
+    e.project_spec->>'vmm' AS vmm,
     e.total_running_seconds,
     e.created_at, e.started_at, e.stopped_at, e.destroyed_at,
     e.protected, e.deletion_requested_at, e.deletion_grace_until,
@@ -509,6 +512,7 @@ pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> 
         ),
         desktop_wallpaper,
         cache_scope: row.try_get("cache_scope")?,
+        vmm: row.try_get("vmm").ok().flatten(),
         volumes: Vec::new(),
         total_running_seconds: row.try_get("total_running_seconds")?,
         created_at: format_time(row.try_get("created_at")?),
@@ -2474,6 +2478,7 @@ mod tests {
             budget_exceeded_at: None,
             desktop_wallpaper: EnvironmentDesktopWallpaper::Anime,
             cache_scope: None,
+            vmm: None,
             volumes: Vec::new(),
             total_running_seconds: 0,
             created_at: "2026-06-12T00:00:00Z".into(),

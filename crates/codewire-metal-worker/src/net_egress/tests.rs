@@ -389,6 +389,7 @@ async fn manager_lifecycle_attaches_resizes_renders_metrics_and_detaches_egress_
         confidential: None,
         nested_kvm: false,
         volumes: Vec::new(),
+        vmm_backend: Default::default(),
     };
     manager.create_vm(create_req).await.unwrap();
 
@@ -545,6 +546,7 @@ async fn live_vm_launch_path_invokes_kernel_tap_attach_resize_stop_restart_and_d
         confidential: None,
         nested_kvm: false,
         volumes: Vec::new(),
+        vmm_backend: Default::default(),
     };
     manager.create_vm(create_req).await.unwrap();
 
@@ -672,6 +674,7 @@ async fn live_vm_launch_path_gates_tc_shaping_when_disabled_and_rolls_back_on_fa
         confidential: None,
         nested_kvm: false,
         volumes: Vec::new(),
+        vmm_backend: Default::default(),
     };
 
     mgr_disabled

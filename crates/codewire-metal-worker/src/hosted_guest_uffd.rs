@@ -381,6 +381,7 @@ mod tests {
             confidential: None,
             nested_kvm: false,
             extra_volumes: Vec::new(),
+            vmm_backend: Default::default(),
         }
     }
 

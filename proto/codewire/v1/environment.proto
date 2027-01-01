@@ -331,6 +331,9 @@ message Environment {
   // When cumulative spend reached max_cost_nano_usd. Absent while within
   // budget or when no spend ceiling is set.
   google.protobuf.Timestamp budget_exceeded_at = 73;
+  // Host VMM backend selected for this Sandbox (`cloud-hypervisor` or
+  // `wirevm`). Empty defaults to `cloud-hypervisor`.
+  string vmm = 74;
 }
 
 // Persistent volume mount specification attached to a Sandbox.
@@ -516,6 +519,9 @@ message CreateEnvironmentRequest {
   // Action taken when cumulative spend reaches max_cost_nano_usd: `stop`
   // (default) or `hibernate`. Requires max_cost_nano_usd when set.
   optional string budget_action = 54;
+  // Optional host VMM backend (`cloud-hypervisor` default or `wirevm`).
+  // Absent inherits `project_spec.vmm` (defaulting to `cloud-hypervisor`).
+  optional string vmm = 55;
 }
 
 // An environment's placement (#3609, #7668). At most one field is set.

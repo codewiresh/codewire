@@ -348,6 +348,7 @@ async fn overlapped_uffd_wake_runs_vmm_spawn_and_manifest_hot_chunk_fetch_concur
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect("overlapped create_vm");
@@ -407,6 +408,7 @@ async fn overlapped_uffd_wake_destroys_spawned_vmm_when_manifest_fetch_fails() {
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect_err("missing snapshot must fail");
@@ -739,6 +741,7 @@ async fn external_uffd_vm_restore_handover_wires_ch_api_and_scm_rights_end_to_en
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await;
 
@@ -900,6 +903,7 @@ async fn confidential_sev_snp_unconditionally_refuses_uffd_lazy_wake_at_every_la
         }),
         nested_kvm: false,
         extra_volumes: Vec::new(),
+        vmm_backend: Default::default(),
     };
     let deny = gate
         .admit(&VmAdmissionRequest::for_launch(
@@ -966,6 +970,7 @@ async fn confidential_sev_snp_unconditionally_refuses_uffd_lazy_wake_at_every_la
             }),
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: Default::default(),
         })
         .await
         .expect_err("manager must refuse confidential UffdLazyWake");

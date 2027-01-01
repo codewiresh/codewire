@@ -5,7 +5,7 @@ use super::*;
 pub(super) fn create_body(
     request: proto::CreateEnvironmentRequest,
 ) -> AppResult<CreateEnvironmentBody> {
-    let project_spec = request
+    let mut project_spec = request
         .project_spec
         .into_option()
         .ok_or_else(|| {
@@ -51,6 +51,37 @@ pub(super) fn create_body(
             )
         })?;
     }
+    if let Some(vmm) = request
+        .vmm
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase)
+    {
+        codewire_project::validate_vmm_backend(&vmm).map_err(|error| {
+            crate::api::environments::coded_owned(
+                axum::http::StatusCode::BAD_REQUEST,
+                "invalid_vmm",
+                error.to_string(),
+            )
+        })?;
+        project_spec.vmm = Some(vmm);
+    }
+    let isolation_tier = match request.isolation_tier.as_known() {
+        Some(proto::IsolationTier::Unspecified) | Some(proto::IsolationTier::Standard) => {
+            String::new()
+        }
+        Some(proto::IsolationTier::Confidential) => "confidential".to_string(),
+        Some(proto::IsolationTier::Gvisor) => "gvisor".to_string(),
+        None => format!("unknown-enum-value-{}", request.isolation_tier.to_i32()),
+    };
+    if project_spec.vmm.as_deref() == Some("wirevm") && isolation_tier == "confidential" {
+        return Err(crate::api::environments::coded(
+            axum::http::StatusCode::BAD_REQUEST,
+            "invalid_vmm",
+            "wirevm backend is not supported with confidential isolation",
+        ));
+    }
     Ok(CreateEnvironmentBody {
         preset_id: request.preset_id,
         name: request.name,
@@ -58,14 +89,7 @@ pub(super) fn create_body(
         idle_stop_seconds: request.idle_stop_seconds,
         idle_suspend_seconds: request.idle_suspend_seconds,
         idle_hibernate_seconds: request.idle_hibernate_seconds,
-        isolation_tier: match request.isolation_tier.as_known() {
-            Some(proto::IsolationTier::Unspecified) | Some(proto::IsolationTier::Standard) => {
-                String::new()
-            }
-            Some(proto::IsolationTier::Confidential) => "confidential".to_string(),
-            Some(proto::IsolationTier::Gvisor) => "gvisor".to_string(),
-            None => format!("unknown-enum-value-{}", request.isolation_tier.to_i32()),
-        },
+        isolation_tier,
         dedicated_cpu: request.dedicated_cpu,
         nested_kvm: request.nested_kvm,
         max_cost_nano_usd: request.max_cost_nano_usd,

@@ -123,6 +123,7 @@ impl MetalVmManager {
             confidential: None,
             nested_kvm: false,
             volumes: Vec::new(),
+            vmm_backend: crate::types::VmmBackend::CloudHypervisor,
         };
 
         let _ = self.create_vm(create_req).await?;
@@ -997,6 +998,7 @@ mod tests {
                 confidential: None,
                 nested_kvm: false,
                 volumes: Vec::new(),
+                vmm_backend: Default::default(),
             })
             .await
             .unwrap();

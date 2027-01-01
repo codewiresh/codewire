@@ -52,6 +52,7 @@ _ENVIRONMENT_DESCRIPTOR_FIELDS = {
     71: "budget_action",
     72: "cumulative_cost_nano_usd",
     73: "budget_exceeded_at",
+    74: "vmm",
 }
 
 _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
@@ -87,6 +88,7 @@ _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
     52: "nested_kvm",
     53: "max_cost_nano_usd",
     54: "budget_action",
+    55: "vmm",
 }
 
 _SOURCE_DESCRIPTOR_FIELDS = {
@@ -152,7 +154,7 @@ _PROJECT_DESCRIPTOR_FIELDS = {
         5: "working_directory", 6: "install_command", 7: "startup_script",
         8: "environment", 9: "agents", 11: "skills",
         12: "application_ports", 13: "resources", 14: "secrets", 18: "credentials",
-        19: "network", 20: "cache_scope",
+        19: "network", 20: "cache_scope", 21: "vmm",
     },
 }
 
@@ -232,6 +234,8 @@ def environment_to_dict(message: Message) -> dict[str, Any]:
         value.pop("region", None)
     if not value.get("cache_scope"):
         value.pop("cache_scope", None)
+    if not value.get("vmm"):
+        value.pop("vmm", None)
     if not value.get("wait_stage"):
         value.pop("wait_stage", None)
     if not value.get("wait_reason"):

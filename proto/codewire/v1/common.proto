@@ -116,4 +116,6 @@ message ProjectSpec {
   // Optional opt-in shared build cache scope (`user`, `shared`, or
   // `shared/<slug>`). Absent keeps the default isolated per-sandbox scope.
   optional string cache_scope = 20;
+  // Optional host VMM backend (`cloud-hypervisor` default or `wirevm`).
+  optional string vmm = 21;
 }

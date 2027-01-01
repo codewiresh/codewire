@@ -340,8 +340,13 @@ pub(super) async fn try_restore_metal_hosted_hibernate(
     };
 
     let t_runner_init = Instant::now();
-    let (runner, catalog) =
-        init_metal_hosted_runner(&engine_root, &paths, cfg.pre_admitted_runtime.as_ref()).await?;
+    let (runner, catalog) = init_metal_hosted_runner(
+        &engine_root,
+        &paths,
+        cfg.pre_admitted_runtime.as_ref(),
+        cfg.use_wirevm,
+    )
+    .await?;
     let runner_init_ms = t_runner_init.elapsed().as_millis();
     let state_disk_path =
         crate::state::state_disk_path(&engine_root, crate::pod_runtime::POD_VM_ID);
