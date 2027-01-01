@@ -1141,15 +1141,30 @@ run_leg() {
   "leg_$name" "$out"
 }
 
-# What a corrupt output in a warm target folder looks like: a truncated or
-# malformed archive or metadata file, or the link that reads one (main run
-# 22374); a broken incremental session or a full disk (22822); a dependency
-# rustc can no longer find or load (E0460-E0464, E0514; main run 22975:
-# "can't find crate for `sqlx`"). A failed leg showing it wipes the target
-# folders its log names, or its own when the log names none, and runs once
-# more in the same job.
+# What a corrupt output in a warm target folder looks like: a compiler ICE,
+# a truncated or malformed archive or metadata file, or the link that reads
+# one (main run 22374); a broken incremental session or a full disk (22822);
+# a dependency rustc can no longer find or load (E0460-E0464, E0514; main run
+# 22975: "can't find crate for `sqlx`"). Patterns are anchored to compiler,
+# linker, and archive diagnostics so ordinary compile/clippy errors or test
+# output mentioning words like "truncated" never wipe warm target caches.
+# A failed leg or check showing it wipes the target folders its log names, or
+# its own when the log names none, and runs once more in the same job.
 # shellcheck disable=SC2016 # The backticks are literal text in the linker message.
-readonly CORRUPT_OUTPUT='malformed archive|truncated|Archive::children failed|invalid metadata|E0786|failed to mmap|linking with `cc` failed|corrupt incremental compilation artifact|could not load dep-graph|required to be available in rlib format|memory map must have a non-zero length|No space left on device|E046[0-4]|E0514|can.t find crate for|extern location for .* does not exist'
+readonly CORRUPT_OUTPUT='error: internal compiler error:|thread .rustc. panicked at|error: the compiler unexpectedly panicked|malformed archive|truncated or malformed archive|truncated archive|file truncated|Archive::children failed|invalid metadata|error\[E0786\]|failed to mmap|error: linking with `cc` failed|corrupt incremental compilation artifact|could not load dep-graph|required to be available in rlib format|memory map must have a non-zero length|No space left on device|error\[E046[0-4]\]|error\[E0514\]|error(\[E0463\])?: can.t find crate for |extern location for .* does not exist'
+
+log_shows_corrupt_output() {
+  # log_shows_corrupt_output LOG: true only when LOG shows a genuine compiler
+  # ICE, corrupt rmeta/rlib/archive, linker failure, or missing warm artifact.
+  # Never match test runner assertion failures ("test result: FAILED"), where
+  # binaries already compiled and ran and test output may contain words like
+  # "truncated" or "No space left on device".
+  local log="$1"
+  if grep -Fq 'test result: FAILED' "$log"; then
+    return 1
+  fi
+  grep -Eq "$CORRUPT_OUTPUT" "$log"
+}
 
 rebuild_corrupt_leg() {
   # rebuild_corrupt_leg NAME OUT LOG: succeeds only when the leg showed a
@@ -1158,7 +1173,7 @@ rebuild_corrupt_leg() {
   # folders beside this one, and a build batch in its own inside its leg's
   # (a batch's folder alone; the leg's own folder with its batches').
   local name="$1" out="$2" log="$3" folders folder
-  grep -Eq "$CORRUPT_OUTPUT" "$log" || return 1
+  log_shows_corrupt_output "$log" || return 1
   folders="$(grep -oE "$work/targets/[A-Za-z0-9_-]+(/batch-[a-z0-9-]+)?" "$log" | sort -u)"
   # A missing crate (E0463 and its kin) names no folder: the leg's own.
   [ -n "$folders" ] || folders="$work/targets/$name $work/targets/${name}_desktop"
@@ -1645,7 +1660,7 @@ checks() {
     fi
     return 0
   fi
-  if ! grep -Eq "$CORRUPT_OUTPUT" "$log"; then
+  if ! log_shows_corrupt_output "$log"; then
     if [ "$started_sccache" = true ] && [ "${BUILD_ONCE_NO_CACHE:-}" != 1 ]; then
       sccache_leg_stats checks
     fi

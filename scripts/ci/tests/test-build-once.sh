@@ -734,7 +734,10 @@ echo "wrapper=${RUSTC_WRAPPER:-none} next=${BUILD_ONCE_HEAVY_NEXT_WRAPPER:-none}
 if [ -e "$CARGO_TARGET_DIR/debug/deps/libbroken.rlib" ]; then
   case "$LEGS_CARGO_MODE" in
     corrupt) echo "rust-lld: error: $CARGO_TARGET_DIR/debug/deps/libbroken.rlib: Archive::children failed: truncated or malformed archive"; exit 101 ;;
+    ice) echo "error: internal compiler error: compiler/rustc_metadata/src/rmeta/decoder.rs:42:0: corrupt rmeta"; exit 101 ;;
     compile) echo "error[E0308]: mismatched types"; exit 101 ;;
+    compile-truncated) echo "error[E0308]: mismatched types"; echo "  --> src/lib.rs:10:5"; echo "   | let truncated = value;"; exit 101 ;;
+    test-failed) echo "test foo::handles_truncated_and_no_space ... FAILED"; echo "No space left on device"; echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured"; exit 101 ;;
     missing) echo "error[E0463]: can't find crate for \`sqlx\`"; exit 101 ;;
   esac
 fi
@@ -915,6 +918,14 @@ grep -q "read a corrupt output in $batch_root/batch-orchestration; it is wiped" 
 if legs_build compile; then fail 'a compile error passed'; fi
 [ "$(wc -l < "$work/legs-state/calls")" -eq 1 ] || fail 'a compile error was rebuilt'
 [ -e "$work/legs-root/build/targets/archive/debug/deps/libbroken.rlib" ] || fail 'a compile error wiped the target folder'
+if legs_build compile-truncated; then fail 'a compile error mentioning truncated passed'; fi
+[ "$(wc -l < "$work/legs-state/calls")" -eq 1 ] || fail 'a compile error mentioning truncated was rebuilt'
+[ -e "$work/legs-root/build/targets/archive/debug/deps/libbroken.rlib" ] || fail 'a compile error mentioning truncated wiped the target folder'
+if legs_build test-failed; then fail 'a test assertion failure passed'; fi
+[ "$(wc -l < "$work/legs-state/calls")" -eq 1 ] || fail 'a test assertion failure was rebuilt'
+[ -e "$work/legs-root/build/targets/archive/debug/deps/libbroken.rlib" ] || fail 'a test assertion failure wiped the target folder'
+legs_build ice || fail "a compiler ICE was not rebuilt: $(cat "$work/legs.log")"
+[ "$(wc -l < "$work/legs-state/calls")" -eq 2 ] || fail 'the ICE leg did not build exactly twice'
 
 # checks runs the Rust checks from src, each in its own target folder, all
 # under one jobserver; marks the folders used; and reruns once after a
@@ -939,7 +950,10 @@ esac
 if [ -e "$broken" ]; then
   case "$CHECKS_MODE" in
     corrupt*) echo "error: $broken: failed to mmap file"; exit 101 ;;
+    ice) echo "thread 'rustc' panicked at compiler/rustc_metadata/src/rmeta/decoder.rs:1:1"; exit 101 ;;
     lint) echo 'error: this could be written more simply'; exit 101 ;;
+    lint-truncated) echo 'error: clippy lint on truncated_payload helper'; exit 101 ;;
+    test-failed) echo "test secret_authority::rejects_malformed_archive ... FAILED"; echo "malformed archive"; echo "test result: FAILED. 0 passed; 1 failed;"; exit 101 ;;
   esac
 fi
 CHECKS
@@ -989,6 +1003,14 @@ grep -q "the Rust checks read a corrupt output in $checks_root/darwin_cw; it is 
 if checks_run lint; then fail 'a failed check passed'; fi
 [ "$(wc -l < "$work/legs-state/checks")" -eq 1 ] || fail 'a failed check was rerun'
 [ -e "$checks_root/clippy/broken" ] || fail 'a failed check wiped its folder'
+if checks_run lint-truncated; then fail 'a clippy error mentioning truncated passed'; fi
+[ "$(wc -l < "$work/legs-state/checks")" -eq 1 ] || fail 'a clippy error mentioning truncated was rerun'
+[ -e "$checks_root/clippy/broken" ] || fail 'a clippy error mentioning truncated wiped its folder'
+if checks_run test-failed; then fail 'a check test assertion failure passed'; fi
+[ "$(wc -l < "$work/legs-state/checks")" -eq 1 ] || fail 'a check test assertion failure was rerun'
+[ -e "$checks_root/clippy/broken" ] || fail 'a check test assertion failure wiped its folder'
+checks_run ice || fail "a compiler ICE in checks was not rerun: $(cat "$work/checks.log")"
+[ "$(wc -l < "$work/legs-state/checks")" -eq 2 ] || fail 'the ICE checks did not run exactly twice'
 
 # On a main push the Rust checks run beside the legs (BUILD_ONCE_CHECKS): at
 # the same time, from the legs' one jobserver, with their own log; a failed

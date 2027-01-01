@@ -1485,11 +1485,15 @@ async fn parallel_adoption_completes_healthy_vms_quickly_despite_wedged_vm() {
     );
     let store = ControlManifestStore::new(&state_root).expect("manifest store");
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let mut mock_servers = Vec::new();
     let healthy_count: u32 = 6;
     let mut expected_adopted = Vec::new();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
 
-    // Spawn 6 healthy VMs whose mock ch.sock takes 80ms each to reply, plus 1
+    // Spawn 6 healthy VMs whose mock ch.sock takes 120ms each to reply, plus 1
     // wedged VM whose mock ch.sock accepts connections and never replies.
     for idx in 0..healthy_count {
         let vm_id = format!("vm-par-{idx:02}");
@@ -1499,16 +1503,23 @@ async fn parallel_adoption_completes_healthy_vms_quickly_despite_wedged_vm() {
         let ch_sock = vm_dir.join("ch.sock");
         let _ = std::fs::remove_file(&ch_sock);
         let listener = UnixListener::bind(&ch_sock).expect("bind healthy ch.sock");
+        let in_flight_srv = Arc::clone(&in_flight);
+        let max_in_flight_srv = Arc::clone(&max_in_flight);
         mock_servers.push(tokio::spawn(async move {
             let body = r#"{"state":"Running","memory_actual_size":268435456}"#;
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
+                let in_flight_conn = Arc::clone(&in_flight_srv);
+                let max_in_flight_conn = Arc::clone(&max_in_flight_srv);
                 tokio::spawn(async move {
                     let mut buf = [0_u8; 1024];
                     let _ = stream.read(&mut buf).await;
-                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let current = in_flight_conn.fetch_add(1, Ordering::AcqRel) + 1;
+                    max_in_flight_conn.fetch_max(current, Ordering::AcqRel);
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    in_flight_conn.fetch_sub(1, Ordering::AcqRel);
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -1713,9 +1724,10 @@ async fn parallel_adoption_completes_healthy_vms_quickly_despite_wedged_vm() {
     let pool = DirectUdpPortPool::new(udp_cfg).expect("udp pool");
     let worker = build_manager(&state_root, Arc::clone(&holder), pool, proxy_cfg);
 
+    let per_vm_timeout = Duration::from_secs(1);
     let started = std::time::Instant::now();
     let report = worker
-        .adopt_from_holder_with_timeout(Duration::from_millis(300))
+        .adopt_from_holder_with_timeout(per_vm_timeout)
         .await
         .expect("parallel adopt_from_holder_with_timeout");
     let elapsed = started.elapsed();
@@ -1723,9 +1735,18 @@ async fn parallel_adoption_completes_healthy_vms_quickly_despite_wedged_vm() {
     assert_eq!(report.adopted_vms, expected_adopted);
     assert_eq!(report.skipped_manifests.len(), 1);
     assert_eq!(report.skipped_manifests[0].0, wedged_id);
+    // Directly prove concurrent fan-out independent of wall-clock jitter on
+    // contended CI shards, and also bound total wall time well below serial
+    // N * per_vm_timeout (7s) with generous CPU-contention headroom.
+    let observed_max_in_flight = max_in_flight.load(Ordering::Acquire);
     assert!(
-        elapsed < Duration::from_millis(1_500),
-        "parallel adoption with 300ms per-VM timeout should complete quickly, took {elapsed:?}"
+        observed_max_in_flight >= 2,
+        "expected parallel adoption to probe healthy VMs concurrently, max_in_flight={observed_max_in_flight}"
+    );
+    let serial_timeout_budget = per_vm_timeout * healthy_count;
+    assert!(
+        elapsed < serial_timeout_budget,
+        "parallel adoption with {per_vm_timeout:?} per-VM timeout should complete well below serial {serial_timeout_budget:?}, took {elapsed:?}"
     );
 
     for vm_id in &expected_adopted {

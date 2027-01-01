@@ -1234,16 +1234,50 @@ mod tests {
         assert!(err.to_string().contains(">="));
     }
 
+    /// Finds `count` contiguous free UDP ports on loopback outside the OS
+    /// ephemeral port range (`32768..=65535`) by binding all `count` sockets
+    /// simultaneously before releasing them. Seeding the scan offset from the
+    /// process ID and an atomic counter keeps parallel test shards disjoint.
+    fn reserve_free_udp_port_range(count: u16) -> (u16, u16) {
+        use std::sync::atomic::{AtomicU16, Ordering};
+
+        const RANGE_START: u16 = 20_000;
+        const RANGE_SPAN: u16 = 11_000; // 20_000..31_000, below Linux/macOS ephemeral ranges
+        static NEXT_OFFSET: AtomicU16 = AtomicU16::new(0);
+
+        let pid_seed = ((std::process::id() % u32::from(RANGE_SPAN)) as u16).wrapping_mul(17);
+        let base_offset = pid_seed
+            .wrapping_add(NEXT_OFFSET.fetch_add(count.saturating_add(1), Ordering::Relaxed))
+            % RANGE_SPAN;
+
+        for step in 0..RANGE_SPAN {
+            let start = RANGE_START + ((base_offset + step) % (RANGE_SPAN - count));
+            let mut probes = Vec::with_capacity(usize::from(count));
+            let mut all_bound = true;
+            for offset in 0..count {
+                match bind_exclusive_udp_at(SocketAddrV4::new(Ipv4Addr::LOCALHOST, start + offset))
+                {
+                    Ok(sock) => probes.push(sock),
+                    Err(_) => {
+                        all_bound = false;
+                        break;
+                    }
+                }
+            }
+            if all_bound {
+                drop(probes);
+                return (start, start + count - 1);
+            }
+        }
+        panic!(
+            "failed to find {count} contiguous free UDP ports in {RANGE_START}..{}",
+            RANGE_START + RANGE_SPAN
+        );
+    }
+
     #[test]
     fn port_pool_allocates_exclusive_sockets_and_releases_on_drop() {
-        // Pick an ephemeral free port range on loopback so parallel tests
-        // cannot collide.
-        let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let base_port = probe.local_addr().unwrap().port();
-        drop(probe);
-        // Ensure base_port + 1 fits in u16 and >= 1024.
-        let start = base_port.clamp(1024, u16::MAX - 2);
-        let end = start + 1;
+        let (start, end) = reserve_free_udp_port_range(2);
 
         let pool = DirectUdpPortPool::new_with_cooldown(
             DirectUdpConfig {
@@ -1292,9 +1326,7 @@ mod tests {
 
     #[test]
     fn port_pool_enforces_reuse_cooldown_before_reallocating_port() {
-        let probe = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = probe.local_addr().unwrap().port().clamp(1024, u16::MAX - 1);
-        drop(probe);
+        let (port, _) = reserve_free_udp_port_range(1);
 
         let pool = DirectUdpPortPool::new_with_cooldown(
             DirectUdpConfig {
