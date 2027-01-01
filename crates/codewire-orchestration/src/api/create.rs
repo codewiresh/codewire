@@ -19,8 +19,8 @@ use sqlx::{PgPool, Row};
 
 use super::ApiState;
 use super::environments::{
-    ENV_SELECT_COLS, ENV_SELECT_JOINS, Environment, OrgQuota, admission_quota, coded, format_time,
-    scan_environment, shutdown_deadline_string,
+    ENV_SELECT_COLS, ENV_SELECT_JOINS, Environment, OrgQuota, coded, format_time, scan_environment,
+    shutdown_deadline_string,
 };
 use crate::confidential_storage::require_confidential_access;
 use crate::egress::confidential_hold;
@@ -28,7 +28,7 @@ use crate::repository_mount::validate_repository_mounts;
 use crate::runtime::Isolation;
 use crate::worker::create::SandboxWorkerCfg;
 
-mod admission_cache;
+pub(crate) mod admission_cache;
 pub(crate) mod environment_name;
 pub mod mesh_admission;
 mod metal_v2;
@@ -1035,23 +1035,25 @@ pub(crate) async fn created_by_request(
     org_id: &str,
     request_id: &str,
 ) -> AppResult<Option<Environment>> {
-    let sql = format!(
-        "SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} \
-         WHERE e.org_id = $1 AND e.create_request_id = $2"
-    );
-    let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-        .bind(org_id)
-        .bind(request_id)
-        .fetch_optional(pool)
-        .await?
-    else {
+    #[derive(sqlx::FromRow)]
+    struct ExistingRequestRow {
+        id: String,
+        created_by: String,
+    }
+    let existing: Option<ExistingRequestRow> = sqlx::query_as(
+        "SELECT id, created_by FROM environments WHERE org_id = $1 AND create_request_id = $2",
+    )
+    .bind(org_id)
+    .bind(request_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(existing) = existing else {
         return Ok(None);
     };
-    let environment = scan_environment(&row)?;
-    if environment.created_by != user.user_id {
+    if existing.created_by != user.user_id {
         return Err(request_id_in_use());
     }
-    Ok(Some(environment))
+    load_api_environment(pool, &existing.id).await
 }
 
 fn request_id_in_use() -> AppError {
@@ -1158,16 +1160,17 @@ async fn insert_environment_with_inline_row(
 
     // Use sharded DB-enforced per-org quota buckets (`OrgLockMode::ShardedBucket`,
     // `organizations FOR SHARE` + `pg_advisory_xact_lock_shared`) for finite-quota
-    // creates without host placement so concurrent creates run in parallel across
-    // 8 bucket rows while strictly guaranteeing `SUM(buckets) <= cap` and falling
-    // back to `OrgLockMode::Update` on small caps, overflow, or tightening.
-    let initial_lock_mode = if p.body.placement_host.is_some() {
-        crate::quota::OrgLockMode::Update
-    } else if p.quota.has_finite_usage_limit(p.env_type, backend) {
-        crate::quota::OrgLockMode::ShardedBucket
-    } else {
-        crate::quota::OrgLockMode::Share
-    };
+    // creates without host placement when `floor(cap / 8)` can admit this create;
+    // small finite caps go straight to `OrgLockMode::Update` without a doomed
+    // sharded attempt and rollback.
+    let initial_lock_mode = crate::quota::select_initial_org_lock_mode(
+        p.quota,
+        p.body.placement_host.is_some(),
+        p.env_type,
+        backend,
+        p.cpu_millicores,
+        p.memory_mb,
+    );
 
     let volume_refs: Vec<&str> = p
         .body
@@ -1208,12 +1211,14 @@ async fn insert_environment_with_inline_row(
                 withheld_credentials,
             }) => Ok((*environment, prefetch, withheld_credentials)),
             Ok(InsertEnvironmentAttempt::RetryWithExclusiveOrgLock) => {
-                let fresh_quota = admission_quota(pool, p.org_id).await?;
+                // `insert_environment_attempt` resolves effective limits from
+                // the freshly locked `org_state` inside the `Update` TX, so no
+                // extra pre-TX `admission_quota` round-trip is needed.
                 match Box::pin(insert_environment_attempt(
                     pool,
                     &p,
                     &project_spec,
-                    fresh_quota,
+                    p.quota,
                     crate::quota::OrgLockMode::Update,
                     direct_warm,
                     metal_v2,
@@ -1287,11 +1292,10 @@ async fn insert_environment_attempt(
         && p.body.network.is_none()
         && p.body.network_policy.is_none()
         && p.body.tailscale.is_none();
-    let candidate_generated_name = p
-        .name
-        .as_deref()
-        .is_none_or(str::is_empty)
-        .then(|| format!("env-{}", generate_short_id()));
+    let explicit_name = p.name.as_deref().filter(|name| !name.is_empty());
+    let candidate_name = explicit_name
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("env-{}", generate_short_id()));
     // Pre-generate the environment ID once so sharded-bucket quota admission
     // locks the exact deterministic bucket row (`codewire_org_quota_bucket(id)`)
     // that the `AFTER INSERT` trigger on `environments` will increment.
@@ -1312,7 +1316,7 @@ async fn insert_environment_attempt(
             p.org_id,
             lock_mode,
             true,
-            candidate_generated_name.as_deref(),
+            Some(candidate_name.as_str()),
             (lock_mode == crate::quota::OrgLockMode::ShardedBucket)
                 .then_some(pregenerated_env_id.as_str()),
         )
@@ -1359,7 +1363,7 @@ async fn insert_environment_attempt(
             Some(&org_state),
             CapacityRequest {
                 credit_enforcement: p.credit_enforcement,
-                quota,
+                quota: org_state.resolve_effective_quota(),
                 env_type: p.env_type,
                 backend,
                 cpu_millicores: p.cpu_millicores,
@@ -1413,7 +1417,6 @@ async fn insert_environment_attempt(
         let combined_result = if candidate_name_locked
             && host_id.is_none()
             && (preset_id.is_none() || p.preset_name.is_some())
-            && let Some(candidate_name) = candidate_generated_name.as_deref()
         {
             if let Some(plan) = direct_warm {
                 let inline_row = inline_warm::build_plain_inline_row_for_insert(
@@ -1441,7 +1444,7 @@ async fn insert_environment_attempt(
                         p,
                         project_spec,
                         preset_id,
-                        candidate_name.to_owned(),
+                        candidate_name.clone(),
                         idle_stop_seconds,
                         idle_suspend_seconds,
                         idle_hibernate_seconds,
@@ -1455,7 +1458,12 @@ async fn insert_environment_attempt(
                             environment,
                             prefetch,
                         } => Some((*environment, prefetch)),
-                        fast_insert::CombinedPlainDirectInsert::NameTaken => None,
+                        fast_insert::CombinedPlainDirectInsert::NameTaken => {
+                            if let Some(requested) = explicit_name {
+                                return Err(environment_name::name_taken(requested));
+                            }
+                            None
+                        }
                     }
                 } else {
                     None
@@ -1484,7 +1492,7 @@ async fn insert_environment_attempt(
                         project_spec,
                         preset_id,
                         &pregenerated_env_id,
-                        candidate_name.to_owned(),
+                        candidate_name.clone(),
                         true,
                         idle_stop_seconds,
                         idle_suspend_seconds,
@@ -1498,7 +1506,12 @@ async fn insert_environment_attempt(
                             environment,
                             prefetch,
                         } => Some((*environment, prefetch)),
-                        fast_insert::CombinedPlainDirectInsert::NameTaken => None,
+                        fast_insert::CombinedPlainDirectInsert::NameTaken => {
+                            if let Some(requested) = explicit_name {
+                                return Err(environment_name::name_taken(requested));
+                            }
+                            None
+                        }
                     }
                 } else {
                     None
@@ -1512,11 +1525,15 @@ async fn insert_environment_attempt(
         if let Some((environment, prefetch)) = combined_result {
             (environment, prefetch, Vec::new())
         } else {
-            let name = if candidate_name_locked
-                && let Some(candidate_name) = candidate_generated_name
-                && !environment_name::in_use_in(&mut transaction, p.org_id, &candidate_name).await?
-            {
-                candidate_name
+            let name = if candidate_name_locked {
+                if !environment_name::in_use_in(&mut transaction, p.org_id, &candidate_name).await?
+                {
+                    candidate_name
+                } else if let Some(requested) = explicit_name {
+                    return Err(environment_name::name_taken(requested));
+                } else {
+                    environment_name::admitted_name(&mut transaction, p.org_id, None).await?
+                }
             } else {
                 environment_name::admitted_name(&mut transaction, p.org_id, p.name.as_deref())
                     .await?
@@ -1826,9 +1843,7 @@ async fn insert_environment_attempt(
                     proj,
                 )
             });
-            if candidate_name_locked
-                && let Some(candidate_name) = candidate_generated_name.as_deref()
-            {
+            if candidate_name_locked {
                 let saved_sources = super::environment_sources::PreparedCreateSources {
                     selection: prepared_sources.selection.clone(),
                     profile_binding: prepared_sources.profile_binding.clone(),
@@ -1841,7 +1856,7 @@ async fn insert_environment_attempt(
                     &admitted_project_spec,
                     preset_id,
                     &pregenerated_env_id,
-                    candidate_name.to_owned(),
+                    candidate_name.clone(),
                     true,
                     idle_stop_seconds,
                     idle_suspend_seconds,
@@ -1859,6 +1874,9 @@ async fn insert_environment_attempt(
                         withheld_credentials,
                     } => (*environment, prefetch, withheld_credentials),
                     fast_insert::CombinedCredentialedMetalInsert::NameTaken => {
+                        if let Some(requested) = explicit_name {
+                            return Err(environment_name::name_taken(requested));
+                        }
                         let name = environment_name::admitted_name(
                             &mut transaction,
                             p.org_id,
@@ -1927,11 +1945,15 @@ async fn insert_environment_attempt(
                 }
             }
         } else {
-            let name = if candidate_name_locked
-                && let Some(candidate_name) = candidate_generated_name
-                && !environment_name::in_use_in(&mut transaction, p.org_id, &candidate_name).await?
-            {
-                candidate_name
+            let name = if candidate_name_locked {
+                if !environment_name::in_use_in(&mut transaction, p.org_id, &candidate_name).await?
+                {
+                    candidate_name
+                } else if let Some(requested) = explicit_name {
+                    return Err(environment_name::name_taken(requested));
+                } else {
+                    environment_name::admitted_name(&mut transaction, p.org_id, None).await?
+                }
             } else {
                 environment_name::admitted_name(&mut transaction, p.org_id, p.name.as_deref())
                     .await?
@@ -3088,6 +3110,7 @@ mod snapshot_disk_database_tests;
 mod tests {
     use super::inline_warm::finish_inline_create_and_load_api_environment;
     use super::*;
+    use crate::api::environments::admission_quota;
     use crate::api::environments::get_org_quota;
 
     #[test]

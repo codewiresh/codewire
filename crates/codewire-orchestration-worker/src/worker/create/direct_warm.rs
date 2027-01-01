@@ -108,8 +108,9 @@ pub use atomic_lease::{
     try_claim_and_lease_direct_slot_in_tx_with_preload,
 };
 pub(super) use tx3::{
-    DeferredMetalInlineBinding, DirectCreateTx3Input, SinglePassCreateTarget,
-    SinglePassCreateTx3Input, commit_direct_create_tx3, commit_single_pass_create_tx3,
+    DeferredMetalInlineBinding, DirectCreateTx3Input, DirectCreateTx3Outcome,
+    InlineInterceptionNotReady, SinglePassCreateTarget, SinglePassCreateTx3Input,
+    commit_direct_create_tx3, commit_single_pass_create_tx3,
 };
 #[cfg(test)]
 use tx3::{DirectCreateCommitEntries, can_fast_path_noop_setup};

@@ -22,6 +22,7 @@ pub(crate) const ORG_ADMISSION_L1_TTL: Duration = Duration::from_secs(5);
 pub(crate) const PRESET_L1_TTL: Duration = Duration::from_secs(10);
 
 const ORG_ADMISSION_L1_MAX_ENTRIES: usize = 2_048;
+const ORG_SELECTOR_L1_MAX_ENTRIES: usize = 2_048;
 const PRESET_L1_MAX_ENTRIES: usize = 512;
 
 #[derive(Clone)]
@@ -30,14 +31,14 @@ struct CachedEntry<T> {
     expires_at: Instant,
 }
 
-pub(crate) struct OrgAdmissionL1Cache {
+pub(super) struct OrgAdmissionL1Cache {
     ttl: Duration,
     max_entries: usize,
     entries: Mutex<HashMap<(String, String), CachedEntry<CreateOrgAdmissionContext>>>,
 }
 
 impl OrgAdmissionL1Cache {
-    pub(crate) fn new(ttl: Duration, max_entries: usize) -> Self {
+    pub(super) fn new(ttl: Duration, max_entries: usize) -> Self {
         Self {
             ttl,
             max_entries: max_entries.max(1),
@@ -45,11 +46,11 @@ impl OrgAdmissionL1Cache {
         }
     }
 
-    pub(crate) fn get(&self, org_id: &str, user_id: &str) -> Option<CreateOrgAdmissionContext> {
+    pub(super) fn get(&self, org_id: &str, user_id: &str) -> Option<CreateOrgAdmissionContext> {
         self.get_at(org_id, user_id, Instant::now())
     }
 
-    pub(crate) fn get_at(
+    pub(super) fn get_at(
         &self,
         org_id: &str,
         user_id: &str,
@@ -67,11 +68,11 @@ impl OrgAdmissionL1Cache {
         }
     }
 
-    pub(crate) fn insert(&self, org_id: &str, user_id: &str, value: CreateOrgAdmissionContext) {
+    pub(super) fn insert(&self, org_id: &str, user_id: &str, value: CreateOrgAdmissionContext) {
         self.insert_at(org_id, user_id, value, Instant::now());
     }
 
-    pub(crate) fn insert_at(
+    pub(super) fn insert_at(
         &self,
         org_id: &str,
         user_id: &str,
@@ -216,7 +217,112 @@ impl PresetL1Cache {
     }
 }
 
-pub(crate) fn global_org_admission_l1_cache() -> Option<&'static OrgAdmissionL1Cache> {
+type OrgSelectorKey = (String, Option<String>, String);
+
+/// Bounded, short-TTL L1 cache mapping `(user_id, api_key_org_scope, selector)`
+/// to resolved `org_id` for `CreateEnvironment` requests that pass an org slug
+/// or empty default selector instead of `org_id`.
+pub(crate) struct OrgSelectorL1Cache {
+    ttl: Duration,
+    max_entries: usize,
+    entries: Mutex<HashMap<OrgSelectorKey, CachedEntry<String>>>,
+}
+
+impl OrgSelectorL1Cache {
+    pub(crate) fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            ttl,
+            max_entries: max_entries.max(1),
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn get(
+        &self,
+        user_id: &str,
+        api_key_org: Option<&str>,
+        selector: &str,
+    ) -> Option<String> {
+        self.get_at(user_id, api_key_org, selector, Instant::now())
+    }
+
+    pub(crate) fn get_at(
+        &self,
+        user_id: &str,
+        api_key_org: Option<&str>,
+        selector: &str,
+        now: Instant,
+    ) -> Option<String> {
+        let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (
+            user_id.to_owned(),
+            api_key_org.map(str::to_owned),
+            selector.to_owned(),
+        );
+        match guard.get(&key) {
+            Some(entry) if now < entry.expires_at => Some(entry.value.clone()),
+            Some(_) => {
+                guard.remove(&key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub(crate) fn insert(
+        &self,
+        user_id: &str,
+        api_key_org: Option<&str>,
+        selector: &str,
+        org_id: String,
+    ) {
+        self.insert_at(user_id, api_key_org, selector, org_id, Instant::now());
+    }
+
+    pub(crate) fn insert_at(
+        &self,
+        user_id: &str,
+        api_key_org: Option<&str>,
+        selector: &str,
+        org_id: String,
+        now: Instant,
+    ) {
+        if self.ttl.is_zero() || org_id.is_empty() {
+            return;
+        }
+        let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.len() >= self.max_entries {
+            guard.retain(|_, entry| now < entry.expires_at);
+            if guard.len() >= self.max_entries {
+                guard.clear();
+            }
+        }
+        guard.insert(
+            (
+                user_id.to_owned(),
+                api_key_org.map(str::to_owned),
+                selector.to_owned(),
+            ),
+            CachedEntry {
+                value: org_id,
+                expires_at: now + self.ttl,
+            },
+        );
+    }
+
+    pub(crate) fn invalidate_org(&self, org_id: &str) {
+        let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.retain(|_, entry| entry.value != org_id);
+    }
+}
+
+pub(crate) fn invalidate_org_selector_cache(org_id: &str) {
+    if let Some(cache) = global_org_selector_l1_cache() {
+        cache.invalidate_org(org_id);
+    }
+}
+
+pub(super) fn global_org_admission_l1_cache() -> Option<&'static OrgAdmissionL1Cache> {
     if cfg!(test) {
         return None;
     }
@@ -224,6 +330,18 @@ pub(crate) fn global_org_admission_l1_cache() -> Option<&'static OrgAdmissionL1C
     Some(CACHE.get_or_init(|| {
         OrgAdmissionL1Cache::new(ORG_ADMISSION_L1_TTL, ORG_ADMISSION_L1_MAX_ENTRIES)
     }))
+}
+
+pub(crate) fn global_org_selector_l1_cache() -> Option<&'static OrgSelectorL1Cache> {
+    if cfg!(test) {
+        return None;
+    }
+    static CACHE: OnceLock<OrgSelectorL1Cache> = OnceLock::new();
+    Some(
+        CACHE.get_or_init(|| {
+            OrgSelectorL1Cache::new(ORG_ADMISSION_L1_TTL, ORG_SELECTOR_L1_MAX_ENTRIES)
+        }),
+    )
 }
 
 pub(crate) fn global_preset_l1_cache() -> Option<&'static PresetL1Cache> {
@@ -355,5 +473,47 @@ mod tests {
         cache.invalidate_preset("preset-2");
         assert!(cache.get_by_id_at("preset-2", t0).is_none());
         assert!(cache.get_by_slug_at("org-1", "go", t0).is_none());
+    }
+
+    #[test]
+    fn org_selector_l1_respects_ttl_tenant_api_key_scope_and_invalidation() {
+        let cache = OrgSelectorL1Cache::new(Duration::from_secs(5), 4);
+        let t0 = Instant::now();
+
+        // Empty resolved org IDs are never cached.
+        cache.insert_at("user-1", None, "acme", String::new(), t0);
+        assert!(cache.get_at("user-1", None, "acme", t0).is_none());
+
+        // Scoped strictly to (user_id, api_key_org, selector).
+        cache.insert_at("user-1", None, "acme", "org-1".to_owned(), t0);
+        cache.insert_at("user-1", Some("org-2"), "", "org-2".to_owned(), t0);
+        assert_eq!(
+            cache.get_at("user-1", None, "acme", t0 + Duration::from_secs(4)),
+            Some("org-1".to_owned())
+        );
+        assert!(cache.get_at("user-2", None, "acme", t0).is_none());
+        assert!(cache.get_at("user-1", Some("org-2"), "acme", t0).is_none());
+        assert_eq!(
+            cache.get_at("user-1", Some("org-2"), "", t0),
+            Some("org-2".to_owned())
+        );
+        assert!(cache.get_at("user-1", None, "", t0).is_none());
+
+        // Expires once TTL elapses.
+        assert!(
+            cache
+                .get_at("user-1", None, "acme", t0 + Duration::from_secs(5))
+                .is_none()
+        );
+
+        // Explicit org invalidation evicts only entries resolving to that org.
+        cache.insert_at("user-1", None, "acme", "org-1".to_owned(), t0);
+        cache.insert_at("user-2", None, "beta", "org-2".to_owned(), t0);
+        cache.invalidate_org("org-1");
+        assert!(cache.get_at("user-1", None, "acme", t0).is_none());
+        assert_eq!(
+            cache.get_at("user-2", None, "beta", t0),
+            Some("org-2".to_owned())
+        );
     }
 }

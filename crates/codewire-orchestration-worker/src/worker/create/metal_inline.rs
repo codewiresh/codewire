@@ -36,8 +36,8 @@ use super::super::workspace_binding::{
     write_binding_with_plain_interception_and_log,
 };
 use super::direct_warm::{
-    DeferredMetalInlineBinding, InlineCreatedAudit, SinglePassCreateTarget,
-    SinglePassCreateTx3Input, commit_single_pass_create_tx3,
+    DeferredMetalInlineBinding, InlineCreatedAudit, InlineInterceptionNotReady,
+    SinglePassCreateTarget, SinglePassCreateTx3Input, commit_single_pass_create_tx3,
 };
 use super::{
     CREATE_MUTATION_STATES, CreateHandover, create_command_cancelled, environment_claim_opts,
@@ -673,22 +673,23 @@ pub async fn try_metal_v2_inline_create(
         None => (false, None, None),
     };
     // Fail closed before transitioning a credentialed intercepted sandbox to
-    // `running`: verify that `EgressService::Admit` actually recorded
-    // `ca_given = true` (proving per-Pod interception CA issuance) and that
-    // the Pod's front door reported every host required by its profile (#8109, #6290).
-    if inline_bound && wants_interception {
+    // `running`: require `daemon_ready`, then fold the `ca_given = true` and
+    // front-door host coverage check into single-statement TX3 so the common
+    // path saves a full Postgres RTT (#8613). If `EgressService::Admit` has not
+    // yet committed or `bound_routes = false`, single-statement TX3 mutates
+    // zero rows and returns `InlineInterceptionNotReady`, falling back to
+    // `verify_inline_interception_and_front_door` before retrying TX3.
+    let require_interception_hosts = if inline_bound && wants_interception {
         anyhow::ensure!(
             daemon_ready,
             "metal-v2 credentialed inline create: daemon did not become ready after interception CA handshake"
         );
-        verify_inline_interception_and_front_door(
-            &ctx.pool,
-            env_id,
-            &claim_uid,
+        Some(needed_inline_front_door_hosts(
             &active_managed_clients_encoded,
-        )
-        .await?;
-    }
+        )?)
+    } else {
+        None
+    };
     let (created_audit_event, created_audit_done) = inline
         .created_audit
         .map(InlineCreatedAudit::into_parts)
@@ -697,8 +698,11 @@ pub async fn try_metal_v2_inline_create(
     // TX3: Atomically store `pod_ip`/`pod_name`, transition `creating -> running`,
     // fold no-op setup completion, mark inline claim done, release org mutation
     // lease, record the `Created` audit event, and return `DirectCreateApiSnapshot`.
-    let committed = commit_single_pass_create_tx3(
+    let committed = commit_metal_inline_tx3_with_interception_fallback(
+        &ctx.pool,
         authority,
+        env_id,
+        &active_managed_clients_encoded,
         SinglePassCreateTx3Input {
             target: SinglePassCreateTarget {
                 namespace: RUNTIME_PROFILE_METAL_V2.to_owned(),
@@ -723,6 +727,7 @@ pub async fn try_metal_v2_inline_create(
             created_audit_event,
             deferred_metal_binding,
             inline_host_key: tx3_inline_host_key,
+            require_interception_hosts,
         },
     )
     .await?;
@@ -1202,11 +1207,83 @@ async fn load_profile_bound_hosts(
     Ok(hosts.into_iter().collect())
 }
 
-/// Pure front-door host coverage check matching `WorkspaceBindingService::front_door_serves_reported`.
-fn missing_inline_front_door_hosts(
+/// Commits single-statement TX3 with the folded interception/front-door check
+/// when `input.require_interception_hosts` is `Some`. If `EgressService::Admit`
+/// has not yet committed `ca_given = true` or front-door hosts, TX3 mutates
+/// zero rows and returns `InlineInterceptionNotReady`; this helper then runs
+/// the polling verifier and retries TX3 once verified.
+pub(super) async fn commit_metal_inline_tx3_with_interception_fallback(
+    pool: &sqlx::PgPool,
+    authority: &ActivityAuthority,
+    env_id: &str,
     managed_credential_clients: &str,
-    report: &crate::egress::front_door_hosts::FrontDoorReport,
-    extra_bound_hosts: &[String],
+    input: SinglePassCreateTx3Input,
+) -> anyhow::Result<super::direct_warm::DirectCreateTx3Outcome> {
+    if input.require_interception_hosts.is_none() {
+        return commit_single_pass_create_tx3(authority, input).await;
+    }
+    let retry_target = SinglePassCreateTarget {
+        namespace: input.target.namespace.clone(),
+        claim_name: input.target.claim_name.clone(),
+        claim_uid: input.target.claim_uid.clone(),
+        pod_name: input.target.pod_name.clone(),
+        pod_uid: input.target.pod_uid.clone(),
+        pod_ip: input.target.pod_ip.clone(),
+        node_name: input.target.node_name.clone(),
+    };
+    let retry_pod_uid = input.target.pod_uid.clone();
+    let retry_prefetched_env = input.prefetched_env.clone();
+    let retry_proven_pod_uid = input.proven_pod_uid.clone();
+    let retry_create_claim_meta = input.create_claim_meta.clone();
+    let retry_gateway_meta = input.gateway_meta.clone();
+    let retry_daemon_ready = input.daemon_ready;
+    let retry_defaults_generation = input.defaults_generation;
+    let retry_daemon_msg_meta = input.daemon_msg_meta.clone();
+    let retry_accepted = input.accepted;
+    let retry_org_mutation_lease_id = input.org_mutation_lease_id.clone();
+    let retry_created_audit_event = input.created_audit_event.clone();
+    let retry_inline_host_key = input.inline_host_key.clone();
+
+    match commit_single_pass_create_tx3(authority, input).await {
+        Ok(committed) => Ok(committed),
+        Err(err) if err.is::<InlineInterceptionNotReady>() => {
+            verify_inline_interception_and_front_door(
+                pool,
+                env_id,
+                &retry_pod_uid,
+                managed_credential_clients,
+            )
+            .await?;
+            commit_single_pass_create_tx3(
+                authority,
+                SinglePassCreateTx3Input {
+                    target: retry_target,
+                    prefetched_env: retry_prefetched_env,
+                    proven_pod_uid: retry_proven_pod_uid,
+                    create_claim_meta: retry_create_claim_meta,
+                    gateway_meta: retry_gateway_meta,
+                    daemon_ready: retry_daemon_ready,
+                    defaults_generation: retry_defaults_generation,
+                    daemon_msg_meta: retry_daemon_msg_meta,
+                    accepted: retry_accepted,
+                    org_mutation_lease_id: retry_org_mutation_lease_id,
+                    created_audit_event: retry_created_audit_event,
+                    deferred_metal_binding: None,
+                    inline_host_key: retry_inline_host_key,
+                    require_interception_hosts: None,
+                },
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Computes the sorted set of built-in front-door host entries (`host:port` or
+/// `*.host:port`) required by `managed_credential_clients` when interception is
+/// enabled, used by both single-statement TX3 and `missing_inline_front_door_hosts`.
+pub(super) fn needed_inline_front_door_hosts(
+    managed_credential_clients: &str,
 ) -> anyhow::Result<Vec<String>> {
     let clients = if managed_credential_clients.is_empty() {
         codewire_access::ManagedCredentialClients::default()
@@ -1217,7 +1294,21 @@ fn missing_inline_front_door_hosts(
     };
     let intercepts = crate::egress::assignment::interception_bindings(true, clients)
         .map_err(|_| anyhow::anyhow!("failed to compute interception bindings"))?;
-    let needed = crate::egress::front_door_hosts::needed(&intercepts);
+    Ok(crate::egress::front_door_hosts::needed(&intercepts)
+        .into_iter()
+        .collect())
+}
+
+/// Pure front-door host coverage check matching `WorkspaceBindingService::front_door_serves_reported`.
+fn missing_inline_front_door_hosts(
+    managed_credential_clients: &str,
+    report: &crate::egress::front_door_hosts::FrontDoorReport,
+    extra_bound_hosts: &[String],
+) -> anyhow::Result<Vec<String>> {
+    let needed: std::collections::BTreeSet<String> =
+        needed_inline_front_door_hosts(managed_credential_clients)?
+            .into_iter()
+            .collect();
     let mut missing = crate::egress::front_door_hosts::missing(&needed, &report.hosts);
     if !report.bound_routes {
         missing.extend(extra_bound_hosts.iter().cloned());

@@ -277,6 +277,7 @@ pub(crate) async fn delete_organization_core(
     org_id: String,
 ) -> AppResult<OrganizationDeletionResponse> {
     let operation = begin_organization_deletion(&state.pool, &user, &org_id).await?;
+    crate::api::create::admission_cache::invalidate_org_selector_cache(&org_id);
     Ok(OrganizationDeletionResponse {
         operation_id: operation.id,
         state: OrganizationDeletionState::Deleting,
@@ -470,6 +471,7 @@ async fn delete_membership_in(
     }
     codewire_server_core::hot_cache::invalidate_api_key_hashes(&disabled_key_hashes).await;
     codewire_server_core::hot_cache::invalidate_org_member(org_id, user_id).await;
+    crate::api::create::admission_cache::invalidate_org_selector_cache(org_id);
     Ok(())
 }
 
@@ -1322,12 +1324,36 @@ pub(crate) async fn list_organizations_core(
 /// The organization of a create that doesn't name it by ID (#3747): `selector`
 /// as an ID or slug, or when empty the caller's only one. An API key sees only
 /// its own organization.
+///
+/// Fronted by a short-TTL in-process L1 cache keyed by
+/// `(user_id, api_key_org_scope, selector)` so repeated creates passing an org
+/// slug or default selector skip `list_memberships`. Never caches errors, and
+/// `TX1` still locks `organizations` and `org_members` atomically so revoked
+/// membership or org deletion fails closed on write.
 pub(crate) async fn resolve_create_organization(
     pool: &sqlx::PgPool,
     user: &AuthUser,
     selector: &str,
 ) -> AppResult<String> {
-    select_create_organization(&list_memberships(pool, user).await?, selector)
+    let trimmed = selector.trim();
+    let api_key_org = user
+        .via_api_key
+        .then_some(user.org_id.as_deref())
+        .flatten()
+        .filter(|org| !org.is_empty());
+    let l1 = crate::api::create::admission_cache::global_org_selector_l1_cache();
+    if let Some(org_id) = l1.and_then(|cache| cache.get(&user.user_id, api_key_org, trimmed))
+        && user.permits_organization(&org_id)
+    {
+        return Ok(org_id);
+    }
+    let org_id = select_create_organization(&list_memberships(pool, user).await?, trimmed)?;
+    if let Some(cache) = l1
+        && user.permits_organization(&org_id)
+    {
+        cache.insert(&user.user_id, api_key_org, trimmed, org_id.clone());
+    }
+    Ok(org_id)
 }
 
 fn select_create_organization(orgs: &[OrgWithRole], selector: &str) -> AppResult<String> {

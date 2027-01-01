@@ -35,15 +35,12 @@ use super::super::start_timing::{
     duration_ms, record_create_milestone, start_profile, with_since_accepted,
 };
 use super::super::workspace_binding::pod_scope_capture;
-use super::direct_warm::{
-    InlineCreatedAudit, SinglePassCreateTarget, SinglePassCreateTx3Input,
-    commit_single_pass_create_tx3,
-};
+use super::direct_warm::{InlineCreatedAudit, SinglePassCreateTarget, SinglePassCreateTx3Input};
 use super::metal_inline::{
     build_metal_inline_binding_spec, commit_credentialed_inline_tx1,
-    inline_daemon_readiness_from_claim, read_metal_daemon_readiness,
+    commit_metal_inline_tx3_with_interception_fallback, inline_daemon_readiness_from_claim,
+    needed_inline_front_door_hosts, read_metal_daemon_readiness,
     release_precommitted_credentialed_inline_tx1, resolve_creator_git_identity,
-    verify_inline_interception_and_front_door,
 };
 use super::{
     CREATE_MUTATION_STATES, CreateHandover, create_command_cancelled, environment_claim_opts,
@@ -443,19 +440,17 @@ pub async fn try_metal_v2_inline_snapshot_restore(
         ),
         None => (false, None, None),
     };
-    if wants_interception {
+    let require_interception_hosts = if wants_interception {
         anyhow::ensure!(
             daemon_ready,
             "metal-v2 credentialed snapshot restore: daemon did not become ready"
         );
-        verify_inline_interception_and_front_door(
-            &ctx.pool,
-            env_id,
-            &claim_uid,
+        Some(needed_inline_front_door_hosts(
             &active_managed_clients_encoded,
-        )
-        .await?;
-    }
+        )?)
+    } else {
+        None
+    };
 
     let (created_audit_event, created_audit_done) = inline
         .created_audit
@@ -463,8 +458,11 @@ pub async fn try_metal_v2_inline_snapshot_restore(
         .unzip();
 
     let tx3_started = Instant::now();
-    let committed = commit_single_pass_create_tx3(
+    let committed = commit_metal_inline_tx3_with_interception_fallback(
+        &ctx.pool,
         authority,
+        env_id,
+        &active_managed_clients_encoded,
         SinglePassCreateTx3Input {
             target: SinglePassCreateTarget {
                 namespace: RUNTIME_PROFILE_METAL_V2.to_owned(),
@@ -475,7 +473,7 @@ pub async fn try_metal_v2_inline_snapshot_restore(
                 pod_ip,
                 node_name: claimed_node_name,
             },
-            prefetched_env: None,
+            prefetched_env: Some(row.clone()),
             proven_pod_uid,
             create_claim_meta: None,
             gateway_meta,
@@ -489,6 +487,7 @@ pub async fn try_metal_v2_inline_snapshot_restore(
             created_audit_event,
             deferred_metal_binding: None,
             inline_host_key,
+            require_interception_hosts,
         },
     )
     .await?;

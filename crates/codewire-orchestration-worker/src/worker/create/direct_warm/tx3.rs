@@ -466,6 +466,22 @@ pub(in super::super) struct SinglePassCreateTarget {
     pub node_name: Option<String>,
 }
 
+/// Returned by single-statement TX3 when the folded fail-closed interception
+/// check (`ca_given = true`, `bound_routes = true`, and
+/// `front_door_hosts @> needed_hosts`) did not yet hold. Zero rows were
+/// mutated; callers fall back to `verify_inline_interception_and_front_door`
+/// before retrying TX3.
+#[derive(Debug)]
+pub(in super::super) struct InlineInterceptionNotReady;
+
+impl std::fmt::Display for InlineInterceptionNotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("inline interception CA trust or front-door hosts not yet ready")
+    }
+}
+
+impl std::error::Error for InlineInterceptionNotReady {}
+
 pub(in super::super) struct SinglePassCreateTx3Input {
     pub target: SinglePassCreateTarget,
     /// When `Some`, executes TX3 as a single atomic SQL statement (combining
@@ -485,6 +501,14 @@ pub(in super::super) struct SinglePassCreateTx3Input {
     pub created_audit_event: Option<crate::audit::Event>,
     pub deferred_metal_binding: Option<DeferredMetalInlineBinding>,
     pub inline_host_key: Option<String>,
+    /// When `Some(needed_hosts)`, atomically requires
+    /// `sandbox_pod_interception_trust.ca_given = true`,
+    /// `sandbox_pod_front_door_hosts.bound_routes = true`, and
+    /// `sandbox_pod_front_door_hosts.hosts @> needed_hosts` inside the
+    /// single-statement TX3 before transitioning `creating -> running`.
+    /// Fails closed with [`InlineInterceptionNotReady`] (mutating zero rows)
+    /// when not yet satisfied.
+    pub require_interception_hosts: Option<Vec<String>>,
 }
 
 pub(in super::super) struct DirectCreateTx3Input {
@@ -522,6 +546,7 @@ struct Tx3CommitRow {
 
 #[derive(sqlx::FromRow)]
 struct Tx3SingleStatementRow {
+    interception_ok: bool,
     authority_ok: bool,
     backend_updated: bool,
     complete_noop_setup: Option<bool>,
@@ -579,6 +604,7 @@ pub(in super::super) async fn commit_direct_create_tx3(
             created_audit_event: input.created_audit_event,
             deferred_metal_binding: None,
             inline_host_key: None,
+            require_interception_hosts: None,
         },
     )
     .await
@@ -706,6 +732,9 @@ pub(in super::super) async fn commit_single_pass_create_tx3(
 ) -> anyhow::Result<DirectCreateTx3Outcome> {
     if input.prefetched_env.is_some() {
         return commit_single_pass_create_tx3_single_statement(authority, input).await;
+    }
+    if input.require_interception_hosts.is_some() {
+        return Err(InlineInterceptionNotReady.into());
     }
     let env_id = authority.environment_id();
     let SinglePassCreateTarget {
@@ -1166,6 +1195,9 @@ async fn commit_single_pass_create_tx3_single_statement(
         .as_ref()
         .and_then(|d| d.host_public_key_openssh.as_deref())
         .or(input.inline_host_key.as_deref());
+    let require_interception = input.require_interception_hosts.is_some();
+    let required_front_door_hosts: &[String] =
+        input.require_interception_hosts.as_deref().unwrap_or(&[]);
 
     let commit_row: Tx3SingleStatementRow = sqlx::query_as(
         r#"WITH sync_cfg AS MATERIALIZED (
@@ -1173,11 +1205,26 @@ async fn commit_single_pass_create_tx3_single_statement(
                           WHEN $33::bool THEN set_config('synchronous_commit', 'off', true)
                       END AS _sync
            ),
+           interception_check AS MATERIALIZED (
+               SELECT (
+                   NOT $43::bool
+                   OR (
+                       COALESCE(t.ca_given, false)
+                       AND COALESCE(f.bound_routes, false)
+                       AND f.hosts IS NOT NULL
+                       AND f.hosts @> $44::text[]
+                   )
+               ) AS ok
+                 FROM (SELECT $6::text AS pod_uid) q
+                 LEFT JOIN sandbox_pod_interception_trust t ON t.pod_uid = q.pod_uid
+                 LEFT JOIN sandbox_pod_front_door_hosts f ON f.pod_uid = q.pod_uid
+           ),
            claim_lock AS MATERIALIZED (
                SELECT workflow_run_id
                  FROM environment_operation_generation_claims
                 WHERE environment_id = $3
                   AND generation = $34
+                  AND EXISTS (SELECT 1 FROM interception_check WHERE ok)
                   FOR SHARE
            ),
            env_lock AS MATERIALIZED (
@@ -1187,6 +1234,7 @@ async fn commit_single_pass_create_tx3_single_statement(
                   AND e.state = 'creating'
                   AND e.desired_state = $36
                   AND e.environment_operation_generation = $34
+                  AND EXISTS (SELECT 1 FROM interception_check WHERE ok)
                   AND (
                       ($35::text IS NULL AND NOT EXISTS (SELECT 1 FROM claim_lock))
                       OR EXISTS (SELECT 1 FROM claim_lock WHERE workflow_run_id = $35)
@@ -1401,7 +1449,8 @@ async fn commit_single_pass_create_tx3_single_statement(
                       e.id
                  FROM env_upd e
            )
-           SELECT EXISTS(SELECT 1 FROM env_lock) AS authority_ok,
+           SELECT (SELECT ok FROM interception_check) AS interception_ok,
+                  EXISTS(SELECT 1 FROM env_lock) AS authority_ok,
                   (u.id IS NOT NULL) AS backend_updated,
                   u.complete_noop_setup,
                   u.setup_phase,
@@ -1492,9 +1541,14 @@ async fn commit_single_pass_create_tx3_single_statement(
             .map(|d| d.managed_credential_clients.as_str()),
     )
     .bind(host_key_to_insert)
+    .bind(require_interception)
+    .bind(required_front_door_hosts)
     .fetch_one(authority.pool())
     .await?;
 
+    if !commit_row.interception_ok {
+        return Err(InlineInterceptionNotReady.into());
+    }
     if !commit_row.authority_ok {
         return Err(super::super::super::activity_authority::AuthorityLost.into());
     }

@@ -1202,6 +1202,7 @@ async fn db_plain_metal_inline_bound_tx3_records_ssh_host_key_and_prunes_release
                     bind_duration_ms: 1,
                 }),
                 inline_host_key: None,
+                require_interception_hosts: None,
             },
         )
         .await?;
@@ -1401,6 +1402,7 @@ async fn db_credentialed_metal_inline_precommit_release_and_tx3_host_key() -> Re
                 created_audit_event: None,
                 deferred_metal_binding: None,
                 inline_host_key: Some(HOST_KEY.to_owned()),
+                require_interception_hosts: None,
             },
         )
         .await?;
@@ -1607,6 +1609,158 @@ async fn db_precommitted_metal_inline_tx1_egress_admission_and_fail_closed_state
             ) == Err(GuestRefusal::NotARunningWorkspace),
             "rolled-back pre-committed TX1 must return NotARunningWorkspace"
         );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// Regression proof (#8613): single-statement TX3 with
+/// `require_interception_hosts` fails closed (leaving `state = 'creating'`)
+/// whenever `ca_given` is false/missing, `bound_routes` is false, or any
+/// required front-door host is absent, and transitions `creating -> running`
+/// atomically in one statement once all three conditions hold.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_single_statement_tx3_interception_guard_fails_closed_until_ready() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        const ENV_INT: &str = "550e8400-e29b-41d4-a716-446655440105";
+        const POD_INT: &str = "44444444-4444-4444-4444-444444444444";
+        const HOST_KEY: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+        let authority = seed_pending_metal_inline_env(&db, ENV_INT).await?;
+        let (locked_env, _) = super::metal_inline::commit_credentialed_inline_tx1(
+            &authority,
+            ENV_INT,
+            "sandbox-int",
+            POD_INT,
+            true,
+            None,
+            std::time::Instant::now(),
+        )
+        .await?;
+
+        let needed = vec![
+            "api.anthropic.com:443".to_owned(),
+            "api.github.com:443".to_owned(),
+        ];
+        let attempt_tx3 = |env: crate::worker::env_data::EnvironmentRow, hosts: Vec<String>| {
+            let authority = authority.clone();
+            async move {
+                super::direct_warm::commit_single_pass_create_tx3(
+                    &authority,
+                    super::direct_warm::SinglePassCreateTx3Input {
+                        target: super::direct_warm::SinglePassCreateTarget {
+                            namespace: crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
+                                .to_owned(),
+                            claim_name: "sandbox-int".to_owned(),
+                            claim_uid: POD_INT.to_owned(),
+                            pod_name: "sandbox-int".to_owned(),
+                            pod_uid: POD_INT.to_owned(),
+                            pod_ip: "100.96.0.44".to_owned(),
+                            node_name: Some("metal-test-node-2".to_owned()),
+                        },
+                        prefetched_env: Some(env),
+                        proven_pod_uid: POD_INT.to_owned(),
+                        create_claim_meta: None,
+                        gateway_meta: None,
+                        daemon_ready: true,
+                        defaults_generation: Some(1),
+                        daemon_msg_meta: None,
+                        accepted: Some(std::time::Duration::from_millis(20)),
+                        org_mutation_lease_id: None,
+                        created_audit_event: None,
+                        deferred_metal_binding: None,
+                        inline_host_key: Some(HOST_KEY.to_owned()),
+                        require_interception_hosts: Some(hosts),
+                    },
+                )
+                .await
+            }
+        };
+
+        let assert_still_creating = || async {
+            let state: String = sqlx::query_scalar("SELECT state FROM environments WHERE id = $1")
+                .bind(ENV_INT)
+                .fetch_one(&db.pool)
+                .await?;
+            ensure!(
+                state == "creating",
+                "expected fail-closed state='creating', got {state}"
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+
+        // 1. Neither trust nor front-door hosts exist -> InlineInterceptionNotReady, zero mutations.
+        let err = match attempt_tx3(locked_env.clone(), needed.clone()).await {
+            Ok(_) => anyhow::bail!("expected InlineInterceptionNotReady when trust missing"),
+            Err(err) => err,
+        };
+        ensure!(
+            err.is::<super::direct_warm::InlineInterceptionNotReady>(),
+            "expected InlineInterceptionNotReady, got {err:#}"
+        );
+        assert_still_creating().await?;
+
+        // 2. ca_given = true, hosts present, but bound_routes = false -> fail closed.
+        sqlx::query(
+            "INSERT INTO sandbox_pod_interception_trust (pod_uid, ca_given) VALUES ($1, true)",
+        )
+        .bind(POD_INT)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO sandbox_pod_front_door_hosts (pod_uid, hosts, bound_routes) \
+             VALUES ($1, $2, false)",
+        )
+        .bind(POD_INT)
+        .bind(&needed)
+        .execute(&db.pool)
+        .await?;
+        let err = match attempt_tx3(locked_env.clone(), needed.clone()).await {
+            Ok(_) => anyhow::bail!("expected InlineInterceptionNotReady when bound_routes=false"),
+            Err(err) => err,
+        };
+        ensure!(err.is::<super::direct_warm::InlineInterceptionNotReady>());
+        assert_still_creating().await?;
+
+        // 3. bound_routes = true, but missing one required host -> fail closed.
+        sqlx::query(
+            "UPDATE sandbox_pod_front_door_hosts \
+                SET hosts = ARRAY['api.anthropic.com:443'], bound_routes = true \
+              WHERE pod_uid = $1",
+        )
+        .bind(POD_INT)
+        .execute(&db.pool)
+        .await?;
+        let err = match attempt_tx3(locked_env.clone(), needed.clone()).await {
+            Ok(_) => anyhow::bail!("expected InlineInterceptionNotReady when host missing"),
+            Err(err) => err,
+        };
+        ensure!(err.is::<super::direct_warm::InlineInterceptionNotReady>());
+        assert_still_creating().await?;
+
+        // 4. All required hosts reported + bound_routes = true + ca_given = true -> commits running!
+        sqlx::query(
+            "UPDATE sandbox_pod_front_door_hosts SET hosts = $2, bound_routes = true \
+              WHERE pod_uid = $1",
+        )
+        .bind(POD_INT)
+        .bind(&[
+            "api.anthropic.com:443".to_owned(),
+            "api.github.com:443".to_owned(),
+            "api.openai.com:443".to_owned(),
+        ])
+        .execute(&db.pool)
+        .await?;
+        let outcome = attempt_tx3(locked_env, needed).await?;
+        ensure!(outcome.handover.setup_completed());
+        let state: String = sqlx::query_scalar("SELECT state FROM environments WHERE id = $1")
+            .bind(ENV_INT)
+            .fetch_one(&db.pool)
+            .await?;
+        ensure!(state == "running", "expected state='running', got {state}");
         Ok(())
     }
     .await;

@@ -13,7 +13,7 @@ pub use admission::{
     check_quota_with_org_state_in, check_sharded_quota_with_org_state_in,
     check_sharded_quota_with_prefetched_bucket_in, lock_active_org_quota_state_in,
     lock_create_owners_and_quota_state_combined_in, lock_org_quota_admission_in,
-    lock_org_quota_advisory_in, sharded_bucket_admits,
+    lock_org_quota_advisory_in, select_initial_org_lock_mode, sharded_bucket_admits,
 };
 
 /// Mirrors `api.OrgEnvironmentUsage`.

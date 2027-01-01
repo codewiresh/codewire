@@ -102,7 +102,7 @@ async fn in_use(
     .await?)
 }
 
-fn name_taken(name: &str) -> AppError {
+pub(crate) fn name_taken(name: &str) -> AppError {
     AppError::Coded {
         status: StatusCode::CONFLICT,
         code: "environment_name_taken",

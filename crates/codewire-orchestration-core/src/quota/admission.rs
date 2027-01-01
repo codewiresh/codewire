@@ -411,6 +411,49 @@ pub struct ShardedQuotaCaps {
     pub max_memory_mb: i64,
 }
 
+/// Selects the initial [`OrgLockMode`] for an environment create before
+/// opening `TX1`.
+///
+/// Finite-quota orgs whose per-bucket floor `floor(cap / 8)` cannot even admit
+/// this single create (for example Free/Starter/small-quota orgs with `cap < 8`)
+/// skip the doomed `ShardedBucket` attempt and go straight to
+/// [`OrgLockMode::Update`], eliminating a wasted transaction, rollback, and
+/// `org_quota_usage_buckets` write lock.
+pub fn select_initial_org_lock_mode(
+    quota: OrgQuota,
+    placed_on_host: bool,
+    env_type: &str,
+    backend: crate::runtime::RuntimeBackend,
+    cpu_millicores: i32,
+    memory_mb: i32,
+) -> OrgLockMode {
+    if placed_on_host {
+        return OrgLockMode::Update;
+    }
+    if !quota.has_finite_usage_limit(env_type, backend) {
+        return OrgLockMode::Share;
+    }
+    let caps = ShardedQuotaCaps {
+        max_total: i64::from(quota.max_concurrent_environments),
+        max_sandbox: i64::from(quota.max_concurrent_sandbox),
+        max_cpu_millicores: i64::from(quota.max_cpu_millicores),
+        max_memory_mb: i64::from(quota.max_memory_mb),
+    };
+    if sharded_bucket_admits(
+        OrgEnvironmentUsage::default(),
+        OrgEnvironmentUsage::default(),
+        caps,
+        env_type,
+        backend,
+        cpu_millicores,
+        memory_mb,
+    ) {
+        OrgLockMode::ShardedBucket
+    } else {
+        OrgLockMode::Update
+    }
+}
+
 /// Pure sharded-bucket admission decision.
 ///
 /// Returns `true` iff, for every finite cap `C` (where `C >= 0`, `-1` means
@@ -2387,6 +2430,88 @@ mod tests {
         assert_eq!(
             events[2].1.get("reason").map(String::as_str),
             Some("plan_sandbox_limit_reached")
+        );
+    }
+
+    #[test]
+    fn select_initial_org_lock_mode_skips_doomed_sharded_bucket_for_small_caps() {
+        // Host placement always takes Update.
+        assert_eq!(
+            select_initial_org_lock_mode(
+                NO_QUOTA,
+                true,
+                "sandbox",
+                RuntimeBackend::Host,
+                2_000,
+                4_096,
+            ),
+            OrgLockMode::Update
+        );
+        // Unlimited org without host placement takes Share.
+        assert_eq!(
+            select_initial_org_lock_mode(
+                NO_QUOTA,
+                false,
+                "sandbox",
+                RuntimeBackend::Kubernetes,
+                2_000,
+                4_096,
+            ),
+            OrgLockMode::Share
+        );
+        // Large finite quota where floor(cap / 8) >= demand takes ShardedBucket.
+        let large_quota = OrgQuota {
+            max_concurrent_environments: 16,
+            max_concurrent_sandbox: 16,
+            max_cpu_millicores: 32_000,
+            max_memory_mb: 65_536,
+        };
+        assert_eq!(
+            select_initial_org_lock_mode(
+                large_quota,
+                false,
+                "sandbox",
+                RuntimeBackend::Kubernetes,
+                2_000,
+                4_096,
+            ),
+            OrgLockMode::ShardedBucket
+        );
+        // Small finite concurrency cap (< 8) skips ShardedBucket and goes straight to Update.
+        let small_count_quota = OrgQuota {
+            max_concurrent_environments: 4,
+            max_concurrent_sandbox: 4,
+            max_cpu_millicores: 32_000,
+            max_memory_mb: 65_536,
+        };
+        assert_eq!(
+            select_initial_org_lock_mode(
+                small_count_quota,
+                false,
+                "sandbox",
+                RuntimeBackend::Kubernetes,
+                2_000,
+                4_096,
+            ),
+            OrgLockMode::Update
+        );
+        // Large count cap but tight CPU cap (floor(12_000 / 8) = 1_500 < 2_000) goes straight to Update.
+        let tight_cpu_quota = OrgQuota {
+            max_concurrent_environments: 16,
+            max_concurrent_sandbox: 16,
+            max_cpu_millicores: 12_000,
+            max_memory_mb: 65_536,
+        };
+        assert_eq!(
+            select_initial_org_lock_mode(
+                tight_cpu_quota,
+                false,
+                "sandbox",
+                RuntimeBackend::Kubernetes,
+                2_000,
+                4_096,
+            ),
+            OrgLockMode::Update
         );
     }
 }
