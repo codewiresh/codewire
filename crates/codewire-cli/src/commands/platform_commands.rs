@@ -2324,16 +2324,12 @@ pub(crate) fn managed_ssh_user_options(content: &str) -> Vec<String> {
 /// wherever it was. Everything else is kept as it was.
 pub(crate) fn place_managed_ssh_section(existing: &str, managed: &str) -> anyhow::Result<String> {
     let rest = remove_managed_ssh_section(existing)?;
-    let rest = rest.trim_start_matches(['\n', '\r']);
-    let mut output = String::with_capacity(managed.len() + rest.len() + 3);
+    let mut output = String::with_capacity(managed.len() + rest.len() + 2);
     output.push_str(managed);
     output.push('\n');
     if !rest.is_empty() {
         output.push('\n');
-        output.push_str(rest);
-        if !rest.ends_with('\n') {
-            output.push('\n');
-        }
+        output.push_str(&rest);
     }
     Ok(output)
 }

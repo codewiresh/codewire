@@ -564,6 +564,50 @@ fn ssh_setup_reruns_unchanged_and_remove_restores_the_user_entries() {
 }
 
 #[test]
+fn ssh_setup_and_remove_preserve_leading_blank_lines_and_line_endings_byte_for_byte() {
+    for (label, original) in [
+        ("single leading LF", "\nHost foo\n  User bar\n"),
+        (
+            "multiple leading CRLF",
+            "\r\n\r\nHost foo\r\n  User bar\r\n",
+        ),
+        ("single blank LF file", "\n"),
+        ("multiple blank LF file", "\n\n\n"),
+        ("single blank CRLF file", "\r\n"),
+        ("no trailing newline", "\nHost foo\n  User bar"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config");
+        fs::write(&config_path, original).unwrap();
+
+        let written = install_test_ssh_config(&config_path, false).unwrap();
+        assert_eq!(written.change, SshConfigChange::Written, "{label}");
+        let configured = fs::read_to_string(&config_path).unwrap();
+        assert_eq!(
+            configured,
+            format!("{CURRENT_MANAGED_SSH_BLOCK}\n\n{original}"),
+            "{label}"
+        );
+
+        let again = install_test_ssh_config(&config_path, false).unwrap();
+        assert_eq!(again.change, SshConfigChange::Unchanged, "{label}");
+        assert_eq!(
+            fs::read_to_string(&config_path).unwrap(),
+            configured,
+            "{label}"
+        );
+
+        let removed = remove_managed_ssh_config(ssh_test_file(&config_path), false).unwrap();
+        assert_eq!(removed.change, SshConfigChange::Removed, "{label}");
+        assert_eq!(
+            fs::read_to_string(&config_path).unwrap(),
+            original,
+            "{label}: round-trip must match original byte-for-byte"
+        );
+    }
+}
+
+#[test]
 fn ssh_setup_creates_a_private_file_and_remove_creates_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let ssh_dir = dir.path().join("home/.ssh");
