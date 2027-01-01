@@ -6,8 +6,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose,
+    BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, Ia5String, IsCa,
+    KeyPair, KeyUsagePurpose, SanType,
 };
 use tempfile::TempDir;
 
@@ -74,8 +74,24 @@ impl SyntheticPki {
         file_tag: &str,
         dns_names: Vec<String>,
     ) -> (PathBuf, PathBuf) {
+        self.client_identity_with_dns_and_uri_sans(file_tag, dns_names, Vec::new())
+    }
+
+    /// A client certificate chain and key this CA issued carrying explicit DNS
+    /// and URI (e.g. SPIFFE) Subject Alternative Names, stored under `file_tag`.
+    pub fn client_identity_with_dns_and_uri_sans(
+        &self,
+        file_tag: &str,
+        dns_names: Vec<String>,
+        uri_sans: Vec<String>,
+    ) -> (PathBuf, PathBuf) {
         let key = KeyPair::generate().expect("synthetic client key");
         let mut leaf = CertificateParams::new(dns_names).expect("synthetic client");
+        for uri in uri_sans {
+            leaf.subject_alt_names.push(SanType::URI(
+                Ia5String::try_from(uri).expect("valid URI SAN"),
+            ));
+        }
         leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         let leaf = leaf
@@ -86,6 +102,48 @@ impl SyntheticPki {
         std::fs::write(&certificate, leaf.pem()).expect("write synthetic client certificate");
         std::fs::write(&key_path, key.serialize_pem()).expect("write synthetic client key");
         (certificate, key_path)
+    }
+
+    /// A combined server+client certificate chain and key this CA issued
+    /// carrying explicit DNS and URI (e.g. SPIFFE) Subject Alternative Names,
+    /// modeling a shared `cw-metal-worker` DaemonSet certificate.
+    pub fn workload_identity_with_dns_and_uri_sans(
+        &self,
+        file_tag: &str,
+        dns_names: Vec<String>,
+        uri_sans: Vec<String>,
+    ) -> (PathBuf, PathBuf) {
+        let key = KeyPair::generate().expect("synthetic workload key");
+        let mut leaf = CertificateParams::new(dns_names).expect("synthetic workload");
+        for uri in uri_sans {
+            leaf.subject_alt_names.push(SanType::URI(
+                Ia5String::try_from(uri).expect("valid URI SAN"),
+            ));
+        }
+        leaf.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        let leaf = leaf
+            .signed_by(&key, &self.ca, &self.ca_key)
+            .expect("synthetic workload certificate");
+        let certificate = self
+            .directory
+            .path()
+            .join(format!("{file_tag}.workload.crt"));
+        let key_path = self
+            .directory
+            .path()
+            .join(format!("{file_tag}.workload.key"));
+        std::fs::write(&certificate, leaf.pem()).expect("write synthetic workload certificate");
+        std::fs::write(&key_path, key.serialize_pem()).expect("write synthetic workload key");
+        (certificate, key_path)
+    }
+
+    /// Path to the primary server certificate PEM written by [`SyntheticPki::new`].
+    pub fn server_cert_path(&self) -> PathBuf {
+        self.directory.path().join("tls.crt")
     }
 
     /// Serve `app` over TLS with this identity on an ephemeral loopback port

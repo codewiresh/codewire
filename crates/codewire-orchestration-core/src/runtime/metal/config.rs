@@ -9,6 +9,9 @@ use zeroize::Zeroize as _;
 
 use crate::sandbox::template::{METAL_V2_ALLOWED_ORG_IDS_ENV, MetalV2OrgGate};
 
+use super::endpoints::{
+    CW_METAL_DISCOVERY_ENDPOINTSLICE_SERVICE_ENV, MetalEndpointSliceDiscoveryConfig,
+};
 use super::tls::MetalTlsConfig;
 
 /// Comma-separated list of `cw-metal-worker` endpoints (`node=http://host:9443`
@@ -60,7 +63,13 @@ pub struct MetalWorkerEndpoint {
 /// Configuration for [`super::MetalDriver`].
 #[derive(Clone)]
 pub struct MetalDriverConfig {
+    /// Static `cw-metal-worker` endpoints (`CW_METAL_WORKER_ENDPOINTS`), or
+    /// optional seed endpoints when `discovery` is enabled.
     pub endpoints: Vec<MetalWorkerEndpoint>,
+    /// Optional single-namespace Kubernetes `EndpointSlice` discovery
+    /// (`CW_METAL_DISCOVERY_ENDPOINTSLICE_SERVICE`). When `None`, `MetalDriver`
+    /// uses static `endpoints` unchanged.
+    pub discovery: Option<MetalEndpointSliceDiscoveryConfig>,
     pub auth_token: String,
     /// Optional golden snapshot ID for `MAP_PRIVATE` CoW forks (`shared=off`).
     pub default_golden_snapshot_id: Option<String>,
@@ -86,7 +95,8 @@ pub struct MetalDriverConfig {
 impl MetalDriverConfig {
     /// Load `MetalDriver` configuration from process environment variables.
     ///
-    /// Returns `Ok(None)` when `CW_METAL_WORKER_ENDPOINTS` is unset or blank so
+    /// Returns `Ok(None)` when both `CW_METAL_WORKER_ENDPOINTS` and
+    /// `CW_METAL_DISCOVERY_ENDPOINTSLICE_SERVICE` are unset or blank so
     /// standard Kubernetes deployments stay strictly dormant and untouched.
     pub fn from_env() -> anyhow::Result<Option<Self>> {
         Self::from_env_lookup(|key| std::env::var(key).ok())
@@ -97,17 +107,25 @@ impl MetalDriverConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let raw_endpoints = match get(CW_METAL_WORKER_ENDPOINTS_ENV) {
-            Some(v) if !v.trim().is_empty() => v,
-            _ => return Ok(None),
+        let raw_endpoints = get(CW_METAL_WORKER_ENDPOINTS_ENV)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let has_discovery =
+            get(CW_METAL_DISCOVERY_ENDPOINTSLICE_SERVICE_ENV).is_some_and(|v| !v.trim().is_empty());
+        if raw_endpoints.is_none() && !has_discovery {
+            return Ok(None);
+        }
+
+        let endpoints = match raw_endpoints {
+            Some(raw) => parse_metal_worker_endpoints(&raw)?,
+            None => Vec::new(),
         };
-        let endpoints = parse_metal_worker_endpoints(&raw_endpoints)?;
         let auth_token = get(CW_METAL_AUTH_TOKEN_ENV)
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
                 anyhow!(
-                    "{CW_METAL_AUTH_TOKEN_ENV} must be set when {CW_METAL_WORKER_ENDPOINTS_ENV} is configured"
+                    "{CW_METAL_AUTH_TOKEN_ENV} must be set when {CW_METAL_WORKER_ENDPOINTS_ENV} or {CW_METAL_DISCOVERY_ENDPOINTSLICE_SERVICE_ENV} is configured"
                 )
             })?;
         let raw_orgs = get(CW_METAL_V2_ALLOWED_ORGS_ENV)
@@ -158,6 +176,12 @@ impl MetalDriverConfig {
                 "{CW_METAL_REQUIRE_TLS_ENV}=true requires CA cert, client cert, and client key"
             );
         }
+        let discovery = MetalEndpointSliceDiscoveryConfig::from_env_lookup(
+            &get,
+            require_tls,
+            tls.is_some(),
+            allow_insecure_http,
+        )?;
         for ep in &endpoints {
             if !ep.base_url.starts_with("https://") {
                 if require_tls || tls.is_some() {
@@ -185,6 +209,7 @@ impl MetalDriverConfig {
         )?;
         Ok(Some(Self {
             endpoints,
+            discovery,
             auth_token,
             default_golden_snapshot_id,
             org_gate,
@@ -331,6 +356,7 @@ impl std::fmt::Debug for MetalDriverConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MetalDriverConfig")
             .field("endpoints", &self.endpoints)
+            .field("discovery", &self.discovery)
             .field("auth_token", &"[REDACTED]")
             .field(
                 "default_golden_snapshot_id",

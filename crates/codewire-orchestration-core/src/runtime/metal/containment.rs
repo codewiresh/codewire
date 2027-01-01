@@ -19,10 +19,13 @@ impl MetalDriver {
         environment_id: &str,
     ) -> anyhow::Result<VmTelemetrySnapshot> {
         let vm_id = self.resolve_vm_id_for_env(environment_id).await;
-        let Some((idx, _)) = self.find_vm(&vm_id).await? else {
-            bail!("metal-v2 VM {vm_id} not found on any configured worker");
+        let Some((node_name, _)) = self.find_vm(&vm_id).await? else {
+            bail!("metal-v2 VM {vm_id} not found on any active worker");
         };
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow::anyhow!("metal-v2 worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/telemetry",
             ep.base_url.trim_end_matches('/')
@@ -46,10 +49,8 @@ impl MetalDriver {
         node_name: &str,
     ) -> anyhow::Result<Vec<VmTelemetrySnapshot>> {
         let ep = self
-            .config
             .endpoints
-            .iter()
-            .find(|ep| ep.node_name == node_name)
+            .get(node_name)
             .ok_or_else(|| anyhow::anyhow!("unknown metal-v2 worker node {node_name:?}"))?;
         let url = format!("{}/v1/telemetry", ep.base_url.trim_end_matches('/'));
         let resp = self
@@ -69,9 +70,11 @@ impl MetalDriver {
     /// worker node, skipping unreachable nodes with a warning so one degraded
     /// worker never blinds telemetry or containment for healthy nodes.
     pub async fn list_all_telemetry(&self) -> Vec<VmTelemetrySnapshot> {
-        let futs = self.config.endpoints.iter().map(|ep| {
-            let node_name = ep.node_name.clone();
-            async move { (node_name, self.list_node_telemetry(&ep.node_name).await) }
+        let active = self.endpoints.all_endpoints();
+        let futs = active.into_iter().map(|ep| async move {
+            let node_name = ep.node_name;
+            let res = self.list_node_telemetry(&node_name).await;
+            (node_name, res)
         });
         let results = futures::future::join_all(futs).await;
         let mut all = Vec::new();
@@ -99,10 +102,13 @@ impl MetalDriver {
         req: ThrottleVmRequest,
     ) -> anyhow::Result<ThrottleVmResponse> {
         let vm_id = self.resolve_vm_id_for_env(environment_id).await;
-        let Some((idx, _)) = self.find_vm(&vm_id).await? else {
-            bail!("metal-v2 VM {vm_id} not found on any configured worker");
+        let Some((node_name, _)) = self.find_vm(&vm_id).await? else {
+            bail!("metal-v2 VM {vm_id} not found on any active worker");
         };
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow::anyhow!("metal-v2 worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/throttle",
             ep.base_url.trim_end_matches('/')
@@ -129,10 +135,13 @@ impl MetalDriver {
         req: QuarantineVmRequest,
     ) -> anyhow::Result<QuarantineVmResponse> {
         let vm_id = self.resolve_vm_id_for_env(environment_id).await;
-        let Some((idx, _)) = self.find_vm(&vm_id).await? else {
-            bail!("metal-v2 VM {vm_id} not found on any configured worker");
+        let Some((node_name, _)) = self.find_vm(&vm_id).await? else {
+            bail!("metal-v2 VM {vm_id} not found on any active worker");
         };
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow::anyhow!("metal-v2 worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/quarantine",
             ep.base_url.trim_end_matches('/')
@@ -161,10 +170,13 @@ impl MetalDriver {
         req: UnquarantineVmRequest,
     ) -> anyhow::Result<QuarantineVmResponse> {
         let vm_id = self.resolve_vm_id_for_env(environment_id).await;
-        let Some((idx, _)) = self.find_vm(&vm_id).await? else {
-            bail!("metal-v2 VM {vm_id} not found on any configured worker");
+        let Some((node_name, _)) = self.find_vm(&vm_id).await? else {
+            bail!("metal-v2 VM {vm_id} not found on any active worker");
         };
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow::anyhow!("metal-v2 worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/unquarantine",
             ep.base_url.trim_end_matches('/')

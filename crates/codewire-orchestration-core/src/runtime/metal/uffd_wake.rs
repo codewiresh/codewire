@@ -157,26 +157,28 @@ impl MetalDriver {
         );
         anyhow::ensure!(!req.dek_hex.trim().is_empty(), "dek_hex must be non-empty");
 
-        let source_idx = match req.source_node_name.as_deref() {
+        let ep = match req.source_node_name.as_deref() {
             Some(name) => self
-                .config
                 .endpoints
-                .iter()
-                .position(|ep| ep.node_name == name)
+                .get(name)
                 .ok_or_else(|| anyhow!("source metal worker node {name:?} not found"))?,
-            None => self
-                .find_snapshot_endpoint(&req.organization_id, &req.snapshot_id)
-                .await?
-                .ok_or_else(|| {
-                    anyhow!(
-                        "snapshot {:?} for org {:?} not found on any metal worker",
-                        req.snapshot_id,
-                        req.organization_id
-                    )
-                })?,
+            None => {
+                let node_name = self
+                    .find_snapshot_endpoint(&req.organization_id, &req.snapshot_id)
+                    .await?
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "snapshot {:?} for org {:?} not found on any metal worker",
+                            req.snapshot_id,
+                            req.organization_id
+                        )
+                    })?;
+                self.endpoints
+                    .get(&node_name)
+                    .ok_or_else(|| anyhow!("source metal worker node {node_name:?} not active"))?
+            }
         };
 
-        let ep = &self.config.endpoints[source_idx];
         let url = format!(
             "{}/v1/snapshots/{}/upload-r2",
             ep.base_url.trim_end_matches('/'),
@@ -205,8 +207,8 @@ impl MetalDriver {
         &self,
         organization_id: &str,
         snapshot_id: &str,
-    ) -> anyhow::Result<Option<usize>> {
-        for (idx, ep) in self.config.endpoints.iter().enumerate() {
+    ) -> anyhow::Result<Option<String>> {
+        for ep in self.endpoints.all_endpoints() {
             let url = format!(
                 "{}/v1/snapshots/{snapshot_id}/manifest",
                 ep.base_url.trim_end_matches('/')
@@ -225,7 +227,7 @@ impl MetalDriver {
             }
             resp.error_for_status()
                 .with_context(|| format!("GET {url} status"))?;
-            return Ok(Some(idx));
+            return Ok(Some(ep.node_name));
         }
         Ok(None)
     }
@@ -264,31 +266,33 @@ impl MetalDriver {
             None => None,
         };
 
-        let source_idx = match &req.source_node_name {
+        let source_ep = match &req.source_node_name {
             Some(name) => Some(
-                self.config
-                    .endpoints
-                    .iter()
-                    .position(|ep| ep.node_name == *name)
+                self.endpoints
+                    .get(name)
                     .ok_or_else(|| anyhow!("source metal worker node {name:?} not found"))?,
             ),
             None => None,
         };
-        let peer_worker_url = match source_idx {
-            Some(idx) => Some(self.config.endpoints[idx].base_url.clone()),
+        let peer_worker_url = match &source_ep {
+            Some(ep) => Some(ep.base_url.clone()),
             None => req.peer_worker_url.clone(),
         };
 
-        let target_idx = match &req.target_node_name {
+        let target_ep = match &req.target_node_name {
             Some(name) => self
-                .config
                 .endpoints
-                .iter()
-                .position(|ep| ep.node_name == *name)
+                .get(name)
                 .ok_or_else(|| anyhow!("target metal worker node {name:?} not found"))?,
-            None => self.pick_target_endpoint_avoiding(source_idx),
+            None => {
+                let target_node = self
+                    .pick_target_node_avoiding(source_ep.as_ref().map(|ep| ep.node_name.as_str()))
+                    .ok_or_else(|| anyhow!("no active metal worker endpoints available"))?;
+                self.endpoints
+                    .get(&target_node)
+                    .ok_or_else(|| anyhow!("target metal worker node {target_node:?} not active"))?
+            }
         };
-        let target_ep = &self.config.endpoints[target_idx];
 
         let vm_id = req
             .claim_name_override
@@ -357,13 +361,13 @@ impl MetalDriver {
             }
         };
 
-        self.register_initial_overlay_route(&record, target_idx)
+        self.register_initial_overlay_route(&record, &target_ep.node_name)
             .await?;
-        self.record_vm_endpoint(&record.vm_id, target_idx);
+        self.record_vm_endpoint(&record.vm_id, &target_ep.node_name);
         self.record_env_vm(&record.environment_id, &record.vm_id);
 
         let uffd_stats = self
-            .fetch_vm_uffd_stats_on(target_idx, &record.vm_id)
+            .fetch_vm_uffd_stats_on(&target_ep.node_name, &record.vm_id)
             .await?
             .ok_or_else(|| {
                 anyhow!(
@@ -390,10 +394,10 @@ impl MetalDriver {
     /// Query live UFFD paging telemetry for `vm_id`, returning `Ok(None)` if
     /// the VM is not backed by an active UFFD lazy-wake session.
     pub async fn vm_uffd_stats(&self, vm_id: &str) -> anyhow::Result<Option<UffdPagerStats>> {
-        let Some((idx, _)) = self.find_vm(vm_id).await? else {
+        let Some((node_name, _)) = self.find_vm(vm_id).await? else {
             return Ok(None);
         };
-        self.fetch_vm_uffd_stats_on(idx, vm_id).await
+        self.fetch_vm_uffd_stats_on(&node_name, vm_id).await
     }
 
     /// Trigger a demand-priority UFFD fault at `guest_offset` for `vm_id`.
@@ -402,11 +406,14 @@ impl MetalDriver {
         vm_id: &str,
         guest_offset: u64,
     ) -> anyhow::Result<DemandFaultResponse> {
-        let (idx, _) = self
+        let (node_name, _) = self
             .find_vm(vm_id)
             .await?
             .ok_or_else(|| anyhow!("metal VM {vm_id} not found for UFFD fault"))?;
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/uffd/fault",
             ep.base_url.trim_end_matches('/')
@@ -428,10 +435,13 @@ impl MetalDriver {
 
     async fn fetch_vm_uffd_stats_on(
         &self,
-        idx: usize,
+        node_name: &str,
         vm_id: &str,
     ) -> anyhow::Result<Option<UffdPagerStats>> {
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/uffd/stats",
             ep.base_url.trim_end_matches('/')
@@ -456,13 +466,17 @@ impl MetalDriver {
         Ok(Some(stats))
     }
 
-    pub(super) fn pick_target_endpoint_avoiding(&self, avoid_idx: Option<usize>) -> usize {
-        let len = self.config.endpoints.len();
-        let candidate = self.pick_endpoint_index();
-        if len > 1 && avoid_idx == Some(candidate) {
-            (candidate + 1) % len
+    pub(super) fn pick_target_node_avoiding(&self, avoid_node: Option<&str>) -> Option<String> {
+        let snap = self.endpoints.snapshot();
+        let len = snap.sorted_nodes.len();
+        if len == 0 {
+            return None;
+        }
+        let candidate_pos = self.pick_tie_break_cursor() % len;
+        if len > 1 && avoid_node == Some(snap.sorted_nodes[candidate_pos].as_str()) {
+            Some(snap.sorted_nodes[(candidate_pos + 1) % len].clone())
         } else {
-            candidate
+            Some(snap.sorted_nodes[candidate_pos].clone())
         }
     }
 }

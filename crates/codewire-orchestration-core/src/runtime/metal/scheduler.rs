@@ -19,6 +19,7 @@ use reqwest::StatusCode;
 use super::MetalDriver;
 use super::MetalTraceExt as _;
 use super::config::MetalDriverConfig;
+use super::endpoints::{EndpointRegistry, EndpointSnapshot, WorkerEndpointState};
 
 /// Short TTL for cached `GET /v1/capacity` snapshots across worker nodes.
 pub(super) const DEFAULT_CAPACITY_CACHE_TTL: Duration = Duration::from_millis(1_500);
@@ -84,12 +85,12 @@ impl NodeSnapshot {
 }
 
 struct SchedulerState {
-    nodes: Vec<NodeSnapshot>,
+    nodes: HashMap<String, NodeSnapshot>,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct ReservationReceipt {
-    idx: usize,
+    node_name: String,
     org_id: String,
     vcpus: u32,
     memory_mib: u32,
@@ -98,6 +99,7 @@ pub(super) struct ReservationReceipt {
 
 /// Multi-node capacity cache and scoring state owned by [`MetalDriver`].
 pub(super) struct MetalScheduler {
+    endpoints: Arc<EndpointRegistry>,
     capacity_ttl: Duration,
     refresh_lock: tokio::sync::Mutex<()>,
     state: Mutex<SchedulerState>,
@@ -105,27 +107,47 @@ pub(super) struct MetalScheduler {
 }
 
 impl MetalScheduler {
-    pub(super) fn new(endpoint_count: usize, capacity_ttl: Duration) -> Self {
-        Self::with_valkey(endpoint_count, capacity_ttl, global_hot_cache().cloned())
+    pub(super) fn new(endpoints: Arc<EndpointRegistry>, capacity_ttl: Duration) -> Self {
+        Self::with_valkey(endpoints, capacity_ttl, global_hot_cache().cloned())
     }
 
     pub(super) fn with_valkey(
-        endpoint_count: usize,
+        endpoints: Arc<EndpointRegistry>,
         capacity_ttl: Duration,
         valkey: Option<Arc<ValkeyHotCache>>,
     ) -> Self {
+        let initial_nodes = endpoints
+            .snapshot()
+            .sorted_nodes
+            .iter()
+            .map(|node| (node.clone(), NodeSnapshot::default()))
+            .collect();
         Self {
+            endpoints,
             capacity_ttl,
             refresh_lock: tokio::sync::Mutex::new(()),
             state: Mutex::new(SchedulerState {
-                nodes: vec![NodeSnapshot::default(); endpoint_count],
+                nodes: initial_nodes,
             }),
             valkey,
         }
     }
 
-    /// Return ordered endpoint indices for placing a VM of `resources` and
-    /// optional `image_ref`. When `require_sev_snp` is `true`, only nodes
+    /// Reconcile per-node capacity state against the active fleet snapshot,
+    /// pruning removed nodes (unless an in-flight create reservation is still
+    /// releasing) while preserving all surviving nodes' `reserved_*` deltas.
+    pub(super) fn reconcile_nodes(&self, active_nodes: &HashMap<String, WorkerEndpointState>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .nodes
+            .retain(|node, slot| active_nodes.contains_key(node) || slot.reserved_vms > 0);
+        for node in active_nodes.keys() {
+            state.nodes.entry(node.clone()).or_default();
+        }
+    }
+
+    /// Return ordered candidate `node_name`s for placing a VM of `resources`
+    /// and optional `image_ref`. When `require_sev_snp` is `true`, only nodes
     /// advertising `sev_snp_capable == true` are eligible and zero fallback to
     /// non-SEV-SNP nodes is permitted (#8399).
     #[allow(clippy::too_many_arguments)]
@@ -139,18 +161,24 @@ impl MetalScheduler {
         nested_kvm: bool,
         require_sev_snp: bool,
         tie_break_cursor: usize,
-    ) -> Vec<usize> {
-        let len = config.endpoints.len();
+    ) -> Vec<String> {
+        let snap = self.endpoints.snapshot();
+        let len = snap.len();
         if len == 0 {
             return Vec::new();
         }
         if len == 1 && !require_sev_snp {
-            return vec![0];
+            return vec![snap.sorted_nodes[0].clone()];
         }
 
         let refreshed_now = self.refresh_if_stale(client, config, false).await;
+        let snap = self.endpoints.snapshot();
+        if snap.is_empty() {
+            return Vec::new();
+        }
 
         let mut ranked = self.score_eligible(
+            &snap,
             org_id,
             resources,
             image_ref,
@@ -160,7 +188,12 @@ impl MetalScheduler {
         );
         if ranked.is_empty() && !refreshed_now {
             self.refresh_if_stale(client, config, true).await;
+            let fresh_snap = self.endpoints.snapshot();
+            if fresh_snap.is_empty() {
+                return Vec::new();
+            }
             ranked = self.score_eligible(
+                &fresh_snap,
                 org_id,
                 resources,
                 image_ref,
@@ -179,41 +212,59 @@ impl MetalScheduler {
             // Fall back to rotated endpoint order so the worker returns the
             // authoritative capacity/connectivity error if every node is full
             // or momentarily failed `/v1/capacity`.
-            let start = tie_break_cursor % len;
-            return (0..len).map(|offset| (start + offset) % len).collect();
+            let latest = self.endpoints.snapshot();
+            let latest_len = latest.len();
+            if latest_len == 0 {
+                return Vec::new();
+            }
+            let start = tie_break_cursor % latest_len;
+            return (0..latest_len)
+                .map(|offset| latest.sorted_nodes[(start + offset) % latest_len].clone())
+                .collect();
         }
 
         ranked
     }
 
-    /// Return `true` when worker `idx` is currently healthy, uncordoned, and
-    /// has capacity for `resources` (without falling back to rotated order).
+    /// Return `true` when worker `node_name` is currently active, healthy,
+    /// uncordoned, and has capacity for `resources` (without falling back to
+    /// rotated order).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn is_node_eligible(
         &self,
         client: &reqwest::Client,
         config: &MetalDriverConfig,
-        idx: usize,
+        node_name: &str,
         org_id: &str,
         resources: VmResources,
         image_ref: Option<&str>,
         nested_kvm: bool,
         require_sev_snp: bool,
     ) -> bool {
-        if idx >= config.endpoints.len() {
+        if !self.endpoints.contains(node_name) {
             return false;
         }
         self.refresh_if_stale(client, config, false).await;
-        self.score_eligible(org_id, resources, image_ref, nested_kvm, require_sev_snp, 0)
-            .contains(&idx)
+        let snap = self.endpoints.snapshot();
+        self.score_eligible(
+            &snap,
+            org_id,
+            resources,
+            image_ref,
+            nested_kvm,
+            require_sev_snp,
+            0,
+        )
+        .iter()
+        .any(|candidate| candidate == node_name)
     }
 
-    /// Returns the cached runtime transport zone for worker `idx`, if present.
-    pub(super) fn cached_transport_zone(&self, idx: usize) -> Option<String> {
+    /// Returns the cached runtime transport zone for worker `node_name`, if present.
+    pub(super) fn cached_transport_zone(&self, node_name: &str) -> Option<String> {
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard
             .nodes
-            .get(idx)
+            .get(node_name)
             .and_then(|node| node.capacity.as_ref())
             .and_then(|cap| cap.transport_zone.as_deref())
             .map(str::trim)
@@ -221,28 +272,28 @@ impl MetalScheduler {
             .map(str::to_owned)
     }
 
-    /// Returns the runtime transport zone for worker `idx`, refreshing
+    /// Returns the runtime transport zone for worker `node_name`, refreshing
     /// `/v1/capacity` once if this node has no cached capacity snapshot yet.
     pub(super) async fn node_transport_zone(
         &self,
         client: &reqwest::Client,
         config: &MetalDriverConfig,
-        idx: usize,
+        node_name: &str,
     ) -> Option<String> {
-        if idx >= config.endpoints.len() {
+        if !self.endpoints.contains(node_name) {
             return None;
         }
         let has_capacity = {
             let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard
                 .nodes
-                .get(idx)
+                .get(node_name)
                 .is_some_and(|node| node.capacity.is_some())
         };
         if !has_capacity {
             self.refresh_if_stale(client, config, false).await;
         }
-        self.cached_transport_zone(idx)
+        self.cached_transport_zone(node_name)
     }
 
     /// Force the next scheduling/eligibility check to refresh `/v1/capacity`
@@ -250,29 +301,29 @@ impl MetalScheduler {
     /// in-flight `reserved_*` deltas across all nodes.
     pub(super) fn invalidate_capacity_cache(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        for slot in &mut state.nodes {
+        for slot in state.nodes.values_mut() {
             slot.last_updated = None;
             slot.unhealthy_until = None;
         }
     }
 
     /// Return cached or concurrently refreshed [`NodeCapacity`] snapshots
-    /// across all reachable workers, avoiding serial per-node scans.
+    /// across all currently active reachable workers, avoiding serial per-node scans.
     pub(super) async fn list_capacities(
         &self,
         client: &reqwest::Client,
         config: &MetalDriverConfig,
     ) -> Vec<NodeCapacity> {
         self.refresh_if_stale(client, config, false).await;
+        let snap = self.endpoints.snapshot();
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state
-            .nodes
+        snap.sorted_nodes
             .iter()
-            .filter_map(|slot| slot.capacity.clone())
+            .filter_map(|node| state.nodes.get(node).and_then(|slot| slot.capacity.clone()))
             .collect()
     }
 
-    /// Return the count of healthy worker nodes currently advertising
+    /// Return the count of healthy active worker nodes currently advertising
     /// `sev_snp_capable == true` (#8399).
     pub(super) async fn sev_snp_host_count(
         &self,
@@ -280,11 +331,13 @@ impl MetalScheduler {
         config: &MetalDriverConfig,
     ) -> u32 {
         self.refresh_if_stale(client, config, false).await;
+        let snap = self.endpoints.snapshot();
         let now = Instant::now();
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = state
-            .nodes
+        let count = snap
+            .sorted_nodes
             .iter()
+            .filter_map(|node| state.nodes.get(node))
             .filter(|snapshot| {
                 !snapshot.unhealthy_until.is_some_and(|until| now < until)
                     && snapshot.capacity.as_ref().is_some_and(|cap| {
@@ -300,39 +353,41 @@ impl MetalScheduler {
     /// per-node so one slow or offline peer never invalidates the fleet or
     /// forces global refreshes, and in-flight `reserved_*` deltas are always
     /// preserved.
-    pub(super) fn apply_pushed_capacity(&self, idx: usize, cap: NodeCapacity) {
+    pub(super) fn apply_pushed_capacity(&self, node_name: &str, cap: NodeCapacity) {
+        if !self.endpoints.contains(node_name) {
+            return;
+        }
         let now = Instant::now();
         let mut publish_to_valkey = None;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(slot) = state.nodes.get_mut(idx) {
-            let in_flight_create = slot.reserved_vms > 0;
-            let stale_after_commit = slot
-                .last_local_commit
-                .is_some_and(|at| now.duration_since(at) < Duration::from_millis(500))
-                && slot.capacity.as_ref().is_some_and(|prev| {
-                    cap.cordoned == prev.cordoned
-                        && cap.disk_pressured == prev.disk_pressured
-                        && cap.active_vms < prev.active_vms
-                });
-            if in_flight_create {
-                match slot.capacity.as_mut() {
-                    Some(prev) => {
-                        prev.cordoned = cap.cordoned;
-                        prev.disk_pressured = cap.disk_pressured;
-                        prev.nvme_used_percent = cap.nvme_used_percent;
-                        prev.nvme_available_bytes = cap.nvme_available_bytes;
-                    }
-                    None => slot.capacity = Some(cap),
+        let slot = state.nodes.entry(node_name.to_owned()).or_default();
+        let in_flight_create = slot.reserved_vms > 0;
+        let stale_after_commit = slot
+            .last_local_commit
+            .is_some_and(|at| now.duration_since(at) < Duration::from_millis(500))
+            && slot.capacity.as_ref().is_some_and(|prev| {
+                cap.cordoned == prev.cordoned
+                    && cap.disk_pressured == prev.disk_pressured
+                    && cap.active_vms < prev.active_vms
+            });
+        if in_flight_create {
+            match slot.capacity.as_mut() {
+                Some(prev) => {
+                    prev.cordoned = cap.cordoned;
+                    prev.disk_pressured = cap.disk_pressured;
+                    prev.nvme_used_percent = cap.nvme_used_percent;
+                    prev.nvme_available_bytes = cap.nvme_available_bytes;
                 }
-            } else if !stale_after_commit {
-                if self.valkey.is_some() && !cap.node_name.is_empty() {
-                    publish_to_valkey = Some(cap.clone());
-                }
-                slot.capacity = Some(cap);
+                None => slot.capacity = Some(cap),
             }
-            slot.last_updated = Some(now);
-            slot.unhealthy_until = None;
+        } else if !stale_after_commit {
+            if self.valkey.is_some() && !cap.node_name.is_empty() {
+                publish_to_valkey = Some(cap.clone());
+            }
+            slot.capacity = Some(cap);
         }
+        slot.last_updated = Some(now);
+        slot.unhealthy_until = None;
         drop(state);
         if let (Some(valkey), Some(cap)) = (self.valkey.as_ref(), publish_to_valkey) {
             valkey.spawn_set_json(
@@ -343,30 +398,30 @@ impl MetalScheduler {
         }
     }
 
-    /// Return whether worker node `idx` explicitly advertises
+    /// Return whether worker node `node_name` explicitly advertises
     /// `inline_async_access == true` in its latest capacity snapshot. Serves
-    /// directly from memory when pushed/cached capacity for `idx` is fresh,
-    /// avoiding a synchronous `GET /v1/capacity` round-trip on create (#8837).
+    /// directly from memory when pushed/cached capacity for `node_name` is
+    /// fresh, avoiding a synchronous `GET /v1/capacity` round-trip on create (#8837).
     pub(super) async fn node_supports_inline_async_access(
         &self,
         client: &reqwest::Client,
         config: &MetalDriverConfig,
-        idx: usize,
+        node_name: &str,
     ) -> bool {
-        if !self.is_node_fresh(idx) {
+        if !self.is_node_fresh(node_name) {
             self.refresh_if_stale(client, config, false).await;
         }
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state
             .nodes
-            .get(idx)
+            .get(node_name)
             .and_then(|snapshot| snapshot.capacity.as_ref())
             .is_some_and(|cap| cap.inline_async_access)
     }
 
-    fn is_node_fresh(&self, idx: usize) -> bool {
+    fn is_node_fresh(&self, node_name: &str) -> bool {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.nodes.get(idx).is_some_and(|slot| {
+        state.nodes.get(node_name).is_some_and(|slot| {
             slot.capacity.is_some()
                 && slot
                     .last_updated
@@ -374,18 +429,28 @@ impl MetalScheduler {
         })
     }
 
-    fn stale_node_indices(&self, now: Instant, force: bool) -> Vec<usize> {
+    fn stale_nodes(
+        &self,
+        snap: &EndpointSnapshot,
+        now: Instant,
+        force: bool,
+    ) -> Vec<super::config::MetalWorkerEndpoint> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if force {
-            return (0..state.nodes.len()).collect();
+            return snap.endpoints();
         }
-        state
-            .nodes
+        snap.sorted_nodes
             .iter()
-            .enumerate()
-            .filter_map(|(idx, slot)| {
-                (!slot.is_fresh(now, self.capacity_ttl) && !slot.is_in_unhealthy_cooldown(now))
-                    .then_some(idx)
+            .filter_map(|node_name| {
+                let ep = snap.get(node_name)?;
+                let is_stale = match state.nodes.get(node_name) {
+                    Some(slot) => {
+                        !slot.is_fresh(now, self.capacity_ttl)
+                            && !slot.is_in_unhealthy_cooldown(now)
+                    }
+                    None => true,
+                };
+                is_stale.then(|| ep.clone())
             })
             .collect()
     }
@@ -396,28 +461,29 @@ impl MetalScheduler {
         config: &MetalDriverConfig,
         force: bool,
     ) -> bool {
-        if self.stale_node_indices(Instant::now(), force).is_empty() {
+        let snap = self.endpoints.snapshot();
+        if self.stale_nodes(&snap, Instant::now(), force).is_empty() {
             return false;
         }
         let _guard = self.refresh_lock.lock().await;
-        let stale_indices = self.stale_node_indices(Instant::now(), force);
-        if stale_indices.is_empty() {
+        let snap = self.endpoints.snapshot();
+        let stale_endpoints = self.stale_nodes(&snap, Instant::now(), force);
+        if stale_endpoints.is_empty() {
             return false;
         }
 
-        let mut cached_by_pos: Vec<Option<NodeCapacity>> = vec![None; stale_indices.len()];
+        let mut cached_by_pos: Vec<Option<NodeCapacity>> = vec![None; stale_endpoints.len()];
         if !force && let Some(valkey) = self.valkey.as_ref() {
-            let keys: Vec<String> = stale_indices
+            let keys: Vec<String> = stale_endpoints
                 .iter()
-                .map(|&idx| metal_capacity_key(&config.endpoints[idx].node_name))
+                .map(|ep| metal_capacity_key(&ep.node_name))
                 .collect();
             let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
             if let Some(raw_values) = valkey.mget_raw(NS_METAL_CAPACITY, &refs).await {
                 for (pos, raw) in raw_values.into_iter().enumerate() {
-                    let idx = stale_indices[pos];
                     if let Some(json) = raw
                         && let Ok(cap) = serde_json::from_str::<NodeCapacity>(&json)
-                        && cap.node_name == config.endpoints[idx].node_name
+                        && cap.node_name == stale_endpoints[pos].node_name
                     {
                         cached_by_pos[pos] = Some(cap);
                     }
@@ -427,46 +493,48 @@ impl MetalScheduler {
 
         let probe_timeout = config.request_timeout.min(CAPACITY_PROBE_TIMEOUT);
         let auth_token = config.auth_token.as_str();
-        let fetches = stale_indices
+        let fetches = stale_endpoints
             .iter()
-            .copied()
             .enumerate()
             .filter(|(pos, _)| cached_by_pos[*pos].is_none())
-            .map(|(_, idx)| {
-                let ep = &config.endpoints[idx];
+            .map(|(_, ep)| {
+                let node_name = ep.node_name.clone();
+                let url = format!("{}/v1/capacity", ep.base_url.trim_end_matches('/'));
                 async move {
-                    let url = format!("{}/v1/capacity", ep.base_url.trim_end_matches('/'));
                     let result = fetch_node_capacity(client, &url, auth_token, probe_timeout).await;
-                    (idx, result)
+                    (node_name, result)
                 }
             });
         let probe_results = join_all(fetches).await;
 
+        let latest_snap = self.endpoints.snapshot();
         let now = Instant::now();
         let mut to_publish: Vec<(String, NodeCapacity)> = Vec::new();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         for (pos, cached_cap) in cached_by_pos.into_iter().enumerate() {
-            let idx = stale_indices[pos];
+            let node_name = &stale_endpoints[pos].node_name;
             if let Some(cap) = cached_cap
-                && let Some(slot) = state.nodes.get_mut(idx)
+                && latest_snap.contains(node_name)
             {
+                let slot = state.nodes.entry(node_name.clone()).or_default();
                 apply_refreshed_capacity(slot, cap, now);
             }
         }
-        for (idx, result) in probe_results {
-            let Some(slot) = state.nodes.get_mut(idx) else {
+        for (node_name, result) in probe_results {
+            if !latest_snap.contains(&node_name) {
                 continue;
-            };
+            }
+            let slot = state.nodes.entry(node_name.clone()).or_default();
             match result {
                 Ok(cap) => {
                     if self.valkey.is_some() && slot.reserved_vms == 0 {
-                        to_publish.push((config.endpoints[idx].node_name.clone(), cap.clone()));
+                        to_publish.push((node_name, cap.clone()));
                     }
                     apply_refreshed_capacity(slot, cap, now);
                 }
                 Err(err) => {
                     tracing::warn!(
-                        node = %config.endpoints[idx].node_name,
+                        node = %node_name,
                         error = %err,
                         "metal worker /v1/capacity poll failed"
                     );
@@ -491,26 +559,31 @@ impl MetalScheduler {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn score_eligible(
         &self,
+        snap: &EndpointSnapshot,
         org_id: &str,
         resources: VmResources,
         image_ref: Option<&str>,
         nested_kvm: bool,
         require_sev_snp: bool,
         tie_break_cursor: usize,
-    ) -> Vec<usize> {
+    ) -> Vec<String> {
         let now = Instant::now();
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let len = state.nodes.len();
+        let len = snap.sorted_nodes.len();
         if len == 0 {
             return Vec::new();
         }
         let start = tie_break_cursor % len;
 
-        let mut scored: Vec<(CandidateScore, usize)> = Vec::with_capacity(len);
+        let mut scored: Vec<(CandidateScore, String)> = Vec::with_capacity(len);
 
-        for (idx, snapshot) in state.nodes.iter().enumerate() {
+        for (pos, node_name) in snap.sorted_nodes.iter().enumerate() {
+            let Some(snapshot) = state.nodes.get(node_name) else {
+                continue;
+            };
             if snapshot.unhealthy_until.is_some_and(|until| now < until) {
                 continue;
             }
@@ -593,8 +666,8 @@ impl MetalScheduler {
                 (headroom_bps, free_memory_mib, free_vcpus)
             };
             // Reverse distance from rotating cursor so ties spread evenly
-            // rather than pinning to node 0.
-            let rotation_rank = len - ((idx + len - start) % len);
+            // rather than pinning to the first sorted node.
+            let rotation_rank = len - ((pos + len - start) % len);
 
             scored.push((
                 CandidateScore {
@@ -605,17 +678,17 @@ impl MetalScheduler {
                     fit_vcpu_rank,
                     rotation_rank,
                 },
-                idx,
+                node_name.clone(),
             ));
         }
 
         scored.sort_by_key(|a| std::cmp::Reverse(a.0));
-        scored.into_iter().map(|(_, idx)| idx).collect()
+        scored.into_iter().map(|(_, node_name)| node_name).collect()
     }
 
     pub(super) fn reserve(
         &self,
-        idx: usize,
+        node_name: &str,
         org_id: &str,
         resources: VmResources,
         image_ref: Option<&str>,
@@ -625,40 +698,39 @@ impl MetalScheduler {
         let reserved_memory_mib = vm_proportional_memory_footprint_mib(resources.memory_mib);
         let mut warm_slot_idx = None;
         let mut charged_memory_mib = reserved_memory_mib;
-        if let Some(slot) = state.nodes.get_mut(idx) {
-            slot.reserved_vcpus = slot.reserved_vcpus.saturating_add(resources.vcpus);
-            slot.reserved_vms = slot.reserved_vms.saturating_add(1);
-            let org_reserved = slot
-                .reserved_vms_by_org
-                .entry(org_id.to_owned())
-                .or_insert(0);
-            *org_reserved = org_reserved.saturating_add(1);
-            if let Some(cap) = slot.capacity.as_mut()
-                && let Some((pos, hint)) = cap
-                    .warm_pool
-                    .iter_mut()
-                    .enumerate()
-                    .find(|(_, h)| warm_slot_matches(h, resources, image_ref, nested_kvm))
-            {
-                hint.ready_count = hint.ready_count.saturating_sub(1);
-                warm_slot_idx = Some(pos);
-                // CoW-aware workers account each idle standby only for its
-                // `warm_pool_slot_memory_mib` working set inside
-                // `cap.used_memory_mib`; promoting it to an active VM charges
-                // the remaining nominal delta (`required - slot_idle`). Legacy
-                // workers omit `warm_pool_slot_memory_mib` and already include
-                // 100% nominal RAM in `cap.used_memory_mib`.
-                charged_memory_mib = match cap.warm_pool_slot_memory_mib {
-                    Some(slot_mib) => {
-                        reserved_memory_mib.saturating_sub(slot_mib.min(reserved_memory_mib))
-                    }
-                    None => 0,
-                };
-            }
-            slot.reserved_memory_mib = slot.reserved_memory_mib.saturating_add(charged_memory_mib);
+        let slot = state.nodes.entry(node_name.to_owned()).or_default();
+        slot.reserved_vcpus = slot.reserved_vcpus.saturating_add(resources.vcpus);
+        slot.reserved_vms = slot.reserved_vms.saturating_add(1);
+        let org_reserved = slot
+            .reserved_vms_by_org
+            .entry(org_id.to_owned())
+            .or_insert(0);
+        *org_reserved = org_reserved.saturating_add(1);
+        if let Some(cap) = slot.capacity.as_mut()
+            && let Some((pos, hint)) = cap
+                .warm_pool
+                .iter_mut()
+                .enumerate()
+                .find(|(_, h)| warm_slot_matches(h, resources, image_ref, nested_kvm))
+        {
+            hint.ready_count = hint.ready_count.saturating_sub(1);
+            warm_slot_idx = Some(pos);
+            // CoW-aware workers account each idle standby only for its
+            // `warm_pool_slot_memory_mib` working set inside
+            // `cap.used_memory_mib`; promoting it to an active VM charges
+            // the remaining nominal delta (`required - slot_idle`). Legacy
+            // workers omit `warm_pool_slot_memory_mib` and already include
+            // 100% nominal RAM in `cap.used_memory_mib`.
+            charged_memory_mib = match cap.warm_pool_slot_memory_mib {
+                Some(slot_mib) => {
+                    reserved_memory_mib.saturating_sub(slot_mib.min(reserved_memory_mib))
+                }
+                None => 0,
+            };
         }
+        slot.reserved_memory_mib = slot.reserved_memory_mib.saturating_add(charged_memory_mib);
         ReservationReceipt {
-            idx,
+            node_name: node_name.to_owned(),
             org_id: org_id.to_owned(),
             vcpus: resources.vcpus,
             memory_mib: charged_memory_mib,
@@ -672,7 +744,7 @@ impl MetalScheduler {
     /// from `/v1/capacity/watch` replace `capacity` cleanly without double-counting.
     pub(super) fn commit_reservation(&self, receipt: ReservationReceipt) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(slot) = state.nodes.get_mut(receipt.idx) {
+        if let Some(slot) = state.nodes.get_mut(&receipt.node_name) {
             slot.reserved_vcpus = slot.reserved_vcpus.saturating_sub(receipt.vcpus);
             slot.reserved_memory_mib = slot.reserved_memory_mib.saturating_sub(receipt.memory_mib);
             slot.reserved_vms = slot.reserved_vms.saturating_sub(1);
@@ -694,7 +766,7 @@ impl MetalScheduler {
 
     pub(super) fn release_reservation(&self, receipt: ReservationReceipt) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(slot) = state.nodes.get_mut(receipt.idx) {
+        if let Some(slot) = state.nodes.get_mut(&receipt.node_name) {
             slot.reserved_vcpus = slot.reserved_vcpus.saturating_sub(receipt.vcpus);
             slot.reserved_memory_mib = slot.reserved_memory_mib.saturating_sub(receipt.memory_mib);
             slot.reserved_vms = slot.reserved_vms.saturating_sub(1);
@@ -713,10 +785,10 @@ impl MetalScheduler {
         }
     }
 
-    pub(super) fn mark_node_degraded(&self, idx: usize) {
+    pub(super) fn mark_node_degraded(&self, node_name: &str) {
         let mut evicted_node = None;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(slot) = state.nodes.get_mut(idx) {
+        if let Some(slot) = state.nodes.get_mut(node_name) {
             if let Some(cap) = slot.capacity.take()
                 && !cap.node_name.is_empty()
             {
@@ -855,7 +927,7 @@ fn image_refs_match(a: &str, b: &str) -> bool {
 
 pub(super) enum CreateVmAttemptOutcome {
     Created {
-        idx: usize,
+        node_name: String,
         record: Box<VmRecord>,
         inline_binding_skipped_for_capability: bool,
     },
@@ -870,7 +942,7 @@ impl MetalDriver {
         &self,
         req: &CreateVmRequest,
     ) -> anyhow::Result<CreateVmAttemptOutcome> {
-        let cursor = self.pick_endpoint_index();
+        let cursor = self.pick_tie_break_cursor();
         let require_sev_snp = req.confidential.is_some();
         let candidates = self
             .scheduler
@@ -895,10 +967,12 @@ impl MetalDriver {
 
         let mut last_failover_err: Option<anyhow::Error> = None;
 
-        for (attempt, idx) in candidates.iter().copied().enumerate() {
-            let ep = &self.config.endpoints[idx];
+        for (attempt, node_name) in candidates.iter().enumerate() {
+            let Some(ep) = self.endpoints.get(node_name) else {
+                continue;
+            };
             let receipt = self.scheduler.reserve(
-                idx,
+                node_name,
                 &req.organization_id,
                 req.resources,
                 req.image_ref.as_deref(),
@@ -908,14 +982,18 @@ impl MetalDriver {
             // daemon `BindWorkspace` and `EgressService::Admit` attestation
             // calls that arrive while `vmm.launch()` awaits terminal readiness
             // hit the owning worker on attempt #1 instead of scanning.
-            self.record_vm_endpoint(&req.vm_id, idx);
+            self.record_vm_endpoint(&req.vm_id, node_name);
 
             let (effective_req, inline_binding_skipped_for_capability) = if req
                 .inline_binding
                 .is_some()
                 && !self
                     .scheduler
-                    .node_supports_inline_async_access(&self.control_client(), &self.config, idx)
+                    .node_supports_inline_async_access(
+                        &self.control_client(),
+                        &self.config,
+                        node_name,
+                    )
                     .await
             {
                 tracing::warn!(
@@ -950,7 +1028,7 @@ impl MetalDriver {
                 Err(err) => {
                     self.scheduler.release_reservation(receipt);
                     self.forget_vm_endpoint(&req.vm_id);
-                    self.scheduler.mark_node_degraded(idx);
+                    self.scheduler.mark_node_degraded(node_name);
                     tracing::warn!(
                         vm_id = %req.vm_id,
                         node = %ep.node_name,
@@ -974,7 +1052,7 @@ impl MetalDriver {
                 let body = raw_response.text().await.unwrap_or_default();
                 self.scheduler.release_reservation(receipt);
                 self.forget_vm_endpoint(&req.vm_id);
-                self.scheduler.mark_node_degraded(idx);
+                self.scheduler.mark_node_degraded(node_name);
                 tracing::warn!(
                     vm_id = %req.vm_id,
                     node = %ep.node_name,
@@ -1016,7 +1094,7 @@ impl MetalDriver {
 
             self.scheduler.commit_reservation(receipt);
             return Ok(CreateVmAttemptOutcome::Created {
-                idx,
+                node_name: node_name.clone(),
                 record: Box::new(record),
                 inline_binding_skipped_for_capability,
             });

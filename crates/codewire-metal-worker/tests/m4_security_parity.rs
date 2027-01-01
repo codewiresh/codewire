@@ -1935,6 +1935,7 @@ async fn m4_p0_5_mtls_server_enforces_client_certificates_and_allows_healthz() {
             ca_cert_path: pki.roots.clone(),
             client_cert_path: peer_cert_path,
             client_key_path: peer_key_path,
+            server_dns_name: None,
         }),
     )
     .expect("construct mTLS peer chunk source");

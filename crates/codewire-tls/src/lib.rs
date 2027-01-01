@@ -15,6 +15,7 @@ mod files;
 mod incoming;
 mod peer;
 mod pq;
+mod role_client;
 
 pub use client::ClientTlsEndpoint;
 pub use connect::{ConnectOriginTransport, PeerDial, is_tls_failure};
@@ -22,6 +23,7 @@ pub use extra_roots::{
     read_mounted_optional_roots, read_mounted_optional_roots_sync, read_optional_roots,
 };
 pub use pq::{pq_client_config, pq_crypto_provider};
+pub use role_client::{role_scoped_mtls_client_config, validate_role_server_dns_name};
 
 #[cfg(feature = "test-support")]
 pub mod test_support;

@@ -49,11 +49,22 @@ pub fn build_runtime_driver_from_env_with_render_config(
     kubernetes: Option<Arc<dyn RuntimeDriver>>,
     render_config: Option<super::kubernetes::rendering::KubernetesRenderConfig>,
 ) -> anyhow::Result<Option<Arc<dyn RuntimeDriver>>> {
+    build_runtime_driver_from_env_with_kube(kubernetes, None, render_config)
+}
+
+/// Like [`build_runtime_driver_from_env_with_render_config`], also passing the
+/// process's authenticated [`kube::Client`] so single-namespace `EndpointSlice`
+/// fleet discovery reuses the existing Kubernetes client (#9048).
+pub fn build_runtime_driver_from_env_with_kube(
+    kubernetes: Option<Arc<dyn RuntimeDriver>>,
+    kube_client: Option<kube::Client>,
+    render_config: Option<super::kubernetes::rendering::KubernetesRenderConfig>,
+) -> anyhow::Result<Option<Arc<dyn RuntimeDriver>>> {
     let metal_cfg = MetalDriverConfig::from_env()?.map(|mut cfg| {
         cfg.confidential_render = render_config;
         cfg
     });
-    build_runtime_driver(kubernetes, metal_cfg)
+    build_runtime_driver_with_kube(kubernetes, metal_cfg, kube_client)
 }
 
 /// Pure constructor pairing an optional Kubernetes driver with an optional
@@ -61,6 +72,16 @@ pub fn build_runtime_driver_from_env_with_render_config(
 pub fn build_runtime_driver(
     kubernetes: Option<Arc<dyn RuntimeDriver>>,
     metal_config: Option<MetalDriverConfig>,
+) -> anyhow::Result<Option<Arc<dyn RuntimeDriver>>> {
+    build_runtime_driver_with_kube(kubernetes, metal_config, None)
+}
+
+/// Like [`build_runtime_driver`], forwarding an optional [`kube::Client`] to
+/// [`MetalDriver`] for dynamic `EndpointSlice` fleet discovery (#9048).
+pub fn build_runtime_driver_with_kube(
+    kubernetes: Option<Arc<dyn RuntimeDriver>>,
+    metal_config: Option<MetalDriverConfig>,
+    kube_client: Option<kube::Client>,
 ) -> anyhow::Result<Option<Arc<dyn RuntimeDriver>>> {
     let Some(cfg) = metal_config else {
         return Ok(kubernetes);
@@ -70,11 +91,16 @@ pub fn build_runtime_driver(
         .iter()
         .map(|ep| ep.node_name.clone())
         .collect();
+    let discovery_service = cfg
+        .discovery
+        .as_ref()
+        .map(|d| format!("{}/{}", d.namespace, d.service_name));
     let org_gate_empty = cfg.org_gate.is_empty();
-    let metal = MetalDriver::shared(cfg)?;
+    let metal = MetalDriver::shared_with_kube(cfg, kube_client)?;
     tracing::info!(
         endpoint_count = node_names.len(),
         ?node_names,
+        ?discovery_service,
         org_gate_empty,
         "metal-v2 RuntimeDriver enabled alongside primary runtime"
     );
@@ -2151,6 +2177,7 @@ mod tests {
                 node_name: "metal-v2-route-0".into(),
                 base_url,
             }],
+            discovery: None,
             auth_token: "route-tok".into(),
             default_golden_snapshot_id: None,
             org_gate: crate::sandbox::template::MetalV2OrgGate::parse("org-metal")
@@ -2252,6 +2279,7 @@ mod tests {
                     node_name: "metal-node-b".into(),
                     base_url: base_url.clone(),
                 }],
+                discovery: None,
                 auth_token: "tok-restart".into(),
                 default_golden_snapshot_id: None, // ColdBoot mode
                 org_gate: crate::sandbox::template::MetalV2OrgGate::parse("org-metal")

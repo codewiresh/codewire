@@ -146,11 +146,14 @@ impl MetalDriver {
         let memory_mib = memory_mb_to_mib(memory_mb)?;
         let disk_gib = disk_gb_to_gib(disk_gb)?;
         let vm_id = self.resolve_vm_id_for_env(environment_id).await;
-        let (idx, _) = self
+        let (node_name, _) = self
             .find_vm(&vm_id)
             .await?
             .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/desired-size",
             ep.base_url.trim_end_matches('/')
@@ -192,11 +195,14 @@ impl MetalDriver {
         let vcpus = millicores_to_vcpus(cpu_millicores)?;
         let memory_mib = memory_mb_to_mib(memory_mb)?;
         let vm_id = self.resolve_vm_id_for_env(environment_id).await;
-        let (idx, _) = self
+        let (node_name, _) = self
             .find_vm(&vm_id)
             .await?
             .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/resize",
             ep.base_url.trim_end_matches('/')
@@ -325,12 +331,15 @@ impl MetalDriver {
     ) -> anyhow::Result<()> {
         let disk_gib = disk_gb_to_gib(disk_gb)?;
         let vm_id = resolve_volume_vm_id(volume)?;
-        let (idx, rec) = self
+        let (node_name, rec) = self
             .find_vm(vm_id)
             .await?
             .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
         verify_volume_anchor(volume, &rec)?;
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{}/grow-disk",
             ep.base_url.trim_end_matches('/'),
@@ -427,7 +436,7 @@ impl MetalDriver {
         } else {
             member.name.clone()
         };
-        let Some((idx, rec)) = self.find_vm(&vm_id).await? else {
+        let Some((node_name, rec)) = self.find_vm(&vm_id).await? else {
             return Ok(MemberReplacement::AlreadyReplaced);
         };
         if rec.pod_uid() != member.uid {
@@ -437,7 +446,10 @@ impl MetalDriver {
             bail!("VM member replacement is forbidden for confidential SEV-SNP VMs");
         }
 
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/replace?async=true",
             ep.base_url.trim_end_matches('/')

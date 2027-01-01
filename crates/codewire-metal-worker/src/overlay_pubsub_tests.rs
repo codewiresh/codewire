@@ -1677,6 +1677,7 @@ fn overlay_pull_fallback_validates_host_path_and_tls_errors() {
             ca_cert_path: PathBuf::from("/nonexistent/ca.pem"),
             client_cert_path: PathBuf::from("/nonexistent/client.pem"),
             client_key_path: PathBuf::from("/nonexistent/client.key"),
+            server_dns_name: None,
         }));
     assert!(
         missing_tls.build_http_client().is_err(),

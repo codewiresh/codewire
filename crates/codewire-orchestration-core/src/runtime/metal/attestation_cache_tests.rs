@@ -105,6 +105,7 @@ fn driver_for(base_url: String, node_name: &str, org_id: &str) -> MetalDriver {
             node_name: node_name.to_owned(),
             base_url,
         }],
+        discovery: None,
         auth_token: TEST_AUTH_TOKEN.to_owned(),
         org_gate: MetalV2OrgGate::parse(org_id).expect("org gate"),
         default_golden_snapshot_id: None,

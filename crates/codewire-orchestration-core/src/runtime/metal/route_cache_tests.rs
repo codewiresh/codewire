@@ -258,24 +258,3 @@ async fn unreachable_valkey_degrades_cleanly_to_local_memory() {
     );
     assert_eq!(cache.lookup_vm("sandbox-missing").await, None);
 }
-
-#[test]
-fn endpoint_index_by_node_name_matches_trimmed_exact_name() {
-    let endpoints = vec![
-        MetalWorkerEndpoint {
-            node_name: "metal-a".into(),
-            base_url: "http://10.0.0.1:9443".into(),
-        },
-        MetalWorkerEndpoint {
-            node_name: "metal-b".into(),
-            base_url: "http://10.0.0.2:9443".into(),
-        },
-    ];
-    assert_eq!(endpoint_index_by_node_name(&endpoints, "metal-b"), Some(1));
-    assert_eq!(
-        endpoint_index_by_node_name(&endpoints, " metal-a "),
-        Some(0)
-    );
-    assert_eq!(endpoint_index_by_node_name(&endpoints, "metal-c"), None);
-    assert_eq!(endpoint_index_by_node_name(&endpoints, ""), None);
-}

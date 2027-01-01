@@ -62,6 +62,9 @@ pub struct PeerTlsConfig {
     pub ca_cert_path: PathBuf,
     pub client_cert_path: PathBuf,
     pub client_key_path: PathBuf,
+    /// Optional non-wildcard role DNS SAN verified when dialing peer endpoints
+    /// addressed by Pod IP (single-DaemonSet shared server certificate, #9048).
+    pub server_dns_name: Option<String>,
 }
 
 /// Validated HTTP/HTTPS peer worker base URL (`http[s]://<host>[:<port>][/<prefix>]`).
@@ -356,50 +359,72 @@ fn build_peer_mtls_client(
             tls.ca_cert_path
         ))
     })?;
-    let ca_certs = reqwest::Certificate::from_pem_bundle(&ca_pem).map_err(|err| {
-        WorkerError::Uffd(format!(
-            "parse peer mTLS CA bundle {:?}: {err}",
-            tls.ca_cert_path
-        ))
-    })?;
-    if ca_certs.is_empty() {
-        return Err(WorkerError::Uffd(format!(
-            "peer mTLS CA bundle {:?} contains no certificates",
-            tls.ca_cert_path
-        )));
-    }
-    let mut combined = std::fs::read(&tls.client_cert_path).map_err(|err| {
+    let cert_pem = std::fs::read(&tls.client_cert_path).map_err(|err| {
         WorkerError::Uffd(format!(
             "read peer mTLS client cert {:?}: {err}",
             tls.client_cert_path
         ))
     })?;
-    if !combined.ends_with(b"\n") {
-        combined.push(b'\n');
-    }
-    let key_pem = std::fs::read(&tls.client_key_path).map_err(|err| {
+    let key_pem = zeroize::Zeroizing::new(std::fs::read(&tls.client_key_path).map_err(|err| {
         WorkerError::Uffd(format!(
             "read peer mTLS client key {:?}: {err}",
             tls.client_key_path
         ))
-    })?;
-    combined.extend_from_slice(&key_pem);
-    let identity = reqwest::Identity::from_pem(&combined).map_err(|err| {
-        WorkerError::Uffd(format!(
-            "parse peer mTLS client identity from {:?} and {:?}: {err}",
-            tls.client_cert_path, tls.client_key_path
-        ))
-    })?;
+    })?);
+
     let mut builder = reqwest::Client::builder()
         .connect_timeout(timeout)
         .timeout(timeout)
         .tcp_nodelay(true)
         .pool_max_idle_per_host(16)
-        .http2_adaptive_window(true)
-        .tls_built_in_root_certs(false)
-        .identity(identity);
-    for cert in ca_certs {
-        builder = builder.add_root_certificate(cert);
+        .http2_adaptive_window(true);
+
+    if let Some(server_dns_name) = tls
+        .server_dns_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let rustls_cfg = codewire_tls::role_scoped_mtls_client_config(
+            &ca_pem,
+            Some((&cert_pem, key_pem.as_slice())),
+            server_dns_name,
+            &[b"h2", b"http/1.1"],
+        )
+        .map_err(|err| {
+            WorkerError::Uffd(format!(
+                "configure role-scoped peer mTLS client for {server_dns_name:?}: {err}"
+            ))
+        })?;
+        builder = builder.use_preconfigured_tls(rustls_cfg);
+    } else {
+        let ca_certs = reqwest::Certificate::from_pem_bundle(&ca_pem).map_err(|err| {
+            WorkerError::Uffd(format!(
+                "parse peer mTLS CA bundle {:?}: {err}",
+                tls.ca_cert_path
+            ))
+        })?;
+        if ca_certs.is_empty() {
+            return Err(WorkerError::Uffd(format!(
+                "peer mTLS CA bundle {:?} contains no certificates",
+                tls.ca_cert_path
+            )));
+        }
+        let mut combined = zeroize::Zeroizing::new(cert_pem);
+        if !combined.ends_with(b"\n") {
+            combined.push(b'\n');
+        }
+        combined.extend_from_slice(&key_pem);
+        let identity = reqwest::Identity::from_pem(&combined).map_err(|err| {
+            WorkerError::Uffd(format!(
+                "parse peer mTLS client identity from {:?} and {:?}: {err}",
+                tls.client_cert_path, tls.client_key_path
+            ))
+        })?;
+        builder = builder.tls_built_in_root_certs(false).identity(identity);
+        for cert in ca_certs {
+            builder = builder.add_root_certificate(cert);
+        }
     }
     builder
         .build()

@@ -19,6 +19,10 @@ pub const CW_METAL_TLS_CLIENT_CERT_PATH_ENV: &str = "CW_METAL_TLS_CLIENT_CERT_PA
 /// Optional PEM client private key path for mTLS authentication to
 /// `cw-metal-worker`. Must be paired with `CW_METAL_TLS_CLIENT_CERT_PATH`.
 pub const CW_METAL_TLS_CLIENT_KEY_PATH_ENV: &str = "CW_METAL_TLS_CLIENT_KEY_PATH";
+/// Optional non-wildcard role DNS SAN verified when connecting to dynamically
+/// discovered `cw-metal-worker` Pod IP endpoints (e.g.
+/// `cw-metal-worker.prod.svc.cluster.local`, #9048).
+pub const CW_METAL_TLS_SERVER_NAME_ENV: &str = "CW_METAL_TLS_SERVER_NAME";
 
 const READY_POLL_INITIAL: Duration = Duration::from_millis(10);
 const READY_POLL_MAX: Duration = Duration::from_millis(100);
@@ -43,13 +47,17 @@ pub struct MetalTlsConfig {
     pub ca_cert_path: Option<PathBuf>,
     pub client_cert_path: Option<PathBuf>,
     pub client_key_path: Option<PathBuf>,
+    /// Optional non-wildcard role DNS SAN verified for IP-literal worker
+    /// endpoints (such as `EndpointSlice` Pod IPs backed by a single-DaemonSet
+    /// shared certificate, #9048).
+    pub server_dns_name: Option<String>,
 }
 
 impl MetalTlsConfig {
     /// Parse optional TLS/mTLS paths from environment variables.
     ///
     /// Fails closed when only one half of the client certificate/key pair is
-    /// provided.
+    /// provided or when `CW_METAL_TLS_SERVER_NAME` is malformed / wildcard.
     pub fn from_env_lookup<F>(get: &F) -> anyhow::Result<Option<Self>>
     where
         F: Fn(&str) -> Option<String>,
@@ -57,6 +65,21 @@ impl MetalTlsConfig {
         let ca_cert_path = non_empty_path(get(CW_METAL_TLS_CA_CERT_PATH_ENV));
         let client_cert_path = non_empty_path(get(CW_METAL_TLS_CLIENT_CERT_PATH_ENV));
         let client_key_path = non_empty_path(get(CW_METAL_TLS_CLIENT_KEY_PATH_ENV));
+        let server_dns_name = get(CW_METAL_TLS_SERVER_NAME_ENV)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+
+        if let Some(ref dns_name) = server_dns_name {
+            codewire_tls::validate_role_server_dns_name(dns_name).map_err(|_| {
+                anyhow!(
+                    "{CW_METAL_TLS_SERVER_NAME_ENV}: invalid non-wildcard DNS server name {dns_name:?}"
+                )
+            })?;
+            anyhow::ensure!(
+                ca_cert_path.is_some(),
+                "{CW_METAL_TLS_CA_CERT_PATH_ENV} must be set when {CW_METAL_TLS_SERVER_NAME_ENV} is configured"
+            );
+        }
 
         match (&client_cert_path, &client_key_path) {
             (Some(_), None) => bail!(
@@ -68,7 +91,11 @@ impl MetalTlsConfig {
             _ => {}
         }
 
-        if ca_cert_path.is_none() && client_cert_path.is_none() && client_key_path.is_none() {
+        if ca_cert_path.is_none()
+            && client_cert_path.is_none()
+            && client_key_path.is_none()
+            && server_dns_name.is_none()
+        {
             return Ok(None);
         }
 
@@ -76,6 +103,7 @@ impl MetalTlsConfig {
             ca_cert_path,
             client_cert_path,
             client_key_path,
+            server_dns_name,
         }))
     }
 }
@@ -92,6 +120,7 @@ pub(super) struct LoadedMetalTlsMaterial {
     ca_pem: Option<Vec<u8>>,
     client_cert_pem: Option<Vec<u8>>,
     client_key_pem: Option<Zeroizing<Vec<u8>>>,
+    server_dns_name: Option<String>,
     digest: [u8; 32],
 }
 
@@ -122,17 +151,36 @@ impl LoadedMetalTlsMaterial {
             ),
             (None, None) => (None, None),
         };
+        let server_dns_name = tls
+            .server_dns_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(ref dns_name) = server_dns_name {
+            codewire_tls::validate_role_server_dns_name(dns_name).map_err(|_| {
+                anyhow!(
+                    "{CW_METAL_TLS_SERVER_NAME_ENV}: invalid non-wildcard DNS server name {dns_name:?}"
+                )
+            })?;
+            anyhow::ensure!(
+                ca_pem.is_some(),
+                "{CW_METAL_TLS_CA_CERT_PATH_ENV} must be set when {CW_METAL_TLS_SERVER_NAME_ENV} is configured"
+            );
+        }
 
         let mut hasher = Sha256::new();
         hash_opt_bytes(&mut hasher, ca_pem.as_deref());
         hash_opt_bytes(&mut hasher, client_cert_pem.as_deref());
         hash_opt_bytes(&mut hasher, client_key_pem.as_ref().map(|k| k.as_slice()));
+        hash_opt_bytes(&mut hasher, server_dns_name.as_deref().map(str::as_bytes));
         let digest: [u8; 32] = hasher.finalize().into();
 
         Ok(Self {
             ca_pem,
             client_cert_pem,
             client_key_pem,
+            server_dns_name,
             digest,
         })
     }
@@ -295,31 +343,59 @@ fn build_metal_http_client_inner(
         }
     }
     if let Some(tls) = tls {
-        if let Some(ca_pem) = &tls.ca_pem {
-            let certs = reqwest::Certificate::from_pem_bundle(ca_pem)
-                .with_context(|| format!("parse PEM in {CW_METAL_TLS_CA_CERT_PATH_ENV}"))?;
-            anyhow::ensure!(
-                !certs.is_empty(),
-                "{CW_METAL_TLS_CA_CERT_PATH_ENV} contains no certificates"
-            );
-            // Disable public WebPKI root certificates when an internal CA is
-            // pinned so only the private cluster CA can authenticate workers.
-            builder = builder.tls_built_in_root_certs(false);
-            for cert in certs {
-                builder = builder.add_root_certificate(cert);
+        if let Some(server_dns_name) = tls.server_dns_name.as_deref() {
+            let ca_pem = tls.ca_pem.as_deref().ok_or_else(|| {
+                anyhow!(
+                    "{CW_METAL_TLS_CA_CERT_PATH_ENV} is required when {CW_METAL_TLS_SERVER_NAME_ENV} is configured"
+                )
+            })?;
+            let client_identity = match (&tls.client_cert_pem, &tls.client_key_pem) {
+                (Some(cert), Some(key)) => Some((cert.as_slice(), key.as_slice())),
+                _ => None,
+            };
+            let alpn: &[&[u8]] = match protocol_mode {
+                HttpProtocolMode::Http1Only => &[b"http/1.1"],
+                HttpProtocolMode::Auto | HttpProtocolMode::Http2PriorKnowledge => {
+                    &[b"h2", b"http/1.1"]
+                }
+            };
+            let rustls_cfg = codewire_tls::role_scoped_mtls_client_config(
+                ca_pem,
+                client_identity,
+                server_dns_name,
+                alpn,
+            )
+            .with_context(|| {
+                format!("configure role-scoped MetalDriver TLS for {server_dns_name:?}")
+            })?;
+            builder = builder.use_preconfigured_tls(rustls_cfg);
+        } else {
+            if let Some(ca_pem) = &tls.ca_pem {
+                let certs = reqwest::Certificate::from_pem_bundle(ca_pem)
+                    .with_context(|| format!("parse PEM in {CW_METAL_TLS_CA_CERT_PATH_ENV}"))?;
+                anyhow::ensure!(
+                    !certs.is_empty(),
+                    "{CW_METAL_TLS_CA_CERT_PATH_ENV} contains no certificates"
+                );
+                // Disable public WebPKI root certificates when an internal CA is
+                // pinned so only the private cluster CA can authenticate workers.
+                builder = builder.tls_built_in_root_certs(false);
+                for cert in certs {
+                    builder = builder.add_root_certificate(cert);
+                }
             }
-        }
-        if let (Some(cert_pem), Some(key_pem)) = (&tls.client_cert_pem, &tls.client_key_pem) {
-            let mut combined =
-                Zeroizing::new(Vec::with_capacity(cert_pem.len() + key_pem.len() + 1));
-            combined.extend_from_slice(cert_pem);
-            if !combined.ends_with(b"\n") {
-                combined.push(b'\n');
+            if let (Some(cert_pem), Some(key_pem)) = (&tls.client_cert_pem, &tls.client_key_pem) {
+                let mut combined =
+                    Zeroizing::new(Vec::with_capacity(cert_pem.len() + key_pem.len() + 1));
+                combined.extend_from_slice(cert_pem);
+                if !combined.ends_with(b"\n") {
+                    combined.push(b'\n');
+                }
+                combined.extend_from_slice(key_pem);
+                let identity = reqwest::Identity::from_pem(&combined)
+                    .context("parse mTLS client identity PEM")?;
+                builder = builder.identity(identity);
             }
-            combined.extend_from_slice(key_pem);
-            let identity =
-                reqwest::Identity::from_pem(&combined).context("parse mTLS client identity PEM")?;
-            builder = builder.identity(identity);
         }
     }
     builder.build().context("build MetalDriver HTTP client")
@@ -513,6 +589,7 @@ mod tests {
             ca_cert_path: Some(PathBuf::from("/nonexistent/codewire-metal-ca.pem")),
             client_cert_path: None,
             client_key_path: None,
+            server_dns_name: None,
         };
         let err = build_metal_http_client(Duration::from_secs(5), Some(&tls))
             .expect_err("missing CA cert must fail closed");

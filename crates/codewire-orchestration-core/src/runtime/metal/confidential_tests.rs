@@ -209,6 +209,7 @@ fn build_driver(
 ) -> MetalDriver {
     MetalDriver::new(MetalDriverConfig {
         endpoints,
+        discovery: None,
         auth_token: AUTH_TOKEN.into(),
         default_golden_snapshot_id,
         org_gate: MetalV2OrgGate::parse(ORG_ID).expect("org gate"),
@@ -579,6 +580,7 @@ async fn confidential_create_preserves_exact_disk_gib_below_10_and_uses_extended
             node_name: "metal-snp-slow".into(),
             base_url: format!("http://{slow_addr}"),
         }],
+        discovery: None,
         auth_token: AUTH_TOKEN.into(),
         org_gate: MetalV2OrgGate::parse(ORG_ID).expect("org gate"),
         request_timeout: Duration::from_millis(100),

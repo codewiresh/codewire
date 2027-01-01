@@ -20,8 +20,6 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 
-use super::config::MetalWorkerEndpoint;
-
 /// Optional dedicated Valkey URL override for the metal-v2 route cache.
 /// When unset, reuses `CODEWIRE_RATE_LIMIT_VALKEY_URL` / `VALKEY_RATE_LIMIT_URL`.
 pub const CW_METAL_ROUTE_CACHE_VALKEY_URL_ENV: &str = "CW_METAL_ROUTE_CACHE_VALKEY_URL";
@@ -314,18 +312,6 @@ impl MetalRouteCache {
             });
         }
     }
-}
-
-/// Resolve a `node_name` to its configured endpoint index in `endpoints`.
-pub(super) fn endpoint_index_by_node_name(
-    endpoints: &[MetalWorkerEndpoint],
-    node_name: &str,
-) -> Option<usize> {
-    let trimmed = node_name.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    endpoints.iter().position(|ep| ep.node_name == trimmed)
 }
 
 fn encode_vm_route(vm_id: &str, node_name: &str) -> String {

@@ -204,6 +204,7 @@ async fn create_claim_does_not_block_on_slow_initial_overlay_route_sync() {
             node_name: "metal-a".into(),
             base_url,
         }],
+        discovery: None,
         auth_token: "test-token".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-metal").expect("parse gate"),
@@ -309,6 +310,7 @@ async fn hint_environment_node_eliminates_on_scans_across_three_nodes() {
                 base_url: url2,
             },
         ],
+        discovery: None,
         auth_token: "test-token".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-metal").expect("parse gate"),
@@ -388,6 +390,7 @@ async fn capacity_watch_push_keeps_scheduler_fresh_with_zero_sync_capacity_polls
             node_name: "metal-watch".into(),
             base_url,
         }],
+        discovery: None,
         auth_token: "test-token".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-metal").expect("parse gate"),
@@ -495,6 +498,7 @@ fn mtls_pool_config(
             node_name: "metal-mtls".into(),
             base_url,
         }],
+        discovery: None,
         auth_token: "test-token".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-metal").expect("parse gate"),
@@ -503,6 +507,7 @@ fn mtls_pool_config(
             ca_cert_path: Some(ca_path),
             client_cert_path: Some(cert_path),
             client_key_path: Some(key_path),
+            server_dns_name: None,
         }),
         epoch_authority: None,
         default_igvm_path: None,
@@ -541,10 +546,17 @@ async fn metal_worker_pool_reloads_rotated_client_cert_without_restart() {
         cert_path.clone(),
         key_path.clone(),
     );
-    let scheduler = Arc::new(super::MetalScheduler::new(1, Duration::from_secs(30)));
+    let registry =
+        Arc::new(super::EndpointRegistry::new(config.endpoints.clone(), true).expect("registry"));
+    let scheduler = Arc::new(super::MetalScheduler::new(
+        Arc::clone(&registry),
+        Duration::from_secs(30),
+    ));
     let pool = super::MetalWorkerPool::new_with_tls_reload_interval(
         &config,
+        registry,
         scheduler,
+        super::DiscoveryWatchMode::Manual,
         Duration::from_millis(25),
     )
     .expect("construct mTLS MetalWorkerPool");
@@ -659,10 +671,17 @@ async fn metal_worker_pool_keeps_last_valid_identity_on_transient_error_and_reco
         cert_path.clone(),
         key_path.clone(),
     );
-    let scheduler = Arc::new(super::MetalScheduler::new(1, Duration::from_secs(30)));
+    let registry =
+        Arc::new(super::EndpointRegistry::new(config.endpoints.clone(), true).expect("registry"));
+    let scheduler = Arc::new(super::MetalScheduler::new(
+        Arc::clone(&registry),
+        Duration::from_secs(30),
+    ));
     let pool = super::MetalWorkerPool::new_with_tls_reload_interval(
         &config,
+        registry,
         scheduler,
+        super::DiscoveryWatchMode::Manual,
         Duration::from_millis(25),
     )
     .expect("construct mTLS MetalWorkerPool");
@@ -747,10 +766,17 @@ async fn metal_worker_pool_reloads_rotated_ca_cert_without_restart() {
         cert_path.clone(),
         key_path.clone(),
     );
-    let scheduler = Arc::new(super::MetalScheduler::new(1, Duration::from_secs(30)));
+    let registry =
+        Arc::new(super::EndpointRegistry::new(config.endpoints.clone(), true).expect("registry"));
+    let scheduler = Arc::new(super::MetalScheduler::new(
+        Arc::clone(&registry),
+        Duration::from_secs(30),
+    ));
     let pool = super::MetalWorkerPool::new_with_tls_reload_interval(
         &config,
+        registry,
         scheduler,
+        super::DiscoveryWatchMode::Manual,
         Duration::from_millis(25),
     )
     .expect("construct mTLS MetalWorkerPool");
@@ -795,6 +821,7 @@ fn try_reload_tls_material_is_noop_when_files_are_unchanged() {
         ca_cert_path: Some(pki.roots.clone()),
         client_cert_path: Some(cert_path),
         client_key_path: Some(key_path),
+        server_dns_name: None,
     };
     let material = super::LoadedMetalTlsMaterial::load(&tls_cfg).expect("load initial");
     let initial_digest = material.digest();

@@ -144,13 +144,10 @@ fn is_active_vm_phase(phase: VmPhase) -> bool {
 }
 
 impl MetalDriver {
-    /// Whether `node_name` matches one of this driver's configured Metal V2
+    /// Whether `node_name` matches one of this driver's active Metal V2
     /// worker endpoints.
     pub fn has_node(&self, node_name: &str) -> bool {
-        self.config
-            .endpoints
-            .iter()
-            .any(|ep| ep.node_name == node_name)
+        self.endpoints.contains(node_name)
     }
 
     /// Fetch live `GET /v1/capacity` snapshots across all reachable Metal V2
@@ -165,10 +162,8 @@ impl MetalDriver {
     /// Cordon `node_name` (`POST /v1/node/cordon`) so no new VMs are placed on it.
     pub async fn cordon_node(&self, node_name: &str) -> anyhow::Result<NodeCordonResponse> {
         let ep = self
-            .config
             .endpoints
-            .iter()
-            .find(|ep| ep.node_name == node_name)
+            .get(node_name)
             .ok_or_else(|| anyhow!("metal worker node {node_name:?} not found"))?;
         let url = format!("{}/v1/node/cordon", ep.base_url.trim_end_matches('/'));
         let resp: NodeCordonResponse = self
@@ -191,10 +186,8 @@ impl MetalDriver {
     /// Uncordon `node_name` (`POST /v1/node/uncordon`) after maintenance/reboot.
     pub async fn uncordon_node(&self, node_name: &str) -> anyhow::Result<NodeCordonResponse> {
         let ep = self
-            .config
             .endpoints
-            .iter()
-            .find(|ep| ep.node_name == node_name)
+            .get(node_name)
             .ok_or_else(|| anyhow!("metal worker node {node_name:?} not found"))?;
         let url = format!("{}/v1/node/uncordon", ep.base_url.trim_end_matches('/'));
         let resp: NodeCordonResponse = self
@@ -217,10 +210,8 @@ impl MetalDriver {
     /// List all VMs currently tracked on `node_name` (`GET /v1/vms`).
     pub async fn list_vms_on_node(&self, node_name: &str) -> anyhow::Result<Vec<VmRecord>> {
         let ep = self
-            .config
             .endpoints
-            .iter()
-            .find(|ep| ep.node_name == node_name)
+            .get(node_name)
             .ok_or_else(|| anyhow!("metal worker node {node_name:?} not found"))?;
         let url = format!("{}/v1/vms", ep.base_url.trim_end_matches('/'));
         self.control_client()

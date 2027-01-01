@@ -17,6 +17,7 @@ fn routing_driver(allowed_orgs: &str) -> std::sync::Arc<dyn RuntimeDriver> {
             node_name: "metal-fork-node".into(),
             base_url: "http://127.0.0.1:9443".into(),
         }],
+        discovery: None,
         auth_token: "test-token".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse(allowed_orgs).expect("parse allowlist"),

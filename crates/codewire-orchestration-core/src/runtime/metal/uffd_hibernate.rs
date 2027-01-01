@@ -257,7 +257,7 @@ impl MetalDriver {
         }
 
         let vm_id = self.resolve_vm_id_for_env(&req.environment_id).await;
-        let Some((source_idx, record)) = self.find_vm(&vm_id).await? else {
+        let Some((source_node, record)) = self.find_vm(&vm_id).await? else {
             return Ok(MetalUffdHibernateOutcome::NotFound);
         };
         if record.confidential {
@@ -279,7 +279,6 @@ impl MetalDriver {
             });
         }
 
-        let source_node = self.config.endpoints[source_idx].node_name.clone();
         let was_running = record.phase != VmPhase::Paused;
         if was_running {
             match self
@@ -313,7 +312,7 @@ impl MetalDriver {
 
         let snapshot_id = make_hibernate_snapshot_id(&req.environment_id, req.operation_generation);
         let snap_resp = match self
-            .snapshot_vm_on_endpoint(source_idx, &vm_id, &snapshot_id)
+            .snapshot_vm_on_endpoint(&source_node, &vm_id, &snapshot_id)
             .await
         {
             Ok(resp) => resp,
@@ -331,7 +330,7 @@ impl MetalDriver {
 
         if snap_resp.uffd_present_chunks.is_none() {
             let _ = self
-                .delete_snapshot_on_endpoint(source_idx, &snapshot_id)
+                .delete_snapshot_on_endpoint(&source_node, &snapshot_id)
                 .await;
             if was_running {
                 let _ = self
@@ -370,7 +369,7 @@ impl MetalDriver {
             Ok(upload) => upload,
             Err(err) => {
                 let _ = self
-                    .delete_snapshot_on_endpoint(source_idx, &snapshot_id)
+                    .delete_snapshot_on_endpoint(&source_node, &snapshot_id)
                     .await;
                 if was_running {
                     let _ = self
@@ -474,17 +473,19 @@ impl MetalDriver {
             }
         };
 
-        let source_idx = self
-            .config
-            .endpoints
-            .iter()
-            .position(|ep| ep.node_name == staged.source_node);
+        let source_active = self.endpoints.contains(&staged.source_node);
         let target_node_name = match req.target_node_name {
             Some(name) => name,
-            None => {
-                let target_idx = self.pick_target_endpoint_avoiding(source_idx);
-                self.config.endpoints[target_idx].node_name.clone()
-            }
+            None => match self
+                .pick_target_node_avoiding(source_active.then_some(staged.source_node.as_str()))
+            {
+                Some(name) => name,
+                None => {
+                    return Ok(MetalUffdWakeOutcome::Fallback {
+                        reason: "no-active-metal-worker-endpoints".into(),
+                    });
+                }
+            },
         };
 
         let claim_name_override = Some(req.claim_name_override.unwrap_or_else(|| {
@@ -511,13 +512,18 @@ impl MetalDriver {
                 // Best-effort cleanup of the old stopped VM and its overlay
                 // route on the source node so cross-host or fresh-incarnation
                 // wakes never leave orphans.
-                if let Some(old_idx) = source_idx
+                if source_active
                     && (staged.source_node != receipt.target_node || staged.vm_id != receipt.vm_id)
                 {
-                    if let Ok(Some(old_rec)) = self.fetch_vm_on(old_idx, &staged.vm_id).await {
+                    if let Ok(Some(old_rec)) =
+                        self.fetch_vm_on(&staged.source_node, &staged.vm_id).await
+                    {
                         self.remove_overlay_route_for_vm(&old_rec).await;
                     }
-                    if let Err(err) = self.delete_vm_on_endpoint(old_idx, &staged.vm_id).await {
+                    if let Err(err) = self
+                        .delete_vm_on_endpoint(&staged.source_node, &staged.vm_id)
+                        .await
+                    {
                         tracing::debug!(
                             environment_id = %req.environment_id,
                             old_vm_id = %staged.vm_id,
@@ -538,11 +544,14 @@ impl MetalDriver {
 
     async fn snapshot_vm_on_endpoint(
         &self,
-        idx: usize,
+        node_name: &str,
         vm_id: &str,
         snapshot_id: &str,
     ) -> anyhow::Result<SnapshotVmResponse> {
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/snapshot",
             ep.base_url.trim_end_matches('/')
@@ -566,10 +575,13 @@ impl MetalDriver {
 
     async fn delete_snapshot_on_endpoint(
         &self,
-        idx: usize,
+        node_name: &str,
         snapshot_id: &str,
     ) -> anyhow::Result<()> {
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/snapshots/{snapshot_id}",
             ep.base_url.trim_end_matches('/')
@@ -591,8 +603,11 @@ impl MetalDriver {
         Ok(())
     }
 
-    async fn delete_vm_on_endpoint(&self, idx: usize, vm_id: &str) -> anyhow::Result<()> {
-        let ep = &self.config.endpoints[idx];
+    async fn delete_vm_on_endpoint(&self, node_name: &str, vm_id: &str) -> anyhow::Result<()> {
+        let ep = self
+            .endpoints
+            .get(node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!("{}/v1/vms/{vm_id}", ep.base_url.trim_end_matches('/'));
         let resp = self
             .control_client()

@@ -10,6 +10,7 @@
 //!   SSH tunnels) distributed round-robin across independent TCP+mTLS H2
 //!   connections.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
@@ -20,6 +21,7 @@ use reqwest::StatusCode;
 use tokio::task::JoinHandle;
 
 use super::config::MetalDriverConfig;
+use super::endpoints::{EndpointRegistry, EndpointSnapshot, run_endpoint_slice_watcher};
 use super::scheduler::MetalScheduler;
 use super::tls::{self, LoadedMetalTlsMaterial, MetalTlsConfig};
 
@@ -132,24 +134,46 @@ pub(super) struct MetalWorkerPool {
     watcher_handles: Vec<JoinHandle<()>>,
 }
 
+/// Controls how [`MetalWorkerPool`] drives `EndpointSlice` fleet discovery.
+pub(super) enum DiscoveryWatchMode {
+    /// Spawn the live Kubernetes `EndpointSlice` list+watch task using the
+    /// supplied `kube::Client` (or `kube::Client::try_default()` if `None`).
+    Kube(Option<kube::Client>),
+    /// Do not spawn an ambient Kubernetes watcher; tests drive
+    /// `MetalDriver::reconcile_endpoint_slices` directly.
+    #[cfg(test)]
+    Manual,
+}
+
 impl MetalWorkerPool {
     pub(super) fn new(
         config: &MetalDriverConfig,
+        endpoints: Arc<EndpointRegistry>,
         scheduler: Arc<MetalScheduler>,
+        watch_mode: DiscoveryWatchMode,
     ) -> anyhow::Result<Self> {
-        Self::new_with_tls_reload_interval(config, scheduler, DEFAULT_TLS_RELOAD_INTERVAL)
+        Self::new_with_tls_reload_interval(
+            config,
+            endpoints,
+            scheduler,
+            watch_mode,
+            DEFAULT_TLS_RELOAD_INTERVAL,
+        )
     }
 
     pub(super) fn new_with_tls_reload_interval(
         config: &MetalDriverConfig,
+        endpoints: Arc<EndpointRegistry>,
         scheduler: Arc<MetalScheduler>,
+        watch_mode: DiscoveryWatchMode,
         tls_reload_interval: Duration,
     ) -> anyhow::Result<Self> {
-        let all_plaintext = config.tls.is_none()
-            && config
-                .endpoints
-                .iter()
-                .all(|ep| ep.base_url.starts_with("http://"));
+        let discovery_plaintext = config.discovery.as_ref().is_none_or(|d| d.scheme == "http");
+        let static_plaintext = config
+            .endpoints
+            .iter()
+            .all(|ep| ep.base_url.starts_with("http://"));
+        let all_plaintext = config.tls.is_none() && discovery_plaintext && static_plaintext;
 
         // Load mounted TLS/mTLS files once so all lanes share an atomic
         // snapshot of the same cert/key/CA generation.
@@ -167,14 +191,13 @@ impl MetalWorkerPool {
             all_plaintext,
             initial_tls_material.as_ref(),
         )?;
-        let prewarm_control_client_init = initial_clients.control_client.clone();
         let clients = Arc::new(RwLock::new(initial_clients));
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut watcher_handles = Vec::new();
 
         // Pre-warm each worker's control and interactive H2 connections and
-        // subscribe to push-based capacity heartbeats whenever constructed
-        // inside a Tokio runtime.
+        // supervise dynamic per-node `/v1/capacity/watch` streams whenever
+        // constructed inside a Tokio runtime.
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             if let (Some(tls_cfg), Some(digest)) = (config.tls.clone(), initial_digest) {
                 let clients_for_reload = Arc::clone(&clients);
@@ -194,36 +217,37 @@ impl MetalWorkerPool {
                 }));
             }
 
-            for (idx, ep) in config.endpoints.iter().enumerate() {
-                let watch_clients = Arc::clone(&clients);
-                let prewarm_control_client = prewarm_control_client_init.clone();
-                let base_url = ep.base_url.trim_end_matches('/').to_owned();
-                let node_name = ep.node_name.clone();
-                let auth_token = config.auth_token.clone();
-                let scheduler = Arc::clone(&scheduler);
-                let shutdown_flag = Arc::clone(&shutdown);
+            if let (Some(discovery_cfg), DiscoveryWatchMode::Kube(kube_client)) =
+                (config.discovery.clone(), watch_mode)
+            {
+                let registry_for_discovery = Arc::clone(&endpoints);
+                let shutdown_for_discovery = Arc::clone(&shutdown);
                 watcher_handles.push(handle.spawn(async move {
-                    // Best-effort H2 TCP+mTLS pre-warm on the control client via
-                    // unauthenticated `/v1/healthz` so the first create/exec
-                    // never pays a cold handshake.
-                    let health_url = format!("{base_url}/v1/healthz");
-                    let _ = tokio::time::timeout(
-                        WATCH_CONNECT_TIMEOUT,
-                        prewarm_control_client.get(&health_url).send(),
-                    )
-                    .await;
-                    run_worker_capacity_watcher(
-                        idx,
-                        node_name,
-                        base_url,
-                        auth_token,
-                        watch_clients,
-                        scheduler,
-                        shutdown_flag,
+                    run_endpoint_slice_watcher(
+                        discovery_cfg,
+                        kube_client,
+                        registry_for_discovery,
+                        shutdown_for_discovery,
                     )
                     .await;
                 }));
             }
+
+            let supervisor_clients = Arc::clone(&clients);
+            let supervisor_auth_token = config.auth_token.clone();
+            let supervisor_scheduler = Arc::clone(&scheduler);
+            let supervisor_shutdown = Arc::clone(&shutdown);
+            let mut snapshot_rx = endpoints.subscribe();
+            watcher_handles.push(handle.spawn(async move {
+                run_fleet_watcher_supervisor(
+                    &mut snapshot_rx,
+                    supervisor_auth_token,
+                    supervisor_clients,
+                    supervisor_scheduler,
+                    supervisor_shutdown,
+                )
+                .await;
+            }));
         }
 
         Ok(Self {
@@ -377,8 +401,93 @@ fn digest_prefix_hex(digest: &[u8; 32]) -> String {
     out
 }
 
+struct ActiveNodeWatchers {
+    tasks: HashMap<String, (u64, JoinHandle<()>)>,
+}
+
+impl Drop for ActiveNodeWatchers {
+    fn drop(&mut self) {
+        for (_, (_, handle)) in self.tasks.drain() {
+            handle.abort();
+        }
+    }
+}
+
+async fn run_fleet_watcher_supervisor(
+    snapshot_rx: &mut tokio::sync::watch::Receiver<Arc<EndpointSnapshot>>,
+    auth_token: String,
+    clients: Arc<RwLock<WorkerClientSet>>,
+    scheduler: Arc<MetalScheduler>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut active = ActiveNodeWatchers {
+        tasks: HashMap::new(),
+    };
+
+    loop {
+        let snap = Arc::clone(&*snapshot_rx.borrow_and_update());
+        scheduler.reconcile_nodes(&snap.by_node);
+
+        // Stop capacity watchers for nodes removed from the fleet or whose
+        // endpoint generation changed (e.g. Pod IP rotation).
+        active.tasks.retain(
+            |node_name, (generation, handle)| match snap.by_node.get(node_name) {
+                Some(state) if state.generation == *generation => true,
+                _ => {
+                    handle.abort();
+                    false
+                }
+            },
+        );
+
+        // Spawn capacity watchers for newly added or IP-rotated nodes.
+        for (node_name, state) in &snap.by_node {
+            if active.tasks.contains_key(node_name) {
+                continue;
+            }
+            let watch_clients = Arc::clone(&clients);
+            let prewarm_client = clients
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .control_client
+                .clone();
+            let base_url = state.endpoint.base_url.trim_end_matches('/').to_owned();
+            let node_name_owned = node_name.clone();
+            let auth_token = auth_token.clone();
+            let scheduler = Arc::clone(&scheduler);
+            let shutdown_flag = Arc::clone(&shutdown);
+            let handle = tokio::spawn(async move {
+                // Best-effort H2 TCP+mTLS pre-warm on the control client via
+                // unauthenticated `/v1/healthz` so the first create/exec
+                // never pays a cold handshake.
+                let health_url = format!("{base_url}/v1/healthz");
+                let _ = tokio::time::timeout(
+                    WATCH_CONNECT_TIMEOUT,
+                    prewarm_client.get(&health_url).send(),
+                )
+                .await;
+                run_worker_capacity_watcher(
+                    node_name_owned,
+                    base_url,
+                    auth_token,
+                    watch_clients,
+                    scheduler,
+                    shutdown_flag,
+                )
+                .await;
+            });
+            active
+                .tasks
+                .insert(node_name.clone(), (state.generation, handle));
+        }
+
+        if shutdown.load(Ordering::Acquire) || snapshot_rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 async fn run_worker_capacity_watcher(
-    idx: usize,
     node_name: String,
     base_url: String,
     auth_token: String,
@@ -395,7 +504,16 @@ async fn run_worker_capacity_watcher(
             .unwrap_or_else(PoisonError::into_inner)
             .interactive_h2_client
             .clone();
-        match run_watch_stream(idx, &watch_url, &auth_token, &client, &scheduler, &shutdown).await {
+        match run_watch_stream(
+            &node_name,
+            &watch_url,
+            &auth_token,
+            &client,
+            &scheduler,
+            &shutdown,
+        )
+        .await
+        {
             WatchOutcome::EndedAfterData => {
                 backoff = WATCH_INITIAL_BACKOFF;
                 if shutdown.load(Ordering::Acquire) {
@@ -437,7 +555,7 @@ enum WatchOutcome {
 }
 
 async fn run_watch_stream(
-    idx: usize,
+    node_name: &str,
     watch_url: &str,
     auth_token: &str,
     client: &reqwest::Client,
@@ -490,7 +608,7 @@ async fn run_watch_stream(
             match serde_json::from_slice::<NodeCapacity>(&line) {
                 Ok(cap) => {
                     saw_frame = true;
-                    scheduler.apply_pushed_capacity(idx, cap);
+                    scheduler.apply_pushed_capacity(node_name, cap);
                 }
                 Err(err) => {
                     return WatchOutcome::Error(format!("decode capacity watch frame: {err}"));

@@ -16,7 +16,7 @@ use codewire_metal_worker::migration_tunnel::{
 };
 use codewire_metal_worker::mtls::{
     AuthorizedMtlsPeer, CW_METAL_TLS_ALLOWED_CONTROL_SANS_ENV, CW_METAL_TLS_ALLOWED_PEER_SANS_ENV,
-    MtlsAuthorizer,
+    CW_METAL_TLS_PEER_ROLE_SANS_ENV, CW_METAL_TLS_PEER_SERVER_NAME_ENV, MtlsAuthorizer,
 };
 use codewire_metal_worker::netns::LinuxNetnsManager;
 use codewire_metal_worker::nvme_cache::NvmeChunkCache;
@@ -135,6 +135,16 @@ struct Cli {
     #[arg(long)]
     tls_allowed_peer_sans: Option<String>,
 
+    /// Comma-separated role-scoped DNS or SPIFFE URI SANs authorized as peer
+    /// `cw-metal-worker` callers alongside per-node SANs (`CW_METAL_TLS_PEER_ROLE_SANS`).
+    #[arg(long)]
+    tls_peer_role_sans: Option<String>,
+
+    /// Optional non-wildcard DNS server name verified when fetching from peer
+    /// `cw-metal-worker` endpoints addressed by Pod IP (`CW_METAL_TLS_PEER_SERVER_NAME`).
+    #[arg(long)]
+    tls_peer_server_name: Option<String>,
+
     /// Start of inclusive TCP port range for `cwmig://` listeners (default 9444; 0 = ephemeral).
     #[arg(long)]
     migration_port_start: Option<u16>,
@@ -223,6 +233,8 @@ impl std::fmt::Debug for Cli {
             .field("tls_client_ca_path", &self.tls_client_ca_path)
             .field("tls_allowed_control_sans", &self.tls_allowed_control_sans)
             .field("tls_allowed_peer_sans", &self.tls_allowed_peer_sans)
+            .field("tls_peer_role_sans", &self.tls_peer_role_sans)
+            .field("tls_peer_server_name", &self.tls_peer_server_name)
             .field("migration_port_start", &self.migration_port_start)
             .field("migration_port_end", &self.migration_port_end)
             .field(
@@ -600,6 +612,15 @@ async fn run_worker() -> anyhow::Result<()> {
         cli.tls_allowed_peer_sans,
         CW_METAL_TLS_ALLOWED_PEER_SANS_ENV,
     );
+    let tls_peer_role_sans =
+        opt_env_string(cli.tls_peer_role_sans, CW_METAL_TLS_PEER_ROLE_SANS_ENV);
+    let tls_peer_server_name =
+        opt_env_string(cli.tls_peer_server_name, CW_METAL_TLS_PEER_SERVER_NAME_ENV);
+    if let Some(ref server_name) = tls_peer_server_name {
+        codewire_tls::validate_role_server_dns_name(server_name).with_context(|| {
+            format!("invalid {CW_METAL_TLS_PEER_SERVER_NAME_ENV} {server_name:?}")
+        })?;
+    }
     let (tls_files, mtls_authorizer, peer_tls_config) = match (
         tls_cert_path,
         tls_key_path,
@@ -613,15 +634,17 @@ async fn run_worker() -> anyhow::Result<()> {
                 files = files
                     .with_client_roots(ca.clone())
                     .context("configure cw-metal-worker mTLS client CA")?;
-                let auth = MtlsAuthorizer::from_csv(
+                let auth = MtlsAuthorizer::from_csv_with_roles(
                     tls_allowed_control_sans.as_deref(),
                     tls_allowed_peer_sans.as_deref(),
+                    tls_peer_role_sans.as_deref(),
                 )
                 .context("configure cw-metal-worker mTLS caller SAN authorizer")?;
                 let peer_tls = PeerTlsConfig {
                     ca_cert_path: ca,
                     client_cert_path: cert,
                     client_key_path: key,
+                    server_dns_name: tls_peer_server_name.clone(),
                 };
                 (Some(auth), Some(peer_tls))
             } else {

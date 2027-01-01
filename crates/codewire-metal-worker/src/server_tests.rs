@@ -1417,3 +1417,237 @@ async fn get_vm_logs_enforces_auth_tail_byte_cap_and_fail_closed_vm_id() {
     assert!(std::str::from_utf8(&capped_body).is_ok());
     assert!(!capped_body.is_empty());
 }
+
+#[tokio::test]
+async fn role_scoped_peer_san_authenticates_shared_daemonset_cert_over_ip_and_blocks_cross_ns() {
+    use codewire_tls::test_support::SyntheticPki;
+    use codewire_tls::{PeerTlsListener, ServerTlsFiles, TlsPeer, role_scoped_mtls_client_config};
+
+    use crate::mtls::{MtlsAuthorizer, spiffe_peer_role_san};
+    use crate::uffd::{
+        ChunkDescriptor, ChunkManifest, ChunkSource as _, HOST_PAGE_SIZE, SNAPSHOT_ORG_HEADER,
+        sha256_hex,
+    };
+    use crate::uffd_peer::{DEFAULT_PEER_FETCH_TIMEOUT, HttpPeerChunkSource, PeerTlsConfig};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = ServerState {
+        manager: Arc::new(
+            MetalVmManager::new(
+                WorkerConfig {
+                    node_name: "role-san-node".to_owned(),
+                    state_root: dir.path().join("state"),
+                    snapshot_root: dir.path().join("snapshots"),
+                    kernel_path: dir.path().join("vmlinux"),
+                    total_vcpus: 16,
+                    total_memory_mib: 16_384,
+                    max_vms: 32,
+                    uid_base: 200_000,
+                },
+                Arc::new(InMemoryCgroupManager::default()),
+                Arc::new(InMemoryNetnsManager::default()),
+                Arc::new(InProcessVmmBackend::new()),
+            )
+            .expect("manager"),
+        ),
+        auth_token: Arc::new("role-san-token".to_owned()),
+    };
+
+    // Stage one snapshot chunk so peer manifest + chunk routes can be proven end-to-end.
+    let chunk_bytes = vec![0x5a_u8; HOST_PAGE_SIZE];
+    let manifest = ChunkManifest {
+        snapshot_id: "snap-role-1".to_owned(),
+        organization_id: "org-role".to_owned(),
+        total_memory_bytes: u64::try_from(HOST_PAGE_SIZE).expect("page size"),
+        chunk_size_bytes: u32::try_from(HOST_PAGE_SIZE).expect("page size"),
+        present_chunks: vec![ChunkDescriptor {
+            chunk_index: 0,
+            byte_len: u32::try_from(HOST_PAGE_SIZE).expect("page size"),
+            sha256_hex: sha256_hex(&chunk_bytes),
+        }],
+        hot_chunks: Vec::new(),
+    };
+    let mut chunks = std::collections::HashMap::new();
+    chunks.insert(0, chunk_bytes.clone());
+    state
+        .manager
+        .register_snapshot_chunks(manifest, chunks)
+        .expect("register snapshot");
+
+    let shared_dns = "cw-metal-worker.prod.svc.cluster.local";
+    let role_spiffe =
+        spiffe_peer_role_san("cluster.local", "prod", "cw-metal-worker").expect("spiffe role");
+    let other_ns_spiffe =
+        spiffe_peer_role_san("cluster.local", "staging", "cw-metal-worker").expect("other ns");
+
+    // Shared DaemonSet cert carries role DNS + SPIFFE URI SAN (and NO 127.0.0.1 IP SAN).
+    let pki = SyntheticPki::new(shared_dns);
+    let (daemonset_cert, daemonset_key) = pki.workload_identity_with_dns_and_uri_sans(
+        "daemonset-shared",
+        vec![shared_dns.to_owned()],
+        vec![role_spiffe.clone()],
+    );
+    let (legacy_node_cert, legacy_node_key) =
+        pki.client_identity("cw-metal-worker-fra-1.prod.svc.cluster.local");
+    let (cross_ns_cert, cross_ns_key) = pki.client_identity_with_dns_and_uri_sans(
+        "cross-ns-peer",
+        Vec::new(),
+        vec![other_ns_spiffe],
+    );
+    let (ambiguous_cert, ambiguous_key) = pki.client_identity_with_dns_and_uri_sans(
+        "ambiguous",
+        vec!["codewire-orchestration.prod.svc.cluster.local".to_owned()],
+        vec![role_spiffe.clone()],
+    );
+    let (control_cert, control_key) =
+        pki.client_identity("codewire-orchestration.prod.svc.cluster.local");
+
+    let server_files = ServerTlsFiles::new(daemonset_cert.clone(), daemonset_key.clone())
+        .expect("server files")
+        .with_client_roots(pki.roots.clone())
+        .expect("client roots");
+    server_files.validate().await.expect("validate server tls");
+
+    let authorizer = MtlsAuthorizer::from_csv_with_roles(
+        Some("codewire-orchestration.prod.svc.cluster.local"),
+        Some("cw-metal-worker-fra-1.prod.svc.cluster.local"),
+        Some(&role_spiffe),
+    )
+    .expect("authorizer");
+    let router = build_mtls_router(state, authorizer);
+
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = tcp.local_addr().expect("addr");
+    let tls_listener = PeerTlsListener::new(tcp, server_files).expect("tls listener");
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            tls_listener,
+            router.into_make_service_with_connect_info::<TlsPeer>(),
+        )
+        .await;
+    });
+
+    let ip_url = format!("https://127.0.0.1:{}", addr.port());
+
+    // 1. Shared DaemonSet peer authenticates by role SPIFFE URI SAN over Pod IP
+    //    using role-scoped server DNS verification.
+    let shared_peer = HttpPeerChunkSource::new_with_tls(
+        &ip_url,
+        Some(Arc::new("role-san-token".to_owned())),
+        DEFAULT_PEER_FETCH_TIMEOUT,
+        Some(&PeerTlsConfig {
+            ca_cert_path: pki.roots.clone(),
+            client_cert_path: daemonset_cert.clone(),
+            client_key_path: daemonset_key.clone(),
+            server_dns_name: Some(shared_dns.to_owned()),
+        }),
+    )
+    .expect("shared peer client");
+    let fetched = shared_peer
+        .fetch_chunk("org-role", "snap-role-1", 0)
+        .await
+        .expect("shared DaemonSet peer fetches chunk over Pod IP");
+    assert_eq!(fetched, chunk_bytes);
+
+    // 2. Legacy per-node peer SAN continues working alongside role SAN.
+    let legacy_peer = HttpPeerChunkSource::new_with_tls(
+        &ip_url,
+        Some(Arc::new("role-san-token".to_owned())),
+        DEFAULT_PEER_FETCH_TIMEOUT,
+        Some(&PeerTlsConfig {
+            ca_cert_path: pki.roots.clone(),
+            client_cert_path: legacy_node_cert,
+            client_key_path: legacy_node_key,
+            server_dns_name: Some(shared_dns.to_owned()),
+        }),
+    )
+    .expect("legacy peer client");
+    assert_eq!(
+        legacy_peer
+            .fetch_chunk("org-role", "snap-role-1", 0)
+            .await
+            .expect("legacy peer fetch"),
+        chunk_bytes
+    );
+
+    // 3. Shared DaemonSet peer is still strictly forbidden on control-plane routes.
+    let ca_pem = std::fs::read(&pki.roots).expect("read ca");
+    let build_ip_client = |cert: &std::path::Path, key: &std::path::Path, expected_dns: &str| {
+        let cert_pem = std::fs::read(cert).expect("read cert");
+        let key_pem = std::fs::read(key).expect("read key");
+        let tls = role_scoped_mtls_client_config(
+            &ca_pem,
+            Some((&cert_pem, &key_pem)),
+            expected_dns,
+            &[b"h2", b"http/1.1"],
+        )
+        .expect("tls cfg");
+        reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
+            .build()
+            .expect("reqwest client")
+    };
+    let peer_http = build_ip_client(&daemonset_cert, &daemonset_key, shared_dns);
+    let cap_status = peer_http
+        .get(format!("{ip_url}/v1/capacity"))
+        .bearer_auth("role-san-token")
+        .send()
+        .await
+        .expect("send capacity as peer")
+        .status();
+    assert_eq!(cap_status, reqwest::StatusCode::FORBIDDEN);
+
+    // 4. Control-plane identity accesses control-plane routes over Pod IP cleanly.
+    let control_http = build_ip_client(&control_cert, &control_key, shared_dns);
+    let ctrl_status = control_http
+        .get(format!("{ip_url}/v1/capacity"))
+        .bearer_auth("role-san-token")
+        .send()
+        .await
+        .expect("send capacity as control plane")
+        .status();
+    assert_eq!(ctrl_status, reqwest::StatusCode::OK);
+
+    // 5. Cross-namespace SPIFFE URI and ambiguous multi-role cert fail closed (403).
+    let cross_ns_http = build_ip_client(&cross_ns_cert, &cross_ns_key, shared_dns);
+    let cross_ns_status = cross_ns_http
+        .get(format!("{ip_url}/v1/snapshots/snap-role-1/manifest"))
+        .bearer_auth("role-san-token")
+        .header(SNAPSHOT_ORG_HEADER, "org-role")
+        .send()
+        .await
+        .expect("send manifest as cross-ns peer")
+        .status();
+    assert_eq!(cross_ns_status, reqwest::StatusCode::FORBIDDEN);
+
+    let ambig_http = build_ip_client(&ambiguous_cert, &ambiguous_key, shared_dns);
+    let ambig_status = ambig_http
+        .get(format!("{ip_url}/v1/snapshots/snap-role-1/manifest"))
+        .bearer_auth("role-san-token")
+        .header(SNAPSHOT_ORG_HEADER, "org-role")
+        .send()
+        .await
+        .expect("send manifest as ambiguous cert")
+        .status();
+    assert_eq!(ambig_status, reqwest::StatusCode::FORBIDDEN);
+
+    // 6. Wrong expected server DNS SAN fails the TLS handshake fail-closed.
+    let wrong_dns_http = build_ip_client(
+        &control_cert,
+        &control_key,
+        "wrong-service.prod.svc.cluster.local",
+    );
+    assert!(
+        wrong_dns_http
+            .get(format!("{ip_url}/v1/capacity"))
+            .bearer_auth("role-san-token")
+            .send()
+            .await
+            .is_err(),
+        "mismatched expected server DNS SAN must fail TLS handshake"
+    );
+
+    server_task.abort();
+}

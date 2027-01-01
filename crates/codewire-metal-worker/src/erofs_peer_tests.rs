@@ -137,6 +137,7 @@ fn peer_client_enforces_fail_closed_mtls_scheme_rules() {
         ca_cert_path: pki.roots.clone(),
         client_cert_path: client_cert,
         client_key_path: client_key,
+        server_dns_name: None,
     };
 
     // Plaintext http:// is forbidden when PeerTlsConfig is enabled.
@@ -216,6 +217,7 @@ async fn verified_mtls_peer_fetch_commits_record_and_layers_atomically() {
         ca_cert_path: pki.roots.clone(),
         client_cert_path: untrusted_cert,
         client_key_path: untrusted_key,
+        server_dns_name: None,
     };
     let rogue_client = HttpPeerErofsClient::new_with_tls(
         &peer_url,
@@ -238,6 +240,7 @@ async fn verified_mtls_peer_fetch_commits_record_and_layers_atomically() {
         ca_cert_path: pki.roots.clone(),
         client_cert_path: peer_cert,
         client_key_path: peer_key,
+        server_dns_name: None,
     };
     let bad_tok_client = HttpPeerErofsClient::new_with_tls(
         &peer_url,

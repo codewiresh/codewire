@@ -27,7 +27,7 @@ impl MetalDriver {
         environment_id: &str,
         action: &str,
     ) -> anyhow::Result<DirectVmSleepOutcome> {
-        let Some((idx, record)) = self.resolve_vm_for_env(environment_id).await else {
+        let Some((node_name, record)) = self.resolve_vm_for_env(environment_id).await else {
             return Ok(DirectVmSleepOutcome::NotFound);
         };
         let vm_id = record.vm_id;
@@ -38,7 +38,10 @@ impl MetalDriver {
                 reason: format!("VM {action} is forbidden for confidential SEV-SNP VMs"),
             });
         }
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/{action}",
             ep.base_url.trim_end_matches('/')
@@ -76,11 +79,14 @@ impl MetalDriver {
         action: &str,
         timeout: Duration,
     ) -> anyhow::Result<VmRecord> {
-        let (idx, _) = self
+        let (node_name, _) = self
             .find_vm(vm_id)
             .await?
             .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/{action}",
             ep.base_url.trim_end_matches('/')
@@ -112,11 +118,14 @@ impl MetalDriver {
         vm_id: &str,
         timeout: Duration,
     ) -> anyhow::Result<VmRecord> {
-        let (idx, existing) = self
+        let (node_name, existing) = self
             .find_vm(vm_id)
             .await?
             .ok_or_else(|| anyhow!("metal VM {vm_id} not found on owning node"))?;
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/start?async=true",
             ep.base_url.trim_end_matches('/')
@@ -158,11 +167,14 @@ impl MetalDriver {
         vm_id: &str,
         generation: Option<u64>,
     ) -> anyhow::Result<()> {
-        let (idx, _) = self
+        let (node_name, _) = self
             .find_vm(vm_id)
             .await?
             .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/restore-generation",
             ep.base_url.trim_end_matches('/')
@@ -196,12 +208,12 @@ impl MetalDriver {
         // pause-log polling does not pay an extra `GET /v1/vms/{vm_id}` round-
         // trip on every single poll. Fall back to `find_vm` on cache miss, 404,
         // or transport error.
-        let cached_idx = match self.endpoint_for_vm(vm_id) {
-            Some(idx) => Some(idx),
+        let cached_node = match self.endpoint_for_vm(vm_id) {
+            Some(node) => Some(node),
             None => self.lookup_cached_endpoint_for_vm(vm_id).await,
         };
-        if let Some(idx) = cached_idx
-            && let Some(ep) = self.config.endpoints.get(idx)
+        if let Some(ref node_name) = cached_node
+            && let Some(ep) = self.endpoints.get(node_name)
         {
             let url = format!(
                 "{}/v1/vms/{vm_id}/runtime-logs?since_secs={since_secs}&limit_bytes={limit}",
@@ -225,11 +237,14 @@ impl MetalDriver {
             }
         }
 
-        let (idx, _) = self
+        let (node_name, _) = self
             .find_vm(vm_id)
             .await?
             .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/runtime-logs?since_secs={since_secs}&limit_bytes={limit}",
             ep.base_url.trim_end_matches('/')
@@ -259,12 +274,12 @@ impl MetalDriver {
             .unwrap_or(codewire_metal_types::vm_logs::MAX_VM_LOG_TAIL_LINES)
             .min(codewire_metal_types::vm_logs::MAX_VM_LOG_TAIL_LINES);
 
-        let cached_idx = match self.endpoint_for_vm(vm_id) {
-            Some(idx) => Some(idx),
+        let cached_node = match self.endpoint_for_vm(vm_id) {
+            Some(node) => Some(node),
             None => self.lookup_cached_endpoint_for_vm(vm_id).await,
         };
-        if let Some(idx) = cached_idx
-            && let Some(ep) = self.config.endpoints.get(idx)
+        if let Some(ref node_name) = cached_node
+            && let Some(ep) = self.endpoints.get(node_name)
         {
             let url = format!(
                 "{}/v1/vms/{vm_id}/logs?tail={tail}",
@@ -290,11 +305,14 @@ impl MetalDriver {
             }
         }
 
-        let (idx, _) = self
+        let (node_name, _) = self
             .find_vm(vm_id)
             .await?
             .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/logs?tail={tail}",
             ep.base_url.trim_end_matches('/')
@@ -528,6 +546,7 @@ mod tests {
                 node_name: "metal-sleep-test".into(),
                 base_url: format!("http://{addr}"),
             }],
+            discovery: None,
             auth_token: "test-token".into(),
             org_gate: MetalV2OrgGate::parse("org-metal").unwrap(),
             default_golden_snapshot_id: None,
@@ -656,6 +675,7 @@ mod tests {
                 node_name: "metal-direct-l4-test".into(),
                 base_url: format!("http://{addr}"),
             }],
+            discovery: None,
             auth_token: "test-token".into(),
             org_gate: MetalV2OrgGate::parse("org-metal").unwrap(),
             default_golden_snapshot_id: None,
@@ -879,6 +899,7 @@ mod tests {
                 node_name: "metal-conf-node".into(),
                 base_url: format!("http://{addr}"),
             }],
+            discovery: None,
             auth_token: "test-token".into(),
             org_gate: MetalV2OrgGate::parse("org-metal").unwrap(),
             default_golden_snapshot_id: None,
@@ -993,6 +1014,7 @@ mod tests {
                 node_name: "metal-log-node".into(),
                 base_url: format!("http://{addr}"),
             }],
+            discovery: None,
             auth_token: "test-token".into(),
             org_gate: MetalV2OrgGate::parse("org-metal").unwrap(),
             default_golden_snapshot_id: None,
@@ -1136,6 +1158,7 @@ mod tests {
                 node_name: "metal-log-node".into(),
                 base_url: format!("http://{addr}"),
             }],
+            discovery: None,
             auth_token: "test-token".into(),
             org_gate: MetalV2OrgGate::parse("org-metal").unwrap(),
             default_golden_snapshot_id: None,

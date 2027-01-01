@@ -173,6 +173,7 @@ async fn pooled_h2_tunnels_multiplex_over_single_tcp_connection_without_pre_tunn
             node_name: "metal-h2-pool-0".into(),
             base_url: format!("http://{addr}"),
         }],
+        discovery: None,
         auth_token: "pool-tok".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-pool").expect("gate"),
@@ -381,6 +382,7 @@ async fn pooled_h2_tunnels_preserve_mtls_and_san_verification() {
             node_name: "metal-h2-mtls".into(),
             base_url: base_url.clone(),
         }],
+        discovery: None,
         auth_token: "mtls-h2-tok".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-mtls-h2").expect("gate"),
@@ -389,6 +391,7 @@ async fn pooled_h2_tunnels_preserve_mtls_and_san_verification() {
             ca_cert_path: Some(pki.roots.clone()),
             client_cert_path: Some(control_cert),
             client_key_path: Some(control_key),
+            server_dns_name: None,
         }),
         epoch_authority: None,
         default_igvm_path: None,
@@ -426,6 +429,7 @@ async fn pooled_h2_tunnels_preserve_mtls_and_san_verification() {
             node_name: "metal-h2-mtls".into(),
             base_url,
         }],
+        discovery: None,
         auth_token: "mtls-h2-tok".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-mtls-h2").expect("gate"),
@@ -434,6 +438,7 @@ async fn pooled_h2_tunnels_preserve_mtls_and_san_verification() {
             ca_cert_path: Some(pki.roots.clone()),
             client_cert_path: Some(peer_cert),
             client_key_path: Some(peer_key),
+            server_dns_name: None,
         }),
         epoch_authority: None,
         default_igvm_path: None,
@@ -443,7 +448,7 @@ async fn pooled_h2_tunnels_preserve_mtls_and_san_verification() {
     .expect("peer mTLS driver");
 
     // Pre-populate placement_index so peer_driver hits the tunnel endpoint directly.
-    peer_driver.record_vm_endpoint(&vm_id, 0);
+    peer_driver.record_vm_endpoint(&vm_id, "metal-h2-mtls");
     let err = peer_driver
         .open_vm_tunnel(&vm_id, "daemon")
         .await
@@ -483,6 +488,7 @@ async fn pooled_h2_tunnel_reconnects_cleanly_after_worker_restart() {
             node_name: "metal-h2-restart".into(),
             base_url: format!("http://{addr}"),
         }],
+        discovery: None,
         auth_token: "restart-tok".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-restart").expect("gate"),
@@ -575,6 +581,7 @@ async fn multi_worker_fresh_create_skips_pre_post_find_vm_scans() {
 
     let driver = MetalDriver::new(MetalDriverConfig {
         endpoints,
+        discovery: None,
         auth_token: "fleet-tok".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-fleet").expect("gate"),
@@ -707,6 +714,7 @@ async fn route_404_from_older_worker_falls_back_to_legacy_connect_upgrade() {
             node_name: "metal-legacy-404".into(),
             base_url: format!("http://{addr}"),
         }],
+        discovery: None,
         auth_token: "legacy-tok".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-legacy-404").expect("gate"),
@@ -786,6 +794,7 @@ async fn json_vm_not_found_404_does_not_fall_back_to_legacy_connect() {
             node_name: "metal-missing-vm".into(),
             base_url: format!("http://{addr}"),
         }],
+        discovery: None,
         auth_token: "missing-tok".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-missing-vm").expect("gate"),
@@ -800,7 +809,7 @@ async fn json_vm_not_found_404_does_not_fall_back_to_legacy_connect() {
 
     // Pre-populate placement_index for a VM that does not exist on the worker
     // so `open_vm_tunnel` hits `POST /v1/vms/vm-missing/tunnel/daemon` directly.
-    driver.record_vm_endpoint("vm-missing", 0);
+    driver.record_vm_endpoint("vm-missing", "metal-missing-vm");
     let err = driver
         .open_vm_tunnel("vm-missing", "daemon")
         .await
@@ -913,6 +922,7 @@ async fn vsock_h2_tunnel_rides_across_migration_cutover_without_error() {
                         base_url: format!("http://{addr_b}"),
                     },
                 ],
+                discovery: None,
                 auth_token: token.to_owned(),
                 default_golden_snapshot_id: None,
                 org_gate: MetalV2OrgGate::parse("org-cutover").expect("gate"),
@@ -1096,6 +1106,7 @@ async fn exec_daemon_stream_uses_pooled_h2_exec_tunnel_for_standard_and_refuses_
             node_name: "metal-d2-exec-0".into(),
             base_url: format!("http://{addr}"),
         }],
+        discovery: None,
         auth_token: "d2-tok".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-d2").expect("gate"),
@@ -1317,6 +1328,7 @@ async fn exec_daemon_stream_falls_back_on_400_unsupported_exec_and_fails_closed_
             node_name: "metal-d2-fallback-0".into(),
             base_url: format!("http://{addr}"),
         }],
+        discovery: None,
         auth_token: "fb-tok".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-fb").expect("gate"),

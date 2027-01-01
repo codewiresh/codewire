@@ -106,6 +106,7 @@ fn build_two_node_driver(
                 base_url: node_b_url,
             },
         ],
+        discovery: None,
         auth_token: auth_token.to_owned(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-sched").expect("parse gate"),
@@ -649,8 +650,10 @@ async fn confidential_create_schedules_strictly_on_sev_snp_node_with_zero_fallba
         .await
         .expect("confidential create must place on SEV-SNP node");
     match outcome {
-        scheduler::CreateVmAttemptOutcome::Created { idx, record, .. } => {
-            assert_eq!(idx, 1, "must place on SEV-SNP node index 1");
+        scheduler::CreateVmAttemptOutcome::Created {
+            node_name, record, ..
+        } => {
+            assert_eq!(node_name, "metal-snp-only", "must place on SEV-SNP node");
             assert_eq!(record.node_name, "metal-snp-only");
             assert!(record.confidential);
         }
@@ -1199,6 +1202,7 @@ fn build_single_node_driver(node_name: &str, base_url: String) -> MetalDriver {
             node_name: node_name.to_owned(),
             base_url,
         }],
+        discovery: None,
         auth_token: "tok".to_owned(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-sched").expect("parse gate"),
@@ -1515,6 +1519,7 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
                 base_url: url_b,
             },
         ],
+        discovery: None,
         auth_token: "tok".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-1").unwrap(),
@@ -1525,6 +1530,7 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
         r2_gateway_url: None,
         confidential_render: None,
     };
+    let registry = Arc::new(EndpointRegistry::new(config.endpoints.clone(), false).unwrap());
     let client = reqwest::Client::new();
     let resources = VmResources {
         vcpus: 4,
@@ -1534,14 +1540,18 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
 
     // 1. Replica 1 polls workers and populates Valkey asynchronously.
     let replica1 = scheduler::MetalScheduler::with_valkey(
-        2,
+        Arc::clone(&registry),
         Duration::from_secs(10),
         Some(Arc::clone(&valkey)),
     );
     let ranked1 = replica1
         .rank_candidates(&client, &config, "org-1", resources, None, false, false, 0)
         .await;
-    assert_eq!(ranked1, vec![1, 0], "node-b has more headroom");
+    assert_eq!(
+        ranked1,
+        vec!["metal-vk-b", "metal-vk-a"],
+        "node-b has more headroom"
+    );
     assert_eq!(hits_a.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(hits_b.load(std::sync::atomic::Ordering::SeqCst), 1);
 
@@ -1556,14 +1566,14 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
 
     // 2. Cold Replica 2 serves directly from Valkey MGET with ZERO HTTP /v1/capacity hits.
     let replica2 = scheduler::MetalScheduler::with_valkey(
-        2,
+        Arc::clone(&registry),
         Duration::from_secs(10),
         Some(Arc::clone(&valkey)),
     );
     let ranked2 = replica2
         .rank_candidates(&client, &config, "org-1", resources, None, false, false, 0)
         .await;
-    assert_eq!(ranked2, vec![1, 0]);
+    assert_eq!(ranked2, vec!["metal-vk-b", "metal-vk-a"]);
     assert_eq!(
         hits_a.load(std::sync::atomic::Ordering::SeqCst),
         1,
@@ -1576,7 +1586,7 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
     );
 
     // 3. Marking node-b degraded invalidates its Valkey capacity snapshot.
-    replica1.mark_node_degraded(1);
+    replica1.mark_node_degraded("metal-vk-b");
     for _ in 0..40 {
         if !store
             .lock()
@@ -1605,12 +1615,15 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
             Duration::from_secs(5),
         ),
     );
-    let replica3 =
-        scheduler::MetalScheduler::with_valkey(2, Duration::from_secs(10), Some(down_valkey));
+    let replica3 = scheduler::MetalScheduler::with_valkey(
+        Arc::clone(&registry),
+        Duration::from_secs(10),
+        Some(down_valkey),
+    );
     let ranked3 = replica3
         .rank_candidates(&client, &config, "org-1", resources, None, false, false, 0)
         .await;
-    assert_eq!(ranked3, vec![1, 0]);
+    assert_eq!(ranked3, vec!["metal-vk-b", "metal-vk-a"]);
     assert_eq!(hits_a.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(hits_b.load(std::sync::atomic::Ordering::SeqCst), 2);
 
@@ -1701,6 +1714,7 @@ async fn per_node_freshness_does_not_repoll_fresh_node_when_peer_is_stale() {
                 base_url: url_b,
             },
         ],
+        discovery: None,
         auth_token: "tok".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-1").unwrap(),
@@ -1712,9 +1726,10 @@ async fn per_node_freshness_does_not_repoll_fresh_node_when_peer_is_stale() {
         confidential_render: None,
     };
 
-    let sched = scheduler::MetalScheduler::with_valkey(2, Duration::from_secs(10), None);
-    // Push fresh capacity ONLY for node 0; node 1 remains stale.
-    sched.apply_pushed_capacity(0, cap_a);
+    let registry = Arc::new(EndpointRegistry::new(config.endpoints.clone(), false).unwrap());
+    let sched = scheduler::MetalScheduler::with_valkey(registry, Duration::from_secs(10), None);
+    // Push fresh capacity ONLY for node-fresh; node-stale remains stale.
+    sched.apply_pushed_capacity("node-fresh", cap_a);
 
     let client = reqwest::Client::new();
     let ranked = sched
@@ -1791,6 +1806,7 @@ async fn refresh_preserves_in_flight_reservations_without_zeroing_deltas() {
                 base_url: url_b,
             },
         ],
+        discovery: None,
         auth_token: "tok".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-1").unwrap(),
@@ -1804,15 +1820,16 @@ async fn refresh_preserves_in_flight_reservations_without_zeroing_deltas() {
 
     // Short TTL so node-a is already primed, we reserve an 8 GiB VM on node-a
     // (leaving <2 GiB free), and then node-b refreshes AND node-a refreshes.
-    let sched = scheduler::MetalScheduler::with_valkey(2, Duration::from_millis(50), None);
-    sched.apply_pushed_capacity(0, cap_a);
+    let registry = Arc::new(EndpointRegistry::new(config.endpoints.clone(), false).unwrap());
+    let sched = scheduler::MetalScheduler::with_valkey(registry, Duration::from_millis(50), None);
+    sched.apply_pushed_capacity("node-a", cap_a);
 
     let big_res = VmResources {
         vcpus: 4,
         memory_mib: 8_192,
         disk_gib: 10,
     };
-    let receipt = sched.reserve(0, "org-1", big_res, None, false);
+    let receipt = sched.reserve("node-a", "org-1", big_res, None, false);
 
     // Wait past TTL so BOTH node-a and node-b are refreshed via HTTP.
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1822,10 +1839,10 @@ async fn refresh_preserves_in_flight_reservations_without_zeroing_deltas() {
         .await;
     // Because node-a's 8 GiB in-flight reservation MUST be preserved across the
     // refresh (6 GiB used + 8 GiB reserved = 14 GiB used -> only 2 GiB free),
-    // node-a is ineligible for another 8 GiB VM; only node-b (idx 1) is ranked.
+    // node-a is ineligible for another 8 GiB VM; only node-b is ranked.
     assert_eq!(
         ranked,
-        vec![1],
+        vec!["node-b"],
         "node-a's in-flight reservation must not be zeroed by capacity refresh"
     );
 
@@ -1835,7 +1852,7 @@ async fn refresh_preserves_in_flight_reservations_without_zeroing_deltas() {
         .await;
     assert_eq!(
         ranked_after_release,
-        vec![1, 0],
+        vec!["node-b", "node-a"],
         "node-a becomes eligible again once the reservation is released"
     );
 
@@ -1856,6 +1873,7 @@ async fn hybrid_bin_packing_packs_small_shapes_and_preserves_large_shape_headroo
                 base_url: "http://127.0.0.1:1".into(),
             },
         ],
+        discovery: None,
         auth_token: "tok".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-1").unwrap(),
@@ -1867,11 +1885,12 @@ async fn hybrid_bin_packing_packs_small_shapes_and_preserves_large_shape_headroo
         confidential_render: None,
     };
 
-    let sched = scheduler::MetalScheduler::with_valkey(2, Duration::from_secs(30), None);
-    // Node 0 already carries 24 GiB of other-org load (40 GiB free).
-    // Node 1 is completely empty (64 GiB free) and should be preserved for large shapes.
+    let registry = Arc::new(EndpointRegistry::new(config.endpoints.clone(), false).unwrap());
+    let sched = scheduler::MetalScheduler::with_valkey(registry, Duration::from_secs(30), None);
+    // node-packed already carries 24 GiB of other-org load (40 GiB free).
+    // node-empty is completely empty (64 GiB free) and should be preserved for large shapes.
     sched.apply_pushed_capacity(
-        0,
+        "node-packed",
         mock_node_capacity(
             "node-packed",
             32,
@@ -1883,13 +1902,13 @@ async fn hybrid_bin_packing_packs_small_shapes_and_preserves_large_shape_headroo
         ),
     );
     sched.apply_pushed_capacity(
-        1,
+        "node-empty",
         mock_node_capacity("node-empty", 32, 0, 65_536, 0, 0, BTreeMap::new()),
     );
 
     let client = reqwest::Client::new();
 
-    // Small shapes (<= 4 GiB: 2 GiB and 4 GiB) use best-fit bin-packing onto node 0.
+    // Small shapes (<= 4 GiB: 2 GiB and 4 GiB) use best-fit bin-packing onto node-packed.
     for mem_mib in [2_048_u32, 4_096_u32] {
         let ranked = sched
             .rank_candidates(
@@ -1909,12 +1928,12 @@ async fn hybrid_bin_packing_packs_small_shapes_and_preserves_large_shape_headroo
             .await;
         assert_eq!(
             ranked,
-            vec![0, 1],
-            "shape {mem_mib} MiB (<=4 GiB) must best-fit pack onto node-packed (0)"
+            vec!["node-packed", "node-empty"],
+            "shape {mem_mib} MiB (<=4 GiB) must best-fit pack onto node-packed"
         );
     }
 
-    // Large shapes (> 4 GiB: 8 GiB and 16 GiB) preserve headroom and pick node 1.
+    // Large shapes (> 4 GiB: 8 GiB and 16 GiB) preserve headroom and pick node-empty.
     for mem_mib in [8_192_u32, 16_384_u32] {
         let ranked = sched
             .rank_candidates(
@@ -1934,8 +1953,8 @@ async fn hybrid_bin_packing_packs_small_shapes_and_preserves_large_shape_headroo
             .await;
         assert_eq!(
             ranked,
-            vec![1, 0],
-            "shape {mem_mib} MiB (>4 GiB) must land on node-empty (1) with most headroom"
+            vec!["node-empty", "node-packed"],
+            "shape {mem_mib} MiB (>4 GiB) must land on node-empty with most headroom"
         );
     }
 }
@@ -1953,6 +1972,7 @@ async fn bounded_org_spread_rank_saturates_after_four_vms_per_node_into_bin_pack
                 base_url: "http://127.0.0.1:1".into(),
             },
         ],
+        discovery: None,
         auth_token: "tok".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-heavy").unwrap(),
@@ -1964,14 +1984,15 @@ async fn bounded_org_spread_rank_saturates_after_four_vms_per_node_into_bin_pack
         confidential_render: None,
     };
 
-    let sched = scheduler::MetalScheduler::with_valkey(2, Duration::from_secs(30), None);
-    // Node 0 already has 6 VMs for org-heavy (32 GiB used -> tighter fit).
-    // Node 1 already has 4 VMs for org-heavy (16 GiB used -> more headroom).
+    let registry = Arc::new(EndpointRegistry::new(config.endpoints.clone(), false).unwrap());
+    let sched = scheduler::MetalScheduler::with_valkey(registry, Duration::from_secs(30), None);
+    // node-a already has 6 VMs for org-heavy (32 GiB used -> tighter fit).
+    // node-b already has 4 VMs for org-heavy (16 GiB used -> more headroom).
     // Both nodes have reached ORG_SPREAD_BOUND_PER_NODE (4), so org_spread_rank
-    // saturates at 0 on both nodes and a small 2 GiB shape packs onto node 0
-    // instead of endlessly spreading across node 1.
+    // saturates at 0 on both nodes and a small 2 GiB shape packs onto node-a
+    // instead of endlessly spreading across node-b.
     sched.apply_pushed_capacity(
-        0,
+        "node-a",
         mock_node_capacity(
             "node-a",
             32,
@@ -1983,7 +2004,7 @@ async fn bounded_org_spread_rank_saturates_after_four_vms_per_node_into_bin_pack
         ),
     );
     sched.apply_pushed_capacity(
-        1,
+        "node-b",
         mock_node_capacity(
             "node-b",
             32,
@@ -2014,14 +2035,14 @@ async fn bounded_org_spread_rank_saturates_after_four_vms_per_node_into_bin_pack
         .await;
     assert_eq!(
         ranked_small,
-        vec![0, 1],
+        vec!["node-a", "node-b"],
         "once org-heavy reaches the per-node spread bound on both nodes, <=4 GiB packs onto fuller node-a"
     );
 
     // Below the spread bound (e.g., node-b has only 3 VMs for org-heavy), HA
     // spread still prefers node-b over node-a.
     sched.apply_pushed_capacity(
-        1,
+        "node-b",
         mock_node_capacity(
             "node-b",
             32,
@@ -2050,7 +2071,7 @@ async fn bounded_org_spread_rank_saturates_after_four_vms_per_node_into_bin_pack
         .await;
     assert_eq!(
         ranked_below_bound,
-        vec![1, 0],
+        vec!["node-b", "node-a"],
         "below the per-node spread bound, HA spread still prefers node-b"
     );
 }
@@ -2068,6 +2089,7 @@ async fn scheduler_respects_overcommit_spillover_sev_snp_clamp_and_proportional_
                 base_url: "http://127.0.0.1:2".into(),
             },
         ],
+        discovery: None,
         auth_token: "tok".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-1").unwrap(),
@@ -2079,11 +2101,12 @@ async fn scheduler_respects_overcommit_spillover_sev_snp_clamp_and_proportional_
         confidential_render: None,
     };
     let client = reqwest::Client::new();
-    let sched = scheduler::MetalScheduler::with_valkey(2, Duration::from_secs(60), None);
+    let registry = Arc::new(EndpointRegistry::new(config.endpoints.clone(), false).unwrap());
+    let sched = scheduler::MetalScheduler::with_valkey(registry, Duration::from_secs(60), None);
 
-    // Node 0 has 64 GiB physical RAM and already used 80_000 MiB (> 1.0x physical),
+    // node-overcommit has 64 GiB physical RAM and already used 80_000 MiB (> 1.0x physical),
     // but advertises 3.0x effective schedulable memory (192_000 MiB).
-    // Node 1 is full at 1.0x physical RAM (no overcommit).
+    // node-spillover is full at 1.0x physical RAM (no overcommit).
     let mut cap0 = mock_node_capacity(
         "node-overcommit",
         64,
@@ -2105,8 +2128,8 @@ async fn scheduler_respects_overcommit_spillover_sev_snp_clamp_and_proportional_
         BTreeMap::new(),
     );
     cap1.sev_snp_capable = true;
-    sched.apply_pushed_capacity(0, cap0.clone());
-    sched.apply_pushed_capacity(1, cap1.clone());
+    sched.apply_pushed_capacity("node-overcommit", cap0.clone());
+    sched.apply_pushed_capacity("node-spillover", cap1.clone());
 
     let standard_8g = VmResources {
         vcpus: 4,
@@ -2118,7 +2141,7 @@ async fn scheduler_respects_overcommit_spillover_sev_snp_clamp_and_proportional_
             .is_node_eligible(
                 &client,
                 &config,
-                0,
+                "node-overcommit",
                 "org-1",
                 standard_8g,
                 None,
@@ -2133,7 +2156,7 @@ async fn scheduler_respects_overcommit_spillover_sev_snp_clamp_and_proportional_
             .is_node_eligible(
                 &client,
                 &config,
-                1,
+                "node-spillover",
                 "org-1",
                 standard_8g,
                 None,
@@ -2145,21 +2168,30 @@ async fn scheduler_respects_overcommit_spillover_sev_snp_clamp_and_proportional_
     );
 
     // AMD SEV-SNP confidential VMs must stay strictly at 1.0x physical RAM and
-    // reject node 0 even though schedulable_memory_mib is 192_000 MiB.
+    // reject node-overcommit even though schedulable_memory_mib is 192_000 MiB.
     assert!(
         !sched
-            .is_node_eligible(&client, &config, 0, "org-1", standard_8g, None, false, true)
+            .is_node_eligible(
+                &client,
+                &config,
+                "node-overcommit",
+                "org-1",
+                standard_8g,
+                None,
+                false,
+                true
+            )
             .await,
         "SEV-SNP confidential VM must ignore overcommit and clamp to 1.0x physical RAM"
     );
 
-    // Spillover: when node 0's real RSS breaches headroom (schedulable_memory_mib = Some(0))
-    // and node 1 has free memory, placement spills cleanly to node 1.
+    // Spillover: when node-overcommit's real RSS breaches headroom (schedulable_memory_mib = Some(0))
+    // and node-spillover has free memory, placement spills cleanly to node-spillover.
     cap0.schedulable_memory_mib = Some(0);
     cap0.warm_pool_memory_mib = Some(2_048);
     cap1.used_memory_mib = 16_384;
-    sched.apply_pushed_capacity(0, cap0);
-    sched.apply_pushed_capacity(1, cap1);
+    sched.apply_pushed_capacity("node-overcommit", cap0);
+    sched.apply_pushed_capacity("node-spillover", cap1);
     let ranked_spill = sched
         .rank_candidates(
             &client,
@@ -2174,7 +2206,7 @@ async fn scheduler_respects_overcommit_spillover_sev_snp_clamp_and_proportional_
         .await;
     assert_eq!(
         ranked_spill,
-        vec![1],
+        vec!["node-spillover"],
         "node clamped to 0 schedulable RAM under RSS pressure must spill to peer"
     );
 
@@ -2199,8 +2231,8 @@ async fn scheduler_respects_overcommit_spillover_sev_snp_clamp_and_proportional_
         0,
         BTreeMap::new(),
     );
-    sched.apply_pushed_capacity(0, cap_tight);
-    sched.apply_pushed_capacity(1, cap_exact);
+    sched.apply_pushed_capacity("node-overcommit", cap_tight);
+    sched.apply_pushed_capacity("node-spillover", cap_exact);
     let vm_32g = VmResources {
         vcpus: 8,
         memory_mib: 32_768,
@@ -2208,13 +2240,31 @@ async fn scheduler_respects_overcommit_spillover_sev_snp_clamp_and_proportional_
     };
     assert!(
         !sched
-            .is_node_eligible(&client, &config, 0, "org-1", vm_32g, None, false, false)
+            .is_node_eligible(
+                &client,
+                &config,
+                "node-overcommit",
+                "org-1",
+                vm_32g,
+                None,
+                false,
+                false
+            )
             .await,
         "32 GiB VM needs 288 MiB proportional overhead (33_056 MiB total), not 128 MiB"
     );
     assert!(
         sched
-            .is_node_eligible(&client, &config, 1, "org-1", vm_32g, None, false, false)
+            .is_node_eligible(
+                &client,
+                &config,
+                "node-spillover",
+                "org-1",
+                vm_32g,
+                None,
+                false,
+                false
+            )
             .await,
         "node with exact 33_056 MiB free must admit 32 GiB VM"
     );
@@ -2234,6 +2284,7 @@ async fn scheduler_routes_around_disk_pressured_nodes_and_matches_grow_on_demand
                 base_url: "http://127.0.0.1:2".into(),
             },
         ],
+        discovery: None,
         auth_token: "test-token".into(),
         default_golden_snapshot_id: None,
         org_gate: MetalV2OrgGate::parse("org-1").unwrap(),
@@ -2244,7 +2295,8 @@ async fn scheduler_routes_around_disk_pressured_nodes_and_matches_grow_on_demand
         r2_gateway_url: None,
         confidential_render: None,
     };
-    let sched = scheduler::MetalScheduler::with_valkey(2, Duration::from_secs(60), None);
+    let registry = Arc::new(EndpointRegistry::new(config.endpoints.clone(), false).unwrap());
+    let sched = scheduler::MetalScheduler::with_valkey(registry, Duration::from_secs(60), None);
 
     let mut cap0 = mock_node_capacity("node-pressured", 64, 4, 65_536, 4_096, 2, BTreeMap::new());
     cap0.disk_pressured = true;
@@ -2265,8 +2317,8 @@ async fn scheduler_routes_around_disk_pressured_nodes_and_matches_grow_on_demand
         ready_count: 2,
     }];
 
-    sched.apply_pushed_capacity(0, cap0.clone());
-    sched.apply_pushed_capacity(1, cap1.clone());
+    sched.apply_pushed_capacity("node-pressured", cap0.clone());
+    sched.apply_pushed_capacity("node-healthy", cap1.clone());
 
     let req_120g = VmResources {
         vcpus: 4,
@@ -2278,24 +2330,42 @@ async fn scheduler_routes_around_disk_pressured_nodes_and_matches_grow_on_demand
     assert!(cap1.warm_pool[0].matches_shape(4, 8_192, 120, false));
     assert!(!cap1.warm_pool[0].matches_shape(4, 8_192, 200, false));
 
-    // Disk-pressured node 0 is excluded; scheduler routes exclusively to healthy node 1.
+    // Disk-pressured node is excluded; scheduler routes exclusively to healthy node.
     let ranked = sched
         .rank_candidates(&client, &config, "org-1", req_120g, None, false, false, 0)
         .await;
-    assert_eq!(ranked, vec![1]);
+    assert_eq!(ranked, vec!["node-healthy"]);
     assert!(
         !sched
-            .is_node_eligible(&client, &config, 0, "org-1", req_120g, None, false, false)
+            .is_node_eligible(
+                &client,
+                &config,
+                "node-pressured",
+                "org-1",
+                req_120g,
+                None,
+                false,
+                false
+            )
             .await
     );
 
-    // Once NVMe pressure clears on node 0, it becomes eligible again.
+    // Once NVMe pressure clears on node-pressured, it becomes eligible again.
     cap0.disk_pressured = false;
     cap0.nvme_used_percent = Some(72);
-    sched.apply_pushed_capacity(0, cap0);
+    sched.apply_pushed_capacity("node-pressured", cap0);
     assert!(
         sched
-            .is_node_eligible(&client, &config, 0, "org-1", req_120g, None, false, false)
+            .is_node_eligible(
+                &client,
+                &config,
+                "node-pressured",
+                "org-1",
+                req_120g,
+                None,
+                false,
+                false
+            )
             .await
     );
 }

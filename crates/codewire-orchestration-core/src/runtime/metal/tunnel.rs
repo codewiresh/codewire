@@ -148,20 +148,20 @@ impl MetalDriver {
             .cloned();
         let fast_route = match cached_vm_id {
             Some(vm_id) => match self.endpoint_for_vm(&vm_id) {
-                Some(idx) => Some((vm_id, idx)),
+                Some(node) => Some((vm_id, node)),
                 None => self
                     .lookup_cached_endpoint_for_vm(&vm_id)
                     .await
-                    .map(|idx| (vm_id, idx)),
+                    .map(|node| (vm_id, node)),
             },
             None => self.lookup_cached_route_for_env(environment_id).await,
         };
-        if let Some((vm_id, cached_idx)) = fast_route {
-            match self.open_h2_tunnel_on(cached_idx, &vm_id, target).await? {
+        if let Some((vm_id, cached_node)) = fast_route {
+            match self.open_h2_tunnel_on(&cached_node, &vm_id, target).await? {
                 H2TunnelOutcome::Opened(stream) => return Ok(stream),
                 H2TunnelOutcome::UnsupportedRoute => {
                     return self
-                        .open_legacy_upgrade_tunnel_on(cached_idx, &vm_id, target)
+                        .open_legacy_upgrade_tunnel_on(&cached_node, &vm_id, target)
                         .await;
                 }
                 H2TunnelOutcome::VmNotFound => {
@@ -192,16 +192,16 @@ impl MetalDriver {
             // stream directly with zero pre-tunnel `GET /v1/vms/{vm_id}` RTT.
             // The worker itself enforces `VmPhase::Running`, epoch fencing,
             // and confidential tunnel refusals.
-            let cached_idx = match self.endpoint_for_vm(vm_id) {
-                Some(idx) => Some(idx),
+            let cached_node = match self.endpoint_for_vm(vm_id) {
+                Some(node) => Some(node),
                 None => self.lookup_cached_endpoint_for_vm(vm_id).await,
             };
-            if let Some(cached_idx) = cached_idx {
-                match self.open_h2_tunnel_on(cached_idx, vm_id, target).await? {
+            if let Some(ref cached_node) = cached_node {
+                match self.open_h2_tunnel_on(cached_node, vm_id, target).await? {
                     H2TunnelOutcome::Opened(stream) => return Ok(stream),
                     H2TunnelOutcome::UnsupportedRoute => {
                         return self
-                            .open_legacy_upgrade_tunnel_on(cached_idx, vm_id, target)
+                            .open_legacy_upgrade_tunnel_on(cached_node, vm_id, target)
                             .await;
                     }
                     H2TunnelOutcome::VmNotFound => {
@@ -218,7 +218,7 @@ impl MetalDriver {
             }
 
             let found = self.find_vm(vm_id).await?;
-            let Some((idx, rec)) = found else {
+            let Some((node_name, rec)) = found else {
                 if self.is_vm_migrating(vm_id) && std::time::Instant::now() < cutover_deadline {
                     tokio::time::sleep(MIGRATION_CUTOVER_POLL_INTERVAL).await;
                     continue;
@@ -236,10 +236,12 @@ impl MetalDriver {
                 "metal VM {vm_id} is in phase {} (expected running)",
                 rec.phase.as_str()
             );
-            match self.open_h2_tunnel_on(idx, vm_id, target).await? {
+            match self.open_h2_tunnel_on(&node_name, vm_id, target).await? {
                 H2TunnelOutcome::Opened(stream) => return Ok(stream),
                 H2TunnelOutcome::UnsupportedRoute => {
-                    return self.open_legacy_upgrade_tunnel_on(idx, vm_id, target).await;
+                    return self
+                        .open_legacy_upgrade_tunnel_on(&node_name, vm_id, target)
+                        .await;
                 }
                 H2TunnelOutcome::VmNotFound | H2TunnelOutcome::MigratingOrPaused => {
                     self.forget_vm_endpoint(vm_id);
@@ -255,11 +257,14 @@ impl MetalDriver {
 
     async fn open_h2_tunnel_on(
         &self,
-        idx: usize,
+        node_name: &str,
         vm_id: &str,
         target: &str,
     ) -> anyhow::Result<H2TunnelOutcome> {
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(node_name)
+            .ok_or_else(|| anyhow::anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/tunnel/{target}",
             ep.base_url.trim_end_matches('/')
@@ -345,11 +350,14 @@ impl MetalDriver {
 
     async fn open_legacy_upgrade_tunnel_on(
         &self,
-        idx: usize,
+        node_name: &str,
         vm_id: &str,
         target: &str,
     ) -> anyhow::Result<RuntimeStream> {
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(node_name)
+            .ok_or_else(|| anyhow::anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/vms/{vm_id}/connect/{target}",
             ep.base_url.trim_end_matches('/')

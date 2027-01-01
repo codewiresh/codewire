@@ -59,6 +59,7 @@ fn make_driver(base_url: String, auth_token: &str) -> MetalDriver {
             node_name: "metal-v2-resize-node-0".into(),
             base_url,
         }],
+        discovery: None,
         auth_token: auth_token.into(),
         org_gate: MetalV2OrgGate::parse("org-metal").expect("org gate"),
         request_timeout: Duration::from_secs(10),

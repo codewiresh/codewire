@@ -300,13 +300,16 @@ impl MetalDriver {
 
     async fn post_attest_on(
         &self,
-        idx: usize,
+        node_name: &str,
         vm_id: &str,
         token: &str,
         token_kind: AttestTokenKind,
         presented_epoch: Option<u64>,
     ) -> anyhow::Result<Result<AttestResponse, reqwest::StatusCode>> {
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!("{}/v1/attest", ep.base_url.trim_end_matches('/'));
         let resp = self
             .control_client()
@@ -368,9 +371,9 @@ impl MetalDriver {
                 "presented migration_epoch {presented} for metal VM {vm_id} is stale (authoritative epoch {auth_epoch})"
             );
         }
-        if let Some(cached_idx) = self.endpoint_for_vm(vm_id) {
+        if let Some(cached_node) = self.endpoint_for_vm(vm_id) {
             match self
-                .post_attest_on(cached_idx, vm_id, token, token_kind, presented_epoch)
+                .post_attest_on(&cached_node, vm_id, token, token_kind, presented_epoch)
                 .await
             {
                 Ok(Ok(attested)) => return Ok(attested),
@@ -381,18 +384,18 @@ impl MetalDriver {
                     self.invalidate_verified_claim(vm_id);
                     bail!("POST /v1/attest rejected for metal VM {vm_id}: {status}");
                 }
-                Err(err) if self.config.endpoints.len() == 1 => return Err(err),
+                Err(err) if self.endpoints.len() == 1 => return Err(err),
                 Err(_) => {
                     self.forget_vm_endpoint(vm_id);
                 }
             }
         }
-        let (idx, _) = self
+        let (node_name, _) = self
             .find_vm(vm_id)
             .await?
             .ok_or_else(|| anyhow!("metal VM {vm_id} not found"))?;
         match self
-            .post_attest_on(idx, vm_id, token, token_kind, presented_epoch)
+            .post_attest_on(&node_name, vm_id, token, token_kind, presented_epoch)
             .await?
         {
             Ok(attested) => Ok(attested),

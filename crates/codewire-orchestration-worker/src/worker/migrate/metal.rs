@@ -559,6 +559,7 @@ mod tests {
                         base_url: url_b,
                     },
                 ],
+                discovery: None,
                 auth_token: "tok-route".into(),
                 default_golden_snapshot_id: None,
                 org_gate: MetalV2OrgGate::parse("org-m2").expect("parse gate"),

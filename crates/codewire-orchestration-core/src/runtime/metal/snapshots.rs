@@ -67,11 +67,9 @@ impl MetalDriver {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(environment_id.to_owned(), vm_id.to_owned());
-        if let Some(idx) = self.endpoint_for_vm(vm_id)
-            && let Some(ep) = self.config.endpoints.get(idx)
-        {
+        if let Some(node_name) = self.endpoint_for_vm(vm_id) {
             self.route_cache
-                .record_env(environment_id, vm_id, &ep.node_name);
+                .record_env(environment_id, vm_id, &node_name);
         }
     }
 
@@ -107,7 +105,7 @@ impl MetalDriver {
     pub(super) async fn resolve_vm_for_env(
         &self,
         environment_id: &str,
-    ) -> Option<(usize, VmRecord)> {
+    ) -> Option<(String, VmRecord)> {
         let cached = self
             .env_vm_index
             .lock()
@@ -115,11 +113,11 @@ impl MetalDriver {
             .get(environment_id)
             .cloned();
         if let Some(vm_id) = cached {
-            if let Ok(Some((idx, rec))) = self.find_vm(&vm_id).await
+            if let Ok(Some((node_name, rec))) = self.find_vm(&vm_id).await
                 && rec.phase != VmPhase::Terminated
             {
                 if rec.environment_id == environment_id {
-                    return Some((idx, rec));
+                    return Some((node_name, rec));
                 }
                 tracing::warn!(
                     environment_id,
@@ -133,21 +131,21 @@ impl MetalDriver {
         }
 
         let default_vm_id = Self::vm_id_for_env(environment_id);
-        let mut stopped_default: Option<(usize, VmRecord)> = None;
-        if let Ok(Some((idx, rec))) = self.find_vm(&default_vm_id).await
+        let mut stopped_default: Option<(String, VmRecord)> = None;
+        if let Ok(Some((node_name, rec))) = self.find_vm(&default_vm_id).await
             && rec.phase != VmPhase::Terminated
             && rec.environment_id == environment_id
         {
             if rec.phase != VmPhase::Stopped {
                 self.record_env_vm(environment_id, &rec.vm_id);
-                return Some((idx, rec));
+                return Some((node_name, rec));
             }
-            stopped_default = Some((idx, rec));
+            stopped_default = Some((node_name, rec));
         }
 
-        // Scan workers for a restored incarnation (`sandbox-<env_id>-r<n>`).
-        let mut best: Option<(usize, VmRecord)> = None;
-        for (idx, ep) in self.config.endpoints.iter().enumerate() {
+        // Scan active workers for a restored incarnation (`sandbox-<env_id>-r<n>`).
+        let mut best: Option<(String, VmRecord)> = None;
+        for ep in self.endpoints.all_endpoints() {
             let url = format!("{}/v1/vms", ep.base_url.trim_end_matches('/'));
             let Ok(resp) = self
                 .control_client()
@@ -179,18 +177,18 @@ impl MetalDriver {
                     }
                 };
                 if replace {
-                    best = Some((idx, rec));
+                    best = Some((ep.node_name.clone(), rec));
                 }
             }
         }
-        if let Some((idx, rec)) = best {
-            self.record_vm_endpoint(&rec.vm_id, idx);
+        if let Some((node_name, rec)) = best {
+            self.record_vm_endpoint(&rec.vm_id, &node_name);
             self.record_env_vm(environment_id, &rec.vm_id);
-            return Some((idx, rec));
+            return Some((node_name, rec));
         }
-        if let Some((idx, rec)) = stopped_default {
+        if let Some((node_name, rec)) = stopped_default {
             self.record_env_vm(environment_id, &rec.vm_id);
-            return Some((idx, rec));
+            return Some((node_name, rec));
         }
         None
     }
@@ -202,11 +200,11 @@ impl MetalDriver {
             .unwrap_or_else(|| Self::vm_id_for_env(environment_id))
     }
 
-    pub(super) fn record_capture_endpoint(&self, capture_name: &str, idx: usize) {
+    pub(super) fn record_capture_endpoint(&self, capture_name: &str, node_name: &str) {
         self.capture_index
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(capture_name.to_owned(), idx);
+            .insert(capture_name.to_owned(), node_name.to_owned());
     }
 
     pub(super) fn cache_capture_record(&self, capture_name: &str, record: CaptureRecord) {
@@ -248,26 +246,26 @@ impl MetalDriver {
     pub(super) async fn find_capture(
         &self,
         capture_name: &str,
-    ) -> anyhow::Result<Option<(usize, CaptureRecord)>> {
+    ) -> anyhow::Result<Option<(String, CaptureRecord)>> {
         let cached = self
             .capture_index
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(capture_name)
-            .copied();
-        if let Some(idx) = cached
-            && idx < self.config.endpoints.len()
-            && let Some(rec) = self.fetch_capture_on(idx, capture_name).await?
+            .cloned();
+        if let Some(ref node_name) = cached
+            && self.endpoints.contains(node_name)
+            && let Some(rec) = self.fetch_capture_on(node_name, capture_name).await?
         {
-            return Ok(Some((idx, rec)));
+            return Ok(Some((node_name.clone(), rec)));
         }
-        for idx in 0..self.config.endpoints.len() {
-            if cached == Some(idx) {
+        for ep in self.endpoints.all_endpoints() {
+            if cached.as_deref() == Some(ep.node_name.as_str()) {
                 continue;
             }
-            if let Some(rec) = self.fetch_capture_on(idx, capture_name).await? {
-                self.record_capture_endpoint(capture_name, idx);
-                return Ok(Some((idx, rec)));
+            if let Some(rec) = self.fetch_capture_on(&ep.node_name, capture_name).await? {
+                self.record_capture_endpoint(capture_name, &ep.node_name);
+                return Ok(Some((ep.node_name, rec)));
             }
         }
         Ok(None)
@@ -279,43 +277,43 @@ impl MetalDriver {
     pub(super) async fn find_capture_best_effort(
         &self,
         capture_name: &str,
-    ) -> Option<(usize, CaptureRecord)> {
+    ) -> Option<(String, CaptureRecord)> {
         let cached = self
             .capture_index
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(capture_name)
-            .copied();
-        if let Some(idx) = cached
-            && idx < self.config.endpoints.len()
+            .cloned();
+        if let Some(ref node_name) = cached
+            && self.endpoints.contains(node_name)
         {
-            match self.fetch_capture_on(idx, capture_name).await {
-                Ok(Some(rec)) => return Some((idx, rec)),
+            match self.fetch_capture_on(node_name, capture_name).await {
+                Ok(Some(rec)) => return Some((node_name.clone(), rec)),
                 Ok(None) => {}
                 Err(err) => {
                     tracing::debug!(
                         capture_name,
-                        node = %self.config.endpoints[idx].node_name,
+                        node = %node_name,
                         error = %err,
                         "best-effort capture probe failed on cached worker"
                     );
                 }
             }
         }
-        for idx in 0..self.config.endpoints.len() {
-            if cached == Some(idx) {
+        for ep in self.endpoints.all_endpoints() {
+            if cached.as_deref() == Some(ep.node_name.as_str()) {
                 continue;
             }
-            match self.fetch_capture_on(idx, capture_name).await {
+            match self.fetch_capture_on(&ep.node_name, capture_name).await {
                 Ok(Some(rec)) => {
-                    self.record_capture_endpoint(capture_name, idx);
-                    return Some((idx, rec));
+                    self.record_capture_endpoint(capture_name, &ep.node_name);
+                    return Some((ep.node_name, rec));
                 }
                 Ok(None) => {}
                 Err(err) => {
                     tracing::debug!(
                         capture_name,
-                        node = %self.config.endpoints[idx].node_name,
+                        node = %ep.node_name,
                         error = %err,
                         "best-effort capture probe failed on worker"
                     );
@@ -327,10 +325,13 @@ impl MetalDriver {
 
     async fn fetch_capture_on(
         &self,
-        idx: usize,
+        node_name: &str,
         capture_name: &str,
     ) -> anyhow::Result<Option<CaptureRecord>> {
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/captures/{capture_name}",
             ep.base_url.trim_end_matches('/')
@@ -357,23 +358,26 @@ impl MetalDriver {
 
     pub(super) async fn create_vm_on_endpoint_with_sync(
         &self,
-        idx: usize,
+        node_name: &str,
         req: &CreateVmRequest,
         sync_live_restore: bool,
     ) -> anyhow::Result<CreateVmAttemptOutcome> {
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let receipt = self.scheduler.reserve(
-            idx,
+            node_name,
             &req.organization_id,
             req.resources,
             req.image_ref.as_deref(),
             req.nested_kvm,
         );
-        self.record_vm_endpoint(&req.vm_id, idx);
+        self.record_vm_endpoint(&req.vm_id, node_name);
         let (effective_req, inline_binding_skipped_for_capability) = if req.inline_binding.is_some()
             && !self
                 .scheduler
-                .node_supports_inline_async_access(&self.control_client(), &self.config, idx)
+                .node_supports_inline_async_access(&self.control_client(), &self.config, node_name)
                 .await
         {
             tracing::warn!(
@@ -439,7 +443,7 @@ impl MetalDriver {
         };
         self.scheduler.release_reservation(receipt);
         Ok(CreateVmAttemptOutcome::Created {
-            idx,
+            node_name: node_name.to_owned(),
             record: Box::new(record),
             inline_binding_skipped_for_capability,
         })
@@ -455,7 +459,7 @@ impl MetalDriver {
     ) -> anyhow::Result<SnapshotCreateOutcome> {
         let t_total = std::time::Instant::now();
         let t_find_vm = std::time::Instant::now();
-        let (idx, vm) = self
+        let (node_name, vm) = self
             .find_vm(&source.pvc_name)
             .await?
             .ok_or_else(|| anyhow!("metal VM {} not found for capture", source.pvc_name))?;
@@ -466,7 +470,10 @@ impl MetalDriver {
             CaptureStageKind::Kept => kept_capture_name(kind, capture_id),
             CaptureStageKind::Clearing => clearing_capture_name(kind, capture_id),
         };
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!("{}/v1/captures", ep.base_url.trim_end_matches('/'));
         let req = CreateCaptureRequest {
             source_vm_id: vm.vm_id,
@@ -490,7 +497,7 @@ impl MetalDriver {
         let record: CaptureRecord = resp.json().await.with_context(|| format!("decode {url}"))?;
         let post_capture_ms = u64::try_from(t_post.elapsed().as_millis()).unwrap_or(u64::MAX);
         let already_exists = record.already_exists;
-        self.record_capture_endpoint(&capture_name, idx);
+        self.record_capture_endpoint(&capture_name, &node_name);
         self.cache_capture_record(&capture_name, record);
         tracing::info!(
             capture_name = %capture_name,
@@ -556,11 +563,14 @@ impl MetalDriver {
         let raw_name = raw_capture_name(opts.kind, opts.snapshot_id);
         let kept_name = kept_capture_name(opts.kind, opts.snapshot_id);
         let clear_name = clearing_capture_name(opts.kind, opts.snapshot_id);
-        let (idx, _) = self
+        let (node_name, _) = self
             .find_capture(&raw_name)
             .await?
             .ok_or_else(|| anyhow!("raw metal capture {raw_name} not found for clearing"))?;
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/captures/{kept_name}/clear",
             ep.base_url.trim_end_matches('/')
@@ -578,7 +588,7 @@ impl MetalDriver {
             .with_context(|| format!("POST {url}"))?
             .error_for_status()
             .with_context(|| format!("POST {url} status"))?;
-        self.record_capture_endpoint(&clear_name, idx);
+        self.record_capture_endpoint(&clear_name, &node_name);
         Ok(())
     }
 
@@ -618,10 +628,13 @@ impl MetalDriver {
     ) -> anyhow::Result<()> {
         let kept_name = kept_capture_name(kind, capture_id);
         let clear_name = clearing_capture_name(kind, capture_id);
-        let Some((idx, _)) = self.find_capture(&clear_name).await? else {
+        let Some((node_name, _)) = self.find_capture(&clear_name).await? else {
             return Ok(());
         };
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/captures/{kept_name}/stop-clearing",
             ep.base_url.trim_end_matches('/')
@@ -651,11 +664,14 @@ impl MetalDriver {
         if self.find_capture(&kept_name).await?.is_some() {
             return Ok(());
         }
-        let (idx, _) = self
+        let (node_name, _) = self
             .find_capture(&clear_name)
             .await?
             .ok_or_else(|| anyhow!("cleared metal capture {clear_name} not found to promote"))?;
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/captures/{kept_name}/promote",
             ep.base_url.trim_end_matches('/')
@@ -669,7 +685,7 @@ impl MetalDriver {
             .with_context(|| format!("POST {url}"))?
             .error_for_status()
             .with_context(|| format!("POST {url} status"))?;
-        self.record_capture_endpoint(&kept_name, idx);
+        self.record_capture_endpoint(&kept_name, &node_name);
         Ok(())
     }
 
@@ -683,7 +699,8 @@ impl MetalDriver {
         let keep_kept = matches!(kept, KeptSnapshot::Retain);
         let mut reachable = 0usize;
         let mut last_err: Option<anyhow::Error> = None;
-        for ep in &self.config.endpoints {
+        let active = self.endpoints.all_endpoints();
+        for ep in &active {
             let url = format!(
                 "{}/v1/captures/{kept_name}?keep_kept={keep_kept}",
                 ep.base_url.trim_end_matches('/')
@@ -715,7 +732,7 @@ impl MetalDriver {
             }
         }
         if reachable == 0
-            && !self.config.endpoints.is_empty()
+            && !active.is_empty()
             && let Some(err) = last_err
         {
             return Err(err);
@@ -749,7 +766,7 @@ impl MetalDriver {
     ) -> anyhow::Result<Option<UploadCaptureDiskR2Response>> {
         self.require_org_allowed(&req.organization_id)?;
         let kept_name = kept_capture_name(kind, capture_id);
-        let (idx, _) = self
+        let (node_name, _) = self
             .find_capture_best_effort(&kept_name)
             .await
             .ok_or_else(|| {
@@ -757,7 +774,10 @@ impl MetalDriver {
                     "kept metal capture {kept_name} not found on any reachable worker for R2 upload"
                 )
             })?;
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(&node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/captures/{kept_name}/upload-r2",
             ep.base_url.trim_end_matches('/')
@@ -781,11 +801,14 @@ impl MetalDriver {
 
     pub(super) async fn metal_hydrate_capture_disk_from_r2(
         &self,
-        idx: usize,
+        node_name: &str,
         capture_name: &str,
         req: &HydrateCaptureDiskR2Request,
     ) -> anyhow::Result<CaptureRecord> {
-        let ep = &self.config.endpoints[idx];
+        let ep = self
+            .endpoints
+            .get(node_name)
+            .ok_or_else(|| anyhow!("metal worker node {node_name:?} is not active"))?;
         let url = format!(
             "{}/v1/captures/{capture_name}/hydrate-r2",
             ep.base_url.trim_end_matches('/')
@@ -803,7 +826,7 @@ impl MetalDriver {
             .error_for_status()
             .with_context(|| format!("POST {url} status"))?;
         let record: CaptureRecord = resp.json().await.with_context(|| format!("decode {url}"))?;
-        self.record_capture_endpoint(capture_name, idx);
+        self.record_capture_endpoint(capture_name, node_name);
         self.cache_capture_record(capture_name, record.clone());
         Ok(record)
     }
@@ -820,7 +843,7 @@ impl MetalDriver {
         nested_kvm: bool,
     ) -> anyhow::Result<bool> {
         let kept_name = kept_capture_name(kind, capture_id);
-        let Some((idx, _)) = self.find_capture_best_effort(&kept_name).await else {
+        let Some((node_name, _)) = self.find_capture_best_effort(&kept_name).await else {
             return Ok(false);
         };
         let resources = VmResources {
@@ -833,7 +856,7 @@ impl MetalDriver {
             .is_node_eligible(
                 &self.control_client(),
                 &self.config,
-                idx,
+                &node_name,
                 org_id,
                 resources,
                 None,
@@ -856,24 +879,24 @@ impl MetalDriver {
         req: &CreateVmRequest,
         restore: &PreparedMetalRestore,
         r2_download: &MetalSnapshotR2Download,
-        local_idx: Option<usize>,
-        required_endpoint: Option<usize>,
+        local_node: Option<&str>,
+        required_node: Option<&str>,
         sync_live_restore: bool,
     ) -> anyhow::Result<CreateVmAttemptOutcome> {
         let mut last_err: Option<anyhow::Error> = None;
-        let mut tried_local: Option<usize> = None;
+        let mut tried_local: Option<String> = None;
 
         // 1. Local-hit fast path: prefer originating node if eligible BEFORE
         // ranking all remote candidates so same-node restores skip multi-node
         // scheduler work.
-        if let Some(lidx) = local_idx
-            && required_endpoint.is_none_or(|r| r == lidx)
+        if let Some(lnode) = local_node
+            && required_node.is_none_or(|r| r == lnode)
             && self
                 .scheduler
                 .is_node_eligible(
                     &self.control_client(),
                     &self.config,
-                    lidx,
+                    lnode,
                     &req.organization_id,
                     req.resources,
                     req.image_ref.as_deref(),
@@ -882,18 +905,18 @@ impl MetalDriver {
                 )
                 .await
         {
-            tried_local = Some(lidx);
+            tried_local = Some(lnode.to_owned());
             match self
-                .create_vm_on_endpoint_with_sync(lidx, req, sync_live_restore)
+                .create_vm_on_endpoint_with_sync(lnode, req, sync_live_restore)
                 .await
             {
                 Ok(outcome) => return Ok(outcome),
                 Err(err) => {
-                    self.scheduler.mark_node_degraded(lidx);
+                    self.scheduler.mark_node_degraded(lnode);
                     tracing::warn!(
                         vm_id = %req.vm_id,
                         capture_name = %restore.capture_name,
-                        node = %self.config.endpoints[lidx].node_name,
+                        node = %lnode,
                         error = %err,
                         "local metal disk snapshot restore failed on originating node; falling back to cross-node R2 hydration"
                     );
@@ -902,9 +925,9 @@ impl MetalDriver {
             }
         }
 
-        let cursor = self.pick_endpoint_index();
-        let mut candidates = match required_endpoint {
-            Some(req_idx) => vec![req_idx],
+        let cursor = self.pick_tie_break_cursor();
+        let mut candidates = match required_node {
+            Some(req_node) => vec![req_node.to_owned()],
             None => {
                 self.scheduler
                     .rank_candidates(
@@ -922,8 +945,8 @@ impl MetalDriver {
         };
 
         // Remove the originating node if we already tried and failed it.
-        if let Some(lidx) = tried_local {
-            candidates.retain(|&idx| idx != lidx);
+        if let Some(ref lnode) = tried_local {
+            candidates.retain(|node| node != lnode);
         }
 
         // 2. Cross-node R2 hydration fallback across remaining healthy nodes.
@@ -940,13 +963,12 @@ impl MetalDriver {
             restore_generation: None,
         };
 
-        for idx in candidates {
-            let node_name = self.config.endpoints[idx].node_name.clone();
+        for node_name in candidates {
             if let Err(err) = self
-                .metal_hydrate_capture_disk_from_r2(idx, &restore.capture_name, &hydrate_req)
+                .metal_hydrate_capture_disk_from_r2(&node_name, &restore.capture_name, &hydrate_req)
                 .await
             {
-                self.scheduler.mark_node_degraded(idx);
+                self.scheduler.mark_node_degraded(&node_name);
                 tracing::warn!(
                     vm_id = %req.vm_id,
                     capture_name = %restore.capture_name,
@@ -958,7 +980,7 @@ impl MetalDriver {
                 continue;
             }
             match self
-                .create_vm_on_endpoint_with_sync(idx, &cold_req, false)
+                .create_vm_on_endpoint_with_sync(&node_name, &cold_req, false)
                 .await
             {
                 Ok(outcome) => {
@@ -971,7 +993,7 @@ impl MetalDriver {
                     return Ok(outcome);
                 }
                 Err(err) => {
-                    self.scheduler.mark_node_degraded(idx);
+                    self.scheduler.mark_node_degraded(&node_name);
                     tracing::warn!(
                         vm_id = %req.vm_id,
                         capture_name = %restore.capture_name,
@@ -1061,6 +1083,7 @@ mod tests {
                 node_name: "metal-snap-node-0".into(),
                 base_url,
             }],
+            discovery: None,
             auth_token: auth_token.into(),
             default_golden_snapshot_id: None,
             org_gate: MetalV2OrgGate::parse("org-metal").expect("parse gate"),
@@ -1698,6 +1721,7 @@ mod tests {
                     base_url,
                 })
                 .collect(),
+            discovery: None,
             auth_token: auth_token.to_owned(),
             default_golden_snapshot_id: None,
             org_gate: MetalV2OrgGate::parse("org-metal").expect("org gate"),

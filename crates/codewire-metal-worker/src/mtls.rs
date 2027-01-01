@@ -25,6 +25,18 @@ pub const CW_METAL_TLS_ALLOWED_CONTROL_SANS_ENV: &str = "CW_METAL_TLS_ALLOWED_CO
 /// peer `cw-metal-worker` nodes (snapshot manifest/chunk fetch routes only).
 pub const CW_METAL_TLS_ALLOWED_PEER_SANS_ENV: &str = "CW_METAL_TLS_ALLOWED_PEER_SANS";
 
+/// Comma-separated list of role-scoped DNS or SPIFFE URI SANs (e.g.
+/// `cw-metal-worker.prod.svc.cluster.local` or
+/// `spiffe://cluster.local/ns/prod/sa/cw-metal-worker`) authorized as peer
+/// `cw-metal-worker` callers alongside per-node SANs in
+/// [`CW_METAL_TLS_ALLOWED_PEER_SANS_ENV`] (#9048).
+pub const CW_METAL_TLS_PEER_ROLE_SANS_ENV: &str = "CW_METAL_TLS_PEER_ROLE_SANS";
+
+/// Optional non-wildcard DNS server name verified when fetching from peer
+/// `cw-metal-worker` endpoints addressed by Pod IP (e.g.
+/// `cw-metal-worker.prod.svc.cluster.local`, #9048).
+pub const CW_METAL_TLS_PEER_SERVER_NAME_ENV: &str = "CW_METAL_TLS_PEER_SERVER_NAME";
+
 /// Distinct authorization roles for verified mTLS callers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MtlsCallerRole {
@@ -40,6 +52,7 @@ pub enum MtlsCallerRole {
 pub struct MtlsAuthorizer {
     control_plane_sans: BTreeSet<String>,
     peer_worker_sans: BTreeSet<String>,
+    peer_role_sans: BTreeSet<String>,
 }
 
 /// Cloneable connection-scoped mTLS authorization failure cached in
@@ -82,14 +95,28 @@ impl MtlsAuthorizer {
 }
 
 impl MtlsAuthorizer {
-    /// Construct an authorizer from explicit control-plane and peer-worker SAN
-    /// allowlists.
+    /// Construct an authorizer from explicit control-plane and per-node
+    /// peer-worker SAN allowlists.
     ///
     /// Rejects empty control-plane lists, wildcard entries (`*`), malformed
     /// entries, and any identity present in both sets.
     pub fn new(
         control_plane_sans: impl IntoIterator<Item = String>,
         peer_worker_sans: impl IntoIterator<Item = String>,
+    ) -> Result<Self, WorkerError> {
+        Self::with_peer_roles(control_plane_sans, peer_worker_sans, std::iter::empty())
+    }
+
+    /// Construct an authorizer from explicit control-plane SANs, per-node peer
+    /// worker SANs, and role-scoped peer worker SANs (e.g. a shared DaemonSet
+    /// DNS SAN or namespace-scoped SPIFFE URI SAN).
+    ///
+    /// Rejects empty control-plane lists, wildcard entries (`*`), malformed
+    /// entries, and any peer/role SAN overlapping with control-plane SANs.
+    pub fn with_peer_roles(
+        control_plane_sans: impl IntoIterator<Item = String>,
+        peer_worker_sans: impl IntoIterator<Item = String>,
+        peer_role_sans: impl IntoIterator<Item = String>,
     ) -> Result<Self, WorkerError> {
         let mut control = BTreeSet::new();
         for raw in control_plane_sans {
@@ -112,9 +139,21 @@ impl MtlsAuthorizer {
             peer.insert(normalized);
         }
 
+        let mut roles = BTreeSet::new();
+        for raw in peer_role_sans {
+            let normalized = normalize_allowed_san(&raw)?;
+            if control.contains(&normalized) {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "mTLS SAN {normalized:?} cannot be authorized as both control-plane and peer-role"
+                )));
+            }
+            roles.insert(normalized);
+        }
+
         Ok(Self {
             control_plane_sans: control,
             peer_worker_sans: peer,
+            peer_role_sans: roles,
         })
     }
 
@@ -126,6 +165,7 @@ impl MtlsAuthorizer {
         Self {
             control_plane_sans,
             peer_worker_sans: BTreeSet::new(),
+            peer_role_sans: BTreeSet::new(),
         }
     }
 
@@ -136,6 +176,16 @@ impl MtlsAuthorizer {
         control_csv: Option<&str>,
         peer_csv: Option<&str>,
     ) -> Result<Self, WorkerError> {
+        Self::from_csv_with_roles(control_csv, peer_csv, None)
+    }
+
+    /// Parse comma-separated control-plane, per-node peer, and role-scoped peer
+    /// SAN allowlists from CLI flags or environment variables.
+    pub fn from_csv_with_roles(
+        control_csv: Option<&str>,
+        peer_csv: Option<&str>,
+        peer_role_csv: Option<&str>,
+    ) -> Result<Self, WorkerError> {
         let control_entries: Vec<String> =
             match control_csv.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(raw) => split_csv(raw),
@@ -145,7 +195,17 @@ impl MtlsAuthorizer {
             Some(raw) => split_csv(raw),
             None => Vec::new(),
         };
-        Self::new(control_entries, peer_entries)
+        let role_entries: Vec<String> = match peer_role_csv.map(str::trim).filter(|s| !s.is_empty())
+        {
+            Some(raw) => split_csv(raw),
+            None => Vec::new(),
+        };
+        Self::with_peer_roles(control_entries, peer_entries, role_entries)
+    }
+
+    /// Return the configured role-scoped peer SANs.
+    pub fn peer_role_sans(&self) -> &BTreeSet<String> {
+        &self.peer_role_sans
     }
 
     /// Resolve the authenticated caller role from a [`TlsPeer`].
@@ -168,7 +228,7 @@ impl MtlsAuthorizer {
             if self.control_plane_sans.contains(&san) {
                 matched_control = true;
             }
-            if self.peer_worker_sans.contains(&san) {
+            if self.peer_worker_sans.contains(&san) || self.peer_role_sans.contains(&san) {
                 matched_peer = true;
             }
         }
@@ -183,6 +243,29 @@ impl MtlsAuthorizer {
             )),
         }
     }
+}
+
+/// Build and validate a namespace-scoped SPIFFE URI SAN for a workload role
+/// (e.g. `spiffe://cluster.local/ns/prod/sa/cw-metal-worker`).
+pub fn spiffe_peer_role_san(
+    trust_domain: &str,
+    namespace: &str,
+    service_account: &str,
+) -> Result<String, WorkerError> {
+    let td = trust_domain.trim();
+    let ns = namespace.trim();
+    let sa = service_account.trim();
+    if !is_valid_k8s_dns_label(ns) {
+        return Err(WorkerError::InvalidRequest(format!(
+            "invalid Kubernetes namespace {namespace:?} for SPIFFE peer role SAN"
+        )));
+    }
+    if !is_valid_k8s_dns_subdomain(sa) {
+        return Err(WorkerError::InvalidRequest(format!(
+            "invalid Kubernetes service account {service_account:?} for SPIFFE peer role SAN"
+        )));
+    }
+    normalize_allowed_san(&format!("spiffe://{td}/ns/{ns}/sa/{sa}"))
 }
 
 fn split_csv(raw: &str) -> Vec<String> {
@@ -212,9 +295,10 @@ fn extract_exact_sans(der: &[u8]) -> Result<Vec<String>, WorkerError> {
     for name in &san_ext.value.general_names {
         match name {
             GeneralName::DNSName(dns) => {
-                if dns.contains('*') {
+                if dns.contains('*') || dns.bytes().any(|b| b.is_ascii_control()) {
                     return Err(WorkerError::Forbidden(
-                        "wildcard DNS SANs are forbidden for mTLS client certificates".to_owned(),
+                        "wildcard or malformed DNS SANs are forbidden for mTLS client certificates"
+                            .to_owned(),
                     ));
                 }
                 let normalized = dns.trim().trim_end_matches('.').to_ascii_lowercase();
@@ -223,9 +307,15 @@ fn extract_exact_sans(der: &[u8]) -> Result<Vec<String>, WorkerError> {
                 }
             }
             GeneralName::URI(uri) => {
+                if uri.contains('*') || uri.bytes().any(|b| b.is_ascii_control()) {
+                    return Err(WorkerError::Forbidden(
+                        "wildcard or malformed URI SANs are forbidden for mTLS client certificates"
+                            .to_owned(),
+                    ));
+                }
                 let normalized = uri.trim();
-                if !normalized.is_empty() {
-                    sans.push(normalized.to_owned());
+                if let Some(valid_spiffe) = validate_spiffe_uri(normalized) {
+                    sans.push(valid_spiffe.to_owned());
                 }
             }
             _ => {}
@@ -239,26 +329,75 @@ fn extract_exact_sans(der: &[u8]) -> Result<Vec<String>, WorkerError> {
     Ok(sans)
 }
 
+fn is_valid_k8s_dns_label(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 63
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && (bytes[bytes.len() - 1].is_ascii_lowercase() || bytes[bytes.len() - 1].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn is_valid_k8s_dns_subdomain(raw: &str) -> bool {
+    !raw.is_empty() && raw.len() <= 253 && raw.split('.').all(is_valid_k8s_dns_label)
+}
+
+/// Strictly validate a SPIFFE workload identity URI
+/// (`spiffe://<trust-domain>/<path>`), rejecting non-SPIFFE schemes, empty or
+/// traversal path segments, query/fragment/userinfo components, and wildcards.
+fn validate_spiffe_uri(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix("spiffe://")?;
+    let (trust_domain, path) = rest.split_once('/')?;
+    if trust_domain.is_empty()
+        || trust_domain.len() > 255
+        || trust_domain.starts_with('.')
+        || trust_domain.ends_with('.')
+        || trust_domain.contains("..")
+        || !trust_domain.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'_')
+        })
+    {
+        return None;
+    }
+    if path.is_empty() {
+        return None;
+    }
+    for segment in path.split('/') {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || !segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        {
+            return None;
+        }
+    }
+    Some(raw)
+}
+
 fn normalize_allowed_san(raw: &str) -> Result<String, WorkerError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.contains('*')
-        || trimmed.bytes().any(|b| b.is_ascii_whitespace())
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
     {
         return Err(WorkerError::InvalidRequest(format!(
-            "invalid mTLS allowed SAN {raw:?}: must be a non-empty, non-wildcard DNS name or URI"
+            "invalid mTLS allowed SAN {raw:?}: must be a non-empty, non-wildcard DNS name or SPIFFE URI"
         )));
     }
     if trimmed.contains("://") {
-        // URI SAN (e.g. SPIFFE ID like spiffe://cluster.local/ns/codewire/sa/...)
-        Ok(trimmed.to_owned())
+        let valid = validate_spiffe_uri(trimmed).ok_or_else(|| {
+            WorkerError::InvalidRequest(format!("invalid mTLS allowed SPIFFE URI SAN {raw:?}"))
+        })?;
+        Ok(valid.to_owned())
     } else {
         let normalized = trimmed.trim_end_matches('.').to_ascii_lowercase();
-        if normalized.is_empty()
-            || !normalized
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
-        {
+        if !is_valid_k8s_dns_subdomain(&normalized) {
             return Err(WorkerError::InvalidRequest(format!(
                 "invalid mTLS allowed DNS SAN {raw:?}"
             )));
@@ -319,6 +458,70 @@ mod tests {
             auth.peer_worker_sans
                 .contains("spiffe://cluster.local/ns/codewire/sa/cw-metal-worker")
         );
+    }
+
+    #[test]
+    fn authorizer_supports_role_scoped_peer_sans_alongside_per_node_sans() {
+        let spiffe = spiffe_peer_role_san("cluster.local", "prod", "cw-metal-worker")
+            .expect("valid spiffe role");
+        assert_eq!(spiffe, "spiffe://cluster.local/ns/prod/sa/cw-metal-worker");
+
+        let auth = MtlsAuthorizer::from_csv_with_roles(
+            Some("codewire-orchestration.prod.svc.cluster.local"),
+            Some("cw-metal-worker-fra-1.prod.svc.cluster.local"),
+            Some(&format!("cw-metal-worker.prod.svc.cluster.local, {spiffe}")),
+        )
+        .expect("parse role-scoped peer authorizer");
+        assert!(
+            auth.peer_worker_sans
+                .contains("cw-metal-worker-fra-1.prod.svc.cluster.local")
+        );
+        assert!(
+            auth.peer_role_sans()
+                .contains("cw-metal-worker.prod.svc.cluster.local")
+        );
+        assert!(auth.peer_role_sans().contains(&spiffe));
+
+        // Role SAN cannot overlap with control-plane SAN.
+        assert!(
+            MtlsAuthorizer::from_csv_with_roles(
+                Some("codewire-orchestration.prod.svc.cluster.local"),
+                None,
+                Some("codewire-orchestration.prod.svc.cluster.local"),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn spiffe_and_san_validation_fails_closed_on_malformed_or_cross_namespace_inputs() {
+        assert!(spiffe_peer_role_san("cluster.local", "prod/other", "cw-metal-worker").is_err());
+        assert!(spiffe_peer_role_san("cluster.local", "..", "cw-metal-worker").is_err());
+        assert!(spiffe_peer_role_san("cluster.local", "PROD", "cw-metal-worker").is_err());
+        assert!(spiffe_peer_role_san("cluster.local", "prod", "sa?x=1").is_err());
+
+        for bad in [
+            "http://cluster.local/ns/prod/sa/cw-metal-worker",
+            "SPIFFE://cluster.local/ns/prod/sa/cw-metal-worker",
+            "spiffe://cluster.local/ns/other/../prod/sa/cw-metal-worker",
+            "spiffe://cluster.local//ns/prod/sa/cw-metal-worker",
+            "spiffe://cluster.local/ns/prod/sa/cw-metal-worker?a=b",
+            "spiffe://cluster.local/ns/prod/sa/cw-metal-worker#frag",
+            "spiffe://cluster.local/ns/*/sa/cw-metal-worker",
+            "spiffe:///ns/prod/sa/cw-metal-worker",
+            "-bad.prod.svc.cluster.local",
+            "bad..prod.svc.cluster.local",
+        ] {
+            assert!(
+                MtlsAuthorizer::from_csv_with_roles(
+                    Some("codewire-orchestration"),
+                    None,
+                    Some(bad),
+                )
+                .is_err(),
+                "expected {bad:?} to be rejected fail-closed"
+            );
+        }
     }
 
     #[test]

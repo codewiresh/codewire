@@ -343,7 +343,7 @@ pub(crate) fn certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, T
     }
 }
 
-fn private_key(pem: &[u8]) -> Result<Zeroizing<PrivateKeyDer<'static>>, TlsError> {
+pub(crate) fn private_key(pem: &[u8]) -> Result<Zeroizing<PrivateKeyDer<'static>>, TlsError> {
     let mut remaining = pem;
     // These are public format delimiters, not embedded private material.
     // Construct each pair at compile time from its explicit PEM label.

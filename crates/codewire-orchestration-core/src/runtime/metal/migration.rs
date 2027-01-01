@@ -131,7 +131,7 @@ impl MetalDriver {
     pub(super) async fn register_initial_overlay_route(
         &self,
         record: &VmRecord,
-        node_idx: usize,
+        node_name: &str,
     ) -> anyhow::Result<OverlayRouteUpdate> {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let cert = self
@@ -149,11 +149,12 @@ impl MetalDriver {
                 ttl_secs: DEFAULT_EPOCH_CERT_TTL_SECS,
             })
             .context("issue initial epoch-1 certificate")?;
-        let owner_ip = resolve_worker_overlay_ip(
-            record.worker_ip,
-            &self.config.endpoints[node_idx].base_url,
-            node_idx,
-        );
+        let base_url = self
+            .endpoints
+            .get(node_name)
+            .map(|ep| ep.base_url)
+            .unwrap_or_default();
+        let owner_ip = resolve_worker_overlay_ip(record.worker_ip, &base_url, node_name);
         let update = self
             .overlay
             .upsert_route(&cert, owner_ip, DEFAULT_GENEVE_PORT, now)
@@ -184,7 +185,7 @@ impl MetalDriver {
             return;
         };
         let publisher = self.overlay_publisher.clone();
-        let endpoints = self.config.endpoints.clone();
+        let endpoints = self.endpoints.all_endpoints();
         let client = self.control_client();
         let auth_token = self.config.auth_token.clone();
         let timeout = self.config.request_timeout;
@@ -285,7 +286,7 @@ impl MetalDriver {
         vm_id: &str,
         target_node_name: &str,
     ) -> anyhow::Result<LiveMigrationReceipt> {
-        let (source_idx, source_record) = self
+        let (source_node, source_record) = self
             .find_vm(vm_id)
             .await?
             .ok_or_else(|| anyhow!("metal VM {vm_id} not found for live migration"))?;
@@ -295,21 +296,21 @@ impl MetalDriver {
         if source_record.nested_kvm {
             bail!("live migration is forbidden for nested KVM VM {vm_id}");
         }
-        let target_idx = self
-            .config
+        let target_ep = self
             .endpoints
-            .iter()
-            .position(|ep| ep.node_name == target_node_name)
+            .get(target_node_name)
             .ok_or_else(|| anyhow!("target metal worker node {target_node_name:?} not found"))?;
-        if target_idx == source_idx {
+        if target_ep.node_name == source_node {
             bail!(
                 "metal VM {vm_id} is already running on target node {:?}",
                 source_record.node_name
             );
         }
 
-        let source_ep = &self.config.endpoints[source_idx];
-        let target_ep = &self.config.endpoints[target_idx];
+        let source_ep = self
+            .endpoints
+            .get(&source_node)
+            .ok_or_else(|| anyhow!("source metal worker node {source_node:?} not active"))?;
         let migration_id = format!("mig-{}", Uuid::new_v4());
         let mut sm = MigrationStateMachine::start(MigrationStartParams {
             migration_id: migration_id.clone(),
@@ -477,8 +478,11 @@ impl MetalDriver {
                 ttl_secs: DEFAULT_EPOCH_CERT_TTL_SECS,
             })
             .context("mint target epoch certificate")?;
-        let target_node_ip =
-            resolve_worker_overlay_ip(prepared.worker_ip, &target_ep.base_url, target_idx);
+        let target_node_ip = resolve_worker_overlay_ip(
+            prepared.worker_ip,
+            &target_ep.base_url,
+            &target_ep.node_name,
+        );
         self.overlay
             .upsert_route(&cert, target_node_ip, DEFAULT_GENEVE_PORT, now)
             .context("commit epoch-fenced overlay cutover")?;
@@ -521,7 +525,7 @@ impl MetalDriver {
             .await;
 
         sm.mark_target_unpaused().context("mark target unpaused")?;
-        self.record_vm_endpoint(vm_id, target_idx);
+        self.record_vm_endpoint(vm_id, &target_ep.node_name);
         self.record_env_vm(&committed.record.environment_id, vm_id);
         self.invalidate_verified_claim(vm_id);
         drop(_migrating_guard);
@@ -769,9 +773,9 @@ impl MetalDriver {
             owner_node_ip,
             geneve_port,
         };
-        let sync_futures = self
-            .config
-            .endpoints
+        let active_endpoints = self.endpoints.all_endpoints();
+        let fleet_len = active_endpoints.len();
+        let sync_futures = active_endpoints
             .iter()
             .filter(|ep| ep.node_name == source_node || ep.node_name == target_node)
             .map(|ep| {
@@ -819,15 +823,12 @@ impl MetalDriver {
             }
         }
 
-        let remaining_peers: Vec<_> = self
-            .config
-            .endpoints
-            .iter()
+        let remaining_peers: Vec<_> = active_endpoints
+            .into_iter()
             .filter(|ep| ep.node_name != source_node && ep.node_name != target_node)
-            .cloned()
             .collect();
         if !remaining_peers.is_empty() || self.overlay_publisher.is_some() {
-            self.spawn_peer_overlay_broadcast(req, remaining_peers, self.config.endpoints.len());
+            self.spawn_peer_overlay_broadcast(req, remaining_peers, fleet_len);
         }
         Ok(synced)
     }
@@ -915,10 +916,11 @@ impl MetalDriver {
         let req = RemoveOverlayRouteRequest {
             certificate: cert.clone(),
         };
+        let active_endpoints = self.endpoints.all_endpoints();
         if let Some(publisher) = self.overlay_publisher.as_ref() {
             match publisher.publish_remove(&req).await {
                 Ok(receivers)
-                    if pubsub_publish_reached_fleet(receivers, self.config.endpoints.len()) =>
+                    if pubsub_publish_reached_fleet(receivers, active_endpoints.len()) =>
                 {
                     return;
                 }
@@ -927,7 +929,7 @@ impl MetalDriver {
                         vm_id = %cert.vm_id,
                         epoch = cert.epoch,
                         receivers,
-                        expected_peers = self.config.endpoints.len(),
+                        expected_peers = active_endpoints.len(),
                         "Valkey overlay pub/sub remove reached fewer subscribers than fleet size; falling back to HTTP remove"
                     );
                 }
@@ -941,7 +943,7 @@ impl MetalDriver {
                 }
             }
         }
-        let futures = self.config.endpoints.iter().map(|ep| {
+        let futures = active_endpoints.iter().map(|ep| {
             let url = format!(
                 "{}/v1/overlay/routes/remove",
                 ep.base_url.trim_end_matches('/')
@@ -1019,7 +1021,7 @@ impl MetalDriver {
 pub(super) fn resolve_worker_overlay_ip(
     worker_ip: Option<Ipv4Addr>,
     base_url: &str,
-    endpoint_idx: usize,
+    node_name: &str,
 ) -> Ipv4Addr {
     if let Some(ip) = worker_ip
         && !ip.is_unspecified()
@@ -1032,7 +1034,7 @@ pub(super) fn resolve_worker_overlay_ip(
     {
         return ip;
     }
-    node_overlay_ip(endpoint_idx)
+    node_overlay_ip(node_name)
 }
 
 /// Returns `true` when a Valkey `PUBLISH` reply reached at least every
@@ -1043,18 +1045,14 @@ pub(super) fn pubsub_publish_reached_fleet(receivers: i64, expected_peers: usize
     receivers >= min_receivers
 }
 
-/// Deterministic underlay IPv4 address for worker endpoint `idx` in `10.240.0.0/16`
-/// when Geneve peer underlay IPs are not explicitly configured.
-fn node_overlay_ip(endpoint_idx: usize) -> Ipv4Addr {
-    let idx = u32::try_from(endpoint_idx).unwrap_or(0);
-    let octet3 = (idx / 250) % 255;
-    let octet4 = (idx % 250) + 1;
-    Ipv4Addr::new(
-        10,
-        240,
-        u8::try_from(octet3).unwrap_or(0),
-        u8::try_from(octet4).unwrap_or(1),
-    )
+/// Deterministic underlay IPv4 address for worker `node_name` in
+/// `10.240.0.0/16` when Geneve peer underlay IPs are not explicitly configured.
+fn node_overlay_ip(node_name: &str) -> Ipv4Addr {
+    use sha2::{Digest as _, Sha256};
+    let hash = Sha256::digest(node_name.as_bytes());
+    let octet3 = hash[0];
+    let octet4 = hash[1].max(1);
+    Ipv4Addr::new(10, 240, octet3, octet4)
 }
 
 #[cfg(test)]
@@ -1067,21 +1065,25 @@ mod tests {
             resolve_worker_overlay_ip(
                 Some(Ipv4Addr::new(10, 60, 240, 1)),
                 "https://10.60.240.9:9443",
-                0,
+                "node-a",
             ),
             Ipv4Addr::new(10, 60, 240, 1)
         );
         assert_eq!(
-            resolve_worker_overlay_ip(None, "https://10.60.240.2:9443", 0),
+            resolve_worker_overlay_ip(None, "https://10.60.240.2:9443", "node-a"),
             Ipv4Addr::new(10, 60, 240, 2)
         );
+        let fallback_a = resolve_worker_overlay_ip(
+            Some(Ipv4Addr::UNSPECIFIED),
+            "https://worker-a.internal:9443",
+            "node-a",
+        );
+        assert_eq!(fallback_a.octets()[0], 10);
+        assert_eq!(fallback_a.octets()[1], 240);
+        assert_ne!(fallback_a.octets()[3], 0);
         assert_eq!(
-            resolve_worker_overlay_ip(
-                Some(Ipv4Addr::UNSPECIFIED),
-                "https://worker-a.internal:9443",
-                3
-            ),
-            Ipv4Addr::new(10, 240, 0, 4)
+            fallback_a,
+            resolve_worker_overlay_ip(None, "https://worker-a.internal:9443", "node-a")
         );
     }
 
@@ -1229,6 +1231,7 @@ mod tests {
                     base_url: url_c,
                 },
             ],
+            discovery: None,
             auth_token: "tok".into(),
             default_golden_snapshot_id: None,
             org_gate: MetalV2OrgGate::parse("org-1").unwrap(),
@@ -1293,7 +1296,7 @@ mod tests {
 
         // 1. Initial route sync: PUBLISH returns Ok(0) -> must fall back to HTTP on all 3 peers.
         driver
-            .register_initial_overlay_route(&record, 0)
+            .register_initial_overlay_route(&record, &record.node_name)
             .await
             .unwrap();
         for _ in 0..50 {
@@ -1643,6 +1646,7 @@ mod tests {
                         base_url: format!("http://{dst_addr}"),
                     },
                 ],
+                discovery: None,
                 auth_token: "tok".into(),
                 default_golden_snapshot_id: None,
                 org_gate: MetalV2OrgGate::parse("org-1").unwrap(),

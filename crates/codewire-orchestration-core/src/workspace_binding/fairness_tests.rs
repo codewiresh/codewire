@@ -545,6 +545,7 @@ impl MetalFairnessHarness {
                     node_name: "metal-node-0".to_owned(),
                     base_url: format!("http://{addr}"),
                 }],
+                discovery: None,
                 auth_token: METAL_TEST_AUTH_TOKEN.to_owned(),
                 default_golden_snapshot_id: None,
                 org_gate: crate::sandbox::template::MetalV2OrgGate::parse("org-metal")
