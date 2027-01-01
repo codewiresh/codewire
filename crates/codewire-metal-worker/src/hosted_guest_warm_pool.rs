@@ -487,6 +487,45 @@ pub(crate) fn select_idle_eviction_keys<K: Clone>(
     picks
 }
 
+/// Minimum-interval gate for proactive warm-pool liveness sweeps so burst
+/// `refill_notify` wakeups (rapid creates/claims) do not repeatedly invoke
+/// `holder.adopt_inventory()` or scan `/proc` (#9201).
+pub(crate) struct WarmPoolLivenessSweepGate {
+    interval: Duration,
+    last_sweep: Option<std::time::Instant>,
+}
+
+impl WarmPoolLivenessSweepGate {
+    pub(crate) const fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_sweep: None,
+        }
+    }
+
+    /// Returns `true` when no sweep has run yet or at least `interval` has
+    /// elapsed since the previous sweep.
+    pub(crate) fn is_due(&self, now: std::time::Instant) -> bool {
+        self.last_sweep
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.interval)
+    }
+
+    /// Record that a liveness sweep completed at `now`.
+    pub(crate) fn record_sweep(&mut self, now: std::time::Instant) {
+        self.last_sweep = Some(now);
+    }
+
+    /// Duration remaining until the next sweep is due (`Duration::ZERO` when due now).
+    pub(crate) fn time_until_next(&self, now: std::time::Instant) -> Duration {
+        match self.last_sweep {
+            None => Duration::ZERO,
+            Some(last) => self
+                .interval
+                .saturating_sub(now.saturating_duration_since(last)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1550,5 +1589,44 @@ mod tests {
             .expect("teardown standby");
         let _ = shutdown.trigger();
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn warm_pool_liveness_sweep_gate_throttles_burst_wakeups_to_interval() {
+        let interval = Duration::from_secs(15);
+        let mut gate = WarmPoolLivenessSweepGate::new(interval);
+        let t0 = std::time::Instant::now();
+
+        assert!(gate.is_due(t0), "initial sweep must run immediately");
+        assert_eq!(gate.time_until_next(t0), Duration::ZERO);
+
+        // Simulate 100 rapid refill_notify wakeups over 14 seconds: only the
+        // initial sweep should fire.
+        let mut sweep_count = 0_usize;
+        for step in 0..100_u64 {
+            let now = t0 + Duration::from_millis(step * 140);
+            if gate.is_due(now) {
+                sweep_count += 1;
+                gate.record_sweep(now);
+            }
+        }
+        assert_eq!(
+            sweep_count, 1,
+            "burst wakeups within 15s must not re-run liveness sweep"
+        );
+        assert_eq!(
+            gate.time_until_next(t0 + Duration::from_secs(10)),
+            Duration::from_secs(5)
+        );
+        assert!(!gate.is_due(t0 + Duration::from_millis(14_999)));
+
+        // At exactly 15s, the next sweep becomes due and resets the window.
+        let t15 = t0 + interval;
+        assert!(gate.is_due(t15));
+        assert_eq!(gate.time_until_next(t15), Duration::ZERO);
+        gate.record_sweep(t15);
+
+        assert!(!gate.is_due(t15 + Duration::from_secs(14)));
+        assert!(gate.is_due(t15 + interval));
     }
 }

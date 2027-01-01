@@ -471,14 +471,7 @@ pub mod linux {
                         }
                         let token = self.next_client_token;
                         self.next_client_token = self.next_client_token.saturating_add(1);
-                        if epoll::add(
-                            self.epoll_fd.as_fd(),
-                            stream.as_fd(),
-                            EventData::new_u64(token),
-                            EventFlags::IN | EventFlags::RDHUP | EventFlags::HUP | EventFlags::ERR,
-                        )
-                        .is_ok()
-                        {
+                        if self.register_client_epoll(token, stream.as_fd()) {
                             self.clients.insert(token, stream);
                         }
                     }
@@ -508,12 +501,43 @@ pub mod linux {
             }
         }
 
+        fn register_client_epoll(&self, token: u64, fd: BorrowedFd<'_>) -> bool {
+            epoll::add(
+                self.epoll_fd.as_fd(),
+                fd,
+                EventData::new_u64(token),
+                EventFlags::IN | EventFlags::RDHUP | EventFlags::HUP | EventFlags::ERR,
+            )
+            .is_ok()
+        }
+
         fn send_client_reply(
             &mut self,
             token: u64,
             stream: UnixStream,
             response: &HolderResponse,
             outgoing_fds: Vec<OwnedFd>,
+        ) {
+            self.send_client_reply_inner(token, stream, response, outgoing_fds, false);
+        }
+
+        fn send_parked_client_reply(
+            &mut self,
+            token: u64,
+            stream: UnixStream,
+            response: &HolderResponse,
+            outgoing_fds: Vec<OwnedFd>,
+        ) {
+            self.send_client_reply_inner(token, stream, response, outgoing_fds, true);
+        }
+
+        fn send_client_reply_inner(
+            &mut self,
+            token: u64,
+            stream: UnixStream,
+            response: &HolderResponse,
+            outgoing_fds: Vec<OwnedFd>,
+            reregister_epoll: bool,
         ) {
             let send_ok = serde_json::to_vec(response)
                 .map_err(|err| HolderError::Protocol(err.to_string()))
@@ -525,8 +549,10 @@ pub mod linux {
                 .is_ok();
             drop(outgoing_fds);
             if send_ok {
-                self.clients.insert(token, stream);
-            } else {
+                if !reregister_epoll || self.register_client_epoll(token, stream.as_fd()) {
+                    self.clients.insert(token, stream);
+                }
+            } else if !reregister_epoll {
                 // Best-effort epoll removal before dropping closed client.
                 let _ = epoll::delete(self.epoll_fd.as_fd(), stream.as_fd());
             }
@@ -1134,6 +1160,11 @@ pub mod linux {
                 return;
             };
 
+            // Deregister the client UDS fd while parked in PendingTeardown or
+            // TeardownFinalizeJob so a peer disconnect or timeout cannot busy-spin
+            // level-triggered epoll while waiting for teardown completion.
+            let _ = epoll::delete(self.epoll_fd.as_fd(), stream.as_fd());
+
             // Phase 1: send SIGTERM ONLY to the supervisor without blocking
             // the single-threaded epoll loop. Never signal the companion VMM
             // netns launcher while the supervisor is still alive: killing the
@@ -1277,7 +1308,7 @@ pub mod linux {
                     exited_cleanly: done.exited_cleanly,
                     cgroup_killed: done.cgroup_killed,
                 });
-                self.send_client_reply(token, stream, &response, Vec::new());
+                self.send_parked_client_reply(token, stream, &response, Vec::new());
             }
         }
 
@@ -1336,7 +1367,7 @@ pub mod linux {
                         exited_cleanly,
                         cgroup_killed: false,
                     });
-                    self.send_client_reply(token, stream, &response, Vec::new());
+                    self.send_parked_client_reply(token, stream, &response, Vec::new());
                 }
                 return;
             }

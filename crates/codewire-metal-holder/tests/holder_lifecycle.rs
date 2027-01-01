@@ -3,6 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -14,10 +15,11 @@ use codewire_metal_holder::error::HolderError;
 use codewire_metal_holder::peer_auth::PeerAuthPolicy;
 use codewire_metal_holder::procfs::{read_proc_start_ticks, read_proc_state_and_start_ticks};
 use codewire_metal_holder::protocol::{
-    CgroupLimits, DEFAULT_CPU_PERIOD_US, ErrorCode, FdDescriptor, PROTOCOL_VERSION, ProcessSpec,
-    SpawnVmRequest, VmRole, VmSignal,
+    CgroupLimits, DEFAULT_CPU_PERIOD_US, ErrorCode, FdDescriptor, HolderRequest, PROTOCOL_VERSION,
+    ProcessSpec, SpawnVmRequest, TeardownVmRequest, VmRole, VmSignal,
 };
 use codewire_metal_holder::server::linux::{HolderConfig, HolderServer, ShutdownHandle};
+use codewire_metal_holder::wire::linux as wire_linux;
 
 fn current_euid() -> u32 {
     // SAFETY: `geteuid` has no preconditions and cannot fail on Linux.
@@ -1217,4 +1219,169 @@ fn teardown_keeps_launcher_alive_until_supervisor_completes_hibernate_on_sigterm
     drop(client);
     shutdown.trigger().expect("shutdown");
     server_thread.join().expect("join").expect("clean exit");
+}
+
+fn current_thread_cpu_time() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid writable `timespec` for `CLOCK_THREAD_CPUTIME_ID`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut ts) };
+    assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
+    let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
+    let nanos = u32::try_from(ts.tv_nsec).unwrap_or(0);
+    Duration::new(secs, nanos)
+}
+
+#[test]
+fn client_disconnect_during_pending_teardown_does_not_spin_epoll() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("holder-disconnect-spin.sock");
+    let mut server = HolderServer::bind(HolderConfig {
+        socket_path: sock_path.clone(),
+        cgroup_root: None,
+        peer_auth: PeerAuthPolicy::for_uid(current_euid()),
+    })
+    .expect("bind holder server");
+    let shutdown = server.shutdown_handle().expect("shutdown handle");
+    let server_thread = thread::spawn(move || {
+        let cpu_before = current_thread_cpu_time();
+        let res = server.run();
+        let cpu_elapsed = current_thread_cpu_time().saturating_sub(cpu_before);
+        (res, cpu_elapsed)
+    });
+
+    let sup_ready = dir.path().join("sup.ready");
+    let sup_done = dir.path().join("sup.done");
+    let sup_script = format!(
+        "touch '{ready}'; \
+         trap \"sleep 0.45; touch '{done}'; exit 0\" TERM; \
+         while :; do sleep 0.05; done",
+        ready = sup_ready.display(),
+        done = sup_done.display(),
+    );
+
+    let mut client = HolderClient::connect(&sock_path).expect("connect");
+    client
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-disconnect-spin".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_owned(), sup_script],
+                env: Vec::new(),
+                working_dir: dir.path().to_path_buf(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn vm");
+
+    let ready_deadline = Instant::now() + Duration::from_secs(3);
+    while !sup_ready.exists() && Instant::now() < ready_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(sup_ready.exists(), "supervisor did not arm TERM trap");
+
+    // Send TeardownVm on a raw client socket and immediately disconnect once
+    // the holder parks the VM in PendingTeardown.
+    let teardown_stream = UnixStream::connect(&sock_path).expect("connect raw teardown client");
+    let req_bytes = serde_json::to_vec(&HolderRequest::TeardownVm(TeardownVmRequest {
+        vm_id: "vm-disconnect-spin".to_owned(),
+        grace_timeout_ms: Some(10_000),
+    }))
+    .expect("serialize TeardownVm");
+    wire_linux::send_frame_with_fds(teardown_stream.as_fd(), &req_bytes, &[])
+        .expect("send TeardownVm frame");
+
+    let park_deadline = Instant::now() + Duration::from_secs(2);
+    while !client
+        .adopt_inventory()
+        .expect("adopt_inventory")
+        .vms
+        .is_empty()
+        && Instant::now() < park_deadline
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        client
+            .adopt_inventory()
+            .expect("adopt_inventory")
+            .vms
+            .is_empty(),
+        "VM should have moved into PendingTeardown"
+    );
+
+    // Drop the parked teardown client while the supervisor is still sleeping
+    // inside its 450ms TERM handler.
+    drop(teardown_stream);
+
+    // Verify another client still gets prompt Ping replies while teardown runs.
+    let health = client.ping().expect("ping while parked teardown runs");
+    assert!(health.ready);
+
+    let done_deadline = Instant::now() + Duration::from_secs(3);
+    while !sup_done.exists() && Instant::now() < done_deadline {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        sup_done.exists(),
+        "supervisor should complete clean teardown even after client disconnect"
+    );
+
+    // Also verify a persistent client connection stays usable after a normal
+    // TeardownVm unparks and re-registers its fd in epoll.
+    client
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-reuse-after-teardown".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["30".to_owned()],
+                env: Vec::new(),
+                working_dir: dir.path().to_path_buf(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn second vm");
+    let td = client
+        .teardown_vm("vm-reuse-after-teardown", Some(2_000))
+        .expect("teardown second vm");
+    assert_eq!(td.vm_id, "vm-reuse-after-teardown");
+    let after_health = client
+        .ping()
+        .expect("persistent client must remain monitored in epoll after TeardownVm");
+    assert!(after_health.ready);
+
+    drop(client);
+    shutdown.trigger().expect("shutdown");
+    let (run_res, server_cpu) = server_thread.join().expect("join server thread");
+    run_res.expect("clean server exit");
+    assert!(
+        server_cpu < Duration::from_millis(100),
+        "HolderServer epoll loop spun during disconnected PendingTeardown (thread CPU time: {server_cpu:?})"
+    );
 }

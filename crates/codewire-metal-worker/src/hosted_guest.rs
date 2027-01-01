@@ -5124,13 +5124,19 @@ impl HostedGuestVmmBackend {
         let Some(pool) = &self.warm_pool else {
             return;
         };
+        let mut liveness_sweep_gate = crate::hosted_guest_warm_pool::WarmPoolLivenessSweepGate::new(
+            WARM_POOL_LIVENESS_SWEEP_INTERVAL,
+        );
         loop {
             if pool.paused.load(Ordering::Acquire) {
                 pool.refill_notify.notified().await;
                 continue;
             }
             self.reap_expired_oci_warm_targets().await;
-            self.reap_dead_warm_standbys().await;
+            if liveness_sweep_gate.is_due(Instant::now()) {
+                self.reap_dead_warm_standbys().await;
+                liveness_sweep_gate.record_sweep(Instant::now());
+            }
             let pressure_action = {
                 let budget = self
                     .memory_budget
@@ -5245,11 +5251,10 @@ impl HostedGuestVmmBackend {
                         .map(|t| pool.oci_lru_ttl.saturating_sub(t.last_used.elapsed()))
                         .min()
                 };
+                let next_sweep_wait = liveness_sweep_gate.time_until_next(Instant::now());
                 let sleep_for = match next_ttl_wait {
-                    Some(wait) => wait
-                        .min(WARM_POOL_LIVENESS_SWEEP_INTERVAL)
-                        .max(Duration::from_secs(1)),
-                    None => WARM_POOL_LIVENESS_SWEEP_INTERVAL,
+                    Some(wait) => wait.max(Duration::from_secs(1)).min(next_sweep_wait),
+                    None => next_sweep_wait,
                 };
                 let _ = tokio::time::timeout(sleep_for, pool.refill_notify.notified()).await;
                 continue;
