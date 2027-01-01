@@ -321,11 +321,11 @@ async fn authorize_create_and_exec_target(
     }
 }
 
-/// RAII cleanup guard that triggers best-effort teardown of a brand-new
-/// `CreateAndExec` sandbox whenever waiting, target resolution, or initial
-/// command execution fails or is cancelled (future dropped) before returning
-/// a response. Strictly disarmed for idempotent `request_id` replays so
-/// pre-existing sandboxes are never torn down.
+/// RAII cleanup guard that triggers best-effort rollback of a brand-new
+/// `CreateAndExec` sandbox if the request future is cancelled (dropped) before
+/// completing or before an awaited error rollback finishes. Strictly disarmed
+/// for idempotent `request_id` replays so pre-existing sandboxes are never
+/// torn down.
 struct OrphanCleanupGuard<F: FnOnce()> {
     on_drop: Option<F>,
 }
@@ -354,7 +354,78 @@ impl<F: FnOnce()> Drop for OrphanCleanupGuard<F> {
     }
 }
 
-fn spawn_orphan_sandbox_teardown(
+/// Executes `work` with awaited error rollback and cancellation-safe drop
+/// fallback for brand-new sandboxes:
+/// - When `arm_rollback` is `false` (idempotent `request_id` replay), neither
+///   `rollback` nor `on_cancel` runs.
+/// - When `arm_rollback` is `true` and `work` returns `Err`, `rollback` is
+///   awaited to completion before returning `Err`, keeping the drop guard armed
+///   during that await so a mid-rollback cancellation still invokes `on_cancel`.
+/// - When `arm_rollback` is `true` and the future is dropped mid-`work`,
+///   `OrphanCleanupGuard::drop` invokes `on_cancel` once.
+async fn run_with_orphan_rollback<T, E, WorkFut, RollbackFut, RollbackFn, CancelFn>(
+    arm_rollback: bool,
+    work: WorkFut,
+    rollback: RollbackFn,
+    on_cancel: CancelFn,
+) -> Result<T, E>
+where
+    WorkFut: std::future::Future<Output = Result<T, E>>,
+    RollbackFut: std::future::Future<Output = ()>,
+    RollbackFn: FnOnce() -> RollbackFut,
+    CancelFn: FnOnce(),
+{
+    let mut guard = if arm_rollback {
+        OrphanCleanupGuard::armed(on_cancel)
+    } else {
+        OrphanCleanupGuard::disarmed()
+    };
+
+    let result = work.await;
+    if result.is_err() && arm_rollback {
+        rollback().await;
+    }
+    guard.disarm();
+    result
+}
+
+/// Clears `create_request_id` and destroys a newly provisioned sandbox whose
+/// `CreateAndExec` wait, authorization, target resolution, or initial command
+/// failed. Clearing `create_request_id` before teardown prevents an immediate
+/// retry with the same `request_id` from deduplicating onto the doomed row or
+/// getting permanently poisoned on the destroyed row.
+async fn rollback_failed_create_and_exec(
+    state: &ApiState,
+    user: &AuthUser,
+    org_id: &str,
+    environment_id: &str,
+) {
+    if let Err(error) =
+        sqlx::query("UPDATE environments SET create_request_id = NULL WHERE id = $1")
+            .bind(environment_id)
+            .execute(&state.pool)
+            .await
+    {
+        tracing::warn!(
+            environment_id = %environment_id,
+            org_id = %org_id,
+            %error,
+            "failed to clear create_request_id during create_and_exec rollback"
+        );
+    }
+    if let Err(error) =
+        crate::api::environments::delete_environment_core(state, user, org_id, environment_id).await
+    {
+        tracing::warn!(
+            environment_id = %environment_id,
+            org_id = %org_id,
+            error = ?error,
+            "create_and_exec orphan sandbox teardown failed"
+        );
+    }
+}
+
+fn spawn_orphan_sandbox_rollback(
     state: ApiState,
     user: AuthUser,
     org_id: String,
@@ -362,21 +433,12 @@ fn spawn_orphan_sandbox_teardown(
 ) {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
-            if let Err(error) = crate::api::environments::delete_environment_core(
-                &state,
-                &user,
-                &org_id,
-                &environment_id,
-            )
-            .await
-            {
-                tracing::warn!(
-                    environment_id = %environment_id,
-                    org_id = %org_id,
-                    error = ?error,
-                    "create_and_exec best-effort orphan sandbox teardown failed"
-                );
-            }
+            tracing::warn!(
+                environment_id = %environment_id,
+                org_id = %org_id,
+                "rolling back cancelled create_and_exec sandbox"
+            );
+            rollback_failed_create_and_exec(&state, &user, &org_id, &environment_id).await;
         });
     }
 }
@@ -406,6 +468,47 @@ pub(super) async fn handle_create_and_exec(
     let executed = execute_create_environment_request(&service.state, &ctx, create_req).await?;
     let user = executed.user;
     let org_id = executed.org_id;
+    let outcome = executed.outcome;
+    let deduplicated = outcome.deduplicated;
+    let environment_id = outcome.environment.id.clone();
+
+    let cancel_state = service.state.clone();
+    let cancel_user = user.clone();
+    let cancel_org_id = org_id.clone();
+    let cancel_env_id = environment_id.clone();
+
+    // For brand-new sandboxes only (never for idempotent `request_id` replays),
+    // await `create_request_id` clearing + teardown on any post-create error so
+    // an immediate retry cannot race the teardown or poison on the destroyed
+    // row, while keeping a drop guard armed for client cancellation.
+    run_with_orphan_rollback(
+        !deduplicated,
+        finish_create_and_exec(
+            &service.state,
+            &ctx,
+            &user,
+            &org_id,
+            outcome,
+            initial_command,
+            timeout,
+        ),
+        || rollback_failed_create_and_exec(&service.state, &user, &org_id, &environment_id),
+        move || {
+            spawn_orphan_sandbox_rollback(cancel_state, cancel_user, cancel_org_id, cancel_env_id);
+        },
+    )
+    .await
+}
+
+async fn finish_create_and_exec(
+    state: &ApiState,
+    ctx: &RequestContext,
+    user: &AuthUser,
+    org_id: &str,
+    outcome: CreateEnvironmentOutcome,
+    initial_command: proto::CreateAndExecCommand,
+    timeout: Duration,
+) -> ServiceResult<proto::CreateAndExecResponse> {
     let CreateEnvironmentOutcome {
         mut environment,
         withheld_credentials,
@@ -413,35 +516,15 @@ pub(super) async fn handle_create_and_exec(
         operation_id,
         inline_exec_target,
         deduplicated,
-    } = executed.outcome;
-
-    // Arm best-effort teardown for brand-new sandboxes only (never for
-    // idempotent `request_id` replays) so failed or cancelled waits/execs do
-    // not leave orphaned billing sandboxes running.
-    let mut orphan_guard = if deduplicated {
-        OrphanCleanupGuard::disarmed()
-    } else {
-        let teardown_state = service.state.clone();
-        let teardown_user = user.clone();
-        let teardown_org_id = org_id.clone();
-        let teardown_env_id = environment.id.clone();
-        OrphanCleanupGuard::armed(move || {
-            spawn_orphan_sandbox_teardown(
-                teardown_state,
-                teardown_user,
-                teardown_org_id,
-                teardown_env_id,
-            );
-        })
-    };
+    } = outcome;
 
     // Always enforce descendant/caller authorization on the resolved
     // environment before waiting or executing any command in it (prevents a
     // sandbox caller from exec'ing into a non-descendant via `request_id`).
     authorize_create_and_exec_target(
-        &service.state.pool,
-        &ctx,
-        &org_id,
+        &state.pool,
+        ctx,
+        org_id,
         &environment.id,
         &environment.org_id,
         environment.parent_environment_id.as_deref(),
@@ -452,7 +535,7 @@ pub(super) async fn handle_create_and_exec(
     if environment.isolation_tier == crate::sandbox::template::RUNTIME_PROFILE_CONFIDENTIAL {
         return Err(environment_rpc_error(
             &AppError::Precondition(CONFIDENTIAL_EXEC_REFUSAL.into()),
-            &ctx,
+            ctx,
         ));
     }
 
@@ -462,7 +545,7 @@ pub(super) async fn handle_create_and_exec(
                 path: Cow::Borrowed("/initial_command/timeout"),
                 message: "must be at most 3600 seconds",
             }],
-            &ctx,
+            ctx,
         )
     })?;
     let target = if environment.state == "running"
@@ -471,19 +554,14 @@ pub(super) async fn handle_create_and_exec(
         *inline_target
     } else {
         if environment.state != "running" {
-            environment = wait_for_running_environment(
-                &service.state,
-                &user,
-                &org_id,
-                &environment.id,
-                deadline,
-            )
-            .await
-            .map_err(|error| environment_rpc_error(&error, &ctx))?;
+            environment =
+                wait_for_running_environment(state, user, org_id, &environment.id, deadline)
+                    .await
+                    .map_err(|error| environment_rpc_error(&error, ctx))?;
         }
-        resolve_environment_daemon_target(&service.state, &user, &org_id, &environment.id)
+        resolve_environment_daemon_target(state, user, org_id, &environment.id)
             .await
-            .map_err(|error| environment_rpc_error(&error, &ctx))?
+            .map_err(|error| environment_rpc_error(&error, ctx))?
     };
 
     let remaining = deadline
@@ -496,14 +574,14 @@ pub(super) async fn handle_create_and_exec(
                     code: "exec_timeout",
                     detail: "environment command timed out".into(),
                 },
-                &ctx,
+                ctx,
             )
         })?;
 
     let exec_response = run_initial_exec_on_target(
-        &service.state,
-        &ctx,
-        &org_id,
+        state,
+        ctx,
+        org_id,
         &target,
         initial_command.command,
         initial_command.working_dir,
@@ -514,9 +592,9 @@ pub(super) async fn handle_create_and_exec(
     .await?;
 
     let create_response = build_create_environment_response(
-        &service.state,
-        &ctx,
-        &org_id,
+        state,
+        ctx,
+        org_id,
         &user.user_id,
         CreateEnvironmentOutcome {
             environment,
@@ -528,12 +606,27 @@ pub(super) async fn handle_create_and_exec(
         },
     )?;
 
-    orphan_guard.disarm();
     connectrpc::Response::ok(proto::CreateAndExecResponse {
         create: Some(create_response).into(),
         exec: Some(exec_response).into(),
         ..Default::default()
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitPollDisposition {
+    Running,
+    KeepWaiting,
+    Terminal,
+}
+
+fn classify_wait_state(state: &str) -> WaitPollDisposition {
+    match state {
+        "running" => WaitPollDisposition::Running,
+        "error" | "build_failed" | "stopping" | "stopped" | "archiving" | "archived"
+        | "destroying" | "destroyed" => WaitPollDisposition::Terminal,
+        _ => WaitPollDisposition::KeepWaiting,
+    }
 }
 
 async fn wait_for_running_environment(
@@ -545,14 +638,14 @@ async fn wait_for_running_environment(
 ) -> AppResult<Environment> {
     loop {
         let env = get_environment_core(state, user, org_id, environment_id).await?;
-        match env.state.as_str() {
-            "running" => return Ok(env),
-            "error" | "build_failed" | "stopped" | "destroyed" | "archived" => {
+        match classify_wait_state(env.state.as_str()) {
+            WaitPollDisposition::Running => return Ok(env),
+            WaitPollDisposition::Terminal => {
                 return Err(AppError::Precondition(
                     "environment did not reach running state for initial command".into(),
                 ));
             }
-            _ => {}
+            WaitPollDisposition::KeepWaiting => {}
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err(AppError::Coded {
@@ -886,61 +979,212 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orphan_cleanup_guard_tears_down_new_env_on_error_and_cancel_only() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    async fn orphan_cleanup_guard_awaits_rollback_on_error_and_handles_cancel_and_dedup() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
 
-        // 1. Brand-new env + wait/exec error -> teardown fires once.
-        let cleanups = Arc::new(AtomicUsize::new(0));
-        let c = Arc::clone(&cleanups);
-        let res: Result<(), &'static str> = async move {
-            let _guard = OrphanCleanupGuard::armed(move || {
-                c.fetch_add(1, Ordering::SeqCst);
-            });
-            Err("exec failed")
-        }
-        .await;
-        assert!(res.is_err());
-        assert_eq!(cleanups.load(Ordering::SeqCst), 1);
-
-        // 2. Brand-new env + client cancellation (future dropped mid-wait) -> teardown fires once.
+        // 1. Brand-new env + wait/exec error -> awaits rollback (clearing
+        //    create_request_id + teardown) to completion BEFORE returning Err,
+        //    and does not double-fire the drop cancellation fallback.
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let create_request_id = Arc::new(Mutex::new(Some("req-retry-1")));
+        let rollback_started = Arc::new(tokio::sync::Notify::new());
+        let allow_rollback_finish = Arc::new(tokio::sync::Notify::new());
         let cancel_cleanups = Arc::new(AtomicUsize::new(0));
-        let c = Arc::clone(&cancel_cleanups);
+
+        let events_rb = Arc::clone(&events);
+        let req_id_rb = Arc::clone(&create_request_id);
+        let started_rb = Arc::clone(&rollback_started);
+        let allow_rb = Arc::clone(&allow_rollback_finish);
+        let cancel_rb = Arc::clone(&cancel_cleanups);
+
+        let mut err_fut = std::pin::pin!(run_with_orphan_rollback(
+            true,
+            async { Err::<(), &'static str>("exec failed") },
+            move || async move {
+                started_rb.notify_one();
+                allow_rb.notified().await;
+                *req_id_rb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                events_rb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push("cleared_request_id");
+                events_rb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push("destroyed");
+            },
+            move || {
+                cancel_rb.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+
+        // While rollback is blocked, the Err path must NOT return early.
+        let early = tokio::time::timeout(Duration::from_millis(25), &mut err_fut).await;
+        assert!(
+            early.is_err(),
+            "CreateAndExec error path must await rollback before returning to caller"
+        );
+        rollback_started.notified().await;
+        // Release rollback and confirm it completes before Err is returned.
+        allow_rollback_finish.notify_one();
+        let res = err_fut.await;
+        assert_eq!(res, Err("exec failed"));
+        assert_eq!(
+            *events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec!["cleared_request_id", "destroyed"]
+        );
+        assert!(
+            create_request_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "create_request_id must be cleared before returning Err so retries do not race or poison"
+        );
+        assert_eq!(
+            cancel_cleanups.load(Ordering::SeqCst),
+            0,
+            "disarmed guard must not double-fire drop rollback after awaited rollback finishes"
+        );
+
+        // 2. Brand-new env + client cancellation mid-work -> drop fallback fires once.
+        let cancel_mid_work = Arc::new(AtomicUsize::new(0));
+        let awaited_mid_work = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&cancel_mid_work);
+        let a = Arc::clone(&awaited_mid_work);
         let started = Arc::new(tokio::sync::Notify::new());
         let started_task = Arc::clone(&started);
         let handle = tokio::spawn(async move {
-            let _guard = OrphanCleanupGuard::armed(move || {
-                c.fetch_add(1, Ordering::SeqCst);
-            });
-            started_task.notify_one();
-            std::future::pending::<()>().await;
+            let _ = run_with_orphan_rollback(
+                true,
+                async move {
+                    started_task.notify_one();
+                    std::future::pending::<Result<(), &'static str>>().await
+                },
+                move || async move {
+                    a.fetch_add(1, Ordering::SeqCst);
+                },
+                move || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
         });
         started.notified().await;
         handle.abort();
         let _ = handle.await;
-        assert_eq!(cancel_cleanups.load(Ordering::SeqCst), 1);
+        assert_eq!(cancel_mid_work.load(Ordering::SeqCst), 1);
+        assert_eq!(awaited_mid_work.load(Ordering::SeqCst), 0);
 
-        // 3. Idempotent deduplicated existing env + error -> never tears down.
-        let dedup_cleanups = Arc::new(AtomicUsize::new(0));
-        let _ = async {
-            let _guard: OrphanCleanupGuard<fn()> = OrphanCleanupGuard::disarmed();
-            Err::<(), _>("exec failed on existing env")
-        }
-        .await;
-        assert_eq!(dedup_cleanups.load(Ordering::SeqCst), 0);
+        // 3. Brand-new env + client cancellation mid-awaited-rollback -> drop
+        //    fallback still fires so background rollback completes teardown.
+        let cancel_mid_rollback = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&cancel_mid_rollback);
+        let rb_entered = Arc::new(tokio::sync::Notify::new());
+        let rb_entered_task = Arc::clone(&rb_entered);
+        let handle = tokio::spawn(async move {
+            let _ = run_with_orphan_rollback(
+                true,
+                async { Err::<(), &'static str>("exec failed") },
+                move || async move {
+                    rb_entered_task.notify_one();
+                    std::future::pending::<()>().await;
+                },
+                move || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+        });
+        rb_entered.notified().await;
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(
+            cancel_mid_rollback.load(Ordering::SeqCst),
+            1,
+            "drop fallback must remain armed until awaited rollback finishes"
+        );
 
-        // 4. Brand-new env + success (`disarm()`) -> never tears down.
-        let ok_cleanups = Arc::new(AtomicUsize::new(0));
-        let c = Arc::clone(&ok_cleanups);
-        let ok_res: Result<(), &'static str> = async move {
-            let mut guard = OrphanCleanupGuard::armed(move || {
-                c.fetch_add(1, Ordering::SeqCst);
-            });
-            guard.disarm();
-            Ok(())
-        }
+        // 4. Idempotent deduplicated existing env + error -> never tears down
+        //    or clears create_request_id.
+        let dedup_awaited = Arc::new(AtomicBool::new(false));
+        let dedup_cancel = Arc::new(AtomicBool::new(false));
+        let da = Arc::clone(&dedup_awaited);
+        let dc = Arc::clone(&dedup_cancel);
+        let dedup_res = run_with_orphan_rollback(
+            false,
+            async { Err::<(), &'static str>("exec failed on existing env") },
+            move || async move {
+                da.store(true, Ordering::SeqCst);
+            },
+            move || {
+                dc.store(true, Ordering::SeqCst);
+            },
+        )
         .await;
-        assert!(ok_res.is_ok());
-        assert_eq!(ok_cleanups.load(Ordering::SeqCst), 0);
+        assert!(dedup_res.is_err());
+        assert!(!dedup_awaited.load(Ordering::SeqCst));
+        assert!(!dedup_cancel.load(Ordering::SeqCst));
+
+        // 5. Brand-new env + success -> never tears down.
+        let ok_awaited = Arc::new(AtomicBool::new(false));
+        let ok_cancel = Arc::new(AtomicBool::new(false));
+        let oa = Arc::clone(&ok_awaited);
+        let oc = Arc::clone(&ok_cancel);
+        let ok_res = run_with_orphan_rollback(
+            true,
+            async { Ok::<_, &'static str>("ok") },
+            move || async move {
+                oa.store(true, Ordering::SeqCst);
+            },
+            move || {
+                oc.store(true, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(ok_res, Ok("ok"));
+        assert!(!ok_awaited.load(Ordering::SeqCst));
+        assert!(!ok_cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn wait_for_running_environment_treats_destroying_as_terminal() {
+        assert_eq!(classify_wait_state("running"), WaitPollDisposition::Running);
+        for terminal in [
+            "destroying",
+            "destroyed",
+            "error",
+            "build_failed",
+            "stopping",
+            "stopped",
+            "archiving",
+            "archived",
+        ] {
+            assert_eq!(
+                classify_wait_state(terminal),
+                WaitPollDisposition::Terminal,
+                "state {terminal:?} must abort wait_for_running_environment immediately"
+            );
+        }
+        for progressing in [
+            "pending",
+            "pending_build",
+            "building",
+            "pulling_snapshot",
+            "creating",
+            "starting",
+            "restoring",
+            "resizing",
+        ] {
+            assert_eq!(
+                classify_wait_state(progressing),
+                WaitPollDisposition::KeepWaiting,
+                "state {progressing:?} must keep waiting for running"
+            );
+        }
     }
 }
