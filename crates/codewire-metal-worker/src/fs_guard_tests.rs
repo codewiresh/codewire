@@ -314,3 +314,45 @@ async fn peek_unix_stream_nonblocking_peeks_without_consuming_and_reports_would_
     reader.read_exact(&mut line).await.expect("read line");
     assert_eq!(&line, b"OK 7777\n");
 }
+
+#[test]
+fn chown_no_follow_staged_hardlink_accepts_nlink_2_same_inode_and_rejects_mismatches() {
+    let dir = tempfile::tempdir().unwrap();
+    let canonical = dir.path().join("canonical.raw");
+    let staged = dir.path().join("staged.raw");
+    let other = dir.path().join("other.raw");
+    let third = dir.path().join("third.raw");
+    let symlink = dir.path().join("staged-link.raw");
+
+    fs::write(&canonical, b"vol-data").unwrap();
+    fs::write(&other, b"other-data").unwrap();
+    let uid = current_euid();
+
+    // nlink == 1 (canonical vs itself) must be rejected.
+    let err = chown_no_follow_staged_hardlink_if_root(&canonical, &canonical, uid, uid)
+        .expect_err("nlink == 1 must be rejected");
+    assert!(err.to_string().contains("nlink=1"), "got: {err}");
+
+    // Different inodes must be rejected.
+    let err = chown_no_follow_staged_hardlink_if_root(&canonical, &other, uid, uid)
+        .expect_err("different inode must be rejected");
+    assert!(
+        err.to_string().contains("does not share inode"),
+        "got: {err}"
+    );
+
+    // Symlink at staged_path must be rejected (O_NOFOLLOW -> ELOOP).
+    std::os::unix::fs::symlink(&canonical, &symlink).unwrap();
+    assert!(chown_no_follow_staged_hardlink_if_root(&canonical, &symlink, uid, uid).is_err());
+
+    // Exact match: hard link sharing (dev, ino) with nlink == 2 succeeds.
+    fs::hard_link(&canonical, &staged).unwrap();
+    chown_no_follow_staged_hardlink_if_root(&canonical, &staged, uid, uid)
+        .expect("matching (dev, ino) with nlink == 2 must succeed");
+
+    // Third hard link (nlink == 3) must be rejected to prevent third-party aliasing.
+    fs::hard_link(&canonical, &third).unwrap();
+    let err = chown_no_follow_staged_hardlink_if_root(&canonical, &staged, uid, uid)
+        .expect_err("nlink == 3 must be rejected");
+    assert!(err.to_string().contains("nlink=3"), "got: {err}");
+}

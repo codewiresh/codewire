@@ -403,6 +403,8 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                 deferred_teardown = true;
                 let holder = manager.holder.as_ref().map(Arc::clone);
                 let vmm = Arc::clone(&manager.vmm);
+                let volumes = std::mem::take(&mut self.volumes_attached)
+                    .then(|| Arc::clone(&manager.volumes));
                 let cgroups = Arc::clone(&manager.cgroups);
                 let uid_pool = Arc::clone(&manager.uid_pool);
                 let cgroup = self.cgroup.take();
@@ -429,6 +431,9 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                         true
                     };
                     let _ = vmm.destroy(&vm_id, &vmm_handle).await;
+                    if let Some(volumes) = volumes {
+                        volumes.detach_all_for_vm(&vm_id);
+                    }
                     let cgroup_destroyed = if let Some(cgroup) = cgroup {
                         let cgroups_bg = Arc::clone(&cgroups);
                         let cg_path = cgroup.path.clone();

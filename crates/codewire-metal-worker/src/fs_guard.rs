@@ -256,6 +256,48 @@ pub(crate) fn fchmod_fd(fd: RawFd, mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Change ownership of a freshly staged regular-file hard link (`staged_path`)
+/// without following symlinks, verifying via `fstat` on pinned `O_NOFOLLOW`
+/// descriptors that both `canonical_path` and `staged_path` are regular files
+/// sharing the exact same `(st_dev, st_ino)` inode with `st_nlink == 2`.
+///
+/// Used after `chown(0, 0)` + `hard_link(canonical, staged)` so `hard_link(2)`
+/// succeeds under `fs.protected_hardlinks=1` without `CAP_FOWNER`, and inode
+/// ownership is then transferred to `(uid, gid)` on the pinned descriptor.
+#[cfg(any(feature = "hosted-guest", test))]
+pub(crate) fn chown_no_follow_staged_hardlink_if_root(
+    canonical_path: &Path,
+    staged_path: &Path,
+    uid: u32,
+    gid: u32,
+) -> io::Result<()> {
+    let canonical = open_regular_no_follow(canonical_path, libc::O_RDONLY, false)?;
+    let staged = open_regular_no_follow(staged_path, libc::O_RDONLY, false)?;
+    let canonical_st = fstat_fd(canonical.as_raw_fd())?;
+    let staged_st = fstat_fd(staged.as_raw_fd())?;
+    if canonical_st.st_dev != staged_st.st_dev || canonical_st.st_ino != staged_st.st_ino {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "staged volume {} does not share inode with canonical {}",
+                staged_path.display(),
+                canonical_path.display()
+            ),
+        ));
+    }
+    if staged_st.st_nlink != 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing staged volume {} with unexpected nlink={} (expected 2)",
+                staged_path.display(),
+                staged_st.st_nlink
+            ),
+        ));
+    }
+    fchown_if_root(staged.as_raw_fd(), uid, gid)
+}
+
 /// Change ownership of a regular file, directory, or Unix domain socket without
 /// following symlinks (never calling path-based `chown(2)`).
 pub(crate) fn chown_no_follow_if_root(path: &Path, uid: u32, gid: u32) -> io::Result<()> {

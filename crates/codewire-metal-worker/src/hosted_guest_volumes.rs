@@ -161,13 +161,14 @@ pub(crate) fn stage_warm_attach_volumes(
             )));
         }
         let staged_path = hotplug_dir.join(format!("{}.raw", vol.volume_id));
-        // Re-own the canonical volume while `nlink == 1` (strictly before
-        // creating the per-VM hard link) so `chown_no_follow_if_root`'s
-        // anti-aliasing guard stays intact.
-        if let Err(err) = crate::fs_guard::chown_no_follow_if_root(&vol.host_path, uid, gid) {
+        // Transfer canonical volume ownership to root (0:0) while `nlink == 1`
+        // strictly BEFORE creating the per-VM hard link so `hard_link(2)`
+        // succeeds under `fs.protected_hardlinks=1` when `cw-metal-worker` runs
+        // as `uid=0` without `CAP_FOWNER`.
+        if let Err(err) = crate::fs_guard::chown_no_follow_if_root(&vol.host_path, 0, 0) {
             unlink_staged_paths(&staged_paths);
             return Err(WorkerError::Vmm(format!(
-                "chown warm-attach volume {} to {uid}:{gid}: {err}",
+                "chown warm-attach volume {} to 0:0 before hard-link: {err}",
                 vol.host_path.display()
             )));
         }
@@ -180,6 +181,20 @@ pub(crate) fn stage_warm_attach_volumes(
             )));
         }
         staged_paths.push(staged_path.clone());
+        // Transfer the shared inode's ownership to `(uid, gid)` via pinned
+        // `O_NOFOLLOW` fds verifying identical `(dev, ino)` and `nlink == 2`.
+        if let Err(err) = crate::fs_guard::chown_no_follow_staged_hardlink_if_root(
+            &vol.host_path,
+            &staged_path,
+            uid,
+            gid,
+        ) {
+            unlink_staged_paths(&staged_paths);
+            return Err(WorkerError::Vmm(format!(
+                "chown staged warm-attach volume {} to {uid}:{gid}: {err}",
+                staged_path.display()
+            )));
+        }
         staged_disks.push(ExtraVolumeDisk {
             path: staged_path,
             serial: vol.serial.clone(),
@@ -240,6 +255,88 @@ pub(crate) fn rollback_warm_attach_volumes(
 ) {
     cleanup_staged_warm_attach_volumes(engine_root);
     let _ = reown_warm_attach_volumes(volumes, volumes_dir, restore_uid, restore_gid);
+}
+
+struct StagedVolumeOwnerRollback {
+    volumes: Vec<VmmExtraVolume>,
+    volumes_dir: PathBuf,
+    restore_uid: u32,
+    restore_gid: u32,
+}
+
+/// Armed RAII drop guard for staged `<engine_root>/volumes` hard links.
+///
+/// If an async launch or golden-restore future is cancelled or returns early
+/// before the VM is registered in `HostedGuestVmmBackend`, `Drop` synchronously
+/// unlinks staged hard links inside `<engine_root>/volumes` (dropping canonical
+/// `st_nlink` back to `1` immediately) and optionally restores canonical volume
+/// ownership back to the caller's `(uid, gid)` slot. Call [`Self::disarm`] once
+/// activation succeeds and `HostedGuestVmmBackend::destroy` owns teardown.
+pub(crate) struct StagedWarmAttachVolumesGuard {
+    engine_root: Option<PathBuf>,
+    owner_rollback: Option<StagedVolumeOwnerRollback>,
+}
+
+impl StagedWarmAttachVolumesGuard {
+    /// Creates an armed guard that unlinks staged hard links inside
+    /// `<engine_root>/volumes` on drop unless [`Self::disarm`] is called.
+    pub(crate) fn new(engine_root: PathBuf) -> Self {
+        Self {
+            engine_root: Some(engine_root),
+            owner_rollback: None,
+        }
+    }
+
+    /// Creates an armed guard that unlinks staged hard links inside
+    /// `<engine_root>/volumes` and restores canonical volume ownership to
+    /// `(restore_uid, restore_gid)` on drop unless [`Self::disarm`] is called.
+    pub(crate) fn with_owner_rollback(
+        engine_root: PathBuf,
+        volumes: Vec<VmmExtraVolume>,
+        volumes_dir: PathBuf,
+        restore_uid: u32,
+        restore_gid: u32,
+    ) -> Self {
+        Self {
+            engine_root: Some(engine_root),
+            owner_rollback: Some(StagedVolumeOwnerRollback {
+                volumes,
+                volumes_dir,
+                restore_uid,
+                restore_gid,
+            }),
+        }
+    }
+
+    /// Disarms the guard after activation succeeds so `Drop` is a no-op.
+    pub(crate) fn disarm(mut self) {
+        self.engine_root = None;
+        self.owner_rollback = None;
+    }
+
+    /// Runs cleanup/rollback immediately and disarms the guard.
+    pub(crate) fn rollback_now(self) {
+        drop(self);
+    }
+}
+
+impl Drop for StagedWarmAttachVolumesGuard {
+    fn drop(&mut self) {
+        let Some(engine_root) = self.engine_root.take() else {
+            return;
+        };
+        if let Some(rollback) = self.owner_rollback.take() {
+            rollback_warm_attach_volumes(
+                &rollback.volumes,
+                &rollback.volumes_dir,
+                &engine_root,
+                rollback.restore_uid,
+                rollback.restore_gid,
+            );
+        } else {
+            cleanup_staged_warm_attach_volumes(&engine_root);
+        }
+    }
 }
 
 fn is_safe_absolute_dir(path: &Path) -> bool {
@@ -501,5 +598,181 @@ mod tests {
         assert_eq!(fs::symlink_metadata(&vol2_canonical).unwrap().nlink(), 1);
         assert_eq!(fs::read(&vol1_canonical).unwrap(), b"MUTATED-VIA-HOTPLUG");
         assert_eq!(fs::read(&vol2_canonical).unwrap(), b"VOLUME-TWO-DATA");
+    }
+
+    #[tokio::test]
+    async fn staged_warm_attach_volumes_guard_unlinks_on_future_cancellation_and_preserves_when_disarmed()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let volumes_dir = tmp.path().join("volumes");
+        let engine_root = tmp.path().join("r/w0-cancel");
+        fs::create_dir_all(&volumes_dir).unwrap();
+        fs::create_dir_all(&engine_root).unwrap();
+
+        let vol_canonical = volumes_dir.join("vol-cancel.raw");
+        fs::write(&vol_canonical, b"CANCEL-SAFE-DATA").unwrap();
+        let uid = crate::fs_guard::current_euid();
+        let gid = uid;
+        let hotplug_dir = prepare_vm_hotplug_volumes_dir(&engine_root, uid, gid).unwrap();
+
+        let vol = VmmExtraVolume {
+            volume_id: "vol-cancel".into(),
+            host_path: vol_canonical.clone(),
+            serial: "CWVOL0".into(),
+            mount_path: "/mnt/data".into(),
+            read_only: false,
+            direct_io: true,
+        };
+
+        // 1. Warm-standby guard (`with_owner_rollback`): cancelling a suspended
+        //    launch future immediately unlinks the staged hard link so
+        //    `st_nlink` returns to 1.
+        let staged = stage_warm_attach_volumes(
+            std::slice::from_ref(&vol),
+            &volumes_dir,
+            &engine_root,
+            uid,
+            gid,
+        )
+        .unwrap();
+        assert_eq!(staged[0].path, hotplug_dir.join("vol-cancel.raw"));
+        assert_eq!(fs::symlink_metadata(&vol_canonical).unwrap().nlink(), 2);
+
+        let guard = StagedWarmAttachVolumesGuard::with_owner_rollback(
+            engine_root.clone(),
+            vec![vol.clone()],
+            volumes_dir.clone(),
+            uid,
+            gid,
+        );
+        let mut fut = Box::pin(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        // Still staged while future is alive.
+        assert_eq!(fs::symlink_metadata(&vol_canonical).unwrap().nlink(), 2);
+        // Cancel the future by dropping it before completion.
+        drop(fut);
+        assert!(
+            !hotplug_dir.join("vol-cancel.raw").exists(),
+            "future cancellation must unlink staged hard link immediately"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&vol_canonical).unwrap().nlink(),
+            1,
+            "canonical volume st_nlink must return to 1 immediately on future cancellation"
+        );
+        assert_eq!(fs::read(&vol_canonical).unwrap(), b"CANCEL-SAFE-DATA");
+
+        // 2. Golden-restore guard (`new`): cancelling a suspended restore
+        //    future unlinks the staged hard link immediately.
+        let _staged = stage_warm_attach_volumes(
+            std::slice::from_ref(&vol),
+            &volumes_dir,
+            &engine_root,
+            uid,
+            gid,
+        )
+        .unwrap();
+        assert_eq!(fs::symlink_metadata(&vol_canonical).unwrap().nlink(), 2);
+
+        let guard = StagedWarmAttachVolumesGuard::new(engine_root.clone());
+        let mut fut = Box::pin(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        drop(fut);
+        assert!(!hotplug_dir.join("vol-cancel.raw").exists());
+        assert_eq!(fs::symlink_metadata(&vol_canonical).unwrap().nlink(), 1);
+
+        // 3. Disarming on activation success preserves the staged hard link
+        //    until explicit teardown cleanup.
+        let _staged = stage_warm_attach_volumes(
+            std::slice::from_ref(&vol),
+            &volumes_dir,
+            &engine_root,
+            uid,
+            gid,
+        )
+        .unwrap();
+        assert_eq!(fs::symlink_metadata(&vol_canonical).unwrap().nlink(), 2);
+        let guard = StagedWarmAttachVolumesGuard::new(engine_root.clone());
+        guard.disarm();
+        assert!(hotplug_dir.join("vol-cancel.raw").exists());
+        assert_eq!(fs::symlink_metadata(&vol_canonical).unwrap().nlink(), 2);
+
+        cleanup_staged_warm_attach_volumes(&engine_root);
+        assert_eq!(fs::symlink_metadata(&vol_canonical).unwrap().nlink(), 1);
+    }
+
+    #[test]
+    fn stage_warm_attach_volumes_rejects_preexisting_hardlink_and_rolls_back_partial_batch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let volumes_dir = tmp.path().join("volumes");
+        let engine_root = tmp.path().join("r/w0-nlink-guard");
+        fs::create_dir_all(&volumes_dir).unwrap();
+        fs::create_dir_all(&engine_root).unwrap();
+
+        let vol1_canonical = volumes_dir.join("vol-a.raw");
+        let vol2_canonical = volumes_dir.join("vol-b.raw");
+        let vol2_extra_link = tmp.path().join("stray-link.raw");
+        fs::write(&vol1_canonical, b"VOL-A").unwrap();
+        fs::write(&vol2_canonical, b"VOL-B").unwrap();
+        // Pre-existing extra hard link on vol-b makes its nlink == 2 before
+        // staging, so `chown_no_follow_if_root(0, 0)` must refuse it and roll
+        // back vol-a's freshly created hard link.
+        fs::hard_link(&vol2_canonical, &vol2_extra_link).unwrap();
+        assert_eq!(fs::symlink_metadata(&vol2_canonical).unwrap().nlink(), 2);
+
+        let uid = crate::fs_guard::current_euid();
+        let hotplug_dir = prepare_vm_hotplug_volumes_dir(&engine_root, uid, uid).unwrap();
+        let vol1 = VmmExtraVolume {
+            volume_id: "vol-a".into(),
+            host_path: vol1_canonical.clone(),
+            serial: "CWVOL0".into(),
+            mount_path: "/mnt/a".into(),
+            read_only: false,
+            direct_io: true,
+        };
+        let vol2 = VmmExtraVolume {
+            volume_id: "vol-b".into(),
+            host_path: vol2_canonical.clone(),
+            serial: "CWVOL1".into(),
+            mount_path: "/mnt/b".into(),
+            read_only: false,
+            direct_io: true,
+        };
+
+        let err = stage_warm_attach_volumes(
+            &[vol1.clone(), vol2.clone()],
+            &volumes_dir,
+            &engine_root,
+            uid,
+            uid,
+        )
+        .expect_err("canonical volume with nlink > 1 must be refused before hard-linking");
+        assert!(
+            err.to_string().contains("nlink=2"),
+            "expected nlink=2 anti-aliasing error, got: {err}"
+        );
+        // Partial batch rollback must unlink vol-a so its nlink returns to 1.
+        assert!(!hotplug_dir.join("vol-a.raw").exists());
+        assert!(!hotplug_dir.join("vol-b.raw").exists());
+        assert_eq!(fs::symlink_metadata(&vol1_canonical).unwrap().nlink(), 1);
+
+        // Once the stray link is removed, staging the full batch succeeds.
+        fs::remove_file(&vol2_extra_link).unwrap();
+        let staged = stage_warm_attach_volumes(&[vol1, vol2], &volumes_dir, &engine_root, uid, uid)
+            .expect("staging batch succeeds once canonical nlink == 1");
+        assert_eq!(staged.len(), 2);
+        assert_eq!(fs::symlink_metadata(&vol1_canonical).unwrap().nlink(), 2);
+        assert_eq!(fs::symlink_metadata(&vol2_canonical).unwrap().nlink(), 2);
+        cleanup_staged_warm_attach_volumes(&engine_root);
+        assert_eq!(fs::symlink_metadata(&vol1_canonical).unwrap().nlink(), 1);
+        assert_eq!(fs::symlink_metadata(&vol2_canonical).unwrap().nlink(), 1);
     }
 }

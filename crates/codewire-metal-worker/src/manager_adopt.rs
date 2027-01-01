@@ -571,6 +571,15 @@ impl MetalVmManager {
                 self.uid_pool.quarantine(uid_slot);
                 format!("re-attach net_egress shaping for adopted VM: {err}")
             })?;
+        self.volumes
+            .restore_adopted_attachments(&manifest.vm_id, &manifest.attached_volumes)
+            .map_err(|err| {
+                self.net_egress.detach_vm(&manifest.vm_id);
+                self.tap_ebpf.detach_vm(&manifest.vm_id);
+                self.release_capacity(manifest.resources.vcpus, manifest.resources.memory_mib);
+                self.uid_pool.quarantine(uid_slot);
+                format!("restore adopted attached_volumes: {err}")
+            })?;
         let daemon_addr = format!("{guest_ip}:{GUEST_DAEMON_PORT}");
         let ssh_addr = format!("{guest_ip}:{GUEST_SSH_PORT}");
         let netns = manifest.netns_path.as_ref().map(|path| NetnsHandle {
@@ -672,6 +681,7 @@ impl MetalVmManager {
                 .unwrap_or_else(PoisonError::into_inner);
             if shard.contains_key(&manifest.vm_id) {
                 drop(shard);
+                self.volumes.detach_all_for_vm(&manifest.vm_id);
                 self.net_egress.detach_vm(&manifest.vm_id);
                 self.tap_ebpf.detach_vm(&manifest.vm_id);
                 self.release_capacity(manifest.resources.vcpus, manifest.resources.memory_mib);

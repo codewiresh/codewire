@@ -4602,47 +4602,59 @@ impl HostedGuestVmmBackend {
             }
         };
 
-        let (hotplug_volumes_dir, staged_extra_volumes) = if warm_attach_volumes {
-            let hotplug_dir = match crate::hosted_guest_volumes::prepare_vm_hotplug_volumes_dir(
-                &engine_root,
-                spec.uid_slot.uid,
-                spec.uid_slot.gid,
-            ) {
-                Ok(dir) => dir,
-                Err(err) => {
-                    tracing::warn!(
-                        vm_id = %spec.vm_id,
-                        error = %err,
-                        "failed to prepare per-VM hotplug volumes dir for golden restore; falling back to cold boot"
-                    );
-                    cleanup_dm_thin_on_err(&self.dm_thin);
-                    let _ = fs::remove_dir_all(&engine_root);
-                    return None;
+        let (hotplug_volumes_dir, staged_extra_volumes, mut staged_volumes_guard) =
+            if warm_attach_volumes {
+                let hotplug_dir = match crate::hosted_guest_volumes::prepare_vm_hotplug_volumes_dir(
+                    &engine_root,
+                    spec.uid_slot.uid,
+                    spec.uid_slot.gid,
+                ) {
+                    Ok(dir) => dir,
+                    Err(err) => {
+                        tracing::warn!(
+                            vm_id = %spec.vm_id,
+                            error = %err,
+                            "failed to prepare per-VM hotplug volumes dir for golden restore; falling back to cold boot"
+                        );
+                        cleanup_dm_thin_on_err(&self.dm_thin);
+                        let _ = fs::remove_dir_all(&engine_root);
+                        return None;
+                    }
+                };
+                match crate::hosted_guest_volumes::stage_warm_attach_volumes(
+                    &spec.extra_volumes,
+                    &volumes_dir,
+                    &engine_root,
+                    spec.uid_slot.uid,
+                    spec.uid_slot.gid,
+                ) {
+                    Ok(staged) => {
+                        let guard = crate::hosted_guest_volumes::StagedWarmAttachVolumesGuard::new(
+                            engine_root.clone(),
+                        );
+                        (Some(hotplug_dir), staged, Some(guard))
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            vm_id = %spec.vm_id,
+                            error = %err,
+                            "failed to stage persistent volumes for golden restore; falling back to cold boot"
+                        );
+                        crate::hosted_guest_volumes::rollback_warm_attach_volumes(
+                            &spec.extra_volumes,
+                            &volumes_dir,
+                            &engine_root,
+                            spec.uid_slot.uid,
+                            spec.uid_slot.gid,
+                        );
+                        cleanup_dm_thin_on_err(&self.dm_thin);
+                        let _ = fs::remove_dir_all(&engine_root);
+                        return None;
+                    }
                 }
+            } else {
+                (None, Vec::new(), None)
             };
-            match crate::hosted_guest_volumes::stage_warm_attach_volumes(
-                &spec.extra_volumes,
-                &volumes_dir,
-                &engine_root,
-                spec.uid_slot.uid,
-                spec.uid_slot.gid,
-            ) {
-                Ok(staged) => (Some(hotplug_dir), staged),
-                Err(err) => {
-                    tracing::warn!(
-                        vm_id = %spec.vm_id,
-                        error = %err,
-                        "failed to stage persistent volumes for golden restore; falling back to cold boot"
-                    );
-                    crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(&engine_root);
-                    cleanup_dm_thin_on_err(&self.dm_thin);
-                    let _ = fs::remove_dir_all(&engine_root);
-                    return None;
-                }
-            }
-        } else {
-            (None, Vec::new())
-        };
 
         let prebooted_claim_uid = manifest.prebooted_claim_uid.clone();
         let vm_spec = MetalHostedVmSpec {
@@ -4934,6 +4946,9 @@ impl HostedGuestVmmBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(spec.vm_id.clone(), (engine_root, spec.uid_slot.uid));
         child.disarm_drop_teardown();
+        if let Some(guard) = staged_volumes_guard.take() {
+            guard.disarm();
+        }
         self.vms
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -6967,7 +6982,16 @@ impl VmmBackend for HostedGuestVmmBackend {
                             standby.uid_slot.uid,
                             standby.uid_slot.gid,
                         ) {
-                            Ok(staged) => Some((standby, staged)),
+                            Ok(staged) => {
+                                let guard = crate::hosted_guest_volumes::StagedWarmAttachVolumesGuard::with_owner_rollback(
+                                    standby_engine_root.clone(),
+                                    spec.extra_volumes.clone(),
+                                    volumes_dir.clone(),
+                                    spec.uid_slot.uid,
+                                    spec.uid_slot.gid,
+                                );
+                                Some((standby, staged, Some(guard)))
+                            }
                             Err(err) => {
                                 tracing::warn!(
                                     vm_id = %spec.vm_id,
@@ -7003,9 +7027,11 @@ impl VmmBackend for HostedGuestVmmBackend {
                             }
                         }
                     } else {
-                        Some((standby, Vec::new()))
+                        Some((standby, Vec::new(), None))
                     };
-                    if let Some((standby, staged_extra_volumes)) = staged_standby_volumes {
+                    if let Some((standby, staged_extra_volumes, mut staged_volumes_guard)) =
+                        staged_standby_volumes
+                    {
                         let base_shape = standby.base_shape;
                         let needs_disk_grow = spec.resources.disk_gib > base_shape.disk_gib;
                         let needs_resize = spec.resources.vcpus != base_shape.vcpus
@@ -7084,14 +7110,8 @@ impl VmmBackend for HostedGuestVmmBackend {
                                     .await;
                                     let _ = fs::remove_dir_all(&standby.engine_root);
                                 }
-                                if warm_attach_volumes {
-                                    crate::hosted_guest_volumes::rollback_warm_attach_volumes(
-                                        &spec.extra_volumes,
-                                        &volumes_dir,
-                                        &standby_engine_root,
-                                        spec.uid_slot.uid,
-                                        spec.uid_slot.gid,
-                                    );
+                                if let Some(guard) = staged_volumes_guard.take() {
+                                    guard.rollback_now();
                                 }
                                 tracing::warn!(
                                     vm_id = %spec.vm_id,
@@ -7107,14 +7127,8 @@ impl VmmBackend for HostedGuestVmmBackend {
                                 if let Some(cb) = &on_claim_uid_selected {
                                     cb(&claim_uid);
                                 }
-                                if warm_attach_volumes {
-                                    crate::hosted_guest_volumes::rollback_warm_attach_volumes(
-                                        &spec.extra_volumes,
-                                        &volumes_dir,
-                                        &standby_engine_root,
-                                        spec.uid_slot.uid,
-                                        spec.uid_slot.gid,
-                                    );
+                                if let Some(guard) = staged_volumes_guard.take() {
+                                    guard.rollback_now();
                                 }
                                 tracing::warn!(
                                     vm_id = %spec.vm_id,
@@ -7176,14 +7190,8 @@ impl VmmBackend for HostedGuestVmmBackend {
                                             .await;
                                             let _ = fs::remove_dir_all(&engine_root);
                                         }
-                                        if warm_attach_volumes {
-                                            crate::hosted_guest_volumes::rollback_warm_attach_volumes(
-                                                &spec.extra_volumes,
-                                                &volumes_dir,
-                                                &standby_engine_root,
-                                                spec.uid_slot.uid,
-                                                spec.uid_slot.gid,
-                                            );
+                                        if let Some(guard) = staged_volumes_guard.take() {
+                                            guard.rollback_now();
                                         }
                                         tracing::warn!(
                                             vm_id = %spec.vm_id,
@@ -7233,14 +7241,9 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                         .await;
                                                         let _ = fs::remove_dir_all(&engine_root);
                                                     }
-                                                    if warm_attach_volumes {
-                                                        crate::hosted_guest_volumes::rollback_warm_attach_volumes(
-                                                            &spec.extra_volumes,
-                                                            &volumes_dir,
-                                                            &standby_engine_root,
-                                                            spec.uid_slot.uid,
-                                                            spec.uid_slot.gid,
-                                                        );
+                                                    if let Some(guard) = staged_volumes_guard.take()
+                                                    {
+                                                        guard.rollback_now();
                                                     }
                                                     return Err(err);
                                                 }
@@ -7329,14 +7332,9 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                         .await;
                                                         let _ = fs::remove_dir_all(&engine_root);
                                                     }
-                                                    if warm_attach_volumes {
-                                                        crate::hosted_guest_volumes::rollback_warm_attach_volumes(
-                                                            &spec.extra_volumes,
-                                                            &volumes_dir,
-                                                            &standby_engine_root,
-                                                            spec.uid_slot.uid,
-                                                            spec.uid_slot.gid,
-                                                        );
+                                                    if let Some(guard) = staged_volumes_guard.take()
+                                                    {
+                                                        guard.rollback_now();
                                                     }
                                                     return Err(err);
                                                 }
@@ -7385,14 +7383,8 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                     .await;
                                                     let _ = fs::remove_dir_all(&engine_root);
                                                 }
-                                                if warm_attach_volumes {
-                                                    crate::hosted_guest_volumes::rollback_warm_attach_volumes(
-                                                        &spec.extra_volumes,
-                                                        &volumes_dir,
-                                                        &standby_engine_root,
-                                                        spec.uid_slot.uid,
-                                                        spec.uid_slot.gid,
-                                                    );
+                                                if let Some(guard) = staged_volumes_guard.take() {
+                                                    guard.rollback_now();
                                                 }
                                                 tracing::warn!(
                                                     vm_id = %spec.vm_id,
@@ -7430,14 +7422,8 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                     .await;
                                                     let _ = fs::remove_dir_all(&engine_root);
                                                 }
-                                                if warm_attach_volumes {
-                                                    crate::hosted_guest_volumes::rollback_warm_attach_volumes(
-                                                        &spec.extra_volumes,
-                                                        &volumes_dir,
-                                                        &standby_engine_root,
-                                                        spec.uid_slot.uid,
-                                                        spec.uid_slot.gid,
-                                                    );
+                                                if let Some(guard) = staged_volumes_guard.take() {
+                                                    guard.rollback_now();
                                                 }
                                                 tracing::warn!(
                                                     vm_id = %spec.vm_id,
@@ -7472,6 +7458,9 @@ impl VmmBackend for HostedGuestVmmBackend {
                                                         (engine_root, owner_uid),
                                                     );
                                                 child.disarm_drop_teardown();
+                                                if let Some(guard) = staged_volumes_guard.take() {
+                                                    guard.disarm();
+                                                }
                                                 self.vms
                                                     .lock()
                                                     .unwrap_or_else(PoisonError::into_inner)

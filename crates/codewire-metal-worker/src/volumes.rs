@@ -169,6 +169,53 @@ impl VolumeStore {
         ids
     }
 
+    /// Re-hydrates in-memory volume attachment ownership for a live VM adopted
+    /// across worker restart from its persisted `VmControlManifest`.
+    ///
+    /// Restoring these entries ensures `has_attached_volumes_for_vm` returns
+    /// `true` (so destroy takes the synchronous volume-teardown path), blocks
+    /// concurrent double-attach to another VM, and preserves `attached_volumes`
+    /// when control manifests are re-persisted.
+    pub fn restore_adopted_attachments(
+        &self,
+        vm_id: &str,
+        volume_ids: &[String],
+    ) -> Result<(), WorkerError> {
+        if volume_ids.is_empty() {
+            return Ok(());
+        }
+        let mut attached = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pending: Vec<(String, PathBuf)> = Vec::with_capacity(volume_ids.len());
+        for volume_id in volume_ids {
+            validate_volume_id(volume_id)?;
+            if let Some(existing) = attached.get(volume_id)
+                && existing.vm_id != vm_id
+            {
+                return Err(WorkerError::Conflict(format!(
+                    "adopted volume {volume_id} is already attached to vm {}",
+                    existing.vm_id
+                )));
+            }
+            let canonical_path = if let Some(pool) = &self.dm_thin {
+                let lv_name = persistent_volume_lv_name(volume_id)?;
+                pool.lv_device_path(&lv_name)?
+            } else {
+                self.raw_volume_path(volume_id)?
+            };
+            pending.push((volume_id.clone(), canonical_path));
+        }
+        for (volume_id, canonical_path) in pending {
+            attached.insert(
+                volume_id,
+                ActiveAttachment {
+                    vm_id: vm_id.to_owned(),
+                    canonical_path,
+                },
+            );
+        }
+        Ok(())
+    }
+
     fn raw_volume_path(&self, volume_id: &str) -> Result<PathBuf, WorkerError> {
         validate_volume_id(volume_id)?;
         let path = self.volumes_dir.join(format!("{volume_id}.raw"));
@@ -494,6 +541,10 @@ impl VolumeStore {
             let _ = (vm_state_dir, slot_index);
             let canonical = self.raw_volume_path(volume_id)?;
             Self::validate_regular_non_symlink(&canonical)?;
+            // Re-own to root (0:0) BEFORE `chmod` so `set_permissions` succeeds
+            // without `CAP_FOWNER` even on retry/re-attach of a volume still
+            // owned by a previous non-root VM UID.
+            chown_if_root(&canonical, 0, 0)?;
             let mode = if read_only { 0o400 } else { 0o600 };
             fs::set_permissions(&canonical, fs::Permissions::from_mode(mode))
                 .map_err(WorkerError::Io)?;
@@ -546,11 +597,13 @@ impl VolumeStore {
                 if let Some(pool) = &self.dm_thin {
                     let _ = pool.apply_device_ownership_for_volume(&entry.canonical_path, 0, 0);
                 } else if Self::validate_regular_non_symlink(&entry.canonical_path).is_ok() {
+                    // Re-own to root (0:0) BEFORE `chmod` so `set_permissions`
+                    // succeeds without `CAP_FOWNER`.
+                    let _ = chown_if_root(&entry.canonical_path, 0, 0);
                     let _ = fs::set_permissions(
                         &entry.canonical_path,
                         fs::Permissions::from_mode(0o600),
                     );
-                    let _ = chown_if_root(&entry.canonical_path, 0, 0);
                 }
             }
             attached.remove(&key);
@@ -848,5 +901,75 @@ mod tests {
             Err(WorkerError::InvalidRequest(_))
         ));
         assert_eq!(fs::read(&outside).unwrap(), b"do-not-touch");
+    }
+
+    #[test]
+    fn restore_adopted_attachments_blocks_double_attach_and_detaches_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VolumeStore::new(tmp.path(), None).unwrap();
+        store
+            .ensure_volume(&EnsureVolumeRequest {
+                volume_id: "vol-adopt-a".into(),
+                organization_id: "org-1".into(),
+                size_gib: 1,
+                source_volume_id: None,
+            })
+            .unwrap();
+
+        assert!(!store.has_attached_volumes_for_vm("vm-adopted"));
+        store
+            .restore_adopted_attachments("vm-adopted", &["vol-adopt-a".to_owned()])
+            .unwrap();
+        assert!(store.has_attached_volumes_for_vm("vm-adopted"));
+        assert_eq!(
+            store.attached_volume_ids_for_vm("vm-adopted"),
+            vec!["vol-adopt-a".to_owned()]
+        );
+
+        // Concurrent attach by another VM must be rejected while adopted VM holds it.
+        let vm2_dir = tmp.path().join("vm-2");
+        fs::create_dir_all(&vm2_dir).unwrap();
+        assert!(matches!(
+            store.attach_for_vm(
+                "vm-other",
+                &vm2_dir,
+                0,
+                "vol-adopt-a",
+                "org-1",
+                1,
+                "CWVOL0",
+                "/mnt/data",
+                false,
+                200_000,
+                200_000,
+            ),
+            Err(WorkerError::Conflict(_))
+        ));
+        // Restoring the same volume for a different adopted VM is also rejected.
+        assert!(matches!(
+            store.restore_adopted_attachments("vm-other", &["vol-adopt-a".to_owned()]),
+            Err(WorkerError::Conflict(_))
+        ));
+
+        store.detach_all_for_vm("vm-adopted");
+        assert!(!store.has_attached_volumes_for_vm("vm-adopted"));
+        // After detach, another VM can attach cleanly.
+        let attached = store
+            .attach_for_vm(
+                "vm-other",
+                &vm2_dir,
+                0,
+                "vol-adopt-a",
+                "org-1",
+                1,
+                "CWVOL0",
+                "/mnt/data",
+                false,
+                200_000,
+                200_000,
+            )
+            .unwrap();
+        assert_eq!(attached.volume_id, "vol-adopt-a");
+        store.detach_all_for_vm("vm-other");
     }
 }
