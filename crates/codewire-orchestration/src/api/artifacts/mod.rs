@@ -1651,3 +1651,75 @@ fn row_to_version(row: sqlx::postgres::PgRow) -> AppResult<ArtifactVersionRecord
         committed_at: committed_at.unwrap_or(created_at),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn artifacts_callers_bypass_org_selector_l1_cache() {
+        // Production code in artifacts::* must stay on live resolve_create_organization
+        // and never route through CreateEnvironment's OrgSelectorL1Cache.
+        let prod_source = include_str!("mod.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        for forbidden in [
+            "resolve_create_organization_for_environment_create",
+            "OrgSelectorL1Cache",
+            "global_org_selector_l1_cache",
+        ] {
+            assert!(
+                !prod_source.contains(forbidden),
+                "artifacts/mod.rs must not reference {forbidden}"
+            );
+        }
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(200))
+            .connect_lazy("postgres://synthetic@127.0.0.1:1/synthetic")
+            .unwrap();
+        let user = AuthUser {
+            user_id: "user-1".into(),
+            org_id: None,
+            is_admin: false,
+            via_api_key: false,
+        };
+        let store: Arc<dyn ArtifactStore> = Arc::new(storage::InMemoryArtifactStore::default());
+
+        let list_err = list_artifacts_core(&pool, &user, "acme", "", 10)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                list_err,
+                AppError::InternalMsg(ref msg) if msg == "failed to list organizations"
+            ),
+            "list_artifacts_core should perform a live org_members lookup, got {list_err:?}"
+        );
+
+        let upload_err = begin_upload_core(
+            &pool,
+            Some(&store),
+            &PublishCaller::User(user),
+            BeginUploadInput {
+                org_id: "acme".into(),
+                artifact_id: String::new(),
+                filename: "report.txt".into(),
+                title: "Report".into(),
+                expected_size_bytes: 16,
+                publisher_label: String::new(),
+                session_id: String::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                upload_err,
+                AppError::InternalMsg(ref msg) if msg == "failed to list organizations"
+            ),
+            "begin_upload_core should perform a live org_members lookup, got {upload_err:?}"
+        );
+    }
+}

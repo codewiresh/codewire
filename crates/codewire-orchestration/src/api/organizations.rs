@@ -1321,19 +1321,50 @@ pub(crate) async fn list_organizations_core(
     list_memberships(&state.pool, &user).await
 }
 
-/// The organization of a create that doesn't name it by ID (#3747): `selector`
-/// as an ID or slug, or when empty the caller's only one. An API key sees only
-/// its own organization.
+/// The organization of a request that doesn't name it by ID (#3747):
+/// `selector` as an ID or slug, or when empty the caller's only one. An API
+/// key sees only its own organization.
 ///
-/// Fronted by a short-TTL in-process L1 cache keyed by
-/// `(user_id, api_key_org_scope, selector)` so repeated creates passing an org
-/// slug or default selector skip `list_memberships`. Never caches errors, and
-/// `TX1` still locks `organizations` and `org_members` atomically so revoked
-/// membership or org deletion fails closed on write.
+/// Always reads live `org_members` rows from Postgres without L1 caching.
+/// Callers that do not re-lock `org_members` inside a write transaction (such
+/// as `artifacts::*` and `ForkEnvironment`) rely on this as their live
+/// membership gate.
 pub(crate) async fn resolve_create_organization(
     pool: &sqlx::PgPool,
     user: &AuthUser,
     selector: &str,
+) -> AppResult<String> {
+    select_create_organization(&list_memberships(pool, user).await?, selector.trim())
+}
+
+/// `CreateEnvironment`-only organization resolver fronted by a short-TTL
+/// in-process L1 cache keyed by `(user_id, api_key_org_scope, selector)` so
+/// repeated creates passing an org slug or default selector skip
+/// `list_memberships`.
+///
+/// Never caches errors, and `CreateEnvironment`'s `TX1` still locks
+/// `organizations` and `org_members` atomically so revoked membership or org
+/// deletion fails closed on write. Callers without that transactional re-lock
+/// must use [`resolve_create_organization`] instead.
+pub(crate) async fn resolve_create_organization_for_environment_create(
+    pool: &sqlx::PgPool,
+    user: &AuthUser,
+    selector: &str,
+) -> AppResult<String> {
+    resolve_create_organization_with_l1(
+        pool,
+        user,
+        selector,
+        crate::api::create::admission_cache::global_org_selector_l1_cache(),
+    )
+    .await
+}
+
+async fn resolve_create_organization_with_l1(
+    pool: &sqlx::PgPool,
+    user: &AuthUser,
+    selector: &str,
+    l1: Option<&crate::api::create::admission_cache::OrgSelectorL1Cache>,
 ) -> AppResult<String> {
     let trimmed = selector.trim();
     let api_key_org = user
@@ -1341,13 +1372,12 @@ pub(crate) async fn resolve_create_organization(
         .then_some(user.org_id.as_deref())
         .flatten()
         .filter(|org| !org.is_empty());
-    let l1 = crate::api::create::admission_cache::global_org_selector_l1_cache();
     if let Some(org_id) = l1.and_then(|cache| cache.get(&user.user_id, api_key_org, trimmed))
         && user.permits_organization(&org_id)
     {
         return Ok(org_id);
     }
-    let org_id = select_create_organization(&list_memberships(pool, user).await?, trimmed)?;
+    let org_id = resolve_create_organization(pool, user, trimmed).await?;
     if let Some(cache) = l1
         && user.permits_organization(&org_id)
     {
@@ -1631,5 +1661,44 @@ mod tests {
         assert!(caller_is_owner("owner"));
         assert!(!caller_is_owner("admin"));
         assert!(!caller_is_owner("member"));
+    }
+
+    #[tokio::test]
+    async fn resolve_create_organization_bypasses_org_selector_l1_cache() {
+        use std::time::Duration;
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://synthetic@127.0.0.1:1/synthetic")
+            .unwrap();
+        let user = AuthUser {
+            user_id: "user-1".into(),
+            org_id: None,
+            is_admin: false,
+            via_api_key: false,
+        };
+        let cache = crate::api::create::admission_cache::OrgSelectorL1Cache::new(
+            Duration::from_secs(60),
+            8,
+        );
+        cache.insert(&user.user_id, None, "acme", "org-1".to_owned());
+
+        // CreateEnvironment's L1-backed helper serves the cached selector without querying Postgres.
+        assert_eq!(
+            resolve_create_organization_with_l1(&pool, &user, "acme", Some(&cache))
+                .await
+                .unwrap(),
+            "org-1"
+        );
+
+        // Live resolve_create_organization (used by artifacts::* and ForkEnvironment)
+        // never reads OrgSelectorL1Cache and must hit Postgres.
+        let err = resolve_create_organization(&pool, &user, "acme")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AppError::InternalMsg(ref msg) if msg == "failed to list organizations"),
+            "expected live list_memberships DB query failure, got {err:?}"
+        );
     }
 }

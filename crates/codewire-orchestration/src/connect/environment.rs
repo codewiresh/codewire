@@ -1382,12 +1382,24 @@ impl proto::EnvironmentService for EnvironmentConnectService {
 
 /// The organization a create goes to: `org_id`, or what the server resolves
 /// from `organization`. Both is refused: a mismatch must not pick one.
+///
+/// Uses the `CreateEnvironment`-only `OrgSelectorL1Cache` path because
+/// `CreateEnvironment`'s `TX1` re-locks `organizations` and `org_members`
+/// atomically before admitting the environment.
 async fn create_organization(
     pool: &sqlx::PgPool,
     user: &codewire_server_core::auth::AuthUser,
     request: &proto::CreateEnvironmentRequest,
 ) -> AppResult<String> {
-    resolve_request_organization(pool, user, &request.org_id, request.organization.as_deref()).await
+    match request_organization_selector(&request.org_id, request.organization.as_deref())? {
+        Some(selector) => {
+            crate::api::organizations::resolve_create_organization_for_environment_create(
+                pool, user, selector,
+            )
+            .await
+        }
+        None => Ok(request.org_id.clone()),
+    }
 }
 
 async fn resolve_request_organization(
@@ -1396,8 +1408,20 @@ async fn resolve_request_organization(
     org_id: &str,
     organization: Option<&str>,
 ) -> AppResult<String> {
+    match request_organization_selector(org_id, organization)? {
+        Some(selector) => {
+            crate::api::organizations::resolve_create_organization(pool, user, selector).await
+        }
+        None => Ok(org_id.to_owned()),
+    }
+}
+
+fn request_organization_selector<'a>(
+    org_id: &str,
+    organization: Option<&'a str>,
+) -> AppResult<Option<&'a str>> {
     let Some(selector) = organization else {
-        return Ok(org_id.to_owned());
+        return Ok(None);
     };
     if !org_id.is_empty() {
         return Err(crate::api::environments::coded(
@@ -1406,7 +1430,7 @@ async fn resolve_request_organization(
             "send org_id or organization, not both",
         ));
     }
-    crate::api::organizations::resolve_create_organization(pool, user, selector).await
+    Ok(Some(selector))
 }
 
 fn fork_body(
