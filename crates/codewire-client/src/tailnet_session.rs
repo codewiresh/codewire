@@ -1309,15 +1309,19 @@ mod tests {
         );
 
         let mut connect_fut = Box::pin(connect_fut);
-        tokio::select! {
-            _ = &mut connect_fut => panic!("stalled SSH handshake should not complete"),
-            _ = async {
-                ssh_phase_entered.notified().await;
-                // Yield so `connect_with_dialer` advances past `try_join!` into the SSH handshake.
-                tokio::task::yield_now().await;
-                tokio::task::yield_now().await;
-            } => {}
-        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = &mut connect_fut => panic!("stalled SSH handshake should not complete"),
+                _ = async {
+                    ssh_phase_entered.notified().await;
+                    // Yield so `connect_with_dialer` advances past `try_join!` into the SSH handshake.
+                    tokio::task::yield_now().await;
+                    tokio::task::yield_now().await;
+                } => {}
+            }
+        })
+        .await
+        .expect("connect future must reach SSH handshake promptly");
         // Cancel the speculative connect future mid-SSH handshake.
         drop(connect_fut);
 
@@ -1343,15 +1347,21 @@ mod tests {
             let (conn, weak_conn, coordinator_guard, coordinator_dropped, peer) =
                 test_conn_and_coordinator();
             let (client_end, _stalled_server_end) = tokio::io::duplex(4096);
-            let dial_done = Arc::new(tokio::sync::Notify::new());
-            let dial_done_tx = Arc::clone(&dial_done);
-            let dial_done_key = Arc::clone(&dial_done);
+            // Use a level-triggered watch channel rather than `Notify::notify_waiters()`
+            // so waiters that poll after `dial` completes never miss the wakeup.
+            let (dial_done_tx, mut dial_done_rx) = tokio::sync::watch::channel(false);
+            let dial_done_tx = Arc::new(dial_done_tx);
+            let dial_done_tx_for_dial = Arc::clone(&dial_done_tx);
+            let dial_done_key_rx = dial_done_tx.subscribe();
 
             let connect_fut = connect_with_dialer(
                 move || {
-                    let dial_done_key = Arc::clone(&dial_done_key);
+                    let mut dial_done_key_rx = dial_done_key_rx.clone();
                     async move {
-                        dial_done_key.notified().await;
+                        dial_done_key_rx
+                            .wait_for(|done| *done)
+                            .await
+                            .expect("dial signal must fire");
                         if fail_host_key {
                             Err(anyhow!("host key fetch failed"))
                         } else {
@@ -1360,7 +1370,7 @@ mod tests {
                     }
                 },
                 async move {
-                    dial_done_tx.notify_waiters();
+                    let _ = dial_done_tx_for_dial.send(true);
                     Ok(DialedSession {
                         stream: client_end,
                         coordinator_task: coordinator_guard,
@@ -1374,21 +1384,29 @@ mod tests {
             );
 
             if fail_host_key {
-                let err = connect_fut
+                let err = tokio::time::timeout(Duration::from_secs(2), connect_fut)
                     .await
+                    .expect("host key failure must return promptly")
                     .err()
                     .expect("host key error must fail connect");
                 assert!(err.to_string().contains("host key fetch failed"));
             } else {
                 let mut connect_fut = Box::pin(connect_fut);
-                tokio::select! {
-                    _ = &mut connect_fut => panic!("pending host key should not complete"),
-                    _ = async {
-                        dial_done.notified().await;
-                        tokio::task::yield_now().await;
-                        tokio::task::yield_now().await;
-                    } => {}
-                }
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::select! {
+                        _ = &mut connect_fut => panic!("pending host key should not complete"),
+                        _ = async {
+                            dial_done_rx
+                                .wait_for(|done| *done)
+                                .await
+                                .expect("dial signal must fire");
+                            tokio::task::yield_now().await;
+                            tokio::task::yield_now().await;
+                        } => {}
+                    }
+                })
+                .await
+                .expect("dial must complete before cancellation");
                 drop(connect_fut);
             }
 
