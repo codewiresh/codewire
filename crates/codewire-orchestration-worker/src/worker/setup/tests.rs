@@ -1527,3 +1527,69 @@ async fn finish_control_flow_exit_swallows_authority_loss_and_classifies_other_f
     .unwrap_err();
     assert!(is_setup_recovery_failed(&err), "got {err:#}");
 }
+
+#[test]
+fn depth_has_parallel_siblings_identifies_only_concurrent_depths() {
+    assert!(!depth_has_parallel_siblings(&[0], 0));
+    assert!(!depth_has_parallel_siblings(&[0, 1, 2], 0));
+    assert!(!depth_has_parallel_siblings(&[0, 1, 2], 1));
+    assert!(depth_has_parallel_siblings(&[0, 0], 0));
+    assert!(!depth_has_parallel_siblings(&[0, 1, 1], 0));
+    assert!(depth_has_parallel_siblings(&[0, 1, 1], 1));
+}
+
+#[tokio::test]
+async fn single_repo_clone_failure_never_recycles_warm_claimed_vm() {
+    // A single-repo depth has no parallel sibling execs, so a definite clone
+    // error (such as SSH key refusal exit 77) must return directly without
+    // marking reaping or stopping/rebooting the running workspace VM.
+    let err = fence_failed_launch_group_with(
+        anyhow::anyhow!("git clone failed: workspace exec exited 77"),
+        depth_has_parallel_siblings(&[0], 0),
+        || panic!("single-repo clone failure must not mark launch group reaping"),
+        || async { panic!("single-repo clone failure must not stop or reboot the VM") },
+    )
+    .await;
+    assert!(
+        err.to_string().contains("workspace exec exited 77"),
+        "got {err:#}"
+    );
+}
+
+#[tokio::test]
+async fn parallel_repo_clone_failure_recycles_pod_to_fence_siblings() {
+    let calls = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let c1 = calls.clone();
+    let c2 = calls.clone();
+    let err = fence_failed_launch_group_with(
+        anyhow::anyhow!("git clone failed: workspace exec exited 42"),
+        depth_has_parallel_siblings(&[0, 0], 0),
+        move || c1.lock().unwrap().push("mark_reaping"),
+        move || {
+            let c2 = c2.clone();
+            async move {
+                c2.lock().unwrap().push("recover_current_exec");
+                Ok(())
+            }
+        },
+    )
+    .await;
+    assert!(
+        err.to_string().contains("workspace exec exited 42"),
+        "got {err:#}"
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec!["mark_reaping", "recover_current_exec"]
+    );
+
+    // Control-flow errors bypass launch-group fencing even with parallel siblings.
+    let cancelled = fence_failed_launch_group_with(
+        SetupActivityCancelled.into(),
+        depth_has_parallel_siblings(&[0, 0], 0),
+        || panic!("control-flow error must not mark launch group reaping"),
+        || async { panic!("control-flow error must not invoke launch group recovery") },
+    )
+    .await;
+    assert!(is_setup_activity_cancelled(&cancelled));
+}

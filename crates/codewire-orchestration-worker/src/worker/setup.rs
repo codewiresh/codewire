@@ -86,6 +86,38 @@ use host_checkout::{
 };
 pub use post_start::{handle_post_start_configuration, handle_post_start_configuration_opt};
 
+/// Whether a repository at `depth` runs alongside at least one concurrent
+/// sibling at the same depth. Only a depth with multiple concurrent clones can
+/// have an in-flight sibling exec that needs Pod recycling when one clone
+/// exits with a definite failure.
+fn depth_has_parallel_siblings(depths: &[usize], depth: usize) -> bool {
+    depths
+        .iter()
+        .filter(|&&candidate| candidate == depth)
+        .count()
+        > 1
+}
+
+async fn fence_failed_launch_group_with<F, Fut>(
+    error: anyhow::Error,
+    has_parallel_siblings: bool,
+    mark_reaping: impl FnOnce(),
+    recover: F,
+) -> anyhow::Error
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    if is_setup_control_flow(&error) || !has_parallel_siblings {
+        return error;
+    }
+    mark_reaping();
+    match recover().await {
+        Ok(()) => error,
+        Err(recovery_error) => recovery_error,
+    }
+}
+
 /// Runs the clone chains depth by depth: every repository before the
 /// repositories inside it (#4024), each depth through
 /// [`observe_repository_chains`]. A depth with a failure stops the run; the
@@ -967,22 +999,24 @@ impl WorkerSetupOps<'_> {
     /// attached. Recycle the one owned Pod before the group returns; the
     /// shared recovery lock makes concurrent sibling failures join this same
     /// path rather than scaling the replacement Pod a second time.
+    ///
+    /// When the failing clone is the only repository at its depth, there are no
+    /// concurrent sibling execs to fence and the exec already exited with a
+    /// definite status; leave the running workspace untouched so ordinary clone
+    /// failures do not stop and cold-reboot a warm-claimed VM.
     async fn fence_failed_launch_group(
         &self,
         input: &Inputs,
         error: anyhow::Error,
+        has_parallel_siblings: bool,
     ) -> anyhow::Error {
-        if is_setup_control_flow(&error) {
-            return error;
-        }
-        self.mark_launch_group_reaping();
-        match self
-            .recover_current_exec(input, self.active_phase, true)
-            .await
-        {
-            Ok(()) => error,
-            Err(recovery_error) => recovery_error,
-        }
+        fence_failed_launch_group_with(
+            error,
+            has_parallel_siblings,
+            || self.mark_launch_group_reaping(),
+            || self.recover_current_exec(input, self.active_phase, true),
+        )
+        .await
     }
 
     async fn suspend_and_observe(
@@ -1745,13 +1779,16 @@ impl SetupOps for WorkerSetupOps<'_> {
             &input.repos,
             self.env.managed_credential_clients.as_ref().ok().copied(),
         )?;
+        let any_parallel_depth = depths
+            .iter()
+            .any(|&depth| depth_has_parallel_siblings(&depths, depth));
         // Observe every launched sibling before returning an error. Dropping a
         // sibling future could otherwise detach an unobserved workspace exec.
         *self.recovery_lock.lock().await = false;
         self.launch_group_reaping
             .store(false, std::sync::atomic::Ordering::Release);
         self.launch_group_active
-            .store(true, std::sync::atomic::Ordering::Release);
+            .store(any_parallel_depth, std::sync::atomic::Ordering::Release);
         let this: &WorkerSetupOps<'_> = self;
         // Materialize the unpolled futures before crossing the async-trait
         // boundary; only observe_repository_chains admits them for execution.
@@ -1769,6 +1806,7 @@ impl SetupOps for WorkerSetupOps<'_> {
                     let relative = destinations[position][parent.len() + 1..].to_owned();
                     (parent, relative)
                 });
+                let has_parallel_siblings = depth_has_parallel_siblings(&depths, depths[position]);
                 let namespace = input.namespace.clone();
                 let env_id = input.environment_id.clone();
                 let repo_index = position + 1;
@@ -1803,7 +1841,11 @@ impl SetupOps for WorkerSetupOps<'_> {
                                 format!("prepare repository destination {dir} inside {parent}")
                             };
                             return Err(this
-                                .fence_failed_launch_group(input, error.context(context))
+                                .fence_failed_launch_group(
+                                    input,
+                                    error.context(context),
+                                    has_parallel_siblings,
+                                )
                                 .await);
                         }
                     }
@@ -1822,6 +1864,7 @@ impl SetupOps for WorkerSetupOps<'_> {
                                     error.context(format!(
                                         "a repository at {dir} needs an empty workspace, and it is not empty"
                                     )),
+                                    has_parallel_siblings,
                                 )
                                 .await);
                         }
@@ -1902,7 +1945,9 @@ impl SetupOps for WorkerSetupOps<'_> {
                             Some(message) => anyhow::anyhow!(message),
                             None => e.context(clone_failure_context(&repo.url, transport)),
                         };
-                        return Err(this.fence_failed_launch_group(input, error).await);
+                        return Err(this
+                            .fence_failed_launch_group(input, error, has_parallel_siblings)
+                            .await);
                     }
                     let selector = if repo.revision.is_empty() {
                         &repo.branch
@@ -1928,7 +1973,9 @@ impl SetupOps for WorkerSetupOps<'_> {
                             }
                             let error =
                                 e.context(format!("git checkout {} for {}", selector, repo.url));
-                            return Err(this.fence_failed_launch_group(input, error).await);
+                            return Err(this
+                                .fence_failed_launch_group(input, error, has_parallel_siblings)
+                                .await);
                         }
                     }
                     if repo_count > 1 {
