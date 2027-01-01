@@ -45,7 +45,9 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::Notify;
 
 use crate::ch_api::{self, DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
-use crate::erofs_nvme_cache::NvmeErofsLayerCache;
+use crate::erofs_nvme_cache::{
+    DEFAULT_EROFS_SINGLEFLIGHT_WAIT_TIMEOUT, ErofsLayerPinGuard, NvmeErofsLayerCache,
+};
 use crate::error::WorkerError;
 use crate::hosted_guest_golden::{
     ActiveKeyLeaseGuard, ActiveKeyLeases, BoundedLruKeys, CW_METAL_EROFS_CACHE_MAX_BYTES_ENV,
@@ -1207,8 +1209,32 @@ struct OciImageCacheState {
     next_seq: AtomicU64,
 }
 
+struct CachedOciImageLeaseGuard<'a> {
+    _image_lease: ActiveKeyLeaseGuard<'a>,
+    _erofs_pin: ErofsLayerPinGuard,
+}
+
 impl OciImageCacheState {
+    #[cfg(test)]
     fn new(cache_root: PathBuf, staging_root: PathBuf, uid_base: u32, max_entries: usize) -> Self {
+        Self::new_with_erofs_limits(
+            cache_root,
+            staging_root,
+            uid_base,
+            max_entries,
+            codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_ENTRIES,
+            codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_BYTES,
+        )
+    }
+
+    fn new_with_erofs_limits(
+        cache_root: PathBuf,
+        staging_root: PathBuf,
+        uid_base: u32,
+        max_entries: usize,
+        erofs_max_entries: usize,
+        erofs_max_bytes: u64,
+    ) -> Self {
         let erofs_dir = cache_root
             .parent()
             .unwrap_or(&cache_root)
@@ -1218,11 +1244,10 @@ impl OciImageCacheState {
             staging_root,
             uid_base,
             in_flight: Mutex::new(HashMap::new()),
-            erofs_cache: Arc::new(NvmeErofsLayerCache::new(
-                erofs_dir,
-                codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_ENTRIES,
-                codewire_local_vmm::erofs_cache::DEFAULT_MAX_EROFS_CACHE_BYTES,
-            )),
+            erofs_cache: Arc::new(
+                NvmeErofsLayerCache::new(erofs_dir, erofs_max_entries.max(1), erofs_max_bytes)
+                    .with_strict_sidecar(true),
+            ),
             peer_erofs_fetcher: Mutex::new(crate::erofs_peer::PeerErofsFetcher::default()),
             zot_http_client: reqwest::Client::new(),
             active_leases: ActiveKeyLeases::default(),
@@ -1310,9 +1335,27 @@ impl OciImageCacheState {
             .collect()
     }
 
-    fn acquire_lease_for_cached(&self, cached: &CachedOciImage) -> Option<ActiveKeyLeaseGuard<'_>> {
+    fn acquire_lease_for_cached(
+        &self,
+        cached: &CachedOciImage,
+    ) -> Option<CachedOciImageLeaseGuard<'_>> {
         let key = cached.cache_dir.file_name()?.to_str()?;
-        Some(self.active_leases.acquire(key))
+        let erofs_digests: Vec<String> = cached
+            .erofs_layer_disks
+            .iter()
+            .filter_map(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_suffix(".erofs"))
+                    .map(str::to_owned)
+            })
+            .collect();
+        let erofs_pin = self.erofs_cache.pin_layers(&erofs_digests);
+        let image_lease = self.active_leases.acquire(key);
+        Some(CachedOciImageLeaseGuard {
+            _image_lease: image_lease,
+            _erofs_pin: erofs_pin,
+        })
     }
 
     fn protected_keys(&self) -> HashSet<String> {
@@ -1389,18 +1432,6 @@ impl OciImageCacheState {
         }
     }
 
-    fn with_erofs_limits(mut self, max_entries: usize, max_bytes: u64) -> Self {
-        let erofs_dir = self.erofs_layer_cache_dir();
-        self.erofs_cache = Arc::new(NvmeErofsLayerCache::new(
-            erofs_dir,
-            max_entries.max(1),
-            max_bytes,
-        ));
-        let referenced = self.collect_referenced_erofs_layers();
-        let _ = self.erofs_cache.rehydrate_from_disk(&referenced);
-        self
-    }
-
     fn key_for(normalized_ref: &str) -> String {
         let mut hasher = Sha256::new();
         hasher.update(b"codewire-metal-oci-image-v1\0");
@@ -1431,6 +1462,20 @@ impl OciImageCacheState {
 
     fn dir_for_key(&self, key: &str) -> PathBuf {
         self.cache_root.join(key)
+    }
+
+    async fn load_ready_async(
+        self: &Arc<Self>,
+        key: &str,
+        normalized_ref: &str,
+    ) -> Option<CachedOciImage> {
+        let cache = Arc::clone(self);
+        let key = key.to_owned();
+        let normalized_ref = normalized_ref.to_owned();
+        tokio::task::spawn_blocking(move || cache.load_ready(&key, &normalized_ref))
+            .await
+            .ok()
+            .flatten()
     }
 
     fn load_ready(&self, key: &str, normalized_ref: &str) -> Option<CachedOciImage> {
@@ -1533,17 +1578,24 @@ fn seal_oci_cache_dir_for_publish(
     expected_ref: &str,
     target_owner: Option<(u32, u32)>,
 ) -> Result<CustomImageDiskRecord, WorkerError> {
-    seal_oci_cache_dir_for_publish_inner(tmp_dir, expected_ref, target_owner, false)
+    seal_oci_cache_dir_for_publish_inner(
+        tmp_dir,
+        expected_ref,
+        target_owner,
+        &ErofsPromotionPolicy::DenyUntrusted,
+    )
 }
 
 fn seal_oci_cache_dir_for_publish_inner(
     tmp_dir: &Path,
     expected_ref: &str,
     target_owner: Option<(u32, u32)>,
-    allow_per_image_erofs_dir: bool,
+    erofs_policy: &ErofsPromotionPolicy,
 ) -> Result<CustomImageDiskRecord, WorkerError> {
     use std::os::fd::AsRawFd as _;
 
+    let allow_per_image_erofs_dir =
+        matches!(erofs_policy, ErofsPromotionPolicy::IsolatePerImage(_));
     let allowlist: &[&str] = if allow_per_image_erofs_dir {
         &[
             "image.raw",
@@ -1572,11 +1624,9 @@ fn seal_oci_cache_dir_for_publish_inner(
     let raw = crate::fs_guard::read_file_at_no_follow(dir_fd.as_raw_fd(), "record.json")?;
     let record: CustomImageDiskRecord = serde_json::from_slice(&raw)
         .map_err(|err| WorkerError::Vmm(format!("decode sealed record.json: {err}")))?;
-    if record.build_id.trim().is_empty() {
-        return Err(WorkerError::Vmm(
-            "sealed record.json has empty build_id".into(),
-        ));
-    }
+    record
+        .validate()
+        .map_err(|err| WorkerError::Vmm(format!("invalid sealed record.json: {err}")))?;
     let parsed_rec =
         RegistryReference::parse_normalized(&record.image_reference).map_err(|err| {
             WorkerError::Vmm(format!(
@@ -1592,10 +1642,97 @@ fn seal_oci_cache_dir_for_publish_inner(
             record.image_reference, expected_ref
         )));
     }
+    match erofs_policy {
+        ErofsPromotionPolicy::DenyUntrusted => {
+            if !record.erofs_layers.is_empty() {
+                return Err(WorkerError::Vmm(format!(
+                    "sealed record.json declared {} EROFS layer(s) under DenyUntrusted policy",
+                    record.erofs_layers.len()
+                )));
+            }
+        }
+        ErofsPromotionPolicy::AllowPlanned(allowed)
+        | ErofsPromotionPolicy::IsolatePerImage(allowed) => {
+            for layer_key in &record.erofs_layers {
+                if !allowed.contains(layer_key) {
+                    return Err(WorkerError::Vmm(format!(
+                        "sealed record.json referenced unplanned EROFS layer {layer_key}"
+                    )));
+                }
+            }
+        }
+    }
     if allow_per_image_erofs_dir {
         validate_sealed_per_image_erofs_dir(tmp_dir, &record.erofs_layers)?;
     }
     Ok(record)
+}
+
+/// Blocking post-pull publication pipeline executed on Tokio's blocking pool
+/// while the caller holds singleflight and EROFS pin guards: promotes/isolates
+/// `.erofs` blobs, seals and validates `record.json`, atomically swaps the
+/// image directory into place, verifies layer admission, and updates LRU.
+fn publish_pulled_oci_image_blocking(
+    oci_cache: &OciImageCacheState,
+    target_dir: &Path,
+    key: &str,
+    normalized_ref: &str,
+    seq: u64,
+    replace_existing: bool,
+    erofs_promotion_policy: &ErofsPromotionPolicy,
+) -> Result<CachedOciImage, WorkerError> {
+    let promoted_erofs_layers = promote_staged_erofs_layers_into_cache(
+        target_dir,
+        &oci_cache.erofs_cache,
+        Some((0, 0)),
+        erofs_promotion_policy,
+    )?;
+    let sealed_record = seal_oci_cache_dir_for_publish_inner(
+        target_dir,
+        normalized_ref,
+        Some((0, 0)),
+        erofs_promotion_policy,
+    )?;
+    let _ = admit_image_erofs_layers(
+        target_dir,
+        &oci_cache.erofs_cache,
+        &sealed_record.erofs_layers,
+    )
+    .map_err(|err| {
+        WorkerError::Vmm(format!(
+            "admit EROFS layer disks for {}: {err}",
+            sealed_record.image_reference
+        ))
+    })?;
+    let final_dir = oci_cache.dir_for_key(key);
+    if final_dir.exists()
+        && !replace_existing
+        && let Some(existing) = oci_cache.load_ready(key, normalized_ref)
+    {
+        return Ok(existing);
+    }
+    swap_oci_cache_dir(&oci_cache.staging_root, target_dir, &final_dir, key, seq)?;
+    let erofs_layer_disks = admit_image_erofs_layers(
+        &final_dir,
+        &oci_cache.erofs_cache,
+        &sealed_record.erofs_layers,
+    )?;
+    tracing::info!(
+        image = %sealed_record.image_reference,
+        build_id = %sealed_record.build_id,
+        erofs_layers = erofs_layer_disks.len(),
+        promoted_erofs_layers,
+        key = %&key[..12.min(key.len())],
+        "cached sealed root-owned custom OCI image disk on metal node"
+    );
+    oci_cache.record_ready_ref(key, sealed_record.image_reference.clone());
+    let _ = oci_cache.record_and_evict(key);
+    Ok(CachedOciImage {
+        cache_dir: final_dir,
+        image_ref: sealed_record.image_reference,
+        build_id: sealed_record.build_id,
+        erofs_layer_disks,
+    })
 }
 
 /// Verify and seal a freshly captured golden snapshot staging directory before
@@ -2158,7 +2295,7 @@ pub struct HostedGuestVmmBackend {
     memory_budget: Mutex<Option<crate::memory_budget::WorkerMemoryBudget>>,
     golden_snapshots: Option<GoldenSnapshotState>,
     dm_thin: Option<Arc<crate::dm_thin::DmThinPool>>,
-    oci_image_cache: OciImageCacheState,
+    oci_image_cache: Arc<OciImageCacheState>,
     golden_pull_vm: GoldenPullVmState,
     oci_preseed: OciPreseedState,
     nvme_evictor: Mutex<Option<Arc<NvmePressureEvictor>>>,
@@ -2431,13 +2568,14 @@ impl HostedGuestVmmBackend {
             MIN_EROFS_CACHE_MAX_BYTES,
             MAX_EROFS_CACHE_MAX_BYTES,
         );
-        let oci_image_cache = OciImageCacheState::new(
+        let oci_image_cache = Arc::new(OciImageCacheState::new_with_erofs_limits(
             state_root.join("oci-images"),
             state_root.join("oci-images-staging"),
             base_uid.saturating_add(OCI_PULL_UID_OFFSET),
             oci_cache_max_entries,
-        )
-        .with_erofs_limits(erofs_cache_max_entries, erofs_cache_max_bytes);
+            erofs_cache_max_entries,
+            erofs_cache_max_bytes,
+        ));
         let golden_pull_vm = GoldenPullVmState::new(
             state_root.join("golden-pull-vm"),
             state_root.join("golden-pull-vm-staging"),
@@ -3400,7 +3538,11 @@ impl HostedGuestVmmBackend {
         let key = OciImageCacheState::key_for(&normalized_ref);
 
         loop {
-            if let Some(cached) = self.oci_image_cache.load_ready(&key, &normalized_ref) {
+            if let Some(cached) = self
+                .oci_image_cache
+                .load_ready_async(&key, &normalized_ref)
+                .await
+            {
                 return Ok(cached);
             }
             let waiter = {
@@ -3453,7 +3595,10 @@ impl HostedGuestVmmBackend {
         let claim_uid = pod_uid.to_string();
         loop {
             if !replace_existing
-                && let Some(cached) = self.oci_image_cache.load_ready(&key, normalized_ref)
+                && let Some(cached) = self
+                    .oci_image_cache
+                    .load_ready_async(&key, normalized_ref)
+                    .await
             {
                 return Ok(cached);
             }
@@ -3475,7 +3620,11 @@ impl HostedGuestVmmBackend {
                 if !replace_existing {
                     continue;
                 }
-                if let Some(cached) = self.oci_image_cache.load_ready(&key, normalized_ref) {
+                if let Some(cached) = self
+                    .oci_image_cache
+                    .load_ready_async(&key, normalized_ref)
+                    .await
+                {
                     return Ok(cached);
                 }
                 continue;
@@ -3762,7 +3911,8 @@ impl HostedGuestVmmBackend {
         let key = OciImageCacheState::key_for(normalized_ref);
         let is_cached = self
             .oci_image_cache
-            .load_ready(&key, normalized_ref)
+            .load_ready_async(&key, normalized_ref)
+            .await
             .is_some();
 
         let latest_digest = match mirror_addr {
@@ -3800,7 +3950,10 @@ impl HostedGuestVmmBackend {
 
         if is_cached && !needs_refresh {
             if !check_digest_refresh
-                && let Some(cached) = self.oci_image_cache.load_ready(&key, normalized_ref)
+                && let Some(cached) = self
+                    .oci_image_cache
+                    .load_ready_async(&key, normalized_ref)
+                    .await
             {
                 let warmup = self.enqueue_preseeded_golden_and_warm_target(&cached);
                 if warmup.any_activity() {
@@ -4025,30 +4178,17 @@ impl HostedGuestVmmBackend {
             ))
         })?;
 
-        // Bound concurrent Phase-1 Pull VMs (both MAP_PRIVATE golden forks and
-        // cold fallbacks) so burst pulls never saturate host CPU/RAM/NVMe.
-        let _pull_permit = self.golden_pull_vm.acquire_pull_permit().await?;
-        let pull_cfg = self.golden_pull_vm.config();
-        let golden_pull_key = if self.golden_pull_vm.is_enabled() {
-            compute_golden_pull_vm_key(&self.config, pull_cfg.vcpus, pull_cfg.memory_mib).ok()
-        } else {
-            None
-        };
-        let mut golden_pull_bundle = golden_pull_key
-            .as_deref()
-            .and_then(|k| self.golden_pull_vm.get_verified(k));
-
         let erofs_requested = parse_erofs_layers_enabled(
             std::env::var(CW_METAL_EROFS_LAYERS_ENABLED_ENV)
                 .ok()
                 .as_deref(),
         );
-        let erofs_cache = &self.oci_image_cache.erofs_cache;
+        let erofs_cache = Arc::clone(&self.oci_image_cache.erofs_cache);
         let erofs_cache_dir = erofs_cache.cache_dir().to_path_buf();
         // Resolve exact EROFS layer keys from the local Zot mirror (and peer
-        // workers when configured) BEFORE listing cached layers so concurrent
-        // pulls deduplicate shared base layers via singleflight and cold custom
-        // OCI creates hit verified local NVMe EROFS layers in front of Zot.
+        // workers when configured) and wait on bounded singleflight BEFORE
+        // acquiring the global Phase-1 Pull VM concurrency permit so waiters
+        // and slow metadata/peer calls never head-of-line block unrelated pulls.
         let (planned_erofs_keys, _layer_singleflight_guard) = if erofs_requested {
             let mut singleflight_keys = Vec::new();
             let mut planned_keys = match resolve_metal_oci_mirror_addr(&self.config).ok().flatten()
@@ -4092,9 +4232,18 @@ impl HostedGuestVmmBackend {
             };
             let guard = if !sf_targets.is_empty() {
                 let guard = erofs_cache
-                    .singleflight()
-                    .acquire_or_wait(sf_targets, |layer_key| erofs_cache.is_cached(layer_key))
+                    .acquire_singleflight_bounded(
+                        sf_targets,
+                        DEFAULT_EROFS_SINGLEFLIGHT_WAIT_TIMEOUT,
+                    )
                     .await;
+                if guard.timed_out() {
+                    tracing::debug!(
+                        image = %normalized_ref,
+                        layers = sf_targets.len(),
+                        "EROFS layer singleflight wait reached bounded timeout; proceeding independently"
+                    );
+                }
                 if peer_fetcher.is_enabled() && !planned_keys.is_empty() {
                     let summary = peer_fetcher
                         .prewarm_layers_from_peers(
@@ -4130,11 +4279,41 @@ impl HostedGuestVmmBackend {
             &planned_erofs_keys,
         );
         let erofs_enabled = !matches!(erofs_promotion_policy, ErofsPromotionPolicy::DenyUntrusted);
-        let erofs_cached_layers = if erofs_enabled {
-            erofs_cache.filter_cached_layers(&planned_erofs_keys)
+        // Pin all planned EROFS keys (both cache hits and misses) across
+        // filtering, Phase-1 Pull VM execution, and image publication so
+        // concurrent `record_and_evict` can never unlink an advertised layer.
+        let _erofs_pin_guard = if erofs_enabled && !planned_erofs_keys.is_empty() {
+            Some(erofs_cache.pin_layers(&planned_erofs_keys))
+        } else {
+            None
+        };
+        let erofs_cached_layers = if erofs_enabled && !planned_erofs_keys.is_empty() {
+            let erofs_cache_for_filter = Arc::clone(&erofs_cache);
+            let planned_for_filter = planned_erofs_keys.clone();
+            tokio::task::spawn_blocking(move || {
+                erofs_cache_for_filter.filter_cached_layers(&planned_for_filter)
+            })
+            .await
+            .map_err(|err| {
+                WorkerError::Vmm(format!("filter cached EROFS layers task failed: {err}"))
+            })?
         } else {
             Vec::new()
         };
+
+        // Bound concurrent Phase-1 Pull VMs (both MAP_PRIVATE golden forks and
+        // cold fallbacks) strictly around VM execution so singleflight waiters
+        // never consume pull permits.
+        let _pull_permit = self.golden_pull_vm.acquire_pull_permit().await?;
+        let pull_cfg = self.golden_pull_vm.config();
+        let golden_pull_key = if self.golden_pull_vm.is_enabled() {
+            compute_golden_pull_vm_key(&self.config, pull_cfg.vcpus, pull_cfg.memory_mib).ok()
+        } else {
+            None
+        };
+        let mut golden_pull_bundle = golden_pull_key
+            .as_deref()
+            .and_then(|k| self.golden_pull_vm.get_verified(k));
 
         let (reply, target_dir, seq, _cleanup) = loop {
             let golden_attempt = golden_pull_bundle.take();
@@ -4309,74 +4488,25 @@ impl HostedGuestVmmBackend {
 
         match reply {
             HostedSupervisorReply::Pulled { .. } => {
-                // Promote or isolate newly converted opaque `.erofs` layer blobs
-                // BEFORE sealing the image metadata directory (`image.raw` + `record.json`).
-                let promoted_erofs_layers = promote_staged_erofs_layers_into_cache(
-                    &target_dir,
-                    &self.oci_image_cache.erofs_cache,
-                    Some((0, 0)),
-                    &erofs_promotion_policy,
-                )?;
-                let allow_per_image_erofs_dir = matches!(
-                    erofs_promotion_policy,
-                    ErofsPromotionPolicy::IsolatePerImage(_)
-                );
-                // Verify non-symlink regular files, chown target_dir + files back
-                // to root (0:0), chmod 0500/0444, and validate record.json
-                // strictly BEFORE publishing into the shared cache.
-                let sealed_record = seal_oci_cache_dir_for_publish_inner(
-                    &target_dir,
-                    normalized_ref,
-                    Some((0, 0)),
-                    allow_per_image_erofs_dir,
-                )?;
-                let _ = admit_image_erofs_layers(
-                    &target_dir,
-                    &self.oci_image_cache.erofs_cache,
-                    &sealed_record.erofs_layers,
-                )
-                .map_err(|err| {
-                    WorkerError::Vmm(format!(
-                        "admit EROFS layer disks for {}: {err}",
-                        sealed_record.image_reference
-                    ))
-                })?;
-                let final_dir = self.oci_image_cache.dir_for_key(key);
-                if final_dir.exists()
-                    && !replace_existing
-                    && let Some(existing) = self.oci_image_cache.load_ready(key, normalized_ref)
-                {
-                    return Ok(existing);
-                }
-                swap_oci_cache_dir(
-                    &self.oci_image_cache.staging_root,
-                    &target_dir,
-                    &final_dir,
-                    key,
-                    seq,
-                )?;
-                let erofs_layer_disks = admit_image_erofs_layers(
-                    &final_dir,
-                    &self.oci_image_cache.erofs_cache,
-                    &sealed_record.erofs_layers,
-                )?;
-                tracing::info!(
-                    image = %sealed_record.image_reference,
-                    build_id = %sealed_record.build_id,
-                    erofs_layers = erofs_layer_disks.len(),
-                    promoted_erofs_layers,
-                    key = %&key[..12.min(key.len())],
-                    "cached sealed root-owned custom OCI image disk on metal node"
-                );
-                self.oci_image_cache
-                    .record_ready_ref(key, sealed_record.image_reference.clone());
-                let _ = self.oci_image_cache.record_and_evict(key);
-                Ok(CachedOciImage {
-                    cache_dir: final_dir,
-                    image_ref: sealed_record.image_reference,
-                    build_id: sealed_record.build_id,
-                    erofs_layer_disks,
+                let oci_cache = Arc::clone(&self.oci_image_cache);
+                let key_owned = key.to_owned();
+                let normalized_ref_owned = normalized_ref.to_owned();
+                let published = tokio::task::spawn_blocking(move || {
+                    publish_pulled_oci_image_blocking(
+                        &oci_cache,
+                        &target_dir,
+                        &key_owned,
+                        &normalized_ref_owned,
+                        seq,
+                        replace_existing,
+                        &erofs_promotion_policy,
+                    )
                 })
+                .await
+                .map_err(|err| {
+                    WorkerError::Vmm(format!("publish OCI image cache task failed: {err}"))
+                })??;
+                Ok(published)
             }
             HostedSupervisorReply::Error { message } => Err(WorkerError::Vmm(format!(
                 "pull custom OCI image {normalized_ref}: {message}"
@@ -5544,12 +5674,12 @@ impl HostedGuestVmmBackend {
             memory_budget: Mutex::new(None),
             golden_snapshots: None,
             dm_thin: None,
-            oci_image_cache: OciImageCacheState::new(
+            oci_image_cache: Arc::new(OciImageCacheState::new(
                 state_root.join("oci-images"),
                 state_root.join("oci-images-staging"),
                 230_000,
                 crate::hosted_guest_golden::DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
-            ),
+            )),
             golden_pull_vm: crate::hosted_guest_oci_pull::GoldenPullVmState::new(
                 state_root.join("golden-pull-vm"),
                 state_root.join("golden-pull-vm-staging"),
@@ -9547,12 +9677,12 @@ mod tests {
                 DEFAULT_GOLDEN_SNAPSHOT_MAX_ENTRIES,
             )),
             dm_thin: None,
-            oci_image_cache: OciImageCacheState::new(
+            oci_image_cache: Arc::new(OciImageCacheState::new(
                 state_root.join("oci-images"),
                 state_root.join("oci-images-staging"),
                 230_000,
                 DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
-            ),
+            )),
             golden_pull_vm: GoldenPullVmState::new(
                 state_root.join("golden-pull-vm"),
                 state_root.join("golden-pull-vm-staging"),
@@ -9756,12 +9886,12 @@ mod tests {
             memory_budget: Mutex::new(None),
             golden_snapshots: None,
             dm_thin: None,
-            oci_image_cache: OciImageCacheState::new(
+            oci_image_cache: Arc::new(OciImageCacheState::new(
                 state_root.join("oci-images"),
                 state_root.join("oci-images-staging"),
                 230_000,
                 DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
-            ),
+            )),
             golden_pull_vm: GoldenPullVmState::new(
                 state_root.join("golden-pull-vm"),
                 state_root.join("golden-pull-vm-staging"),
@@ -10029,7 +10159,7 @@ mod tests {
             "format_version": 1,
             "build_id": "0123456789abcdef0123456789abcdef",
             "image_reference": "docker.io/library/ubuntu:24.04",
-            "disk_bytes": 1024,
+            "disk_bytes": 4096,
         });
         let valid_record_bytes = serde_json::to_vec(&valid_record).unwrap();
 
@@ -10096,6 +10226,133 @@ mod tests {
         );
         // Restore write bit so tempdir cleanup succeeds as non-root.
         let _ = fs::set_permissions(&ok_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    #[test]
+    fn seal_oci_cache_dir_validates_record_schema_and_enforces_erofs_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_staging = |name: &str, record_json: serde_json::Value| {
+            let d = dir.path().join(name);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("image.raw"), vec![0_u8; 4096]).unwrap();
+            fs::write(
+                d.join("record.json"),
+                serde_json::to_vec(&record_json).unwrap(),
+            )
+            .unwrap();
+            d
+        };
+
+        // 1. Unaligned disk_bytes rejected by `record.validate()`.
+        let unaligned_dir = make_staging(
+            "unaligned",
+            serde_json::json!({
+                "format_version": 1,
+                "build_id": "0123456789abcdef0123456789abcdef",
+                "image_reference": "docker.io/library/ubuntu:24.04",
+                "disk_bytes": 1024,
+            }),
+        );
+        assert!(
+            seal_oci_cache_dir_for_publish_inner(
+                &unaligned_dir,
+                "docker.io/library/ubuntu:24.04",
+                None,
+                &ErofsPromotionPolicy::DenyUntrusted,
+            )
+            .is_err()
+        );
+        let _ = fs::set_permissions(&unaligned_dir, fs::Permissions::from_mode(0o700));
+
+        // 2. Invalid build_id rejected by `record.validate()`.
+        let bad_build_dir = make_staging(
+            "bad-build",
+            serde_json::json!({
+                "format_version": 1,
+                "build_id": "not-a-valid-32-hex-build-id",
+                "image_reference": "docker.io/library/ubuntu:24.04",
+                "disk_bytes": 4096,
+            }),
+        );
+        assert!(
+            seal_oci_cache_dir_for_publish_inner(
+                &bad_build_dir,
+                "docker.io/library/ubuntu:24.04",
+                None,
+                &ErofsPromotionPolicy::DenyUntrusted,
+            )
+            .is_err()
+        );
+        let _ = fs::set_permissions(&bad_build_dir, fs::Permissions::from_mode(0o700));
+
+        // 3. Non-empty `erofs_layers` under DenyUntrusted must fail closed.
+        let layer_a = "a".repeat(64);
+        let layer_unplanned = "b".repeat(64);
+        let deny_dir = make_staging(
+            "deny-erofs",
+            serde_json::json!({
+                "format_version": 1,
+                "build_id": "0123456789abcdef0123456789abcdef",
+                "image_reference": "docker.io/library/ubuntu:24.04",
+                "disk_bytes": 4096,
+                "erofs_layers": [layer_a],
+            }),
+        );
+        assert!(
+            seal_oci_cache_dir_for_publish_inner(
+                &deny_dir,
+                "docker.io/library/ubuntu:24.04",
+                None,
+                &ErofsPromotionPolicy::DenyUntrusted,
+            )
+            .is_err()
+        );
+        let _ = fs::set_permissions(&deny_dir, fs::Permissions::from_mode(0o700));
+
+        // 4. Unplanned layer in `record.erofs_layers` under AllowPlanned must fail closed.
+        let unplanned_dir = make_staging(
+            "unplanned-erofs",
+            serde_json::json!({
+                "format_version": 1,
+                "build_id": "0123456789abcdef0123456789abcdef",
+                "image_reference": "docker.io/library/ubuntu:24.04",
+                "disk_bytes": 4096,
+                "erofs_layers": [layer_a, layer_unplanned],
+            }),
+        );
+        let allow_only_a =
+            ErofsPromotionPolicy::AllowPlanned(std::collections::BTreeSet::from([layer_a.clone()]));
+        assert!(
+            seal_oci_cache_dir_for_publish_inner(
+                &unplanned_dir,
+                "docker.io/library/ubuntu:24.04",
+                None,
+                &allow_only_a,
+            )
+            .is_err()
+        );
+        let _ = fs::set_permissions(&unplanned_dir, fs::Permissions::from_mode(0o700));
+
+        // 5. Planned layer under AllowPlanned seals cleanly.
+        let planned_dir = make_staging(
+            "planned-erofs",
+            serde_json::json!({
+                "format_version": 1,
+                "build_id": "0123456789abcdef0123456789abcdef",
+                "image_reference": "docker.io/library/ubuntu:24.04",
+                "disk_bytes": 4096,
+                "erofs_layers": [layer_a],
+            }),
+        );
+        let sealed = seal_oci_cache_dir_for_publish_inner(
+            &planned_dir,
+            "docker.io/library/ubuntu:24.04",
+            None,
+            &allow_only_a,
+        )
+        .expect("planned EROFS layer under AllowPlanned must seal cleanly");
+        assert_eq!(sealed.erofs_layers, vec![layer_a]);
+        let _ = fs::set_permissions(&planned_dir, fs::Permissions::from_mode(0o700));
     }
 
     #[test]
@@ -10975,12 +11232,12 @@ mod tests {
                 DEFAULT_GOLDEN_SNAPSHOT_MAX_ENTRIES,
             )),
             dm_thin: None,
-            oci_image_cache: OciImageCacheState::new(
+            oci_image_cache: Arc::new(OciImageCacheState::new(
                 state_root.join("oci-images"),
                 state_root.join("oci-images-staging"),
                 230_000,
                 DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
-            ),
+            )),
             golden_pull_vm: GoldenPullVmState::new(
                 state_root.join("golden-pull-vm"),
                 state_root.join("golden-pull-vm-staging"),
@@ -11268,13 +11525,14 @@ mod tests {
     #[test]
     fn oci_image_cache_eviction_prunes_orphaned_erofs_layers_while_keeping_shared_base() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = OciImageCacheState::new(
+        let cache = OciImageCacheState::new_with_erofs_limits(
             dir.path().join("oci-images"),
             dir.path().join("oci-images-staging"),
             230_000,
             2,
-        )
-        .with_erofs_limits(3, 64 * 1024);
+            3,
+            64 * 1024,
+        );
         let erofs_dir = cache.erofs_layer_cache_dir();
         fs::create_dir_all(&erofs_dir).unwrap();
 
@@ -11333,6 +11591,111 @@ mod tests {
         assert!(erofs_dir.join(format!("{shared_base}.erofs")).is_file());
         assert!(erofs_dir.join(format!("{unique_2}.erofs")).is_file());
         assert!(erofs_dir.join(format!("{unique_3}.erofs")).is_file());
+    }
+
+    #[test]
+    fn oci_image_cache_new_with_erofs_limits_preserves_entries_above_default_cap_and_enforces_strict_sidecar()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let oci_root = dir.path().join("oci-images");
+        let staging_root = dir.path().join("oci-images-staging");
+        let erofs_dir = dir.path().join("erofs-layer-cache");
+        let staging_blobs = dir.path().join("staging-blobs");
+        fs::create_dir_all(&staging_blobs).unwrap();
+
+        // Seed 260 valid sealed `.erofs` + `.erofs.sha256` entries (> DEFAULT_MAX_EROFS_CACHE_ENTRIES = 256).
+        let seed_cache = NvmeErofsLayerCache::new(erofs_dir.clone(), 512, 64 * 1024 * 1024);
+        for idx in 0..260usize {
+            let digest = format!("{idx:064x}");
+            let src = staging_blobs.join(format!("l-{idx}.erofs"));
+            fs::write(&src, vec![u8::try_from((idx % 250) + 1).unwrap(); 4096]).unwrap();
+            seed_cache
+                .promote_staged_file(&src, &digest, None, None)
+                .unwrap();
+        }
+        // Also plant a sidecar-less blob to prove strict_sidecar(true) is wired at startup.
+        let sidecarless = "f".repeat(64);
+        let sidecarless_path = erofs_dir.join(format!("{sidecarless}.erofs"));
+        fs::write(&sidecarless_path, vec![0xEE; 4096]).unwrap();
+        fs::set_permissions(&sidecarless_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let state = OciImageCacheState::new_with_erofs_limits(
+            oci_root,
+            staging_root,
+            230_000,
+            16,
+            300,
+            64 * 1024 * 1024,
+        );
+        assert!(state.erofs_cache.strict_sidecar());
+        let stats = state.erofs_cache.stats();
+        assert_eq!(stats.max_entries, 300);
+        assert_eq!(
+            stats.retained_entries, 260,
+            "configured cap (300) must retain all 260 entries without premature default-cap eviction"
+        );
+        assert_eq!(stats.evictions, 0);
+        assert!(
+            !sidecarless_path.exists(),
+            "strict_sidecar(true) must quarantine sidecar-less blobs on startup"
+        );
+    }
+
+    #[test]
+    fn oci_cached_lease_pins_erofs_layers_against_concurrent_record_and_evict() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = OciImageCacheState::new_with_erofs_limits(
+            dir.path().join("oci-images"),
+            dir.path().join("oci-images-staging"),
+            230_000,
+            1,
+            1,
+            4096,
+        );
+        let staging = dir.path().join("staging");
+        fs::create_dir_all(&staging).unwrap();
+
+        let base_digest = "a".repeat(64);
+        let src_base = staging.join("base.erofs");
+        fs::write(&src_base, vec![0x11; 4096]).unwrap();
+        cache
+            .erofs_cache
+            .promote_staged_file(&src_base, &base_digest, None, None)
+            .unwrap();
+
+        let other_digest = "b".repeat(64);
+        let src_other = staging.join("other.erofs");
+        fs::write(&src_other, vec![0x22; 4096]).unwrap();
+        cache
+            .erofs_cache
+            .promote_staged_file(&src_other, &other_digest, None, None)
+            .unwrap();
+
+        let cached = CachedOciImage {
+            cache_dir: cache.dir_for_key("img-active"),
+            image_ref: "docker.io/library/alpine:3.20".to_owned(),
+            build_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            erofs_layer_disks: vec![crate::erofs_nvme_cache::erofs_layer_path(
+                &cache.erofs_layer_cache_dir(),
+                &base_digest,
+            )],
+        };
+
+        let lease = cache
+            .acquire_lease_for_cached(&cached)
+            .expect("lease acquired");
+        // Trigger `record_and_evict` with cap=1; `base_digest` is pinned by the
+        // lease and MUST survive while unpinned `other_digest` is evicted.
+        let _ = cache.record_and_evict("img-new");
+        assert!(cache.erofs_cache.admit_layer(&base_digest).is_ok());
+        assert!(
+            !crate::erofs_nvme_cache::erofs_layer_path(
+                &cache.erofs_layer_cache_dir(),
+                &other_digest
+            )
+            .exists()
+        );
+        drop(lease);
     }
 
     #[test]
@@ -11557,7 +11920,7 @@ mod tests {
             memory_budget: Mutex::new(budget),
             golden_snapshots: Some(golden),
             dm_thin: None,
-            oci_image_cache,
+            oci_image_cache: Arc::new(oci_image_cache),
             golden_pull_vm: GoldenPullVmState::new(
                 state_root.join("golden-pull-vm"),
                 state_root.join("golden-pull-vm-staging"),

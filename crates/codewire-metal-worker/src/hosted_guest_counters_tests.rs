@@ -53,12 +53,12 @@ fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
         memory_budget: Mutex::new(None),
         golden_snapshots: None,
         dm_thin: None,
-        oci_image_cache: OciImageCacheState::new(
+        oci_image_cache: Arc::new(OciImageCacheState::new(
             state_root.join("oci-images"),
             state_root.join("oci-images-staging"),
             230_000,
             crate::hosted_guest_golden::DEFAULT_OCI_IMAGE_CACHE_MAX_ENTRIES,
-        ),
+        )),
         golden_pull_vm: crate::hosted_guest_oci_pull::GoldenPullVmState::new(
             state_root.join("golden-pull-vm"),
             state_root.join("golden-pull-vm-staging"),

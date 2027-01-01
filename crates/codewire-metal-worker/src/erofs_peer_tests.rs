@@ -26,10 +26,14 @@ fn test_digest(label: &str) -> String {
 
 fn write_sealed_layer(cache_dir: &Path, digest: &str, bytes: &[u8]) -> String {
     fs::create_dir_all(cache_dir).unwrap();
+    let sha = sha256_hex(bytes);
+    let sidecar_path = crate::erofs_nvme_cache::erofs_sidecar_path(cache_dir, digest);
+    fs::write(&sidecar_path, &sha).unwrap();
+    fs::set_permissions(&sidecar_path, fs::Permissions::from_mode(0o444)).unwrap();
     let path = cache_dir.join(format!("{digest}.erofs"));
     fs::write(&path, bytes).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
-    sha256_hex(bytes)
+    sha
 }
 
 fn write_sealed_record(
@@ -711,6 +715,75 @@ async fn concurrent_peer_layer_fetches_commit_atomically_without_corruption() {
         store.open_verified_layer(&local_erofs, &digest, MAX_PEER_EROFS_LAYER_BYTES),
         Err(WorkerError::NotFound(_))
     ));
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn server_store_and_client_reject_sidecarless_blobs() {
+    let peer_dir = tempfile::tempdir().unwrap();
+    let local_dir = tempfile::tempdir().unwrap();
+    let peer_oci = peer_dir.path().join("oci-images");
+    let peer_erofs = peer_dir.path().join("erofs-layer-cache");
+    let local_erofs = local_dir.path().join("erofs-layer-cache");
+    fs::create_dir_all(&peer_erofs).unwrap();
+    fs::create_dir_all(&local_erofs).unwrap();
+
+    // 1. ErofsPeerStore must refuse a sidecar-less 0444 blob fail-closed.
+    let store = ErofsPeerStore::new();
+    let d_no_sidecar = test_digest("no-sidecar");
+    let no_sidecar_path = peer_erofs.join(format!("{d_no_sidecar}.erofs"));
+    fs::write(&no_sidecar_path, vec![0x33_u8; 4096]).unwrap();
+    fs::set_permissions(&no_sidecar_path, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(matches!(
+        store.open_verified_layer(&peer_erofs, &d_no_sidecar, MAX_PEER_EROFS_LAYER_BYTES),
+        Err(WorkerError::NotFound(_))
+    ));
+
+    // 2. HttpPeerErofsClient must NOT treat a local sidecar-less blob as
+    // AlreadyCached; it must fetch from peer, replace it, and write a verified sidecar.
+    let d_valid = test_digest("peer-replaces-sidecarless");
+    let valid_bytes = vec![0x42_u8; 4096];
+    let valid_sha = write_sealed_layer(&peer_erofs, &d_valid, &valid_bytes);
+
+    let stale_local = local_erofs.join(format!("{d_valid}.erofs"));
+    fs::write(&stale_local, vec![0x99_u8; 4096]).unwrap();
+    fs::set_permissions(&stale_local, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let token = "sidecar-strict-token";
+    let state = make_peer_server_state(peer_dir.path(), token, peer_oci, peer_erofs);
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(tcp, build_router(state)).await;
+    });
+
+    let client = HttpPeerErofsClient::new_with_tls(
+        &format!("http://{addr}"),
+        Some(Arc::new(token.to_owned())),
+        None,
+    )
+    .unwrap();
+    let outcome = client
+        .fetch_layer_into_cache(&d_valid, Some(&valid_sha), &local_erofs, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        PeerLayerFetchOutcome::Fetched {
+            bytes: 4096,
+            sha256: valid_sha.clone(),
+        }
+    );
+    assert_eq!(fs::read(&stale_local).unwrap(), valid_bytes);
+    assert_eq!(
+        fs::read_to_string(crate::erofs_nvme_cache::erofs_sidecar_path(
+            &local_erofs,
+            &d_valid
+        ))
+        .unwrap(),
+        valid_sha
+    );
 
     server_task.abort();
 }

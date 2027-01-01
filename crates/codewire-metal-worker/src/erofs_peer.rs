@@ -234,26 +234,45 @@ impl ErofsPeerStore {
             )));
         }
         let path = erofs_cache_dir.join(format!("{digest}.erofs"));
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&path)
-            .map_err(|err| map_open_error(&path, err))?;
-        let meta = file.metadata().map_err(WorkerError::Io)?;
-        validate_admitted_erofs_metadata(&meta, max_bytes)?;
-        let size_bytes = meta.len();
-        let file_key = ImmutableFileKey {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            len: size_bytes,
+        // Hold a shared flock across opening the blob and reading its required
+        // `.erofs.sha256` sidecar so peer reads never race with atomic
+        // promotion or eviction, releasing before any multi-GB SHA-256 stream.
+        let (mut file, size_bytes, file_key, expected_sidecar_sha) = {
+            #[cfg(target_os = "linux")]
+            let _dir_flock =
+                crate::fs_guard::acquire_shared_flock(&erofs_cache_dir.join(".promote.lock"))
+                    .ok()
+                    .flatten();
+
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(&path)
+                .map_err(|err| map_open_error(&path, err))?;
+            let meta = file.metadata().map_err(WorkerError::Io)?;
+            validate_admitted_erofs_metadata(&meta, max_bytes)?;
+            let expected_sidecar_sha =
+                crate::erofs_nvme_cache::read_required_sidecar_digest(erofs_cache_dir, digest)
+                    .map_err(|err| WorkerError::NotFound(err.to_string()))?;
+            let size_bytes = meta.len();
+            let file_key = ImmutableFileKey {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: size_bytes,
+            };
+            (file, size_bytes, file_key, expected_sidecar_sha)
         };
+
         let digest_hex = self.sha256_for_open_file(file_key, &mut file)?;
-        crate::erofs_nvme_cache::verify_optional_sidecar_matches(
-            erofs_cache_dir,
-            digest,
-            &digest_hex,
-        )
-        .map_err(|err| WorkerError::NotFound(err.to_string()))?;
+        if digest_hex != expected_sidecar_sha {
+            self.sha256_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&file_key);
+            return Err(WorkerError::NotFound(format!(
+                "EROFS layer {digest} SHA-256 mismatch against sidecar: expected {expected_sidecar_sha}, actual {digest_hex}"
+            )));
+        }
         file.seek(SeekFrom::Start(0)).map_err(WorkerError::Io)?;
         // Best-effort LRU mtime refresh; fails with EPERM for non-owner UIDs.
         let _ = file.set_modified(SystemTime::now());
@@ -295,6 +314,12 @@ impl ErofsPeerStore {
         if meta.permissions().mode() & 0o222 != 0 {
             return Err(WorkerError::NotFound(format!(
                 "record.json for {image_key} is not sealed read-only"
+            )));
+        }
+        if is_effective_root() && meta.uid() != 0 {
+            return Err(WorkerError::NotFound(format!(
+                "record.json for {image_key} owned by unexpected uid {} (expected 0)",
+                meta.uid()
             )));
         }
         let max_record_u64 = u64::try_from(MAX_PEER_EROFS_RECORD_BYTES).unwrap_or(u64::MAX);
@@ -590,23 +615,46 @@ impl HttpPeerErofsClient {
             )));
         }
 
-        let final_path = erofs_cache_dir.join(format!("{digest}.erofs"));
-        if is_admitted_erofs_file(&final_path, self.max_layer_bytes) {
+        let cache_dir_for_check = erofs_cache_dir.to_path_buf();
+        let digest_for_check = digest.to_owned();
+        let expected_sha_for_check = expected_sha256.map(str::to_owned);
+        let max_layer_bytes = self.max_layer_bytes;
+        let already_cached = tokio::task::spawn_blocking(move || -> Result<bool, WorkerError> {
+            let cache = crate::erofs_nvme_cache::NvmeErofsLayerCache::new(
+                cache_dir_for_check.clone(),
+                crate::erofs_nvme_cache::DEFAULT_NVME_EROFS_MAX_ENTRIES,
+                crate::erofs_nvme_cache::DEFAULT_NVME_EROFS_MAX_BYTES,
+            )
+            .with_max_layer_bytes(max_layer_bytes)
+            .with_strict_sidecar(true);
+            if let Ok(admitted) = cache.admit_layer(&digest_for_check)
+                && expected_sha_for_check
+                    .as_deref()
+                    .is_none_or(|exp| admitted.sha256 == exp)
+            {
+                return Ok(true);
+            }
+            fs::create_dir_all(&cache_dir_for_check).map_err(|err| {
+                WorkerError::Vmm(format!(
+                    "create EROFS layer cache dir {}: {err}",
+                    cache_dir_for_check.display()
+                ))
+            })?;
+            fs::set_permissions(&cache_dir_for_check, fs::Permissions::from_mode(0o755)).map_err(
+                |err| {
+                    WorkerError::Vmm(format!(
+                        "chmod EROFS layer cache dir {}: {err}",
+                        cache_dir_for_check.display()
+                    ))
+                },
+            )?;
+            Ok(false)
+        })
+        .await
+        .map_err(|err| WorkerError::Vmm(format!("check EROFS layer cache task failed: {err}")))??;
+        if already_cached {
             return Ok(PeerLayerFetchOutcome::AlreadyCached);
         }
-
-        fs::create_dir_all(erofs_cache_dir).map_err(|err| {
-            WorkerError::Vmm(format!(
-                "create EROFS layer cache dir {}: {err}",
-                erofs_cache_dir.display()
-            ))
-        })?;
-        fs::set_permissions(erofs_cache_dir, fs::Permissions::from_mode(0o755)).map_err(|err| {
-            WorkerError::Vmm(format!(
-                "chmod EROFS layer cache dir {}: {err}",
-                erofs_cache_dir.display()
-            ))
-        })?;
 
         let path = self
             .endpoint
@@ -729,13 +777,30 @@ impl HttpPeerErofsClient {
         tmp_file.sync_all().await.map_err(WorkerError::Io)?;
         drop(tmp_file);
 
-        let cache = crate::erofs_nvme_cache::NvmeErofsLayerCache::new(
-            erofs_cache_dir.to_path_buf(),
-            crate::erofs_nvme_cache::DEFAULT_NVME_EROFS_MAX_ENTRIES,
-            crate::erofs_nvme_cache::DEFAULT_NVME_EROFS_MAX_BYTES,
-        )
-        .with_max_layer_bytes(self.max_layer_bytes);
-        match cache.promote_staged_file(&tmp_path, digest, Some(&actual_sha256), target_owner)? {
+        let cache_dir_for_promote = erofs_cache_dir.to_path_buf();
+        let tmp_path_for_promote = tmp_path.clone();
+        let digest_for_promote = digest.to_owned();
+        let max_layer_bytes = self.max_layer_bytes;
+        let outcome = tokio::task::spawn_blocking(move || {
+            let cache = crate::erofs_nvme_cache::NvmeErofsLayerCache::new(
+                cache_dir_for_promote,
+                crate::erofs_nvme_cache::DEFAULT_NVME_EROFS_MAX_ENTRIES,
+                crate::erofs_nvme_cache::DEFAULT_NVME_EROFS_MAX_BYTES,
+            )
+            .with_max_layer_bytes(max_layer_bytes)
+            .with_strict_sidecar(true);
+            cache.promote_staged_file(
+                &tmp_path_for_promote,
+                &digest_for_promote,
+                Some(&actual_sha256),
+                target_owner,
+            )
+        })
+        .await
+        .map_err(|err| {
+            WorkerError::Vmm(format!("promote peer EROFS layer task failed: {err}"))
+        })??;
+        match outcome {
             crate::erofs_nvme_cache::ErofsPromoteOutcome::Promoted { bytes, sha256 } => {
                 Ok(PeerLayerFetchOutcome::Fetched { bytes, sha256 })
             }
@@ -964,6 +1029,16 @@ fn require_sha256_header(headers: &HeaderMap, path: &str) -> Result<String, Work
     Ok(raw.to_owned())
 }
 
+#[cfg(target_os = "linux")]
+fn is_effective_root() -> bool {
+    crate::fs_guard::is_effective_root()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_effective_root() -> bool {
+    false
+}
+
 fn validate_admitted_erofs_metadata(
     meta: &fs::Metadata,
     max_bytes: u64,
@@ -978,6 +1053,12 @@ fn validate_admitted_erofs_metadata(
             "EROFS layer is not sealed read-only".into(),
         ));
     }
+    if is_effective_root() && meta.uid() != 0 {
+        return Err(WorkerError::NotFound(format!(
+            "EROFS layer owned by unexpected uid {} (expected 0)",
+            meta.uid()
+        )));
+    }
     let len = meta.len();
     if len == 0 || len > max_bytes || !len.is_multiple_of(EROFS_BLOCK_SIZE) {
         return Err(WorkerError::NotFound(format!(
@@ -985,18 +1066,6 @@ fn validate_admitted_erofs_metadata(
         )));
     }
     Ok(())
-}
-
-fn is_admitted_erofs_file(path: &Path, max_bytes: u64) -> bool {
-    let Ok(file) = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-    else {
-        return false;
-    };
-    file.metadata()
-        .is_ok_and(|meta| validate_admitted_erofs_metadata(&meta, max_bytes).is_ok())
 }
 
 fn hash_file_sha256(file: &mut File) -> Result<String, WorkerError> {

@@ -25,12 +25,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
+use std::future::Future;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use codewire_vmm_guest_probe::erofs_layer::{
     EROFS_BLOCK_SIZE, MAX_CACHED_EROFS_LAYERS_HINT, MAX_EROFS_LAYER_DISKS, is_valid_layer_digest,
@@ -53,7 +54,12 @@ pub const MAX_NVME_EROFS_LAYER_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Sidecar filename suffix storing the verified 64-hex SHA-256 of `<digest>.erofs`.
 pub const EROFS_DIGEST_SIDECAR_SUFFIX: &str = ".erofs.sha256";
 
+/// Default upper bound on waiting for a sibling pull in singleflight before
+/// falling back to an independent pull so a stalled tenant cannot starve others.
+pub const DEFAULT_EROFS_SINGLEFLIGHT_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
 const MAX_SIDECAR_BYTES: u64 = 128;
+const MAX_PER_IMAGE_VERIFIED_ENTRIES: usize = 512;
 
 /// Outcome of atomically promoting a verified `.erofs` blob into the cache.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,22 +110,58 @@ pub struct VerifiedCachedLayer {
     pub sha256: String,
 }
 
+/// Refcounted RAII pin protecting EROFS layer digests from LRU/pressure
+/// eviction and quarantine while an in-flight pull or VM boot depends on them.
+pub struct ErofsLayerPinGuard {
+    pinned: Arc<Mutex<HashMap<String, usize>>>,
+    keys: Vec<String>,
+}
+
+impl ErofsLayerPinGuard {
+    pub fn pinned_keys(&self) -> &[String] {
+        &self.keys
+    }
+}
+
+impl Drop for ErofsLayerPinGuard {
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        let mut guard = self.pinned.lock().unwrap_or_else(PoisonError::into_inner);
+        for key in self.keys.drain(..) {
+            if let Some(count) = guard.get_mut(&key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    guard.remove(&key);
+                }
+            }
+        }
+    }
+}
+
 /// Per-layer-digest singleflight coordinator across concurrent OCI pulls.
 ///
 /// Guarantees:
 /// - Deadlock-free across arbitrary overlapping layer sets (waiters never hold
 ///   claims while awaiting in-flight digests).
 /// - Zero lost wakeups (`tokio::sync::watch` completion channels).
-/// - Cancel-safe via RAII [`LayerSingleflightGuard`] drop release.
+/// - Bounded wait timeout so a stalled tenant never starves unrelated pulls.
+/// - Eviction pinning for BOTH cache hits and cache misses for the lifetime of
+///   [`LayerSingleflightGuard`], cancel-safe via RAII drop release.
 #[derive(Clone, Default)]
 pub struct ErofsLayerSingleflight {
     in_flight: Arc<Mutex<HashMap<String, Arc<watch::Sender<bool>>>>>,
+    pinned: Arc<Mutex<HashMap<String, usize>>>,
 }
 
-/// RAII guard releasing claimed layer digests on completion, error, or cancel.
+/// RAII guard releasing claimed and pinned layer digests on completion, error,
+/// or cancel.
 pub struct LayerSingleflightGuard {
     in_flight: Arc<Mutex<HashMap<String, Arc<watch::Sender<bool>>>>>,
     claimed: Vec<(String, Arc<watch::Sender<bool>>)>,
+    pin_guard: ErofsLayerPinGuard,
+    timed_out: bool,
 }
 
 impl LayerSingleflightGuard {
@@ -127,6 +169,18 @@ impl LayerSingleflightGuard {
     /// cached or no digests were pre-resolved).
     pub fn claimed_keys(&self) -> Vec<String> {
         self.claimed.iter().map(|(k, _)| k.clone()).collect()
+    }
+
+    /// All digests (both cache hits and misses) protected from eviction while
+    /// this guard is alive.
+    pub fn pinned_keys(&self) -> &[String] {
+        self.pin_guard.pinned_keys()
+    }
+
+    /// Returns `true` when the singleflight wait hit its bounded timeout and
+    /// proceeded without waiting further for a stalled sibling pull.
+    pub fn timed_out(&self) -> bool {
+        self.timed_out
     }
 }
 
@@ -156,44 +210,94 @@ impl ErofsLayerSingleflight {
         Self::default()
     }
 
-    /// Wait for any in-flight layers in `layer_keys` to finish, then claim all
-    /// remaining uncached layers atomically.
-    ///
-    /// `is_cached` is re-evaluated after each wait cycle so once a sibling pull
-    /// promotes a shared base layer to disk, this caller skips claiming it and
-    /// immediately sees it in the shared `.erofs` cache.
+    /// Pin `layer_keys` against LRU/pressure eviction until the returned
+    /// [`ErofsLayerPinGuard`] is dropped.
+    pub fn pin_keys(&self, layer_keys: &[String]) -> ErofsLayerPinGuard {
+        let canonical = canonicalize_layer_keys(layer_keys);
+        if !canonical.is_empty() {
+            let mut guard = self.pinned.lock().unwrap_or_else(PoisonError::into_inner);
+            for key in &canonical {
+                let entry = guard.entry(key.clone()).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
+        }
+        ErofsLayerPinGuard {
+            pinned: Arc::clone(&self.pinned),
+            keys: canonical,
+        }
+    }
+
+    /// Wait (up to [`DEFAULT_EROFS_SINGLEFLIGHT_WAIT_TIMEOUT`]) for any
+    /// in-flight layers in `layer_keys` to finish, pin ALL `layer_keys` (hits
+    /// and misses) against eviction, and claim remaining uncached layers.
     pub async fn acquire_or_wait<F>(
         &self,
         layer_keys: &[String],
+        is_cached: F,
+    ) -> LayerSingleflightGuard
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.acquire_or_wait_with_timeout(
+            layer_keys,
+            DEFAULT_EROFS_SINGLEFLIGHT_WAIT_TIMEOUT,
+            is_cached,
+        )
+        .await
+    }
+
+    /// Bounded variant of [`Self::acquire_or_wait`] with an explicit wait cap.
+    pub async fn acquire_or_wait_with_timeout<F>(
+        &self,
+        layer_keys: &[String],
+        wait_timeout: Duration,
         mut is_cached: F,
     ) -> LayerSingleflightGuard
     where
         F: FnMut(&str) -> bool,
     {
-        let canonical: Vec<String> = layer_keys
-            .iter()
-            .map(|k| k.trim().to_owned())
-            .filter(|k| !k.is_empty())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        self.acquire_or_wait_async(layer_keys, wait_timeout, |keys| {
+            let uncached: Vec<String> = keys.into_iter().filter(|k| !is_cached(k)).collect();
+            async move { uncached }
+        })
+        .await
+    }
+
+    /// Async-predicate variant of [`Self::acquire_or_wait_with_timeout`] so
+    /// callers can run blocking cache admission checks on `spawn_blocking`.
+    pub async fn acquire_or_wait_async<F, Fut>(
+        &self,
+        layer_keys: &[String],
+        wait_timeout: Duration,
+        mut filter_uncached: F,
+    ) -> LayerSingleflightGuard
+    where
+        F: FnMut(Vec<String>) -> Fut,
+        Fut: Future<Output = Vec<String>>,
+    {
+        // Pin ALL requested keys BEFORE checking cache membership or waiting so
+        // concurrent eviction cannot unlink an already-cached or freshly
+        // promoted base layer during singleflight handoff or Phase-1 pull.
+        let pin_guard = self.pin_keys(layer_keys);
+        let canonical = pin_guard.pinned_keys().to_vec();
         if canonical.is_empty() {
             return LayerSingleflightGuard {
                 in_flight: Arc::clone(&self.in_flight),
                 claimed: Vec::new(),
+                pin_guard,
+                timed_out: false,
             };
         }
 
+        let deadline = tokio::time::Instant::now() + wait_timeout;
         loop {
-            let uncached: Vec<String> = canonical
-                .iter()
-                .filter(|k| !is_cached(k))
-                .cloned()
-                .collect();
+            let uncached = filter_uncached(canonical.clone()).await;
             if uncached.is_empty() {
                 return LayerSingleflightGuard {
                     in_flight: Arc::clone(&self.in_flight),
                     claimed: Vec::new(),
+                    pin_guard,
+                    timed_out: false,
                 };
             }
 
@@ -217,17 +321,48 @@ impl ErofsLayerSingleflight {
                     return LayerSingleflightGuard {
                         in_flight: Arc::clone(&self.in_flight),
                         claimed,
+                        pin_guard,
+                        timed_out: false,
                     };
                 }
                 busy
             };
 
-            futures::future::join_all(waiters.into_iter().map(|mut rx| async move {
-                // `Err(RecvError)` means the owner dropped its guard, which also
-                // signals completion/release for the next retry iteration.
-                let _ = rx.wait_for(|done| *done).await;
-            }))
-            .await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let wait_fut =
+                futures::future::join_all(waiters.into_iter().map(|mut rx| async move {
+                    // `Err(RecvError)` means the owner dropped its guard, which also
+                    // signals completion/release for the next retry iteration.
+                    let _ = rx.wait_for(|done| *done).await;
+                }));
+            if remaining.is_zero() || tokio::time::timeout(remaining, wait_fut).await.is_err() {
+                // Bounded wait expired: do not allow a stalled sibling pull to
+                // starve this caller. Claim any currently unowned uncached keys
+                // and proceed; atomic write-once promotion safely deduplicates.
+                let uncached_after = filter_uncached(canonical).await;
+                let claimed = {
+                    let mut guard = self
+                        .in_flight
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let mut claimed = Vec::new();
+                    for key in uncached_after {
+                        if !guard.contains_key(&key) {
+                            let (tx, _rx) = watch::channel(false);
+                            let tx = Arc::new(tx);
+                            guard.insert(key.clone(), Arc::clone(&tx));
+                            claimed.push((key, tx));
+                        }
+                    }
+                    claimed
+                };
+                return LayerSingleflightGuard {
+                    in_flight: Arc::clone(&self.in_flight),
+                    claimed,
+                    pin_guard,
+                    timed_out: true,
+                };
+            }
         }
     }
 
@@ -242,12 +377,32 @@ impl ErofsLayerSingleflight {
             .collect()
     }
 
+    /// Snapshot all currently pinned layer keys (both cache hits and misses).
+    pub fn pinned_keys(&self) -> BTreeSet<String> {
+        self.pinned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     pub fn in_flight_count(&self) -> usize {
         self.in_flight
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
     }
+}
+
+fn canonicalize_layer_keys(layer_keys: &[String]) -> Vec<String> {
+    layer_keys
+        .iter()
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -350,7 +505,8 @@ pub struct NvmeErofsLayerCache {
     max_layer_bytes: u64,
     strict_sidecar: bool,
     state: Mutex<LruCacheState>,
-    commit_lock: Mutex<()>,
+    per_image_verified: Mutex<HashMap<PathBuf, (u64, u64, u64, String)>>,
+    commit_lock: RwLock<()>,
     singleflight: ErofsLayerSingleflight,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -366,9 +522,10 @@ impl NvmeErofsLayerCache {
             max_entries: max_entries.max(1),
             max_bytes,
             max_layer_bytes: MAX_NVME_EROFS_LAYER_BYTES,
-            strict_sidecar: false,
+            strict_sidecar: true,
             state: Mutex::new(LruCacheState::default()),
-            commit_lock: Mutex::new(()),
+            per_image_verified: Mutex::new(HashMap::new()),
+            commit_lock: RwLock::new(()),
             singleflight: ErofsLayerSingleflight::new(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -390,12 +547,182 @@ impl NvmeErofsLayerCache {
         self
     }
 
+    pub fn strict_sidecar(&self) -> bool {
+        self.strict_sidecar
+    }
+
     pub fn cache_dir(&self) -> &Path {
         &self.cache_dir
     }
 
     pub fn singleflight(&self) -> &ErofsLayerSingleflight {
         &self.singleflight
+    }
+
+    /// Pin `digests` against LRU/pressure eviction until the returned guard is
+    /// dropped.
+    pub fn pin_layers(&self, digests: &[String]) -> ErofsLayerPinGuard {
+        self.singleflight.pin_keys(digests)
+    }
+
+    /// Snapshot all currently pinned layer digests.
+    pub fn pinned_keys(&self) -> BTreeSet<String> {
+        self.singleflight.pinned_keys()
+    }
+
+    /// Acquire bounded singleflight coordination for `layer_keys`, running all
+    /// blocking disk admission checks off the Tokio async worker pool via
+    /// `spawn_blocking`.
+    pub async fn acquire_singleflight_bounded(
+        self: &Arc<Self>,
+        layer_keys: &[String],
+        wait_timeout: Duration,
+    ) -> LayerSingleflightGuard {
+        self.singleflight
+            .acquire_or_wait_async(layer_keys, wait_timeout, |keys| {
+                let cache = Arc::clone(self);
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        keys.into_iter().filter(|k| !cache.is_cached(k)).collect()
+                    })
+                    .await
+                    .unwrap_or_default()
+                }
+            })
+            .await
+    }
+
+    /// Admit an image-private `.erofs` layer (`<dir>/<digest>.erofs`) with O(1)
+    /// inode-identity caching on repeat boots and fail-closed SHA-256 +
+    /// required `.erofs.sha256` sidecar verification on cold access or drift.
+    pub fn admit_per_image_layer(
+        &self,
+        dir: &Path,
+        digest: &str,
+    ) -> Result<VerifiedCachedLayer, WorkerError> {
+        if !is_valid_layer_digest(digest) {
+            return Err(WorkerError::InvalidRequest(format!(
+                "invalid EROFS layer digest {digest:?}"
+            )));
+        }
+        let blob_path = erofs_layer_path(dir, digest);
+        let sidecar_path = erofs_sidecar_path(dir, digest);
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&blob_path)
+            .map_err(WorkerError::Io)?;
+        let meta = file.metadata().map_err(WorkerError::Io)?;
+        validate_blob_metadata(&meta, self.max_layer_bytes)?;
+
+        let expected_sha = match read_sidecar_digest(&sidecar_path) {
+            SidecarRead::Present(sha) => sha,
+            SidecarRead::Missing => {
+                return Err(WorkerError::Vmm(format!(
+                    "missing required digest sidecar {}",
+                    sidecar_path.display()
+                )));
+            }
+            SidecarRead::Corrupt(reason) => {
+                return Err(WorkerError::Vmm(format!(
+                    "corrupt digest sidecar {}: {reason}",
+                    sidecar_path.display()
+                )));
+            }
+        };
+
+        let dev = meta.dev();
+        let ino = meta.ino();
+        let size_bytes = meta.len();
+        {
+            let verified = self
+                .per_image_verified
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some((c_dev, c_ino, c_len, c_sha)) = verified.get(&blob_path)
+                && *c_dev == dev
+                && *c_ino == ino
+                && *c_len == size_bytes
+                && *c_sha == expected_sha
+            {
+                return Ok(VerifiedCachedLayer {
+                    path: blob_path,
+                    size_bytes,
+                    sha256: expected_sha,
+                });
+            }
+        }
+
+        let actual_sha = hash_open_file_sha256(&mut file)?;
+        if actual_sha != expected_sha {
+            self.per_image_verified
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&blob_path);
+            return Err(WorkerError::Vmm(format!(
+                "EROFS blob {} SHA-256 mismatch: expected {expected_sha}, actual {actual_sha}",
+                blob_path.display()
+            )));
+        }
+
+        {
+            let mut verified = self
+                .per_image_verified
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if verified.len() >= MAX_PER_IMAGE_VERIFIED_ENTRIES {
+                verified.clear();
+            }
+            verified.insert(
+                blob_path.clone(),
+                (dev, ino, size_bytes, actual_sha.clone()),
+            );
+        }
+
+        Ok(VerifiedCachedLayer {
+            path: blob_path,
+            size_bytes,
+            sha256: actual_sha,
+        })
+    }
+
+    fn lock_dir_shared(&self) -> Option<File> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::fs_guard::acquire_shared_flock(&self.cache_dir.join(".promote.lock"))
+                .ok()
+                .flatten()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    fn lock_dir_exclusive(&self) -> Result<Option<File>, WorkerError> {
+        #[cfg(target_os = "linux")]
+        {
+            if !self.cache_dir.is_dir() {
+                return Ok(None);
+            }
+            crate::fs_guard::acquire_exclusive_flock(&self.cache_dir.join(".promote.lock"))
+                .map(Some)
+                .map_err(|err| {
+                    WorkerError::Vmm(format!(
+                        "lock EROFS layer cache {}: {err}",
+                        self.cache_dir.display()
+                    ))
+                })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(None)
+        }
+    }
+
+    fn is_protected_from_eviction(&self, digest: &str) -> bool {
+        self.singleflight.in_flight_keys().contains(digest)
+            || self.singleflight.pinned_keys().contains(digest)
     }
 
     pub fn stats(&self) -> ErofsCacheStats {
@@ -492,10 +819,20 @@ impl NvmeErofsLayerCache {
         }
 
         // Remove orphan sidecars whose `.erofs` blob is missing or was quarantined.
-        for digest in sidecar_digests {
-            if !valid_digests.contains(&digest) && !protected_keys.contains(&digest) {
-                // Best-effort cleanup of orphan digest sidecar.
-                let _ = fs::remove_file(erofs_sidecar_path(&self.cache_dir, &digest));
+        {
+            let _write_guard = self
+                .commit_lock
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let _dir_flock = self.lock_dir_exclusive().ok().flatten();
+            for digest in sidecar_digests {
+                if !valid_digests.contains(&digest)
+                    && !protected_keys.contains(&digest)
+                    && !self.is_protected_from_eviction(&digest)
+                {
+                    // Best-effort cleanup of orphan digest sidecar.
+                    let _ = fs::remove_file(erofs_sidecar_path(&self.cache_dir, &digest));
+                }
             }
         }
 
@@ -546,19 +883,46 @@ impl NvmeErofsLayerCache {
     /// matches a verified handle and its sidecar status has not regressed;
     /// cold path or identity change streams SHA-256 against `<digest>.erofs.sha256`
     /// and quarantines corrupt entries on mismatch.
+    ///
+    /// Holds a shared reader lock (`commit_lock.read()` + `LOCK_SH` flock)
+    /// across opening the blob and reading its sidecar so readers never race
+    /// with atomic promotion or eviction, releasing the lock before streaming
+    /// SHA-256 on cold hits.
     pub fn admit_layer(&self, digest: &str) -> Result<VerifiedCachedLayer, WorkerError> {
-        if !is_valid_layer_digest(digest) {
-            return Err(WorkerError::InvalidRequest(format!(
-                "invalid EROFS layer digest {digest:?}"
-            )));
-        }
-        let blob_path = erofs_layer_path(&self.cache_dir, digest);
-        let sidecar_path = erofs_sidecar_path(&self.cache_dir, digest);
+        self.admit_layer_inner(digest, true)
+    }
+
+    /// Variant of [`Self::admit_layer`] called from `promote_staged_file` while
+    /// the exclusive `commit_lock.write()` and `LOCK_EX` flock are already held.
+    fn admit_layer_under_write_lock(
+        &self,
+        digest: &str,
+    ) -> Result<VerifiedCachedLayer, WorkerError> {
+        self.admit_layer_inner(digest, false)
+    }
+
+    fn open_blob_and_sidecar_for_admit(
+        &self,
+        digest: &str,
+        blob_path: &Path,
+        sidecar_path: &Path,
+        acquire_shared_lock: bool,
+    ) -> Result<OpenedAdmitBlob, WorkerError> {
+        let _read_guard = acquire_shared_lock.then(|| {
+            self.commit_lock
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+        });
+        let _dir_flock = if acquire_shared_lock {
+            self.lock_dir_shared()
+        } else {
+            None
+        };
 
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(&blob_path)
+            .open(blob_path)
         {
             Ok(file) => file,
             Err(err) => {
@@ -573,17 +937,65 @@ impl NvmeErofsLayerCache {
             }
         };
         let meta = file.metadata().map_err(WorkerError::Io)?;
-        if let Err(err) = validate_blob_metadata(&meta, self.max_layer_bytes) {
-            self.corrupt_rejections.fetch_add(1, Ordering::AcqRel);
+        let meta_validation = validate_blob_metadata(&meta, self.max_layer_bytes)
+            .map(|()| (meta.dev(), meta.ino(), meta.len()));
+        let sidecar_state = if meta_validation.is_ok() {
+            read_sidecar_digest(sidecar_path)
+        } else {
+            SidecarRead::Missing
+        };
+        Ok(OpenedAdmitBlob {
+            file,
+            meta_validation,
+            sidecar_state,
+        })
+    }
+
+    fn quarantine_entry_for_lock_mode(&self, digest: &str, acquire_shared_lock: bool) {
+        if acquire_shared_lock {
             self.quarantine_entry_if_unprotected(digest);
-            return Err(err);
+        } else {
+            self.quarantine_entry_under_write_lock(digest);
         }
+    }
 
-        let dev = meta.dev();
-        let ino = meta.ino();
-        let size_bytes = meta.len();
+    fn admit_layer_inner(
+        &self,
+        digest: &str,
+        acquire_shared_lock: bool,
+    ) -> Result<VerifiedCachedLayer, WorkerError> {
+        if !is_valid_layer_digest(digest) {
+            return Err(WorkerError::InvalidRequest(format!(
+                "invalid EROFS layer digest {digest:?}"
+            )));
+        }
+        let blob_path = erofs_layer_path(&self.cache_dir, digest);
+        let sidecar_path = erofs_sidecar_path(&self.cache_dir, digest);
 
-        let sidecar_state = read_sidecar_digest(&sidecar_path);
+        // Open blob and read sidecar atomically with respect to writers and
+        // evictors, then release the shared lock before any SHA-256 hashing or
+        // write-locked quarantine so we never hold locks across multi-GB I/O
+        // or attempt to upgrade a read lock to a write lock.
+        let OpenedAdmitBlob {
+            file,
+            meta_validation,
+            sidecar_state,
+        } = self.open_blob_and_sidecar_for_admit(
+            digest,
+            &blob_path,
+            &sidecar_path,
+            acquire_shared_lock,
+        )?;
+
+        let (dev, ino, size_bytes) = match meta_validation {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                self.corrupt_rejections.fetch_add(1, Ordering::AcqRel);
+                self.quarantine_entry_for_lock_mode(digest, acquire_shared_lock);
+                return Err(err);
+            }
+        };
+
         let cached_record = {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.entries.get(digest).cloned()
@@ -596,44 +1008,31 @@ impl NvmeErofsLayerCache {
             && rec.ino == ino
             && rec.size_bytes == size_bytes
         {
-            match &sidecar_state {
-                SidecarRead::Present(sidecar_sha) if *sidecar_sha == rec.sha256 => {
-                    self.state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .touch(digest);
-                    // Best-effort mtime refresh for disk LRU ordering.
-                    let _ = file.set_modified(SystemTime::now());
-                    self.hits.fetch_add(1, Ordering::AcqRel);
-                    return Ok(VerifiedCachedLayer {
-                        path: blob_path,
-                        size_bytes,
-                        sha256: rec.sha256.clone(),
-                    });
-                }
-                SidecarRead::Missing if !rec.has_sidecar && !self.strict_sidecar => {
-                    self.state
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .touch(digest);
-                    // Best-effort mtime refresh for disk LRU ordering.
-                    let _ = file.set_modified(SystemTime::now());
-                    self.hits.fetch_add(1, Ordering::AcqRel);
-                    return Ok(VerifiedCachedLayer {
-                        path: blob_path,
-                        size_bytes,
-                        sha256: rec.sha256.clone(),
-                    });
-                }
-                _ => {
-                    // Sidecar vanished, changed, or became corrupt since sealing: fail closed.
-                    self.corrupt_rejections.fetch_add(1, Ordering::AcqRel);
-                    self.quarantine_entry_if_unprotected(digest);
-                    return Err(WorkerError::Vmm(format!(
-                        "EROFS layer {digest} digest sidecar tampered or missing"
-                    )));
-                }
+            let hit_ok = match &sidecar_state {
+                SidecarRead::Present(sidecar_sha) => *sidecar_sha == rec.sha256,
+                SidecarRead::Missing => !rec.has_sidecar && !self.strict_sidecar,
+                SidecarRead::Corrupt(_) => false,
+            };
+            if hit_ok {
+                self.state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .touch(digest);
+                // Best-effort mtime refresh for disk LRU ordering.
+                let _ = file.set_modified(SystemTime::now());
+                self.hits.fetch_add(1, Ordering::AcqRel);
+                return Ok(VerifiedCachedLayer {
+                    path: blob_path,
+                    size_bytes,
+                    sha256: rec.sha256.clone(),
+                });
             }
+            // Sidecar vanished, changed, or became corrupt since sealing: fail closed.
+            self.corrupt_rejections.fetch_add(1, Ordering::AcqRel);
+            self.quarantine_entry_for_lock_mode(digest, acquire_shared_lock);
+            return Err(WorkerError::Vmm(format!(
+                "EROFS layer {digest} digest sidecar tampered or missing"
+            )));
         }
 
         // Cold verification (post-restart or inode drift): verify SHA-256 on disk.
@@ -643,7 +1042,7 @@ impl NvmeErofsLayerCache {
                 let previously_had_sidecar = cached_record.as_ref().is_some_and(|r| r.has_sidecar);
                 if self.strict_sidecar || previously_had_sidecar {
                     self.corrupt_rejections.fetch_add(1, Ordering::AcqRel);
-                    self.quarantine_entry_if_unprotected(digest);
+                    self.quarantine_entry_for_lock_mode(digest, acquire_shared_lock);
                     return Err(WorkerError::Vmm(format!(
                         "EROFS layer {digest} missing required digest sidecar"
                     )));
@@ -652,7 +1051,7 @@ impl NvmeErofsLayerCache {
             }
             SidecarRead::Corrupt(reason) => {
                 self.corrupt_rejections.fetch_add(1, Ordering::AcqRel);
-                self.quarantine_entry_if_unprotected(digest);
+                self.quarantine_entry_for_lock_mode(digest, acquire_shared_lock);
                 return Err(WorkerError::Vmm(format!(
                     "EROFS layer {digest} corrupt digest sidecar: {reason}"
                 )));
@@ -665,7 +1064,7 @@ impl NvmeErofsLayerCache {
             && actual_sha != *expected
         {
             self.corrupt_rejections.fetch_add(1, Ordering::AcqRel);
-            self.quarantine_entry_if_unprotected(digest);
+            self.quarantine_entry_for_lock_mode(digest, acquire_shared_lock);
             return Err(WorkerError::Vmm(format!(
                 "EROFS layer {digest} SHA-256 mismatch: sidecar {expected}, actual {actual_sha}"
             )));
@@ -762,21 +1161,13 @@ impl NvmeErofsLayerCache {
 
         let _commit_guard = self
             .commit_lock
-            .lock()
+            .write()
             .unwrap_or_else(PoisonError::into_inner);
-        #[cfg(target_os = "linux")]
-        let _dir_flock =
-            crate::fs_guard::acquire_exclusive_flock(&self.cache_dir.join(".promote.lock"))
-                .map_err(|err| {
-                    WorkerError::Vmm(format!(
-                        "lock EROFS layer cache {}: {err}",
-                        self.cache_dir.display()
-                    ))
-                })?;
+        let _dir_flock = self.lock_dir_exclusive()?;
 
         // If a valid blob already exists at `dst_blob`, preserve it untouched.
-        if dst_blob.exists() {
-            match self.admit_layer(digest) {
+        if fs::symlink_metadata(&dst_blob).is_ok() {
+            match self.admit_layer_under_write_lock(digest) {
                 Ok(existing) => {
                     // Best-effort removal of duplicate staging file.
                     let _ = fs::remove_file(src_path);
@@ -786,8 +1177,8 @@ impl NvmeErofsLayerCache {
                     });
                 }
                 Err(_) => {
-                    // Existing destination was corrupt; unlink it before publishing
-                    // our freshly verified blob.
+                    // Existing destination was corrupt; unlink blob first then
+                    // sidecar before publishing our freshly verified pair.
                     remove_layer_and_sidecar(&self.cache_dir, digest);
                 }
             }
@@ -796,38 +1187,40 @@ impl NvmeErofsLayerCache {
             let _ = fs::remove_file(&dst_sidecar);
         }
 
-        // Commit the blob atomically first; ONLY the sole write-once winner
-        // publishes the matching `.erofs.sha256` sidecar (all serialized under
-        // `_dir_flock` so concurrent instances never observe a half-published pair).
-        let newly_committed =
-            atomic_write_once_link_or_rename(src_path, &dst_blob).map_err(|err| {
-                WorkerError::Vmm(format!(
-                    "commit EROFS layer {} -> {}: {err}",
-                    src_path.display(),
-                    dst_blob.display()
-                ))
-            })?;
-
-        if !newly_committed {
-            // External concurrent winner published `dst_blob` first; never
-            // touch its sidecar.
-            let existing = self.admit_layer(digest)?;
-            return Ok(ErofsPromoteOutcome::AlreadyCached {
-                bytes: existing.size_bytes,
-                sha256: existing.sha256,
-            });
-        }
-
-        let _ = fs::remove_file(&dst_sidecar);
+        // Publish `dst_sidecar` atomically BEFORE `dst_blob` (under the
+        // exclusive commit lock + flock) so readers and crash recovery can
+        // NEVER observe a live `.erofs` blob without its verified `.sha256`
+        // sidecar.
         if let Err(err) = atomic_write_once_link_or_rename(&tmp_sidecar, &dst_sidecar) {
-            // Best-effort rollback of blob if sidecar commit failed so we never
-            // leave an unverified blob behind.
-            let _ = fs::remove_file(&dst_blob);
             return Err(WorkerError::Vmm(format!(
                 "commit EROFS digest sidecar {} -> {}: {err}",
                 tmp_sidecar.display(),
                 dst_sidecar.display()
             )));
+        }
+
+        let newly_committed = match atomic_write_once_link_or_rename(src_path, &dst_blob) {
+            Ok(committed) => committed,
+            Err(err) => {
+                // Roll back the sidecar if blob promotion failed so no orphan
+                // sidecar is left behind.
+                let _ = fs::remove_file(&dst_sidecar);
+                return Err(WorkerError::Vmm(format!(
+                    "commit EROFS layer {} -> {}: {err}",
+                    src_path.display(),
+                    dst_blob.display()
+                )));
+            }
+        };
+
+        if !newly_committed {
+            // External concurrent winner published `dst_blob` first; verify the
+            // existing destination fail-closed before admitting.
+            let existing = self.admit_layer_under_write_lock(digest)?;
+            return Ok(ErofsPromoteOutcome::AlreadyCached {
+                bytes: existing.size_bytes,
+                sha256: existing.sha256,
+            });
         }
 
         let final_meta = open_regular_metadata_no_follow(&dst_blob)?;
@@ -884,8 +1277,15 @@ impl NvmeErofsLayerCache {
         protected_keys: &BTreeSet<String>,
         target_reclaim_bytes: Option<u64>,
     ) -> ErofsCacheEvictStats {
+        let _write_guard = self
+            .commit_lock
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _dir_flock = self.lock_dir_exclusive().ok().flatten();
+
         let mut effective_protected = protected_keys.clone();
         effective_protected.extend(self.singleflight.in_flight_keys());
+        effective_protected.extend(self.singleflight.pinned_keys());
 
         // Reconcile any externally written `.erofs` blobs on disk (e.g. legacy
         // pre-existing files or peer commits) so bounds apply to the entire dir.
@@ -905,36 +1305,35 @@ impl NvmeErofsLayerCache {
             state.remove(&key);
         }
 
-        // Build candidate list ordered by (in-memory LRU seq if tracked, else
-        // disk mtime), oldest first.
+        // Build candidate list ordered by a strict total order:
+        // `(tracked_rank, order_key, digest)` where untracked entries (`0`)
+        // sort oldest-mtime-first and tracked entries (`1`) sort oldest-LRU-seq
+        // first, so `sort_by` is mathematically transitive and can never panic.
         let mut total_entries = disk_entries.len();
         let mut total_bytes: u64 = disk_entries
             .iter()
             .fold(0_u64, |acc, e| acc.saturating_add(e.size_bytes));
 
-        let mut candidates: Vec<(u8, u64, SystemTime, String, u64)> = disk_entries
+        let mut candidates: Vec<(u8, u128, String, u64)> = disk_entries
             .into_iter()
             .filter(|e| !effective_protected.contains(&e.digest))
             .map(|e| match state.entries.get(&e.digest) {
-                Some(rec) => (1_u8, rec.last_used_seq, e.mtime, e.digest, e.size_bytes),
-                None => (0_u8, 0_u64, e.mtime, e.digest, e.size_bytes),
+                Some(rec) => (1_u8, u128::from(rec.last_used_seq), e.digest, e.size_bytes),
+                None => {
+                    let mtime_nanos = e
+                        .mtime
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    (0_u8, mtime_nanos, e.digest, e.size_bytes)
+                }
             })
             .collect();
-        // Unmanaged/older-mtime entries first when seq is absent; otherwise
-        // sort by mtime first when untracked, and LRU seq when tracked.
-        candidates.sort_by(|a, b| {
-            // If both are tracked in-memory, prefer LRU seq (captures sub-ms touches);
-            // otherwise order by disk mtime so freshly written unmanaged files aren't
-            // evicted ahead of older tracked files.
-            match (a.0, b.0) {
-                (1, 1) => a.1.cmp(&b.1).then_with(|| a.3.cmp(&b.3)),
-                _ => a.2.cmp(&b.2).then_with(|| a.3.cmp(&b.3)),
-            }
-        });
+        candidates.sort_by(|a, b| (a.0, a.1, a.2.as_str()).cmp(&(b.0, b.1, b.2.as_str())));
 
         let mut evicted_entries = 0usize;
         let mut evicted_bytes = 0u64;
-        for (_, _, _, digest, size_bytes) in candidates {
+        for (_, _, digest, size_bytes) in candidates {
             let done = match target_reclaim_bytes {
                 Some(target) => evicted_bytes >= target,
                 None => total_entries <= self.max_entries && total_bytes <= self.max_bytes,
@@ -942,6 +1341,8 @@ impl NvmeErofsLayerCache {
             if done {
                 break;
             }
+            // Unlink `.erofs` blob FIRST, then `.erofs.sha256` sidecar, preserving
+            // the invariant that no live blob is ever observed without its sidecar.
             let blob_path = erofs_layer_path(&self.cache_dir, &digest);
             match fs::remove_file(&blob_path) {
                 Ok(()) => {
@@ -979,11 +1380,20 @@ impl NvmeErofsLayerCache {
     }
 
     fn quarantine_entry_if_unprotected(&self, digest: &str) {
+        let _write_guard = self
+            .commit_lock
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _dir_flock = self.lock_dir_exclusive().ok().flatten();
+        self.quarantine_entry_under_write_lock(digest);
+    }
+
+    fn quarantine_entry_under_write_lock(&self, digest: &str) {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(digest);
-        if !self.singleflight.in_flight_keys().contains(digest) {
+        if !self.is_protected_from_eviction(digest) {
             remove_layer_and_sidecar(&self.cache_dir, digest);
         }
     }
@@ -1055,21 +1465,16 @@ pub fn verify_per_image_erofs_layer(
     })
 }
 
-/// Verify `<cache_dir>/<digest>.erofs.sha256` against `actual_sha256` if the
-/// sidecar exists; returns `Err` fail-closed if the sidecar is corrupt or
-/// disagrees with `actual_sha256`.
-pub fn verify_optional_sidecar_matches(
-    cache_dir: &Path,
-    digest: &str,
-    actual_sha256: &str,
-) -> Result<(), WorkerError> {
+/// Read and validate the required `<cache_dir>/<digest>.erofs.sha256` digest
+/// sidecar fail-closed (regular, `0444`, root-owned when effective root, valid
+/// 64-hex SHA-256).
+pub fn read_required_sidecar_digest(cache_dir: &Path, digest: &str) -> Result<String, WorkerError> {
     let sidecar_path = erofs_sidecar_path(cache_dir, digest);
     match read_sidecar_digest(&sidecar_path) {
-        SidecarRead::Present(expected) if expected == actual_sha256 => Ok(()),
-        SidecarRead::Present(expected) => Err(WorkerError::Vmm(format!(
-            "EROFS layer {digest} SHA-256 mismatch against sidecar: expected {expected}, actual {actual_sha256}"
+        SidecarRead::Present(expected) => Ok(expected),
+        SidecarRead::Missing => Err(WorkerError::Vmm(format!(
+            "EROFS layer {digest} missing required digest sidecar"
         ))),
-        SidecarRead::Missing => Ok(()),
         SidecarRead::Corrupt(reason) => Err(WorkerError::Vmm(format!(
             "EROFS layer {digest} corrupt digest sidecar: {reason}"
         ))),
@@ -1409,6 +1814,12 @@ fn write_sealed_sidecar_file(
             .map_err(WorkerError::Io)?;
     }
     Ok(())
+}
+
+struct OpenedAdmitBlob {
+    file: File,
+    meta_validation: Result<(u64, u64, u64), WorkerError>,
+    sidecar_state: SidecarRead,
 }
 
 enum SidecarRead {

@@ -469,3 +469,332 @@ async fn singleflight_cancel_releases_in_flight_keys_for_eviction_and_waiters() 
     assert_eq!(done.load(Ordering::SeqCst), 1);
     assert!(cache.singleflight().in_flight_keys().is_empty());
 }
+
+#[test]
+fn evict_mixed_tracked_and_untracked_entries_across_48_items_never_panics() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("erofs-layer-cache");
+    let staging = dir.path().join("staging");
+    fs::create_dir_all(&staging).unwrap();
+
+    // 24 tracked + 24 untracked = 48 items (>= 32 so driftsort exercises deep
+    // comparison paths). Invert tracked LRU seq vs disk mtime and interleave
+    // untracked mtimes in the middle so any non-transitive comparator panics.
+    let cache = NvmeErofsLayerCache::new(cache_dir.clone(), 12, 1024 * 1024);
+    let now = SystemTime::now();
+
+    let mut tracked_digests = Vec::new();
+    for idx in 0..24usize {
+        let digest = digest_for(&format!("tracked-{idx:02}"));
+        let src = stage_blob(
+            &staging,
+            &format!("t-{idx:02}.erofs"),
+            u8::try_from((idx % 250) + 1).unwrap(),
+            1,
+        );
+        cache
+            .promote_staged_file(&src, &digest, None, None)
+            .unwrap();
+        tracked_digests.push(digest);
+    }
+    // Touch tracked entries in reverse order so higher `last_used_seq` gets
+    // older disk mtime, maximizing seq-vs-mtime inversion.
+    for (idx, digest) in tracked_digests.iter().enumerate() {
+        let _ = cache.admit_layer(digest).unwrap();
+        let age = Duration::from_secs(u64::try_from(idx * 10 + 5).unwrap());
+        fs::File::open(erofs_layer_path(&cache_dir, digest))
+            .unwrap()
+            .set_modified(now - age)
+            .unwrap();
+    }
+
+    let mut untracked_digests = Vec::new();
+    for idx in 0..24usize {
+        let digest = digest_for(&format!("untracked-{idx:02}"));
+        let bytes = vec![u8::try_from((idx % 250) + 1).unwrap(); 4096];
+        let sidecar = erofs_sidecar_path(&cache_dir, &digest);
+        let blob = erofs_layer_path(&cache_dir, &digest);
+        fs::write(&sidecar, "0".repeat(64)).unwrap();
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::write(&blob, &bytes).unwrap();
+        fs::set_permissions(&blob, fs::Permissions::from_mode(0o444)).unwrap();
+        let age = Duration::from_secs(u64::try_from(idx * 10 + 1).unwrap());
+        fs::File::open(&blob)
+            .unwrap()
+            .set_modified(now - age)
+            .unwrap();
+        untracked_digests.push(digest);
+    }
+
+    let stats = cache.evict_to_bounds(&BTreeSet::new());
+    assert_eq!(stats.evicted_entries, 36);
+    assert_eq!(stats.retained_entries, 12);
+    // Mutex must remain unpoisoned and usable after mixed eviction.
+    assert_eq!(cache.stats().retained_entries, 12);
+    // All 24 untracked entries (rank 0) and the 12 oldest tracked entries must
+    // have been evicted first; the 12 newest tracked entries survive.
+    for digest in &untracked_digests {
+        assert!(!erofs_layer_path(&cache_dir, digest).exists());
+    }
+    for digest in &tracked_digests[12..] {
+        assert!(erofs_layer_path(&cache_dir, digest).is_file());
+    }
+}
+
+#[tokio::test]
+async fn concurrent_eviction_cannot_unlink_already_cached_layers_pinned_by_singleflight_or_pin_guard()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("erofs-layer-cache");
+    let staging = dir.path().join("staging");
+    fs::create_dir_all(&staging).unwrap();
+
+    // Tight cap of 1 entry so eviction immediately tries to remove any unprotected blob.
+    let cache = Arc::new(NvmeErofsLayerCache::new(cache_dir.clone(), 1, 4096));
+    let base = digest_for("pinned-cached-base");
+    let upper = digest_for("pinned-uncached-upper");
+    let other = digest_for("eviction-pressure-other");
+
+    let src_base = stage_blob(&staging, "base.erofs", 0x31, 1);
+    cache
+        .promote_staged_file(&src_base, &base, None, None)
+        .unwrap();
+
+    // `base` is ALREADY cached; acquire singleflight on `[base, upper]` so
+    // `base` is a cache hit (not in `claimed_keys()`) yet MUST remain pinned!
+    let sf_guard = cache
+        .acquire_singleflight_bounded(&[base.clone(), upper.clone()], Duration::from_secs(2))
+        .await;
+    assert_eq!(sf_guard.claimed_keys(), vec![upper.clone()]);
+    assert!(sf_guard.pinned_keys().contains(&base));
+
+    let src_other = stage_blob(&staging, "other.erofs", 0x32, 1);
+    cache
+        .promote_staged_file(&src_other, &other, None, None)
+        .unwrap();
+
+    // Hammer concurrent eviction from multiple blocking threads while `sf_guard`
+    // is alive: `base` MUST NOT be unlinked.
+    let mut evict_tasks = Vec::new();
+    for _ in 0..4 {
+        let c = Arc::clone(&cache);
+        let base_check = base.clone();
+        evict_tasks.push(tokio::task::spawn_blocking(move || {
+            for _ in 0..25 {
+                let _ = c.evict_to_bounds(&BTreeSet::new());
+                let _ = c.evict_bytes(&BTreeSet::new(), 1024 * 1024);
+                assert!(
+                    c.admit_layer(&base_check).is_ok(),
+                    "pinned already-cached base layer must survive concurrent eviction"
+                );
+            }
+        }));
+    }
+    for task in evict_tasks {
+        task.await.unwrap();
+    }
+
+    // Explicit `pin_layers` guard also protects `base` after `sf_guard` drops.
+    let explicit_pin = cache.pin_layers(std::slice::from_ref(&base));
+    drop(sf_guard);
+    let ev_while_pinned = cache.evict_bytes(&BTreeSet::new(), 1024 * 1024);
+    assert_eq!(ev_while_pinned.evicted_entries, 0);
+    assert!(cache.admit_layer(&base).is_ok());
+
+    // Once the final pin drops, `base` becomes evictable cleanly.
+    drop(explicit_pin);
+    assert!(cache.pinned_keys().is_empty());
+    let ev_after = cache.evict_bytes(&BTreeSet::new(), 4096);
+    assert_eq!(ev_after.evicted_entries, 1);
+    assert!(!erofs_layer_path(&cache_dir, &base).exists());
+}
+
+#[test]
+fn concurrent_promote_admit_and_evict_never_observes_blob_without_sidecar_or_self_quarantines() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("erofs-layer-cache");
+    let cache = Arc::new(
+        NvmeErofsLayerCache::new(cache_dir.clone(), 2, 16 * 1024).with_strict_sidecar(true),
+    );
+    let digests: Vec<String> = (0..6).map(|i| digest_for(&format!("race-{i}"))).collect();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(5));
+
+    // 2 promoter threads, 2 strict reader threads, 1 evictor thread.
+    let mut handles = Vec::new();
+    for worker in 0..2usize {
+        let c = Arc::clone(&cache);
+        let ds = digests.clone();
+        let b = Arc::clone(&barrier);
+        let st_dir = dir.path().join(format!("p-{worker}"));
+        fs::create_dir_all(&st_dir).unwrap();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            for iter in 0..80usize {
+                let d = &ds[(iter + worker) % ds.len()];
+                let src = stage_blob(
+                    &st_dir,
+                    &format!("blob-{iter}.erofs"),
+                    u8::try_from(((iter + worker) % 200) + 1).unwrap(),
+                    1,
+                );
+                let _ = c.promote_staged_file(&src, d, None, None).unwrap();
+            }
+        }));
+    }
+
+    for _ in 0..2usize {
+        let c = Arc::clone(&cache);
+        let ds = digests.clone();
+        let b = Arc::clone(&barrier);
+        let s = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            while !s.load(Ordering::Acquire) {
+                for d in &ds {
+                    match c.admit_layer(d) {
+                        Ok(verified) => {
+                            assert_eq!(verified.size_bytes, 4096);
+                        }
+                        Err(WorkerError::NotFound(_)) => {}
+                        Err(other) => {
+                            panic!(
+                                "strict reader observed half-published/corrupt blob for {d}: {other}"
+                            );
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    {
+        let c = Arc::clone(&cache);
+        let b = Arc::clone(&barrier);
+        let s = Arc::clone(&stop);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            while !s.load(Ordering::Acquire) {
+                let _ = c.evict_to_bounds(&BTreeSet::new());
+            }
+        }));
+    }
+
+    // Wait for promoters to finish, then signal readers/evictor to stop.
+    for handle in handles.drain(..2) {
+        handle.join().unwrap();
+    }
+    stop.store(true, Ordering::Release);
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    assert_eq!(
+        cache.stats().corrupt_rejections,
+        0,
+        "concurrent promote/admit/evict must never trigger false strict_sidecar self-quarantine"
+    );
+    // Every surviving blob on disk must have a matching sealed sidecar.
+    for d in &digests {
+        let blob = erofs_layer_path(&cache_dir, d);
+        if blob.exists() {
+            assert!(
+                erofs_sidecar_path(&cache_dir, d).is_file(),
+                "surviving blob {d} missing sidecar"
+            );
+            cache.admit_layer(d).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn bounded_singleflight_wait_times_out_so_stalled_tenant_cannot_starve_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().join("erofs-layer-cache");
+    let staging = dir.path().join("staging");
+    fs::create_dir_all(&staging).unwrap();
+
+    let cache = Arc::new(NvmeErofsLayerCache::new(cache_dir.clone(), 8, 1024 * 1024));
+    let shared_base = digest_for("stalled-shared-base");
+    let sibling_upper = digest_for("sibling-upper");
+
+    // Tenant A claims `shared_base` and stalls without ever releasing.
+    let guard_a = cache
+        .acquire_singleflight_bounded(std::slice::from_ref(&shared_base), Duration::from_secs(5))
+        .await;
+    assert_eq!(guard_a.claimed_keys(), vec![shared_base.clone()]);
+    assert!(!guard_a.timed_out());
+
+    // Tenant B requests `[shared_base, sibling_upper]` with a short bounded
+    // timeout; it must NOT starve forever and must still claim `sibling_upper`
+    // and pin both keys without clobbering Tenant A's in-flight claim.
+    let started = std::time::Instant::now();
+    let guard_b = cache
+        .acquire_singleflight_bounded(
+            &[shared_base.clone(), sibling_upper.clone()],
+            Duration::from_millis(60),
+        )
+        .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "bounded singleflight wait must return promptly on timeout"
+    );
+    assert!(guard_b.timed_out());
+    assert_eq!(guard_b.claimed_keys(), vec![sibling_upper.clone()]);
+    assert!(guard_b.pinned_keys().contains(&shared_base));
+    assert!(guard_b.pinned_keys().contains(&sibling_upper));
+
+    // Tenant B can promote both layers safely via atomic write-once.
+    let src_base = stage_blob(&staging, "b-base.erofs", 0x51, 1);
+    let src_upper = stage_blob(&staging, "b-upper.erofs", 0x52, 1);
+    cache
+        .promote_staged_file(&src_base, &shared_base, None, None)
+        .unwrap();
+    cache
+        .promote_staged_file(&src_upper, &sibling_upper, None, None)
+        .unwrap();
+    assert!(cache.admit_layer(&shared_base).is_ok());
+    assert!(cache.admit_layer(&sibling_upper).is_ok());
+
+    drop(guard_b);
+    // Tenant A's in-flight claim remained intact until Tenant A drops it.
+    assert!(cache.singleflight().in_flight_keys().contains(&shared_base));
+    drop(guard_a);
+    assert!(cache.singleflight().in_flight_keys().is_empty());
+    assert!(cache.pinned_keys().is_empty());
+}
+
+#[test]
+fn admit_per_image_layer_caches_verified_inode_and_fails_closed_on_tamper() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = NvmeErofsLayerCache::new(dir.path().join("shared"), 8, 1024 * 1024);
+    let private_dir = dir.path().join("image-a").join("erofs-layers");
+    fs::create_dir_all(&private_dir).unwrap();
+
+    let digest = digest_for("private-upper");
+    let blob_path = erofs_layer_path(&private_dir, &digest);
+    fs::write(&blob_path, vec![0x77_u8; 8192]).unwrap();
+    let (_, expected_sha) =
+        seal_per_image_erofs_layer_sidecar(&private_dir, &digest, MAX_NVME_EROFS_LAYER_BYTES, None)
+            .unwrap();
+
+    let first = cache.admit_per_image_layer(&private_dir, &digest).unwrap();
+    assert_eq!(first.sha256, expected_sha);
+    let second = cache.admit_per_image_layer(&private_dir, &digest).unwrap();
+    assert_eq!(second.sha256, expected_sha);
+
+    // Replacing the private blob with a different inode of identical size and
+    // mode `0444` must miss the inode cache and fail closed on SHA-256 mismatch.
+    let fake = dir.path().join("fake.erofs");
+    fs::write(&fake, vec![0x88_u8; 8192]).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::rename(&fake, &blob_path).unwrap();
+    assert!(
+        cache.admit_per_image_layer(&private_dir, &digest).is_err(),
+        "replaced per-image .erofs blob must fail SHA-256 verification"
+    );
+
+    // Removing the required sidecar must also fail closed.
+    fs::remove_file(erofs_sidecar_path(&private_dir, &digest)).unwrap();
+    assert!(cache.admit_per_image_layer(&private_dir, &digest).is_err());
+}

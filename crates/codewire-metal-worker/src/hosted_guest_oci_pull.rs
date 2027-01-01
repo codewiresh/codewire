@@ -326,11 +326,7 @@ pub(crate) fn admit_image_erofs_layers(
         if has_private_dir
             && crate::erofs_nvme_cache::erofs_layer_path(&private_dir, digest).exists()
         {
-            let verified = crate::erofs_nvme_cache::verify_per_image_erofs_layer(
-                &private_dir,
-                digest,
-                crate::erofs_nvme_cache::MAX_NVME_EROFS_LAYER_BYTES,
-            )?;
+            let verified = nvme_cache.admit_per_image_layer(&private_dir, digest)?;
             paths.push(verified.path);
         } else {
             paths.push(nvme_cache.admit_layer(digest)?.path);
@@ -398,7 +394,8 @@ pub(crate) fn promote_staged_erofs_layers(
         shared_erofs_cache_dir.to_path_buf(),
         crate::erofs_nvme_cache::DEFAULT_NVME_EROFS_MAX_ENTRIES,
         crate::erofs_nvme_cache::DEFAULT_NVME_EROFS_MAX_BYTES,
-    );
+    )
+    .with_strict_sidecar(true);
     promote_staged_erofs_layers_into_cache(staged_out_dir, &cache, target_owner, policy)
 }
 

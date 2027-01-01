@@ -306,6 +306,44 @@ pub(crate) fn acquire_exclusive_flock(lock_path: &Path) -> io::Result<File> {
     }
 }
 
+/// Open (or create when writable) `lock_path` without following symlinks and
+/// acquire a shared BSD `flock(2)` lock (`LOCK_SH`) on its open file
+/// description.
+///
+/// Returns `Ok(None)` when the lock file or its parent directory does not yet
+/// exist on a read-only or uninitialized path so cold misses do not create
+/// stray files.
+pub(crate) fn acquire_shared_flock(lock_path: &Path) -> io::Result<Option<File>> {
+    let file = match open_create_regular_no_follow(lock_path, 0o600, false) {
+        Ok(file) => file,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) || err.raw_os_error() == Some(libc::EROFS) =>
+        {
+            match open_regular_no_follow(lock_path, libc::O_RDONLY, true) {
+                Ok(file) => file,
+                Err(open_err) if open_err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(open_err) => return Err(open_err),
+            }
+        }
+        Err(err) => return Err(err),
+    };
+    loop {
+        // SAFETY: `file` is a valid open descriptor and `LOCK_SH` is a valid flock op.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
+        if rc == 0 {
+            return Ok(Some(file));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
 /// Change ownership of a freshly staged regular-file hard link (`staged_path`)
 /// without following symlinks, verifying via `fstat` on pinned `O_NOFOLLOW`
 /// descriptors that both `canonical_path` and `staged_path` are regular files
