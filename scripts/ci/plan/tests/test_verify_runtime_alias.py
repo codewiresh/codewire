@@ -1,6 +1,8 @@
 """verify-runtime-alias.py: a release accepts a runtime image built for an
-earlier commit only when the planner certifies that commit as a valid ancestor
-baseline and that exact runtime family unaffected (#2353).
+earlier commit when either the planner certifies that commit as a valid
+ancestor baseline and that exact runtime family unaffected (#2353), or the
+earlier commit is a strict Git ancestor with an identical component input
+fingerprint (#9003).
 """
 
 from __future__ import annotations
@@ -34,6 +36,11 @@ class VerifyRuntimeAliasTests(unittest.TestCase):
         )
         cargo.start()
         self.addCleanup(cargo.stop)
+        fp_planner = mock.patch.object(
+            verifier.component_fingerprint, "_load_planner", return_value=verifier.planner
+        )
+        fp_planner.start()
+        self.addCleanup(fp_planner.stop)
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
@@ -95,6 +102,108 @@ class VerifyRuntimeAliasTests(unittest.TestCase):
         later = self.repo.change("apps/dashboard/README.md", "later\n")
         status, output = self.main(self.repo.base, later, "derp")
         self.assertEqual(status, 1, output)
+
+    def test_unclassified_family_with_matching_component_fingerprint_is_accepted(self) -> None:
+        # An unowned top-level path (such as nix/SHA256SUMS) causes planner.py
+        # to classify rust-package artifacts and their composite images as
+        # unclassified even when the component input fingerprint is identical.
+        source = self.repo.change("nix/SHA256SUMS", "checksum-update\n")
+        with self.assertRaisesRegex(verifier.AliasRefused, r"daemon unclassified"):
+            verifier._verify_via_planner(
+                self.repo.root, source, self.repo.base, "daemon", "daemon_image"
+            )
+        status, output = self.main(source, self.repo.base, "daemon")
+        self.assertEqual(status, 0, output)
+        self.assertIn(f"has the daemon inputs of {self.repo.base}", output)
+
+    def test_planner_error_with_matching_component_fingerprint_is_accepted(self) -> None:
+        source = self.repo.change("apps/dashboard/README.md", "unrelated to derp\n")
+        with mock.patch.object(
+            verifier.planner, "plan", side_effect=verifier.planner.PlannerError("simulated")
+        ):
+            status, output = self.main(source, self.repo.base, "derp")
+        self.assertEqual(status, 0, output)
+        self.assertIn(f"has the derp inputs of {self.repo.base}", output)
+
+    def test_unclassified_family_with_mismatched_component_fingerprint_is_refused(self) -> None:
+        source = self.repo.change(
+            "deployments/docker/derp.Dockerfile", "FROM scratch\nLABEL test=changed\n"
+        )
+        with mock.patch.object(
+            verifier.planner, "plan", side_effect=verifier.planner.PlannerError("simulated")
+        ):
+            status, output = self.main(source, self.repo.base, "derp")
+        self.assertEqual(status, 1, output)
+        self.assertIn("component fingerprints differ for derp", output)
+
+    def test_non_ancestor_with_identical_component_fingerprint_is_refused(self) -> None:
+        source = self.repo.change("apps/dashboard/README.md", "head\n")
+        tree = run(["git", "rev-parse", "HEAD^{tree}"], self.repo.root)
+        unrelated = run(["git", "commit-tree", tree, "-m", "identical tree side commit"], self.repo.root)
+        fp_source = verifier.component_fingerprint.compute_fingerprints(
+            self.repo.root, source, ["derp"]
+        )["derp"]
+        fp_unrelated = verifier.component_fingerprint.compute_fingerprints(
+            self.repo.root, unrelated, ["derp"]
+        )["derp"]
+        self.assertEqual(fp_source, fp_unrelated)
+        with mock.patch.object(
+            verifier.planner, "plan", side_effect=verifier.planner.PlannerError("simulated")
+        ):
+            status, output = self.main(source, unrelated, "derp")
+        self.assertEqual(status, 1, output)
+        self.assertIn("not a strict ancestor", output)
+
+    def test_descendant_with_identical_component_fingerprint_is_refused(self) -> None:
+        later = self.repo.change("apps/dashboard/README.md", "later\n")
+        with mock.patch.object(
+            verifier.planner, "plan", side_effect=verifier.planner.PlannerError("simulated")
+        ):
+            status, output = self.main(self.repo.base, later, "derp")
+        self.assertEqual(status, 1, output)
+        self.assertIn("not a strict ancestor", output)
+
+    def test_component_fingerprint_error_fails_closed(self) -> None:
+        source = self.repo.change("nix/SHA256SUMS", "checksum-update\n")
+        for exc in (
+            verifier.component_fingerprint.FingerprintError("cargo metadata unavailable"),
+            RuntimeError("unexpected failure"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                with mock.patch.object(
+                    verifier.component_fingerprint, "compute_fingerprints", side_effect=exc
+                ):
+                    status, output = self.main(source, self.repo.base, "daemon")
+                self.assertEqual(status, 1, output)
+                self.assertIn("component fingerprint computation failed", output)
+
+    def test_component_fingerprint_invalid_output_fails_closed(self) -> None:
+        source = self.repo.change("nix/SHA256SUMS", "checksum-update\n")
+        for bad_result in (
+            None,
+            [],
+            {},
+            {"daemon": ""},
+            {"daemon": "not-a-hex-digest"},
+            {"daemon": "A" * 64},
+            {"daemon": "a" * 63},
+        ):
+            with self.subTest(bad_result=bad_result):
+                with mock.patch.object(
+                    verifier.component_fingerprint,
+                    "compute_fingerprints",
+                    return_value=bad_result,
+                ):
+                    status, output = self.main(source, self.repo.base, "daemon")
+                self.assertEqual(status, 1, output)
+                self.assertIn("component fingerprint computation returned invalid", output)
+
+    def test_absent_origin_commit_fails_closed(self) -> None:
+        source = self.repo.change("apps/dashboard/README.md", "head\n")
+        absent = "1" * 40
+        status, output = self.main(source, absent, "derp")
+        self.assertEqual(status, 1, output)
+        self.assertIn("absent from Git history", output)
 
     def test_invalid_arguments_are_refused(self) -> None:
         source = self.repo.change("apps/dashboard/README.md", "head\n")
