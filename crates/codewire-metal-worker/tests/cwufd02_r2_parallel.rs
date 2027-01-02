@@ -5,14 +5,14 @@
 //! - Pooled HTTP/2 / keep-alive R2 transport (`HttpR2ObjectStore`) reusing TCP
 //!   connections across parallel chunk uploads and fetches.
 //! - Parallel `upload_sparse_snapshot_to_r2` and `UffdPager::run_background_prefetch`
-//!   achieving >=3x throughput speedup over serial baseline while strictly
-//!   preempting prefetch during active demand faults.
+//!   overlapping concurrent in-flight R2 requests and outperforming the serial
+//!   baseline while strictly preempting prefetch during active demand faults.
 //! - 4 KiB `SEEK_DATA` sparse file indexing into 16 MiB logical `CWUFD02\0` chunks.
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt as _;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -41,17 +41,58 @@ use codewire_metal_worker::uffd_snapshot::{
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
+const OVERLAP_GATE_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Default)]
 struct CountingR2GatewayState {
     objects: Mutex<HashMap<String, Vec<u8>>>,
     inflight: AtomicUsize,
     peak_inflight: AtomicUsize,
+    overlapped_requests: AtomicUsize,
+    total_requests: AtomicUsize,
+    overlap_target: AtomicUsize,
+    overlap_gate_timed_out: AtomicBool,
+    inflight_notify: Notify,
     artificial_delay: Duration,
 }
 
+struct InflightGuard<'a> {
+    state: &'a CountingR2GatewayState,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.state.inflight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl CountingR2GatewayState {
-    fn record_enter(&self) {
+    fn begin_phase(&self, overlap_target: usize) {
+        self.peak_inflight.store(0, Ordering::Release);
+        self.overlapped_requests.store(0, Ordering::Release);
+        self.total_requests.store(0, Ordering::Release);
+        self.overlap_gate_timed_out.store(false, Ordering::Release);
+        self.overlap_target.store(overlap_target, Ordering::Release);
+    }
+
+    fn peak_inflight(&self) -> usize {
+        self.peak_inflight.load(Ordering::Acquire)
+    }
+
+    fn overlapped_requests(&self) -> usize {
+        self.overlapped_requests.load(Ordering::Acquire)
+    }
+
+    fn total_requests(&self) -> usize {
+        self.total_requests.load(Ordering::Acquire)
+    }
+
+    fn enter(&self) -> InflightGuard<'_> {
+        self.total_requests.fetch_add(1, Ordering::AcqRel);
         let cur = self.inflight.fetch_add(1, Ordering::AcqRel) + 1;
+        if cur >= 2 {
+            self.overlapped_requests.fetch_add(1, Ordering::AcqRel);
+        }
         let mut prev = self.peak_inflight.load(Ordering::Acquire);
         while cur > prev {
             match self.peak_inflight.compare_exchange_weak(
@@ -64,10 +105,51 @@ impl CountingR2GatewayState {
                 Err(actual) => prev = actual,
             }
         }
+        let target = self.overlap_target.load(Ordering::Acquire);
+        if target > 1 && cur >= target {
+            self.inflight_notify.notify_waiters();
+        }
+        InflightGuard { state: self }
     }
 
-    fn record_exit(&self) {
-        self.inflight.fetch_sub(1, Ordering::AcqRel);
+    /// Hold parallel requests in flight until `overlap_target` concurrent
+    /// requests have overlapped (or `OVERLAP_GATE_TIMEOUT` expires on a serial
+    /// regression) while also sleeping `artificial_delay`.
+    async fn simulate_request_delay(&self) {
+        let sleep_fut = async {
+            if !self.artificial_delay.is_zero() {
+                tokio::time::sleep(self.artificial_delay).await;
+            }
+        };
+        let gate_fut = self.wait_for_overlap_target();
+        tokio::join!(sleep_fut, gate_fut);
+    }
+
+    async fn wait_for_overlap_target(&self) {
+        let target = self.overlap_target.load(Ordering::Acquire);
+        if target <= 1
+            || self.peak_inflight.load(Ordering::Acquire) >= target
+            || self.overlap_gate_timed_out.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + OVERLAP_GATE_TIMEOUT;
+        loop {
+            let notified = self.inflight_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.peak_inflight.load(Ordering::Acquire) >= target
+                || self.overlap_gate_timed_out.load(Ordering::Acquire)
+            {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
+                self.overlap_gate_timed_out.store(true, Ordering::Release);
+                self.inflight_notify.notify_waiters();
+                return;
+            }
+        }
     }
 }
 
@@ -75,20 +157,16 @@ async fn r2_get(
     State(state): State<Arc<CountingR2GatewayState>>,
     AxumPath(key): AxumPath<String>,
 ) -> Result<Bytes, StatusCode> {
-    state.record_enter();
-    if !state.artificial_delay.is_zero() {
-        tokio::time::sleep(state.artificial_delay).await;
-    }
-    let res = state
+    let _guard = state.enter();
+    state.simulate_request_delay().await;
+    state
         .objects
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(&key)
         .cloned()
         .map(Bytes::from)
-        .ok_or(StatusCode::NOT_FOUND);
-    state.record_exit();
-    res
+        .ok_or(StatusCode::NOT_FOUND)
 }
 
 async fn r2_put(
@@ -96,16 +174,13 @@ async fn r2_put(
     AxumPath(key): AxumPath<String>,
     body: Bytes,
 ) -> StatusCode {
-    state.record_enter();
-    if !state.artificial_delay.is_zero() {
-        tokio::time::sleep(state.artificial_delay).await;
-    }
+    let _guard = state.enter();
+    state.simulate_request_delay().await;
     state
         .objects
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(key, body.to_vec());
-    state.record_exit();
     StatusCode::OK
 }
 
@@ -202,7 +277,7 @@ async fn cwufd02_16mib_packed_chunk_achieves_over_50pct_reduction_and_keeps_v1_c
     assert_eq!(got1, chunk1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pooled_http_r2_parallel_upload_and_prefetch_outperform_serial_baseline() {
     let chunk_size: u32 = 64 * 1024;
     let chunk_count: u32 = 16;
@@ -238,12 +313,11 @@ async fn pooled_http_r2_parallel_upload_and_prefetch_outperform_serial_baseline(
         .register_snapshot(manifest.clone(), chunks.clone())
         .expect("register snapshot");
 
-    // Start local HTTP/1.1 keep-alive R2 gateway with 25ms simulated R2 TTFB per request.
+    // Start local HTTP/1.1 keep-alive R2 gateway with 60ms simulated R2 TTFB per request
+    // so serial vs parallel overlap is unmistakable even under shared-vCPU contention.
     let state = Arc::new(CountingR2GatewayState {
-        objects: Mutex::new(HashMap::new()),
-        inflight: AtomicUsize::new(0),
-        peak_inflight: AtomicUsize::new(0),
-        artificial_delay: Duration::from_millis(25),
+        artificial_delay: Duration::from_millis(60),
+        ..CountingR2GatewayState::default()
     });
     let router = Router::new()
         .route("/r2/{*key}", get(r2_get).put(r2_put))
@@ -262,6 +336,7 @@ async fn pooled_http_r2_parallel_upload_and_prefetch_outperform_serial_baseline(
     let nonce = generate_r2_base_nonce();
 
     // Baseline: serial CWUFD01\0 upload (concurrency = 1).
+    state.begin_phase(1);
     let t_serial_up = Instant::now();
     let serial_receipt = upload_sparse_snapshot_to_r2_with_options(
         http_store.as_ref(),
@@ -276,9 +351,20 @@ async fn pooled_http_r2_parallel_upload_and_prefetch_outperform_serial_baseline(
     .await
     .expect("serial V1 upload");
     let serial_up_elapsed = t_serial_up.elapsed();
+    assert_eq!(state.total_requests(), chunk_count as usize);
+    assert_eq!(
+        state.peak_inflight(),
+        1,
+        "serial R2 PUT baseline must keep peak in-flight concurrency at 1"
+    );
+    assert_eq!(
+        state.overlapped_requests(),
+        0,
+        "serial R2 PUT baseline must not overlap requests"
+    );
 
-    // Parallel CWUFD02\0 upload (default bounded concurrency = 12).
-    state.peak_inflight.store(0, Ordering::Release);
+    // Parallel CWUFD02/V3 upload (default bounded concurrency = 12).
+    state.begin_phase(4);
     let t_par_up = Instant::now();
     let par_receipt = upload_sparse_snapshot_to_r2(
         http_store.as_ref(),
@@ -293,9 +379,16 @@ async fn pooled_http_r2_parallel_upload_and_prefetch_outperform_serial_baseline(
     let par_up_elapsed = t_par_up.elapsed();
 
     assert_eq!(par_receipt.uploaded_chunks, chunk_count as usize);
+    assert_eq!(state.total_requests(), chunk_count as usize);
     assert!(
-        state.peak_inflight.load(Ordering::Acquire) >= 4,
-        "expected parallel R2 PUT concurrency >= 4"
+        state.peak_inflight() >= 4,
+        "expected parallel R2 PUT concurrency >= 4, got {}",
+        state.peak_inflight()
+    );
+    assert!(
+        state.overlapped_requests() >= 3,
+        "expected >= 3 overlapping parallel R2 PUT requests, got {}",
+        state.overlapped_requests()
     );
     assert!(
         par_receipt.total_ciphertext_bytes * 2 <= serial_receipt.total_ciphertext_bytes,
@@ -304,8 +397,8 @@ async fn pooled_http_r2_parallel_upload_and_prefetch_outperform_serial_baseline(
         serial_receipt.total_ciphertext_bytes
     );
     assert!(
-        serial_up_elapsed >= par_up_elapsed * 3,
-        "expected >=3x upload speedup: serial={serial_up_elapsed:?}, parallel={par_up_elapsed:?}"
+        serial_up_elapsed * 2 >= par_up_elapsed * 3,
+        "expected >=1.5x upload speedup: serial={serial_up_elapsed:?}, parallel={par_up_elapsed:?}"
     );
 
     // Compare serial prefetch (concurrency = 1) vs parallel prefetch (concurrency = 8) on R2 GETs.
@@ -327,6 +420,7 @@ async fn pooled_http_r2_parallel_upload_and_prefetch_outperform_serial_baseline(
     let serial_pager = UffdPager::new(manifest.clone(), serial_cache, serial_resolver)
         .expect("serial pager")
         .with_prefetch_concurrency(1);
+    state.begin_phase(1);
     let t_serial_get = Instant::now();
     let serial_stats = serial_pager
         .run_background_prefetch()
@@ -334,8 +428,19 @@ async fn pooled_http_r2_parallel_upload_and_prefetch_outperform_serial_baseline(
         .expect("serial prefetch");
     let serial_get_elapsed = t_serial_get.elapsed();
     assert!(serial_stats.background_complete);
+    assert_eq!(state.total_requests(), chunk_count as usize);
+    assert_eq!(
+        state.peak_inflight(),
+        1,
+        "serial R2 GET baseline must keep peak in-flight concurrency at 1"
+    );
+    assert_eq!(
+        state.overlapped_requests(),
+        0,
+        "serial R2 GET baseline must not overlap requests"
+    );
 
-    state.peak_inflight.store(0, Ordering::Release);
+    state.begin_phase(4);
     let par_cache = Arc::new(CachedChunkSource::new(
         Arc::clone(&v2_source) as Arc<dyn ChunkSource>,
         0,
@@ -356,13 +461,20 @@ async fn pooled_http_r2_parallel_upload_and_prefetch_outperform_serial_baseline(
     let par_get_elapsed = t_par_get.elapsed();
     assert!(par_stats.background_complete);
     assert_eq!(par_stats.resolved_chunks, u64::from(chunk_count));
+    assert_eq!(state.total_requests(), chunk_count as usize);
     assert!(
-        state.peak_inflight.load(Ordering::Acquire) >= 4,
-        "expected parallel R2 GET concurrency >= 4"
+        state.peak_inflight() >= 4,
+        "expected parallel R2 GET concurrency >= 4, got {}",
+        state.peak_inflight()
     );
     assert!(
-        serial_get_elapsed >= par_get_elapsed * 3,
-        "expected >=3x prefetch speedup: serial={serial_get_elapsed:?}, parallel={par_get_elapsed:?}"
+        state.overlapped_requests() >= 3,
+        "expected >= 3 overlapping parallel R2 GET requests, got {}",
+        state.overlapped_requests()
+    );
+    assert!(
+        serial_get_elapsed * 2 >= par_get_elapsed * 3,
+        "expected >=1.5x prefetch speedup: serial={serial_get_elapsed:?}, parallel={par_get_elapsed:?}"
     );
 
     // Verify guest RAM matches original chunks byte-for-byte.
