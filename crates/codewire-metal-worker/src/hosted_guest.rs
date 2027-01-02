@@ -2053,7 +2053,12 @@ fn is_golden_manifest_stale_for_workspace_disk(
 /// workspace image disk build mismatch or corrupt/unusable golden snapshot.
 fn is_stale_workspace_disk_or_golden_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    (lower.contains("image disk") && (lower.contains("was rebuilt") || lower.contains("unusable")))
+    (lower.contains("image disk")
+        && (lower.contains("was rebuilt")
+            || lower.contains("unusable")
+            || lower.contains("restores only onto the build it was taken on")
+            || (lower.contains("this vm checkpoint was taken ")
+                && lower.contains("and this boot names "))))
         || lower.contains("golden snapshot key does not match")
         || (lower.contains("golden snapshot")
             && (lower.contains("mismatch")

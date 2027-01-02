@@ -268,7 +268,7 @@ impl WorkspaceImageCache {
     ///
     /// Every entry whose `build_id` appears in `protected_build_ids` is
     /// strictly retained. When `has_unknown_live_workload_build_ids` is `true`
-    /// (for example a live adopted workload reported by an older holder without
+    /// (for example a live VM reported by an older holder without a valid
     /// `image_disk_build_id`), all published entries are retained fail-closed
     /// and only stale `.staging-*` directories are cleaned up.
     pub fn gc_unreferenced(
@@ -377,12 +377,17 @@ pub fn run_startup_workspace_image_cache_gc(
     }
     let mut has_unknown_live_workload_build_ids = false;
     for vm in inventory.vms {
-        if let Some(build_id) = vm.image_disk_build_id {
-            if valid_build_id(&build_id) {
+        match vm.image_disk_build_id {
+            Some(build_id) if valid_build_id(&build_id) => {
                 protected.insert(build_id);
             }
-        } else if vm.role == codewire_metal_holder::protocol::VmRole::Workload {
-            has_unknown_live_workload_build_ids = true;
+            Some(_) | None => {
+                // Claimed warm-pool customer workloads keep `VmRole::Standby`
+                // in `cw-metal-holder` (no promote RPC), so any live inventory
+                // VM missing or carrying an invalid `image_disk_build_id` must
+                // fail closed and retain all staged builds.
+                has_unknown_live_workload_build_ids = true;
+            }
         }
     }
     let report = cache.gc_unreferenced(
@@ -436,23 +441,52 @@ fn verify_sealed_entry(
     expected_config: &[u8],
     expected_index: Option<&[u8]>,
 ) -> Result<(), WorkerError> {
-    let dir_meta = fs::symlink_metadata(entry_dir).map_err(|err| {
-        WorkerError::Vmm(format!(
-            "stat staged workspace-image-cache dir {}: {err}",
-            entry_dir.display()
-        ))
-    })?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+    #[cfg(target_os = "linux")]
+    let dir_meta = {
+        let fd = crate::fs_guard::open_dir_no_follow(entry_dir).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "open staged workspace-image-cache dir {} without following symlinks: {err}",
+                entry_dir.display()
+            ))
+        })?;
+        let dir_file = File::from(fd);
+        dir_file.metadata().map_err(|err| {
+            WorkerError::Vmm(format!(
+                "fstat staged workspace-image-cache dir {}: {err}",
+                entry_dir.display()
+            ))
+        })?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let dir_meta = {
+        let meta = fs::symlink_metadata(entry_dir).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "stat staged workspace-image-cache dir {}: {err}",
+                entry_dir.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(WorkerError::Vmm(format!(
+                "refusing non-directory or symlink workspace-image-cache entry {}",
+                entry_dir.display()
+            )));
+        }
+        meta
+    };
+    let dir_mode = dir_meta.permissions().mode() & 0o7777;
+    if dir_mode != 0o555 {
         return Err(WorkerError::Vmm(format!(
-            "refusing non-directory or symlink workspace-image-cache entry {}",
-            entry_dir.display()
+            "refusing workspace-image-cache dir {} with unexpected mode {:04o}",
+            entry_dir.display(),
+            dir_mode
         )));
     }
-    if (dir_meta.permissions().mode() & 0o222) != 0 {
+    #[cfg(target_os = "linux")]
+    if !sealed_owner_is_valid(crate::fs_guard::is_effective_root(), dir_meta.uid()) {
         return Err(WorkerError::Vmm(format!(
-            "refusing writable workspace-image-cache dir {} (mode {:04o})",
+            "refusing non-root-owned workspace-image-cache dir {} (uid={})",
             entry_dir.display(),
-            dir_meta.permissions().mode() & 0o777
+            dir_meta.uid()
         )));
     }
 
@@ -546,12 +580,20 @@ fn verify_sealed_regular_file(path: &Path, expected_len: u64) -> Result<(), Work
     let meta = file
         .metadata()
         .map_err(|err| WorkerError::Vmm(format!("fstat staged file {}: {err}", path.display())))?;
-    let mode = meta.permissions().mode();
-    if (mode & 0o222) != 0 || (mode & 0o444) != 0o444 {
+    let mode = meta.permissions().mode() & 0o7777;
+    if mode != 0o444 {
         return Err(WorkerError::Vmm(format!(
             "staged file {} has unexpected mode {:04o}",
             path.display(),
-            mode & 0o777
+            mode
+        )));
+    }
+    #[cfg(target_os = "linux")]
+    if !sealed_owner_is_valid(crate::fs_guard::is_effective_root(), meta.uid()) {
+        return Err(WorkerError::Vmm(format!(
+            "staged file {} has non-root owner uid={}",
+            path.display(),
+            meta.uid()
         )));
     }
     if meta.len() != expected_len {
@@ -569,6 +611,11 @@ fn verify_sealed_regular_file(path: &Path, expected_len: u64) -> Result<(), Work
         )));
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn sealed_owner_is_valid(is_root: bool, uid: u32) -> bool {
+    !is_root || uid == 0
 }
 
 fn open_regular_ro(path: &Path, require_single_link: bool) -> Result<File, WorkerError> {

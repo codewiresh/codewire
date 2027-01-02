@@ -1792,3 +1792,61 @@ async fn cleanup_memory_convergence_standby_returns_false_and_quarantines_when_h
     );
     crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(&standby_engine_root);
 }
+
+#[test]
+fn is_stale_workspace_disk_or_golden_error_matches_restore_image_disk_errors() {
+    use codewire_local_vmm::image_disk::ImageDiskError;
+    use codewire_local_vmm::runner::{CheckpointImageDisk, RestoreImageDiskError};
+
+    let recorded = CheckpointImageDisk {
+        image_disk_id: "1".repeat(64),
+        build_id: "1039be2ce9089fa62c5b29edd8bd13a2".to_owned(),
+    };
+    let named = CheckpointImageDisk {
+        image_disk_id: "1".repeat(64),
+        build_id: "d0de14a6f7a963272d0896c23cefcd51".to_owned(),
+    };
+
+    let rebuilt = RestoreImageDiskError::Rebuilt {
+        recorded: recorded.clone(),
+        found: named.build_id.clone(),
+    };
+    let other = RestoreImageDiskError::Other {
+        recorded: recorded.clone(),
+        named: named.clone(),
+    };
+    let not_named = RestoreImageDiskError::NotNamed(recorded.clone());
+    let not_recorded = RestoreImageDiskError::NotRecorded(named.clone());
+    let build_mismatch = ImageDiskError::BuildMismatch {
+        image_disk_id: recorded.image_disk_id.clone(),
+        expected: recorded.build_id.clone(),
+        found: named.build_id.clone(),
+    };
+
+    for err_msg in [
+        rebuilt.to_string(),
+        format!("restore golden snapshot for vm-1: {rebuilt}"),
+        other.to_string(),
+        format!("StandbyFromGolden failed: {other}"),
+        not_named.to_string(),
+        not_recorded.to_string(),
+        build_mismatch.to_string(),
+    ] {
+        assert!(
+            super::is_stale_workspace_disk_or_golden_error(&err_msg),
+            "expected stale-error classifier to match: {err_msg}"
+        );
+    }
+
+    let lock_timeout = ImageDiskError::LockTimeout(recorded.image_disk_id).to_string();
+    for transient in [
+        lock_timeout.as_str(),
+        "timed out waiting for guest vsock ready",
+        "cloud-hypervisor API returned 500 Internal Server Error",
+    ] {
+        assert!(
+            !super::is_stale_workspace_disk_or_golden_error(transient),
+            "expected transient error not to trigger golden eviction: {transient}"
+        );
+    }
+}

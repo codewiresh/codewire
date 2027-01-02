@@ -688,3 +688,167 @@ fn workspace_image_cache_gc_fails_closed_when_live_workload_omits_build_id() {
     assert!(staged_v1.dir.exists());
     assert!(staged_v2.dir.exists());
 }
+
+#[test]
+fn workspace_image_cache_gc_fails_closed_when_claimed_standby_omits_or_corrupts_build_id() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_root = tmp.path().join("state");
+    let disk_id = image_disk_id("amd64", MANIFEST_SHA).expect("derive image_disk_id");
+
+    let src_v1 = tmp.path().join("src-v1");
+    let src_v2 = tmp.path().join("src-v2");
+    write_published_workspace_disk(&src_v1, &disk_id, BUILD_V1, 0x11);
+    write_published_workspace_disk(&src_v2, &disk_id, BUILD_V2, 0x22);
+
+    let cache = WorkspaceImageCache::new(&state_root);
+    let staged_v1 = cache
+        .stage_published(&src_v1, &disk_id, BUILD_V1)
+        .expect("stage v1");
+    let staged_v2 = cache
+        .stage_published(&src_v2, &disk_id, BUILD_V2)
+        .expect("stage v2");
+    let leftover_staging = cache.cache_root().join(".staging-abandoned-standby-test");
+    fs::create_dir_all(&leftover_staging).expect("create leftover staging dir");
+
+    // Claimed warm-pool customer workloads retain `VmRole::Standby` in
+    // `cw-metal-holder`. Against a legacy OnDelete holder omitting
+    // `image_disk_build_id`, startup GC must fail closed and preserve both
+    // staged build directories while still cleaning abandoned `.staging-*`.
+    let claimed_standby_none = AdoptInventoryResponse {
+        vms: vec![AdoptedVmEntry {
+            vm_id: "standby-claimed-customer-vm".to_owned(),
+            role: VmRole::Standby,
+            holder_vm_token: "tok-standby".to_owned(),
+            supervisor_pid: 23456,
+            supervisor_start_ticks: 2,
+            launcher_pid: None,
+            launcher_start_ticks: None,
+            ch_pid: Some(23457),
+            ch_start_ticks: Some(3),
+            uid: Some(200_001),
+            cgroup_path: None,
+            direct_udp_port: None,
+            has_vsock_api_fd: false,
+            has_log_fds: false,
+            runtime_artifact_sha256: Some(RUNTIME_SHA.to_owned()),
+            image_disk_build_id: None,
+            tearing_down: false,
+        }],
+    };
+    let report =
+        run_startup_workspace_image_cache_gc(Ok(claimed_standby_none), &cache, BUILD_V2, 0)
+            .expect("gc with Standby-role VM omitting build_id");
+    assert!(report.skipped_unknown_live_build_ids);
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.removed_staging, 1);
+    assert!(!leftover_staging.exists());
+    assert!(
+        staged_v1.dir.exists(),
+        "claimed Standby-role VM build dir must be preserved when holder omits image_disk_build_id"
+    );
+    assert!(staged_v2.dir.exists());
+
+    // An invalid (non-hex) `image_disk_build_id` on either `VmRole::Standby` or
+    // `VmRole::Workload` must also fail closed rather than silently evicting.
+    for role in [VmRole::Standby, VmRole::Workload] {
+        let invalid_build_inventory = AdoptInventoryResponse {
+            vms: vec![AdoptedVmEntry {
+                vm_id: format!("vm-invalid-build-{role:?}"),
+                role,
+                holder_vm_token: "tok-invalid".to_owned(),
+                supervisor_pid: 23458,
+                supervisor_start_ticks: 4,
+                launcher_pid: None,
+                launcher_start_ticks: None,
+                ch_pid: None,
+                ch_start_ticks: None,
+                uid: Some(200_002),
+                cgroup_path: None,
+                direct_udp_port: None,
+                has_vsock_api_fd: false,
+                has_log_fds: false,
+                runtime_artifact_sha256: Some(RUNTIME_SHA.to_owned()),
+                image_disk_build_id: Some("not-a-valid-build-id".to_owned()),
+                tearing_down: false,
+            }],
+        };
+        let invalid_report =
+            run_startup_workspace_image_cache_gc(Ok(invalid_build_inventory), &cache, BUILD_V2, 0)
+                .expect("gc with invalid build_id");
+        assert!(invalid_report.skipped_unknown_live_build_ids);
+        assert_eq!(invalid_report.removed, 0);
+        assert!(staged_v1.dir.exists());
+        assert!(staged_v2.dir.exists());
+    }
+}
+
+#[test]
+fn workspace_image_cache_verify_sealed_entry_enforces_0555_mode_and_no_symlink() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_root = tmp.path().join("state");
+    let disk_id = image_disk_id("amd64", MANIFEST_SHA).expect("derive image_disk_id");
+
+    let src_v2 = tmp.path().join("src-v2");
+    write_published_workspace_disk(&src_v2, &disk_id, BUILD_V2, 0x22);
+
+    let cache = WorkspaceImageCache::new(&state_root);
+    let staged_v2 = cache
+        .stage_published(&src_v2, &disk_id, BUILD_V2)
+        .expect("stage v2");
+    assert!(!staged_v2.reused_existing);
+
+    // Strip group/other read+traverse bits (`0500` instead of `0555`):
+    // in-place verification must fail, and re-staging from source must reject
+    // reuse and restore exact `0555` permissions.
+    fs::set_permissions(&staged_v2.dir, fs::Permissions::from_mode(0o500))
+        .expect("chmod entry dir to 0500");
+    assert!(
+        cache
+            .stage_published(&staged_v2.dir, &disk_id, BUILD_V2)
+            .is_err(),
+        "verify_sealed_entry must reject 0500 dir missing 0555 traverse bits"
+    );
+    let restaged = cache
+        .stage_published(&src_v2, &disk_id, BUILD_V2)
+        .expect("re-stage after 0500 dir rejection");
+    assert!(
+        !restaged.reused_existing,
+        "0500 dir must not be reused as a valid sealed entry"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&restaged.dir)
+            .expect("stat restaged dir")
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o555
+    );
+
+    // A symlink at the entry path must always be refused without following it.
+    let decoy_dir = tmp.path().join("decoy-v2");
+    write_published_workspace_disk(&decoy_dir, &disk_id, BUILD_V2, 0x22);
+    for file_name in ["image.raw", "record.json", "config.json"] {
+        fs::set_permissions(decoy_dir.join(file_name), fs::Permissions::from_mode(0o444))
+            .expect("chmod decoy file");
+    }
+    fs::set_permissions(&decoy_dir, fs::Permissions::from_mode(0o555)).expect("chmod decoy dir");
+
+    fs::set_permissions(&restaged.dir, fs::Permissions::from_mode(0o755))
+        .expect("make restaged dir writable for removal");
+    fs::remove_dir_all(&restaged.dir).expect("remove restaged dir");
+    std::os::unix::fs::symlink(&decoy_dir, &restaged.dir).expect("create symlink at entry_dir");
+
+    assert!(
+        cache.stage_published(&src_v2, &disk_id, BUILD_V2).is_err(),
+        "stage_published must refuse symlink at workspace-image-cache entry"
+    );
+    assert!(
+        cache
+            .stage_published(&restaged.dir, &disk_id, BUILD_V2)
+            .is_err(),
+        "verify_sealed_entry must refuse symlink via open_dir_no_follow"
+    );
+
+    fs::set_permissions(&decoy_dir, fs::Permissions::from_mode(0o755))
+        .expect("restore decoy dir perms for TempDir cleanup");
+}
