@@ -1,0 +1,32 @@
+# Local Kind Metal V2 overlay: 2-Pod `cw-metal-vmm-holder` + `cw-metal-worker`
+# plus orchestration holder-attestation RBAC and NetworkPolicy parity.
+#
+# Intended for fast local KVM lifecycle and 2-Pod contract verification via
+# `scripts/dev/kind/metal-v2-smoke.sh` before pushing to CI.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: default
+
+components:
+  - ../../metal-worker
+
+resources:
+  - local-auth-secret.yaml
+  - local-image-config.yaml
+  - metal-vmm-holder.yaml
+  - metal-v2-parity.yaml
+
+images:
+  - name: git.example.com/codewire/metal-worker
+    newName: codewire-metal-worker
+    newTag: local
+  - name: git.example.com/codewire/pod-runtime
+    newName: codewire-pod-runtime
+    newTag: local
+
+patches:
+  - path: metal-worker-patch.yaml
+    target:
+      kind: DaemonSet
+      name: cw-metal-worker

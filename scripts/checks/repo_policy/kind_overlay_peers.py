@@ -19,6 +19,7 @@ KIND_OVERLAYS = (
     "tests/e2e/kind",
     "deployments/k8s/overlays/local-kind",
     "deployments/k8s/overlays/local-kind-static",
+    "deployments/k8s/overlays/local-kind-metal-v2",
 )
 
 # The hosted base's edge, which no Kind cluster runs.

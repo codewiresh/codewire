@@ -1,0 +1,30 @@
+# Local Kind cluster configuration for Metal V2 KVM + 2-Pod holder/worker
+# testing (`scripts/dev/kind/metal-v2-smoke.sh`).
+#
+# Passes the host's /dev/kvm, /dev/net/tun, and /dev/vhost-vsock devices into
+# the Kind node so Cloud Hypervisor VMs boot with real KVM acceleration and
+# per-VM TAP/vsock networking locally. Uses no fixed hostPort mappings so
+# isolated scratch clusters never collide with other local Kind clusters.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+containerdConfigPatches:
+  - |-
+    [plugins."io.containerd.grpc.v1.cri"]
+      device_ownership_from_security_context = true
+featureGates:
+  ImageVolume: true
+nodes:
+  - role: control-plane
+    kubeadmConfigPatches:
+      - |
+        kind: InitConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "ingress-ready=true,codewire.sh/node-pool=sandbox,node.codewire.sh/purpose=sandbox-runtime,codewire.sh/runtime-pool=metal-v2"
+    extraMounts:
+      - hostPath: /dev/kvm
+        containerPath: /dev/kvm
+      - hostPath: /dev/net/tun
+        containerPath: /dev/net/tun
+      - hostPath: /dev/vhost-vsock
+        containerPath: /dev/vhost-vsock

@@ -1,0 +1,149 @@
+# Patch canonical `cw-metal-worker` DaemonSet for local Kind KVM 2-Pod mode:
+# - schedules on the single-node Kind control-plane labeled metal-v2
+# - connects to `cw-metal-vmm-holder` over shared `/var/lib/cw-metal-holder/holder.sock`
+# - shares `/var/lib/cw-metal-worker` hostPath with the holder
+# - mounts `/dev/kvm`, `/dev/net/tun`, and `/dev/vhost-vsock` directly
+# - stages full `pod-runtime` + `cw` binary and mounts local workspace disk at `/image`
+# - enables hosted-guest mode with a 1-slot warm standby pool for local standby-claim,
+#   stateful lifecycle (volumes, snapshot/fork, checkpoint/restore), and live adoption
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: cw-metal-worker
+spec:
+  template:
+    spec:
+      imagePullSecrets: []
+      affinity:
+        $patch: delete
+      initContainers:
+        - name: stage-runtime-artifacts
+          command:
+            - /bin/cp
+            - -a
+            - /usr/local/bin/cw
+            - /opt/codewire/runtime/.
+            - /runtime-artifacts/
+      containers:
+        - name: cw-metal-worker
+          env:
+            - name: CW_METAL_HOLDER_SOCKET
+              value: "/var/lib/cw-metal-holder/holder.sock"
+            - name: CW_METAL_GUEST_RUNTIME_ROOT
+              value: "/opt/codewire/runtime"
+            - name: CW_METAL_CW_BINARY
+              value: "/opt/codewire/runtime/cw"
+            - name: CW_METAL_WORKSPACE_IMAGE_DIR
+              value: "/image"
+            - name: CW_METAL_WORKSPACE_IMAGE
+              valueFrom:
+                configMapKeyRef:
+                  name: cw-metal-worker-local-image
+                  key: workspace_image
+            - name: CW_METAL_IMAGE_DISK_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: cw-metal-worker-local-image
+                  key: image_disk_id
+            - name: CW_METAL_IMAGE_DISK_BUILD_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: cw-metal-worker-local-image
+                  key: image_disk_build_id
+            - name: CW_METAL_PLATFORM_PEERS
+              value: "10.96.0.1:8087"
+            - name: CODEWIRE_WORKSPACE_BINDING_URL
+              value: "https://codewire-orchestration-workspace-binding.default.svc.cluster.local:8087"
+            - name: CODEWIRE_WORKSPACE_BINDING_ADDR
+              value: "10.96.0.1:8087"
+            - name: CODEWIRE_EGRESS_STREAM_ADDR
+              value: "10.96.0.1:8089"
+            - name: CODEWIRE_API_ADDR
+              value: "10.96.0.1:443"
+            - name: CODEWIRE_DERP_ADDR
+              value: "derp.local=10.96.0.1:8443"
+            - name: CODEWIRE_CLUSTER_DNS_IP
+              value: "10.96.0.10"
+            - name: CW_METAL_WARM_POOL_SHAPES
+              value: "1:1:1024:2"
+            - name: CW_METAL_KERNEL_PATH
+              value: "/opt/codewire/runtime/artifacts/kernel"
+            - name: CW_METAL_TOTAL_VCPUS
+              value: "8"
+            - name: CW_METAL_TOTAL_MEMORY_MIB
+              value: "32768"
+            - name: CW_METAL_MAX_VMS
+              value: "16"
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+              codewire.sh/kvm: null
+            limits:
+              cpu: "2"
+              memory: 2Gi
+              codewire.sh/kvm: null
+          volumeMounts:
+            - name: cgroup
+              mountPath: /sys/fs/cgroup
+              readOnly: false
+            - name: holder-socket
+              mountPath: /var/lib/cw-metal-holder
+            - name: runtime-artifacts
+              mountPath: /opt/codewire/runtime
+              readOnly: true
+            - mountPath: /opt/codewire/runtime/artifacts
+              $patch: delete
+            - name: image-disk
+              mountPath: /image
+              readOnly: true
+            - name: binding-roots
+              mountPath: /etc/codewire/binding-roots
+              readOnly: true
+            - name: dev-kvm
+              mountPath: /dev/kvm
+            - name: dev-net-tun
+              mountPath: /dev/net/tun
+            - name: dev-vhost-vsock
+              mountPath: /dev/vhost-vsock
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: state
+          emptyDir: null
+          hostPath:
+            path: /var/lib/cw-metal-worker
+            type: DirectoryOrCreate
+        - name: runtime-artifacts
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: image-disk
+          hostPath:
+            path: /var/lib/cw-metal-workspace-disk
+            type: DirectoryOrCreate
+        - name: binding-roots
+          configMap:
+            name: cw-metal-worker-binding-roots
+            items:
+              - key: ca.crt
+                path: ca.crt
+        - name: holder-socket
+          hostPath:
+            path: /var/lib/cw-metal-holder
+            type: DirectoryOrCreate
+        - name: dev-kvm
+          hostPath:
+            path: /dev/kvm
+            type: CharDevice
+        - name: dev-net-tun
+          hostPath:
+            path: /dev/net/tun
+            type: CharDevice
+        - name: dev-vhost-vsock
+          hostPath:
+            path: /dev/vhost-vsock
+            type: CharDevice
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi

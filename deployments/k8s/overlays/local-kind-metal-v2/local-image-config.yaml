@@ -1,0 +1,31 @@
+# Local Kind Metal V2 workspace image disk identifiers.
+# scripts/dev/kind/metal-v2-smoke.sh updates these values from the staged
+# workspace disk's record.json before rolling cw-metal-worker.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cw-metal-worker-local-image
+  namespace: default
+  labels:
+    app.kubernetes.io/name: cw-metal-worker
+    app.kubernetes.io/part-of: codewire
+    codewire.sh/runtime-pool: metal-v2
+data:
+  workspace_image: "codewire-workspace@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  image_disk_id: "0000000000000000000000000000000000000000000000000000000000000000"
+  image_disk_build_id: "00000000000000000000000000000000"
+---
+# Synthetic internal binding TLS root CA for local Kind smoke.
+# scripts/dev/kind/metal-v2-smoke.sh populates ca.crt with an ephemeral
+# self-signed certificate before rolling cw-metal-worker.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cw-metal-worker-binding-roots
+  namespace: default
+  labels:
+    app.kubernetes.io/name: cw-metal-worker
+    app.kubernetes.io/part-of: codewire
+    codewire.sh/runtime-pool: metal-v2
+data:
+  ca.crt: ""

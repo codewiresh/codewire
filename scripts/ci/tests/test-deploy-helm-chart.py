@@ -1418,7 +1418,12 @@ class ChartEquivalence(unittest.TestCase):
         component_dir = K8S / "metal-worker"
         base_kustomization = (K8S / "base" / "kustomization.yaml").read_text()
         self.assertNotIn("metal-worker", base_kustomization)
+        allowed_overlays = {
+            K8S / "overlays" / "local-kind-metal-v2" / "kustomization.yaml",
+        }
         for overlay in (K8S / "overlays").glob("**/kustomization.yaml"):
+            if overlay in allowed_overlays:
+                continue
             self.assertNotIn("metal-worker", overlay.read_text(), f"unexpected inclusion in {overlay}")
 
         with tempfile.TemporaryDirectory() as tmpdir:

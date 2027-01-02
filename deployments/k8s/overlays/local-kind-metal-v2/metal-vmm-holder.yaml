@@ -1,0 +1,163 @@
+# Local Kind `cw-metal-vmm-holder` DaemonSet matching the hosted 2-Pod
+# holder/worker contract (OnDelete updates, shared /var/lib/cw-metal-holder
+# socket and /var/lib/cw-metal-worker state, same cw-metal-worker SA with
+# automountServiceAccountToken: false).
+#
+# Uses `--allow-any-selinux` because Kind nodes run without Talos enforcing
+# SELinux `metal_worker_t`, while keeping `--required-uid 0` SO_PEERCRED
+# enforcement on `holder.sock`.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: cw-metal-vmm-holder
+  namespace: default
+  labels:
+    app.kubernetes.io/name: cw-metal-vmm-holder
+    app.kubernetes.io/part-of: codewire
+    codewire.sh/runtime-pool: metal-v2
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cw-metal-vmm-holder
+  updateStrategy:
+    type: OnDelete
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cw-metal-vmm-holder
+        app.kubernetes.io/part-of: codewire
+        codewire.sh/runtime-pool: metal-v2
+    spec:
+      terminationGracePeriodSeconds: 30
+      serviceAccountName: cw-metal-worker
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      nodeSelector:
+        codewire.sh/runtime-pool: metal-v2
+      tolerations:
+        - key: codewire.sh/runtime-pool
+          operator: Equal
+          value: metal-v2
+          effect: NoSchedule
+      initContainers:
+        - name: stage-runtime-artifacts
+          image: git.example.com/codewire/pod-runtime
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/cp
+            - -a
+            - /usr/local/bin/cw
+            - /opt/codewire/runtime/.
+            - /runtime-artifacts/
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: runtime-artifacts
+              mountPath: /runtime-artifacts
+      containers:
+        - name: cw-metal-vmm-holder
+          image: git.example.com/codewire/metal-worker
+          imagePullPolicy: IfNotPresent
+          command:
+            - /cw-metal-holder
+          args:
+            - --socket
+            - /var/lib/cw-metal-holder/holder.sock
+            - --cgroup-root
+            - /sys/fs/cgroup/cw-metal-worker.slice
+            - --required-uid
+            - "0"
+            - --allow-any-selinux
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - SETUID
+                - SETGID
+                - SETPCAP
+                - CHOWN
+                - DAC_OVERRIDE
+                - KILL
+                - NET_ADMIN
+                - SYS_ADMIN
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "4"
+              memory: 8Gi
+          volumeMounts:
+            - name: cgroup
+              mountPath: /sys/fs/cgroup
+            - name: holder-socket
+              mountPath: /var/lib/cw-metal-holder
+            - name: state
+              mountPath: /var/lib/cw-metal-worker
+            - name: runtime-artifacts
+              mountPath: /opt/codewire/runtime
+              readOnly: true
+            - name: dev-kvm
+              mountPath: /dev/kvm
+            - name: dev-net-tun
+              mountPath: /dev/net/tun
+            - name: dev-vhost-vsock
+              mountPath: /dev/vhost-vsock
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+        - name: holder-socket
+          hostPath:
+            path: /var/lib/cw-metal-holder
+            type: DirectoryOrCreate
+        - name: state
+          hostPath:
+            path: /var/lib/cw-metal-worker
+            type: DirectoryOrCreate
+        - name: runtime-artifacts
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: dev-kvm
+          hostPath:
+            path: /dev/kvm
+            type: CharDevice
+        - name: dev-net-tun
+          hostPath:
+            path: /dev/net/tun
+            type: CharDevice
+        - name: dev-vhost-vsock
+          hostPath:
+            path: /dev/vhost-vsock
+            type: CharDevice
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi

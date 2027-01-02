@@ -1,0 +1,203 @@
+# Orchestration RBAC and NetworkPolicy parity for 2-Pod Metal V2 on local Kind.
+#
+# Mirrors the hosted Dev/Production holder-attestation Role/RoleBinding and
+# worker/holder <-> egress/orchestration NetworkPolicies so local smokes catch
+# RBAC and policy regressions before CI.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: codewire-orchestration
+  namespace: default
+  labels:
+    app.kubernetes.io/component: orchestration
+    app.kubernetes.io/name: codewire
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: codewire-orchestration-metal-vmm-holder-attestation
+  namespace: default
+  labels:
+    app.kubernetes.io/component: orchestration
+    app.kubernetes.io/name: codewire
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: codewire-orchestration-metal-vmm-holder-attestation
+  namespace: default
+  labels:
+    app.kubernetes.io/component: orchestration
+    app.kubernetes.io/name: codewire
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: codewire-orchestration-metal-vmm-holder-attestation
+subjects:
+  - kind: ServiceAccount
+    name: codewire-orchestration
+    namespace: default
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cw-metal-vmm-holder-hosted-guest-egress
+  namespace: default
+  labels:
+    app.kubernetes.io/name: cw-metal-vmm-holder
+    app.kubernetes.io/part-of: codewire
+    codewire.sh/runtime-pool: metal-v2
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: cw-metal-vmm-holder
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: egress
+              app.kubernetes.io/name: codewire
+      ports:
+        - protocol: TCP
+          port: 8089
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: orchestration
+              app.kubernetes.io/name: codewire
+      ports:
+        - protocol: TCP
+          port: 8087
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: derp
+              app.kubernetes.io/name: codewire
+      ports:
+        - protocol: TCP
+          port: 8443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cw-metal-worker-hosted-guest-egress
+  namespace: default
+  labels:
+    app.kubernetes.io/name: cw-metal-worker
+    app.kubernetes.io/part-of: codewire
+    codewire.sh/runtime-pool: metal-v2
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: cw-metal-worker
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: egress
+              app.kubernetes.io/name: codewire
+      ports:
+        - protocol: TCP
+          port: 8089
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: orchestration
+              app.kubernetes.io/name: codewire
+      ports:
+        - protocol: TCP
+          port: 8087
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: derp
+              app.kubernetes.io/name: codewire
+      ports:
+        - protocol: TCP
+          port: 8443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: codewire-egress-metal-worker-ingress
+  namespace: default
+  labels:
+    app.kubernetes.io/component: egress
+    app.kubernetes.io/name: codewire
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: egress
+      app.kubernetes.io/name: codewire
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cw-metal-worker
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cw-metal-vmm-holder
+      ports:
+        - protocol: TCP
+          port: 8089
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: codewire-orchestration-metal-worker-binding-ingress
+  namespace: default
+  labels:
+    app.kubernetes.io/component: orchestration
+    app.kubernetes.io/name: codewire
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: orchestration
+      app.kubernetes.io/name: codewire
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cw-metal-worker
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cw-metal-vmm-holder
+      ports:
+        - protocol: TCP
+          port: 8087
