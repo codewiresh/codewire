@@ -537,6 +537,11 @@ async fn run_worker() -> anyhow::Result<()> {
             codewire_metal_worker::memory_budget::CW_METAL_MEMORY_OVERCOMMIT_RATIO_ENV
         ),
     };
+    let cpu_overcommit_ratio =
+        codewire_metal_worker::cpu_budget::CpuOvercommitRatio::from_env_lookup(|key| {
+            std::env::var(key)
+        })
+        .map_err(anyhow::Error::msg)?;
     let balloon_reclaimer_config =
         codewire_metal_worker::balloon_reclaimer::BalloonReclaimerConfig::from_env(
             memory_overcommit_ratio,
@@ -982,6 +987,7 @@ async fn run_worker() -> anyhow::Result<()> {
             .context("initialize cw-metal-worker VM manager")?
             .with_memory_headroom_mib(memory_headroom_mib)
             .with_memory_overcommit_ratio(memory_overcommit_ratio)
+            .with_cpu_overcommit_ratio(cpu_overcommit_ratio)
             .with_uid_reuse_cooldown(Duration::from_secs(uid_reuse_cooldown_secs))
             .context("configure per-VM UID reuse cooldown")?
             .with_cpu_burst_max_vcpus(cpu_burst_max_vcpus)
@@ -1371,6 +1377,10 @@ async fn run_worker() -> anyhow::Result<()> {
     tracing::info!(
         node = %capacity.node_name,
         max_vms = capacity.max_vms,
+        total_vcpus = capacity.total_vcpus,
+        schedulable_vcpus = capacity.effective_schedulable_vcpus(false, false),
+        cpu_overcommit_ratio = cpu_overcommit_ratio.as_f64(),
+        memory_overcommit_ratio = memory_overcommit_ratio.as_f64(),
         total_memory_mib = capacity.total_memory_mib,
         used_memory_mib = capacity.used_memory_mib,
         pagemap_verified = capacity.pagemap_verified,

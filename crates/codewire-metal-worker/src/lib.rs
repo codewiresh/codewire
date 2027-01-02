@@ -8,6 +8,7 @@ pub mod cgroup;
 pub mod ch_api;
 pub mod confidential;
 pub mod control_manifest;
+pub mod cpu_budget;
 pub mod credentials;
 pub mod direct_udp;
 pub mod disk_io;

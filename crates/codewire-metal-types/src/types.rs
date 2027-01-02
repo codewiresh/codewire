@@ -487,6 +487,15 @@ pub struct NodeCapacity {
     pub node_name: String,
     pub total_vcpus: u32,
     pub used_vcpus: u32,
+    /// Effective schedulable vCPU ceiling for shared-CPU (non-dedicated,
+    /// non-confidential) VMs after applying the worker's fail-closed
+    /// `CW_METAL_CPU_OVERCOMMIT_RATIO`.
+    ///
+    /// `None` on legacy workers or when CPU overcommit is `1.0x`. Reserved-CPU
+    /// (`dedicated_cpu`) and AMD SEV-SNP confidential VMs never exceed physical
+    /// `total_vcpus`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedulable_vcpus: Option<u32>,
     pub total_memory_mib: u32,
     pub used_memory_mib: u32,
     /// Effective schedulable memory ceiling (MiB) for standard (non-confidential)
@@ -561,6 +570,26 @@ pub struct NodeCapacity {
 }
 
 impl NodeCapacity {
+    /// Effective schedulable vCPU ceiling for placing a VM on this node.
+    ///
+    /// Reserved-CPU (`dedicated_cpu`) and AMD SEV-SNP confidential VMs are
+    /// strictly bounded to physical `total_vcpus` (`1.0x`), never oversubscribing
+    /// physical cores even when shared-CPU overcommit is enabled.
+    pub const fn effective_schedulable_vcpus(
+        &self,
+        dedicated_cpu: bool,
+        is_confidential: bool,
+    ) -> u32 {
+        if dedicated_cpu || is_confidential {
+            self.total_vcpus
+        } else {
+            match self.schedulable_vcpus {
+                Some(schedulable) => schedulable,
+                None => self.total_vcpus,
+            }
+        }
+    }
+
     /// Effective schedulable memory ceiling (MiB) for placing a VM on this node.
     ///
     /// AMD SEV-SNP confidential VMs pin 100% of guest RAM in hardware and never

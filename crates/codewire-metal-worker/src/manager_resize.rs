@@ -233,7 +233,7 @@ impl MetalVmManager {
 
         // Atomically reserve any positive vCPU / memory delta before mutating
         // cgroups or invoking Cloud Hypervisor.
-        self.reserve_compute_delta(old_resources, new_resources)?;
+        self.reserve_compute_delta(old_resources, new_resources, dedicated_cpu)?;
 
         // Run admission re-check against the prospective cgroup bounds before
         // touching the live VMM.
@@ -738,7 +738,12 @@ impl MetalVmManager {
         Ok(())
     }
 
-    fn reserve_compute_delta(&self, old: VmResources, new: VmResources) -> Result<(), WorkerError> {
+    fn reserve_compute_delta(
+        &self,
+        old: VmResources,
+        new: VmResources,
+        dedicated_cpu: bool,
+    ) -> Result<(), WorkerError> {
         let add_vcpus = new.vcpus.saturating_sub(old.vcpus);
         let old_footprint =
             crate::memory_budget::vm_proportional_memory_footprint_mib(old.memory_mib);
@@ -746,12 +751,28 @@ impl MetalVmManager {
             crate::memory_budget::vm_proportional_memory_footprint_mib(new.memory_mib);
         let add_mem = new_footprint.saturating_sub(old_footprint);
         if add_vcpus > 0 {
-            let prev = self.used_vcpus.fetch_add(add_vcpus, Ordering::AcqRel);
-            if prev.saturating_add(add_vcpus) > self.config.total_vcpus {
-                self.used_vcpus.fetch_sub(add_vcpus, Ordering::AcqRel);
+            if new.vcpus > self.config.total_vcpus {
                 return Err(WorkerError::CapacityExhausted(format!(
-                    "vCPU capacity ({}) exceeded on {}",
-                    self.config.total_vcpus, self.config.node_name
+                    "resized VM vCPU request ({}) exceeds physical vCPU capacity ({}) on {}",
+                    new.vcpus, self.config.total_vcpus, self.config.node_name
+                )));
+            }
+            let effective_cpu_ratio = self
+                .cpu_overcommit_ratio
+                .effective_for_workload(dedicated_cpu, false);
+            let vcpu_ceiling = effective_cpu_ratio.scale_vcpus(self.config.total_vcpus);
+            let vcpu_update =
+                self.used_vcpus
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        let next = cur.checked_add(add_vcpus)?;
+                        (next <= vcpu_ceiling).then_some(next)
+                    });
+            if vcpu_update.is_err() {
+                return Err(WorkerError::CapacityExhausted(format!(
+                    "vCPU capacity ({vcpu_ceiling}, physical {}, effective overcommit {:.2}x) exceeded on {}",
+                    self.config.total_vcpus,
+                    effective_cpu_ratio.as_f64(),
+                    self.config.node_name
                 )));
             }
         }

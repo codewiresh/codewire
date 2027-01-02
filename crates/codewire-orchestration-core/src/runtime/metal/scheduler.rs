@@ -159,6 +159,7 @@ impl MetalScheduler {
         resources: VmResources,
         image_ref: Option<&str>,
         nested_kvm: bool,
+        dedicated_cpu: bool,
         require_sev_snp: bool,
         tie_break_cursor: usize,
     ) -> Vec<String> {
@@ -183,6 +184,7 @@ impl MetalScheduler {
             resources,
             image_ref,
             nested_kvm,
+            dedicated_cpu,
             require_sev_snp,
             tie_break_cursor,
         );
@@ -198,6 +200,7 @@ impl MetalScheduler {
                 resources,
                 image_ref,
                 nested_kvm,
+                dedicated_cpu,
                 require_sev_snp,
                 tie_break_cursor,
             );
@@ -239,6 +242,7 @@ impl MetalScheduler {
         resources: VmResources,
         image_ref: Option<&str>,
         nested_kvm: bool,
+        dedicated_cpu: bool,
         require_sev_snp: bool,
     ) -> bool {
         if !self.endpoints.contains(node_name) {
@@ -252,6 +256,7 @@ impl MetalScheduler {
             resources,
             image_ref,
             nested_kvm,
+            dedicated_cpu,
             require_sev_snp,
             0,
         )
@@ -567,6 +572,7 @@ impl MetalScheduler {
         resources: VmResources,
         image_ref: Option<&str>,
         nested_kvm: bool,
+        dedicated_cpu: bool,
         require_sev_snp: bool,
         tie_break_cursor: usize,
     ) -> Vec<String> {
@@ -602,7 +608,8 @@ impl MetalScheduler {
                 .saturating_add(snapshot.reserved_memory_mib);
             let active_vms = cap.active_vms.saturating_add(snapshot.reserved_vms);
 
-            let free_vcpus = cap.total_vcpus.saturating_sub(used_vcpus);
+            let vcpu_ceiling = cap.effective_schedulable_vcpus(dedicated_cpu, require_sev_snp);
+            let free_vcpus = vcpu_ceiling.saturating_sub(used_vcpus);
             let memory_ceiling_mib = cap.effective_schedulable_memory_mib(require_sev_snp);
             let free_memory_mib = memory_ceiling_mib.saturating_sub(used_memory_mib);
             let free_vm_slots = cap.max_vms.saturating_sub(active_vms);
@@ -632,7 +639,8 @@ impl MetalScheduler {
                 }
             };
 
-            if free_vcpus < resources.vcpus
+            if resources.vcpus > cap.total_vcpus
+                || free_vcpus < resources.vcpus
                 || required_memory_mib > cap.total_memory_mib
                 || effective_free_memory_mib < required_memory_mib
                 || free_vm_slots == 0
@@ -653,8 +661,12 @@ impl MetalScheduler {
                 );
             let bounded_org_vms = org_active_vms.min(ORG_SPREAD_BOUND_PER_NODE);
             let org_spread_rank = ORG_SPREAD_BOUND_PER_NODE.saturating_sub(bounded_org_vms);
-            let headroom_bps =
-                headroom_score_bps(cap, free_vcpus, free_memory_mib, memory_ceiling_mib);
+            let headroom_bps = headroom_score_bps(
+                free_vcpus,
+                vcpu_ceiling,
+                free_memory_mib,
+                memory_ceiling_mib,
+            );
             let bin_pack_small = resources.memory_mib <= SMALL_SHAPE_BIN_PACK_MAX_MEMORY_MIB;
             let (fit_score_bps, fit_memory_rank, fit_vcpu_rank) = if bin_pack_small {
                 (
@@ -843,13 +855,13 @@ async fn fetch_node_capacity(
 }
 
 fn headroom_score_bps(
-    cap: &NodeCapacity,
     free_vcpus: u32,
+    vcpu_ceiling: u32,
     free_memory_mib: u32,
     memory_ceiling_mib: u32,
 ) -> u64 {
     let total_mem = u64::from(memory_ceiling_mib.max(1));
-    let total_vcpu = u64::from(cap.total_vcpus.max(1));
+    let total_vcpu = u64::from(vcpu_ceiling.max(1));
     let mem_bps = (u64::from(free_memory_mib).saturating_mul(10_000) / total_mem).min(10_000);
     let vcpu_bps = (u64::from(free_vcpus).saturating_mul(10_000) / total_vcpu).min(10_000);
     // Weight RAM headroom slightly higher than vCPU since memory is typically
@@ -953,6 +965,7 @@ impl MetalDriver {
                 req.resources,
                 req.image_ref.as_deref(),
                 req.nested_kvm,
+                req.dedicated_cpu,
                 require_sev_snp,
                 cursor,
             )

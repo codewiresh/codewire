@@ -29,6 +29,7 @@ fn sample_capacity(node_name: &str) -> NodeCapacity {
         node_name: node_name.to_owned(),
         total_vcpus: 64,
         used_vcpus: 0,
+        schedulable_vcpus: None,
         total_memory_mib: 65_536,
         used_memory_mib: 512,
         schedulable_memory_mib: None,

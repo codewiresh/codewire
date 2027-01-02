@@ -1460,6 +1460,7 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
             node_name: "metal-vk-a".into(),
             total_vcpus: 32,
             used_vcpus: 16,
+            schedulable_vcpus: None,
             total_memory_mib: 65_536,
             used_memory_mib: 32_768,
             schedulable_memory_mib: None,
@@ -1488,6 +1489,7 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
             node_name: "metal-vk-b".into(),
             total_vcpus: 32,
             used_vcpus: 2,
+            schedulable_vcpus: None,
             total_memory_mib: 65_536,
             used_memory_mib: 4_096,
             schedulable_memory_mib: None,
@@ -1549,7 +1551,9 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
         Some(Arc::clone(&valkey)),
     );
     let ranked1 = replica1
-        .rank_candidates(&client, &config, "org-1", resources, None, false, false, 0)
+        .rank_candidates(
+            &client, &config, "org-1", resources, None, false, false, false, 0,
+        )
         .await;
     assert_eq!(
         ranked1,
@@ -1575,7 +1579,9 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
         Some(Arc::clone(&valkey)),
     );
     let ranked2 = replica2
-        .rank_candidates(&client, &config, "org-1", resources, None, false, false, 0)
+        .rank_candidates(
+            &client, &config, "org-1", resources, None, false, false, false, 0,
+        )
         .await;
     assert_eq!(ranked2, vec!["metal-vk-b", "metal-vk-a"]);
     assert_eq!(
@@ -1625,7 +1631,9 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
         Some(down_valkey),
     );
     let ranked3 = replica3
-        .rank_candidates(&client, &config, "org-1", resources, None, false, false, 0)
+        .rank_candidates(
+            &client, &config, "org-1", resources, None, false, false, false, 0,
+        )
         .await;
     assert_eq!(ranked3, vec!["metal-vk-b", "metal-vk-a"]);
     assert_eq!(hits_a.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -1649,6 +1657,7 @@ fn mock_node_capacity(
         node_name: node_name.to_owned(),
         total_vcpus,
         used_vcpus,
+        schedulable_vcpus: None,
         total_memory_mib,
         used_memory_mib,
         schedulable_memory_mib: None,
@@ -1749,6 +1758,7 @@ async fn per_node_freshness_does_not_repoll_fresh_node_when_peer_is_stale() {
             None,
             false,
             false,
+            false,
             0,
         )
         .await;
@@ -1839,7 +1849,9 @@ async fn refresh_preserves_in_flight_reservations_without_zeroing_deltas() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     let client = reqwest::Client::new();
     let ranked = sched
-        .rank_candidates(&client, &config, "org-2", big_res, None, false, false, 0)
+        .rank_candidates(
+            &client, &config, "org-2", big_res, None, false, false, false, 0,
+        )
         .await;
     // Because node-a's 8 GiB in-flight reservation MUST be preserved across the
     // refresh (6 GiB used + 8 GiB reserved = 14 GiB used -> only 2 GiB free),
@@ -1852,7 +1864,9 @@ async fn refresh_preserves_in_flight_reservations_without_zeroing_deltas() {
 
     sched.release_reservation(receipt);
     let ranked_after_release = sched
-        .rank_candidates(&client, &config, "org-2", big_res, None, false, false, 0)
+        .rank_candidates(
+            &client, &config, "org-2", big_res, None, false, false, false, 0,
+        )
         .await;
     assert_eq!(
         ranked_after_release,
@@ -1927,6 +1941,7 @@ async fn hybrid_bin_packing_packs_small_shapes_and_preserves_large_shape_headroo
                 None,
                 false,
                 false,
+                false,
                 0,
             )
             .await;
@@ -1950,6 +1965,7 @@ async fn hybrid_bin_packing_packs_small_shapes_and_preserves_large_shape_headroo
                     disk_gib: 20,
                 },
                 None,
+                false,
                 false,
                 false,
                 0,
@@ -2034,6 +2050,7 @@ async fn bounded_org_spread_rank_saturates_after_four_vms_per_node_into_bin_pack
             None,
             false,
             false,
+            false,
             0,
         )
         .await;
@@ -2068,6 +2085,7 @@ async fn bounded_org_spread_rank_saturates_after_four_vms_per_node_into_bin_pack
                 disk_gib: 10,
             },
             None,
+            false,
             false,
             false,
             0,
@@ -2150,6 +2168,7 @@ async fn scheduler_respects_overcommit_spillover_sev_snp_clamp_and_proportional_
                 standard_8g,
                 None,
                 false,
+                false,
                 false
             )
             .await,
@@ -2164,6 +2183,7 @@ async fn scheduler_respects_overcommit_spillover_sev_snp_clamp_and_proportional_
                 "org-1",
                 standard_8g,
                 None,
+                false,
                 false,
                 false
             )
@@ -2182,6 +2202,7 @@ async fn scheduler_respects_overcommit_spillover_sev_snp_clamp_and_proportional_
                 "org-1",
                 standard_8g,
                 None,
+                false,
                 false,
                 true
             )
@@ -2203,6 +2224,7 @@ async fn scheduler_respects_overcommit_spillover_sev_snp_clamp_and_proportional_
             "org-1",
             standard_8g,
             None,
+            false,
             false,
             false,
             0,
@@ -2252,6 +2274,7 @@ async fn scheduler_respects_overcommit_spillover_sev_snp_clamp_and_proportional_
                 vm_32g,
                 None,
                 false,
+                false,
                 false
             )
             .await,
@@ -2266,6 +2289,7 @@ async fn scheduler_respects_overcommit_spillover_sev_snp_clamp_and_proportional_
                 "org-1",
                 vm_32g,
                 None,
+                false,
                 false,
                 false
             )
@@ -2336,7 +2360,9 @@ async fn scheduler_routes_around_disk_pressured_nodes_and_matches_grow_on_demand
 
     // Disk-pressured node is excluded; scheduler routes exclusively to healthy node.
     let ranked = sched
-        .rank_candidates(&client, &config, "org-1", req_120g, None, false, false, 0)
+        .rank_candidates(
+            &client, &config, "org-1", req_120g, None, false, false, false, 0,
+        )
         .await;
     assert_eq!(ranked, vec!["node-healthy"]);
     assert!(
@@ -2348,6 +2374,7 @@ async fn scheduler_routes_around_disk_pressured_nodes_and_matches_grow_on_demand
                 "org-1",
                 req_120g,
                 None,
+                false,
                 false,
                 false
             )
@@ -2368,8 +2395,115 @@ async fn scheduler_routes_around_disk_pressured_nodes_and_matches_grow_on_demand
                 req_120g,
                 None,
                 false,
+                false,
                 false
             )
             .await
+    );
+}
+
+#[tokio::test]
+async fn scheduler_routes_shared_vms_past_physical_vcpus_and_clamps_reserved_and_confidential() {
+    let config = MetalDriverConfig {
+        endpoints: vec![
+            MetalWorkerEndpoint {
+                node_name: "fra-3".into(),
+                base_url: "http://127.0.0.1:1".into(),
+            },
+            MetalWorkerEndpoint {
+                node_name: "fra-4".into(),
+                base_url: "http://127.0.0.1:2".into(),
+            },
+        ],
+        discovery: None,
+        auth_token: "tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-1").unwrap(),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    };
+    let client = reqwest::Client::new();
+    let registry = Arc::new(EndpointRegistry::new(config.endpoints.clone(), false).unwrap());
+    let sched = scheduler::MetalScheduler::with_valkey(registry, Duration::from_secs(60), None);
+
+    // fra-3 has 116 physical vCPUs with 4.0x shared CPU overcommit (464 schedulable)
+    // and already has 200 vCPUs allocated (> 116 physical).
+    // fra-4 has 116 physical vCPUs at default 1.0x (schedulable_vcpus = None) and is full at 116.
+    let mut cap_fra3 = mock_node_capacity("fra-3", 116, 200, 524_288, 65_536, 100, BTreeMap::new());
+    cap_fra3.schedulable_vcpus = Some(464);
+    cap_fra3.max_vms = 512;
+    cap_fra3.sev_snp_capable = true;
+
+    let mut cap_fra4 = mock_node_capacity("fra-4", 116, 116, 524_288, 65_536, 58, BTreeMap::new());
+    cap_fra4.max_vms = 512;
+    cap_fra4.sev_snp_capable = true;
+
+    sched.apply_pushed_capacity("fra-3", cap_fra3.clone());
+    sched.apply_pushed_capacity("fra-4", cap_fra4.clone());
+
+    let vm_4v = VmResources {
+        vcpus: 4,
+        memory_mib: 4_096,
+        disk_gib: 20,
+    };
+
+    // Shared-CPU VM routes to fra-3 even though used_vcpus (200) > total_vcpus (116).
+    let ranked_shared = sched
+        .rank_candidates(
+            &client, &config, "org-1", vm_4v, None, false, false, false, 0,
+        )
+        .await;
+    assert_eq!(ranked_shared, vec!["fra-3"]);
+    assert!(
+        sched
+            .is_node_eligible(
+                &client, &config, "fra-3", "org-1", vm_4v, None, false, false, false
+            )
+            .await
+    );
+    assert!(
+        !sched
+            .is_node_eligible(
+                &client, &config, "fra-4", "org-1", vm_4v, None, false, false, false
+            )
+            .await
+    );
+
+    // Reserved-CPU (dedicated_cpu = true) and confidential SEV-SNP VMs clamp strictly
+    // to physical total_vcpus (116) and must NOT be eligible on fra-3 (used = 200).
+    assert!(
+        !sched
+            .is_node_eligible(
+                &client, &config, "fra-3", "org-1", vm_4v, None, false, true, false
+            )
+            .await,
+        "reserved-CPU VM must clamp to 1.0x physical vCPUs"
+    );
+    assert!(
+        !sched
+            .is_node_eligible(
+                &client, &config, "fra-3", "org-1", vm_4v, None, false, false, true
+            )
+            .await,
+        "confidential SEV-SNP VM must clamp to 1.0x physical vCPUs"
+    );
+
+    // A single shared VM requesting > physical total_vcpus (120 > 116) is rejected.
+    let too_wide = VmResources {
+        vcpus: 120,
+        memory_mib: 4_096,
+        disk_gib: 20,
+    };
+    assert!(
+        !sched
+            .is_node_eligible(
+                &client, &config, "fra-3", "org-1", too_wide, None, false, false, false
+            )
+            .await,
+        "single VM must never exceed physical total_vcpus"
     );
 }

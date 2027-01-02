@@ -344,6 +344,7 @@ fn metal_capacities_to_peer_nodes_excludes_source_cordoned_and_full_workers() {
             node_name: name.to_owned(),
             total_vcpus: 32,
             used_vcpus,
+            schedulable_vcpus: None,
             total_memory_mib: 65_536,
             used_memory_mib: used_mem,
             schedulable_memory_mib: None,

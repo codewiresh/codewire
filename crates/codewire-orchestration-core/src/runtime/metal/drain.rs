@@ -63,6 +63,7 @@ impl PeerHeadroom {
     fn from_capacity(cap: &NodeCapacity) -> Self {
         // Idle warm-pool standbys are evictable on demand, matching scheduler.rs
         // so migratable VMs are not stranded when peers hold evictable standbys.
+        let vcpu_ceiling = cap.effective_schedulable_vcpus(false, false);
         let memory_ceiling_mib = cap.effective_schedulable_memory_mib(false);
         let free_memory_mib = if memory_ceiling_mib == 0 {
             0
@@ -73,7 +74,7 @@ impl PeerHeadroom {
         };
         Self {
             node_name: cap.node_name.clone(),
-            free_vcpus: cap.total_vcpus.saturating_sub(cap.used_vcpus),
+            free_vcpus: vcpu_ceiling.saturating_sub(cap.used_vcpus),
             free_memory_mib,
             free_vm_slots: cap.max_vms.saturating_sub(cap.active_vms),
         }
@@ -325,6 +326,7 @@ mod tests {
             node_name: node_name.to_owned(),
             total_vcpus: 64,
             used_vcpus: 0,
+            schedulable_vcpus: None,
             total_memory_mib: 65_536,
             used_memory_mib: 65_536_u32.saturating_sub(free_mem),
             schedulable_memory_mib: None,

@@ -21,6 +21,7 @@ use crate::cgroup::{CgroupHandle, CgroupManager};
 use crate::confidential::{
     ConfidentialLaunchSpec, ConfidentialVmmSpec, stage_init_data_disk, validate_sev_snp_resources,
 };
+use crate::cpu_budget::CpuOvercommitRatio;
 use crate::credentials::{ScopedVmCredentials, chown_if_root};
 use crate::epoch_watermark::{
     DEFAULT_EPOCH_WATERMARK_TTL_SECS, DEFAULT_MAX_EPOCH_WATERMARKS, EpochWatermarkMap,
@@ -1003,6 +1004,9 @@ pub struct MetalVmManager {
     /// Fail-closed memory overcommit ratio for standard VMs (strictly clamped
     /// to `1.0` for AMD SEV-SNP confidential VMs and under RSS/PSI pressure).
     pub(crate) overcommit_ratio: MemoryOvercommitRatio,
+    /// Fail-closed CPU overcommit ratio for shared-CPU VMs (strictly clamped
+    /// to `1.0` for reserved-CPU and AMD SEV-SNP confidential VMs).
+    pub(crate) cpu_overcommit_ratio: CpuOvercommitRatio,
     pub(crate) active_vms: Arc<AtomicU32>,
     pub(crate) used_vcpus: Arc<AtomicU32>,
     pub(crate) used_memory_mib: Arc<AtomicU32>,
@@ -1217,6 +1221,7 @@ impl MetalVmManager {
             worker_memory_headroom_mib: DEFAULT_WORKER_MEMORY_HEADROOM_MIB,
             per_vm_memory_overhead_mib: PER_VM_MEMORY_OVERHEAD_MIB,
             overcommit_ratio: MemoryOvercommitRatio::ONE,
+            cpu_overcommit_ratio: CpuOvercommitRatio::ONE,
             active_vms: Arc::new(AtomicU32::new(0)),
             used_vcpus: Arc::new(AtomicU32::new(0)),
             used_memory_mib,
@@ -1868,6 +1873,14 @@ impl MetalVmManager {
         self
     }
 
+    /// Configure fail-closed shared-CPU overcommit ratio
+    /// (`CW_METAL_CPU_OVERCOMMIT_RATIO`). Reserved-CPU (`dedicated_cpu`) and
+    /// AMD SEV-SNP confidential VMs are always clamped to `1.0x`.
+    pub fn with_cpu_overcommit_ratio(mut self, ratio: CpuOvercommitRatio) -> Self {
+        self.cpu_overcommit_ratio = ratio;
+        self
+    }
+
     /// Dynamically refresh `effective_total_memory_mib` from the enclosing
     /// cgroup v2 `memory.max` / `/proc/meminfo` ceiling.
     pub fn refresh_effective_total_memory_mib(&self) -> u32 {
@@ -2372,10 +2385,17 @@ impl MetalVmManager {
         &self,
         vcpus: u32,
         memory_mib: u32,
+        dedicated_cpu: bool,
         is_confidential: bool,
     ) -> Result<(), WorkerError> {
-        self.reserve_compute_with_warm_credit(vcpus, memory_mib, is_confidential, None)
-            .map(|_| ())
+        self.reserve_compute_with_warm_credit(
+            vcpus,
+            memory_mib,
+            dedicated_cpu,
+            is_confidential,
+            None,
+        )
+        .map(|_| ())
     }
 
     pub(crate) fn try_acquire_warm_standby_credit(
@@ -2442,15 +2462,32 @@ impl MetalVmManager {
         &self,
         vcpus: u32,
         memory_mib: u32,
+        dedicated_cpu: bool,
         is_confidential: bool,
         warm_credit_key: Option<WarmStandbyCreditKey>,
     ) -> Result<Option<(WarmStandbyCreditKey, u32)>, WorkerError> {
-        let prev_vcpus = self.used_vcpus.fetch_add(vcpus, Ordering::AcqRel);
-        if prev_vcpus.saturating_add(vcpus) > self.config.total_vcpus {
-            self.used_vcpus.fetch_sub(vcpus, Ordering::AcqRel);
+        if vcpus > self.config.total_vcpus {
             return Err(WorkerError::CapacityExhausted(format!(
-                "vCPU capacity ({}) exceeded on {}",
+                "single VM vCPU request ({vcpus}) exceeds physical vCPU capacity ({}) on {}",
                 self.config.total_vcpus, self.config.node_name
+            )));
+        }
+        let effective_cpu_ratio = self
+            .cpu_overcommit_ratio
+            .effective_for_workload(dedicated_cpu, is_confidential);
+        let vcpu_ceiling = effective_cpu_ratio.scale_vcpus(self.config.total_vcpus);
+        let vcpu_update = self
+            .used_vcpus
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next = cur.checked_add(vcpus)?;
+                (next <= vcpu_ceiling).then_some(next)
+            });
+        if vcpu_update.is_err() {
+            return Err(WorkerError::CapacityExhausted(format!(
+                "vCPU capacity ({vcpu_ceiling}, physical {}, effective overcommit {:.2}x) exceeded on {}",
+                self.config.total_vcpus,
+                effective_cpu_ratio.as_f64(),
+                self.config.node_name
             )));
         }
         let effective_total_mib = self.refresh_effective_total_memory_mib();
@@ -2582,6 +2619,7 @@ impl MetalVmManager {
         &self,
         vcpus: u32,
         memory_mib: u32,
+        dedicated_cpu: bool,
         is_confidential: bool,
         warm_credit_key: Option<WarmStandbyCreditKey>,
     ) -> Result<Option<(WarmStandbyCreditKey, u32)>, WorkerError> {
@@ -2596,6 +2634,7 @@ impl MetalVmManager {
         match self.reserve_compute_with_warm_credit(
             vcpus,
             memory_mib,
+            dedicated_cpu,
             is_confidential,
             warm_credit_key,
         ) {
@@ -2857,6 +2896,7 @@ impl MetalVmManager {
         let warm_credit = self.reserve_capacity_with_warm_credit(
             req.resources.vcpus,
             req.resources.memory_mib,
+            req.dedicated_cpu,
             req.confidential.is_some(),
             warm_credit_key,
         )?;
@@ -3569,6 +3609,7 @@ impl MetalVmManager {
             self.reserve_compute(
                 vm.record.resources.vcpus,
                 vm.record.resources.memory_mib,
+                vm.dedicated_cpu,
                 vm.confidential.is_some(),
             )?;
             let snapshot_dir = match &vm.launch_mode {
@@ -5167,10 +5208,15 @@ impl MetalVmManager {
         let nvme_available_bytes = disk_pressure
             .and_then(|snap| snap.stats)
             .map(|stats| stats.available_bytes);
+        let schedulable_vcpus = self.cpu_overcommit_ratio.is_overcommitted().then(|| {
+            self.cpu_overcommit_ratio
+                .scale_vcpus(self.config.total_vcpus)
+        });
         NodeCapacity {
             node_name: self.config.node_name.clone(),
             total_vcpus: self.config.total_vcpus,
             used_vcpus: self.used_vcpus.load(Ordering::Acquire),
+            schedulable_vcpus,
             total_memory_mib: effective_total_mib,
             used_memory_mib,
             schedulable_memory_mib,

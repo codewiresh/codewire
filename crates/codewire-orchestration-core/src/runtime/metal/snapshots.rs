@@ -862,6 +862,7 @@ impl MetalDriver {
                 None,
                 nested_kvm,
                 false,
+                false,
             )
             .await)
     }
@@ -901,6 +902,7 @@ impl MetalDriver {
                     req.resources,
                     req.image_ref.as_deref(),
                     req.nested_kvm,
+                    req.dedicated_cpu,
                     false,
                 )
                 .await
@@ -937,6 +939,7 @@ impl MetalDriver {
                         req.resources,
                         req.image_ref.as_deref(),
                         req.nested_kvm,
+                        req.dedicated_cpu,
                         false,
                         cursor,
                     )
