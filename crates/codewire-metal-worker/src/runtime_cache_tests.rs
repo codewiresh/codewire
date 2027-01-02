@@ -484,3 +484,94 @@ fn startup_runtime_cache_gc_fails_closed_when_inventory_or_manifests_fail() {
     assert!(bare_adopted.dir.is_dir());
     assert!(!bare_stale.dir.exists());
 }
+
+#[test]
+fn stage_runtime_root_preserves_empty_cw_runtimes_dirs_and_commits_them_to_digest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = RuntimeArtifactCache::new(tmp.path().join("state"));
+
+    // Source tree without empty dirs (simulating a pre-fix bundle on Dev hostPath).
+    let rt_without_empty = tmp.path().join("opt-runtime-no-empty");
+    fs::create_dir_all(rt_without_empty.join("artifacts")).unwrap();
+    fs::create_dir_all(rt_without_empty.join("cw-runtimes/catalogs/gen1")).unwrap();
+    let cw_bin = tmp.path().join("cw");
+    fs::write(&cw_bin, b"#!/bin/sh\necho cw\n").unwrap();
+    fs::set_permissions(&cw_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(rt_without_empty.join("artifacts/vmlinux"), b"kernel").unwrap();
+    fs::write(rt_without_empty.join("artifacts.lock"), b"{}").unwrap();
+    fs::write(rt_without_empty.join("cw-runtime.lock.json"), b"{}").unwrap();
+    fs::write(
+        rt_without_empty.join("cw-runtimes/baked-catalog.json"),
+        b"{}",
+    )
+    .unwrap();
+    fs::write(
+        rt_without_empty.join("cw-runtimes/catalogs/gen1/manifest.json"),
+        b"{}",
+    )
+    .unwrap();
+
+    // Source tree with the baked empty `cw-runtimes/{assets,staging}` dirs.
+    let rt_with_empty = tmp.path().join("opt-runtime-with-empty");
+    fs::create_dir_all(rt_with_empty.join("artifacts")).unwrap();
+    fs::create_dir_all(rt_with_empty.join("cw-runtimes/assets")).unwrap();
+    fs::create_dir_all(rt_with_empty.join("cw-runtimes/staging")).unwrap();
+    fs::create_dir_all(rt_with_empty.join("cw-runtimes/catalogs/gen1")).unwrap();
+    fs::write(rt_with_empty.join("artifacts/vmlinux"), b"kernel").unwrap();
+    fs::write(rt_with_empty.join("artifacts.lock"), b"{}").unwrap();
+    fs::write(rt_with_empty.join("cw-runtime.lock.json"), b"{}").unwrap();
+    fs::write(rt_with_empty.join("cw-runtimes/baked-catalog.json"), b"{}").unwrap();
+    fs::write(
+        rt_with_empty.join("cw-runtimes/catalogs/gen1/manifest.json"),
+        b"{}",
+    )
+    .unwrap();
+
+    let staged_without = cache
+        .stage_runtime_root(&rt_without_empty, Some(&cw_bin))
+        .unwrap();
+    let staged_with = cache
+        .stage_runtime_root(&rt_with_empty, Some(&cw_bin))
+        .unwrap();
+
+    // Empty dirs must affect the bundle digest so upgraded workers never reuse
+    // a pre-fix cached bundle missing `cw-runtimes/assets` and `cw-runtimes/staging`.
+    assert_ne!(staged_without.sha256, staged_with.sha256);
+    for empty_rel in ["cw-runtimes/assets", "cw-runtimes/staging"] {
+        let p = staged_with.dir.join(empty_rel);
+        assert!(p.is_dir(), "expected empty dir {} to exist", p.display());
+        assert_eq!(
+            fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o555,
+            "empty dir {} must be sealed 0555",
+            p.display()
+        );
+    }
+    assert_eq!(
+        cache.verify_bundle(&staged_with.sha256).unwrap().dir,
+        staged_with.dir
+    );
+    // Re-staging the already-staged bundle verifies cleanly and is idempotent.
+    assert_eq!(
+        cache
+            .stage_runtime_root(&staged_with.dir, Some(&staged_with.cw_binary))
+            .unwrap(),
+        staged_with
+    );
+
+    // Tampering by removing `cw-runtimes/assets` must fail `verify_bundle` closed.
+    let cw_runtimes_dir = staged_with.dir.join("cw-runtimes");
+    let assets_dir = cw_runtimes_dir.join("assets");
+    fs::set_permissions(&cw_runtimes_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&assets_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir(&assets_dir).unwrap();
+    fs::set_permissions(&cw_runtimes_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let err = cache
+        .verify_bundle(&staged_with.sha256)
+        .expect_err("removing an empty directory must fail SHA-256 verification");
+    assert!(
+        err.to_string().contains("SHA-256 verification failed"),
+        "unexpected error: {err}"
+    );
+}

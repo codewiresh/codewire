@@ -28,6 +28,10 @@ use sha2::{Digest as _, Sha256};
 
 use crate::error::WorkerError;
 
+#[path = "runtime_cache_tree.rs"]
+mod tree;
+use tree::{collect_bundle_tree, update_bundle_empty_dirs_digest, validate_empty_dirs};
+
 /// Subdirectory under `<state_root>` holding content-addressed runtime bundles.
 pub const RUNTIME_CACHE_DIR_NAME: &str = "runtime-cache";
 
@@ -480,7 +484,14 @@ impl RuntimeArtifactCache {
         }
 
         let mut entries = BTreeMap::new();
-        collect_source_files(source_runtime_root, Path::new(""), &mut entries)?;
+        let mut empty_dirs = BTreeSet::new();
+        collect_bundle_tree(
+            source_runtime_root,
+            Path::new(""),
+            false,
+            &mut entries,
+            &mut empty_dirs,
+        )?;
         if entries.is_empty() {
             return Err(WorkerError::InvalidRequest(format!(
                 "runtime artifact source directory {} contains no regular files",
@@ -506,7 +517,7 @@ impl RuntimeArtifactCache {
         };
 
         let pairs: Vec<(PathBuf, PathBuf)> = entries.into_iter().collect();
-        let staged = self.stage_files(&pairs)?;
+        let staged = self.stage_tree(&pairs, &empty_dirs)?;
         let cw_binary = staged.resolve(&cw_rel)?;
         Ok(StagedRuntimeRoot {
             sha256: staged.sha256,
@@ -515,7 +526,7 @@ impl RuntimeArtifactCache {
         })
     }
 
-    /// Stage all regular files from `source_dir` into
+    /// Stage all regular files and empty directories from `source_dir` into
     /// `<state_root>/runtime-cache/<sha256>/` atomically.
     ///
     /// Symlinks, FIFOs, sockets, device nodes, and hardlinked files (`nlink != 1`)
@@ -523,7 +534,14 @@ impl RuntimeArtifactCache {
     /// source cannot smuggle host files into the shared runtime cache.
     pub fn stage_from_dir(&self, source_dir: &Path) -> Result<StagedRuntimeArtifacts, WorkerError> {
         let mut entries = BTreeMap::new();
-        collect_source_files(source_dir, Path::new(""), &mut entries)?;
+        let mut empty_dirs = BTreeSet::new();
+        collect_bundle_tree(
+            source_dir,
+            Path::new(""),
+            false,
+            &mut entries,
+            &mut empty_dirs,
+        )?;
         if entries.is_empty() {
             return Err(WorkerError::InvalidRequest(format!(
                 "runtime artifact source directory {} contains no regular files",
@@ -531,7 +549,7 @@ impl RuntimeArtifactCache {
             )));
         }
         let pairs: Vec<(PathBuf, PathBuf)> = entries.into_iter().collect();
-        self.stage_files(&pairs)
+        self.stage_tree(&pairs, &empty_dirs)
     }
 
     /// Stage an explicit set of `(relative_name, source_path)` regular files
@@ -545,6 +563,14 @@ impl RuntimeArtifactCache {
     pub fn stage_files(
         &self,
         files: &[(PathBuf, PathBuf)],
+    ) -> Result<StagedRuntimeArtifacts, WorkerError> {
+        self.stage_tree(files, &BTreeSet::new())
+    }
+
+    fn stage_tree(
+        &self,
+        files: &[(PathBuf, PathBuf)],
+        empty_dirs: &BTreeSet<PathBuf>,
     ) -> Result<StagedRuntimeArtifacts, WorkerError> {
         if files.is_empty() {
             return Err(WorkerError::InvalidRequest(
@@ -561,8 +587,9 @@ impl RuntimeArtifactCache {
                 )));
             }
         }
+        validate_empty_dirs(&ordered, empty_dirs)?;
 
-        let digest = compute_bundle_digest(&ordered)?;
+        let digest = compute_bundle_digest(&ordered, empty_dirs)?;
         ensure_cache_root(&self.cache_root)?;
 
         let final_dir = self.cache_root.join(&digest);
@@ -603,6 +630,16 @@ impl RuntimeArtifactCache {
                     &staged_entry.sha256,
                 )?;
             }
+            for rel in empty_dirs {
+                let dst = staging_dir.join(rel);
+                fs::create_dir_all(&dst).map_err(|err| {
+                    WorkerError::Vmm(format!(
+                        "create runtime-cache empty dir {}: {err}",
+                        dst.display()
+                    ))
+                })?;
+            }
+            update_bundle_empty_dirs_digest(&mut staged_bundle_hasher, empty_dirs)?;
             let staged_digest = hex_encode(&staged_bundle_hasher.finalize());
             if staged_digest != digest {
                 return Err(WorkerError::Vmm(format!(
@@ -664,7 +701,14 @@ impl RuntimeArtifactCache {
                 })?;
         }
         let mut entries = BTreeMap::new();
-        collect_sealed_bundle_files(&bundle_dir, Path::new(""), &mut entries)?;
+        let mut empty_dirs = BTreeSet::new();
+        collect_bundle_tree(
+            &bundle_dir,
+            Path::new(""),
+            true,
+            &mut entries,
+            &mut empty_dirs,
+        )?;
         if entries.is_empty() {
             return Err(WorkerError::Vmm(format!(
                 "runtime-cache bundle {} contains no regular files",
@@ -701,6 +745,7 @@ impl RuntimeArtifactCache {
             let is_exec = (mode & 0o111) != 0;
             update_bundle_digest(&mut bundle_hasher, rel, is_exec, len, &file_digest)?;
         }
+        update_bundle_empty_dirs_digest(&mut bundle_hasher, &empty_dirs)?;
 
         let actual_digest = hex_encode(&bundle_hasher.finalize());
         if actual_digest != sha256 {
@@ -994,7 +1039,13 @@ fn update_bundle_digest(
             rel.display()
         ))
     })?;
-    bundle_hasher.update((rel_str.len() as u64).to_le_bytes());
+    let rel_len = u64::try_from(rel_str.len()).map_err(|_| {
+        WorkerError::InvalidRequest(format!(
+            "runtime artifact path {} is too long",
+            rel.display()
+        ))
+    })?;
+    bundle_hasher.update(rel_len.to_le_bytes());
     bundle_hasher.update(rel_str.as_bytes());
     bundle_hasher.update([u8::from(is_exec)]);
     bundle_hasher.update(len.to_le_bytes());
@@ -1041,120 +1092,10 @@ fn check_dir_no_symlink(dir: &Path, require_read_only: bool) -> Result<(), Worke
     Ok(())
 }
 
-fn collect_source_files(
-    base_dir: &Path,
-    rel_prefix: &Path,
-    out: &mut BTreeMap<PathBuf, PathBuf>,
-) -> Result<(), WorkerError> {
-    let dir_path = if rel_prefix.as_os_str().is_empty() {
-        base_dir.to_path_buf()
-    } else {
-        base_dir.join(rel_prefix)
-    };
-    check_dir_no_symlink(&dir_path, false)?;
-
-    for entry in fs::read_dir(&dir_path).map_err(|err| {
-        WorkerError::Vmm(format!(
-            "read runtime artifact source dir {}: {err}",
-            dir_path.display()
-        ))
-    })? {
-        let entry = entry.map_err(|err| {
-            WorkerError::Vmm(format!(
-                "iterate runtime artifact source dir {}: {err}",
-                dir_path.display()
-            ))
-        })?;
-        let name = entry.file_name();
-        let full = dir_path.join(&name);
-        let rel = if rel_prefix.as_os_str().is_empty() {
-            PathBuf::from(&name)
-        } else {
-            rel_prefix.join(&name)
-        };
-        let meta = fs::symlink_metadata(&full).map_err(|err| {
-            WorkerError::Vmm(format!("stat runtime artifact {}: {err}", full.display()))
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(WorkerError::InvalidRequest(format!(
-                "refusing symlink runtime artifact {}",
-                full.display()
-            )));
-        }
-        if meta.file_type().is_dir() {
-            collect_source_files(base_dir, &rel, out)?;
-        } else if meta.file_type().is_file() {
-            validate_relative_artifact_path(&rel)?;
-            out.insert(rel, full);
-        } else {
-            return Err(WorkerError::InvalidRequest(format!(
-                "refusing non-regular runtime artifact {}",
-                full.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn collect_sealed_bundle_files(
-    base_dir: &Path,
-    rel_prefix: &Path,
-    out: &mut BTreeMap<PathBuf, PathBuf>,
-) -> Result<(), WorkerError> {
-    let dir_path = if rel_prefix.as_os_str().is_empty() {
-        base_dir.to_path_buf()
-    } else {
-        base_dir.join(rel_prefix)
-    };
-    check_dir_no_symlink(&dir_path, true)?;
-
-    for entry in fs::read_dir(&dir_path).map_err(|err| {
-        WorkerError::Vmm(format!(
-            "read sealed runtime-cache dir {}: {err}",
-            dir_path.display()
-        ))
-    })? {
-        let entry = entry.map_err(|err| {
-            WorkerError::Vmm(format!(
-                "iterate sealed runtime-cache dir {}: {err}",
-                dir_path.display()
-            ))
-        })?;
-        let name = entry.file_name();
-        let full = dir_path.join(&name);
-        let rel = if rel_prefix.as_os_str().is_empty() {
-            PathBuf::from(&name)
-        } else {
-            rel_prefix.join(&name)
-        };
-        let meta = fs::symlink_metadata(&full).map_err(|err| {
-            WorkerError::Vmm(format!(
-                "stat sealed runtime artifact {}: {err}",
-                full.display()
-            ))
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(WorkerError::Vmm(format!(
-                "refusing symlink inside sealed runtime-cache bundle: {}",
-                full.display()
-            )));
-        }
-        if meta.file_type().is_dir() {
-            collect_sealed_bundle_files(base_dir, &rel, out)?;
-        } else if meta.file_type().is_file() {
-            validate_relative_artifact_path(&rel)?;
-            out.insert(rel, full);
-        } else {
-            return Err(WorkerError::Vmm(format!(
-                "refusing non-regular file inside sealed runtime-cache bundle: {}",
-                full.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn compute_bundle_digest(ordered: &BTreeMap<PathBuf, PathBuf>) -> Result<String, WorkerError> {
+fn compute_bundle_digest(
+    ordered: &BTreeMap<PathBuf, PathBuf>,
+    empty_dirs: &BTreeSet<PathBuf>,
+) -> Result<String, WorkerError> {
     let mut bundle_hasher = Sha256::new();
     let mut buf = vec![0_u8; COPY_BUF_BYTES];
     for (rel, src) in ordered {
@@ -1173,6 +1114,7 @@ fn compute_bundle_digest(ordered: &BTreeMap<PathBuf, PathBuf>) -> Result<String,
         let is_exec = (mode & 0o111) != 0;
         update_bundle_digest(&mut bundle_hasher, rel, is_exec, len, &file_digest)?;
     }
+    update_bundle_empty_dirs_digest(&mut bundle_hasher, empty_dirs)?;
     Ok(hex_encode(&bundle_hasher.finalize()))
 }
 

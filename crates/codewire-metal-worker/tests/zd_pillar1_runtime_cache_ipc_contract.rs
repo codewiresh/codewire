@@ -681,7 +681,7 @@ fn worker_supervisor_ipc_structs_forward_and_backward_compatible() {
         runtime_root: PathBuf::from("/var/lib/cw-metal-worker/runtime-cache/aaa"),
         cw_binary: PathBuf::from("/var/lib/cw-metal-worker/runtime-cache/aaa/cw"),
         image_disk_dir: PathBuf::from("/image"),
-        workspace_image: "ghcr.io/codewiresh/workspace:latest".to_owned(),
+        workspace_image: "registry.example.test/codewire/workspace:dev".to_owned(),
         image_disk_id: "disk-1".to_owned(),
         image_disk_build_id: "build-1".to_owned(),
         platform_peers: vec![SocketAddrV4::new(Ipv4Addr::new(10, 44, 0, 10), 8089)],
@@ -1012,4 +1012,445 @@ fn holder_bridge_renegotiates_protocol_capabilities_and_sha256_on_reconnect() {
 
     stop_v3.store(true, Ordering::Release);
     handle_v3.join().unwrap();
+}
+
+#[cfg(feature = "hosted-guest")]
+mod hosted_guest_runtime_cache_contract {
+    use super::*;
+    use codewire_local_vmm::artifact::{
+        ARTIFACT_LOCK_SCHEMA_VERSION, ArtifactArchitecture, ArtifactLock, ArtifactSpec,
+        CLOUD_HYPERVISOR_RELEASE, ExecutableArtifactSpec,
+    };
+    use codewire_local_vmm::cw_runtime::{CwRuntimeAssetLock, CwRuntimeFileSpec, CwRuntimeStore};
+    use codewire_local_vmm::linux::path::PrivateRoot;
+    use codewire_local_vmm::pod_runtime::metal_guest::{
+        compute_metal_runtime_digest, pre_admit_metal_hosted_runtime,
+    };
+    use codewire_local_vmm::pod_runtime::{PodPaths, prepare_baked_catalog};
+    use codewire_vmm_guest_probe::cw_runtime::{
+        CW_RUNTIME_ELF_MACHINE, CW_RUNTIME_TARGET, CwImageDescriptor, CwImagePayload,
+        CwRuntimeProvenance,
+    };
+    use codewire_vmm_guest_probe::{GUEST_RUNTIME_ABI_MARKER, canonical_guest_root_newc};
+    use sha2::{Digest as _, Sha256};
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    /// Minimal static Linux ELF64 executable that writes
+    /// `cloud-hypervisor <CLOUD_HYPERVISOR_RELEASE>\n` to stdout and exits 0.
+    fn synthetic_cloud_hypervisor_elf() -> Vec<u8> {
+        let msg = format!("cloud-hypervisor {CLOUD_HYPERVISOR_RELEASE}\n");
+        let msg_bytes = msg.as_bytes();
+        let msg_len = u32::try_from(msg_bytes.len()).unwrap();
+
+        const BASE_VADDR: u64 = 0x0040_0000;
+        const CODE_OFFSET: u64 = 120; // 64-byte Elf64_Ehdr + 56-byte Elf64_Phdr
+
+        #[cfg(target_arch = "x86_64")]
+        let (e_machine, code): (u16, Vec<u8>) = {
+            // mov eax, 1 (SYS_write); mov edi, 1; lea rsi, [rip + disp32];
+            // mov edx, msg_len; syscall; mov eax, 60 (SYS_exit); xor edi, edi; syscall
+            let mut c = Vec::new();
+            c.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+            c.extend_from_slice(&[0xbf, 0x01, 0x00, 0x00, 0x00]); // mov edi, 1
+            // lea rsi, [rip + disp32] -> 7 bytes; msg immediately follows code (16 bytes after lea)
+            c.extend_from_slice(&[0x48, 0x8d, 0x35]);
+            c.extend_from_slice(&16_i32.to_le_bytes());
+            c.push(0xba); // mov edx, imm32
+            c.extend_from_slice(&msg_len.to_le_bytes());
+            c.extend_from_slice(&[0x0f, 0x05]); // syscall
+            c.extend_from_slice(&[0xb8, 0x3c, 0x00, 0x00, 0x00]); // mov eax, 60
+            c.extend_from_slice(&[0x31, 0xff]); // xor edi, edi
+            c.extend_from_slice(&[0x0f, 0x05]); // syscall
+            (62, c)
+        };
+
+        #[cfg(target_arch = "aarch64")]
+        let (e_machine, code): (u16, Vec<u8>) = {
+            // mov x0, #1; adr x1, +28 (7 instructions ahead); mov x2, #msg_len;
+            // mov x8, #64 (SYS_write); svc #0; mov x0, #0; mov x8, #93 (SYS_exit); svc #0
+            let imm_adr: u32 = 28;
+            let immlo = imm_adr & 0x3;
+            let immhi = (imm_adr >> 2) & 0x7_ffff;
+            let adr_x1: u32 = (immlo << 29) | (0b10000 << 24) | (immhi << 5) | 1;
+            let mov_x2: u32 = 0xd280_0002 | ((msg_len & 0xffff) << 5);
+            let insns: [u32; 8] = [
+                0xd280_0020, // mov x0, #1
+                adr_x1,      // adr x1, msg
+                mov_x2,      // mov x2, #msg_len
+                0xd280_0808, // mov x8, #64 (SYS_write)
+                0xd400_0001, // svc #0
+                0xd280_0000, // mov x0, #0
+                0xd280_0ba8, // mov x8, #93 (SYS_exit)
+                0xd400_0001, // svc #0
+            ];
+            let mut c = Vec::with_capacity(insns.len() * 4);
+            for insn in insns {
+                c.extend_from_slice(&insn.to_le_bytes());
+            }
+            (183, c)
+        };
+
+        let total_len =
+            u64::try_from(usize::try_from(CODE_OFFSET).unwrap() + code.len() + msg_bytes.len())
+                .unwrap();
+        let mut elf = vec![0_u8; usize::try_from(CODE_OFFSET).unwrap()];
+        // Elf64_Ehdr
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&2_u16.to_le_bytes()); // ET_EXEC
+        elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        elf[20..24].copy_from_slice(&1_u32.to_le_bytes()); // EV_CURRENT
+        elf[24..32].copy_from_slice(&(BASE_VADDR + CODE_OFFSET).to_le_bytes()); // e_entry
+        elf[32..40].copy_from_slice(&64_u64.to_le_bytes()); // e_phoff
+        elf[52..54].copy_from_slice(&64_u16.to_le_bytes()); // e_ehsize
+        elf[54..56].copy_from_slice(&56_u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&1_u16.to_le_bytes()); // e_phnum
+        // Elf64_Phdr (PT_LOAD, PF_R | PF_X)
+        let ph = &mut elf[64..120];
+        ph[0..4].copy_from_slice(&1_u32.to_le_bytes()); // p_type = PT_LOAD
+        ph[4..8].copy_from_slice(&5_u32.to_le_bytes()); // p_flags = PF_R | PF_X
+        ph[8..16].copy_from_slice(&0_u64.to_le_bytes()); // p_offset
+        ph[16..24].copy_from_slice(&BASE_VADDR.to_le_bytes()); // p_vaddr
+        ph[24..32].copy_from_slice(&BASE_VADDR.to_le_bytes()); // p_paddr
+        ph[32..40].copy_from_slice(&total_len.to_le_bytes()); // p_filesz
+        ph[40..48].copy_from_slice(&total_len.to_le_bytes()); // p_memsz
+        ph[48..56].copy_from_slice(&0x1000_u64.to_le_bytes()); // p_align
+
+        elf.extend_from_slice(&code);
+        elf.extend_from_slice(msg_bytes);
+        elf
+    }
+
+    fn synthetic_kernel_image() -> Vec<u8> {
+        let mut bytes = vec![0_u8; 0x240];
+        #[cfg(target_arch = "x86_64")]
+        {
+            bytes[510..512].copy_from_slice(&[0x55, 0xaa]);
+            bytes[0x202..0x206].copy_from_slice(b"HdrS");
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            bytes[0x38..0x3c].copy_from_slice(b"ARM\x64");
+        }
+        bytes
+    }
+
+    fn synthetic_guest_elf(with_abi_marker: bool) -> Vec<u8> {
+        let mut elf = vec![0_u8; 136];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&2_u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&CW_RUNTIME_ELF_MACHINE.to_le_bytes());
+        elf[32..40].copy_from_slice(&64_u64.to_le_bytes());
+        elf[54..56].copy_from_slice(&56_u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1_u16.to_le_bytes());
+        elf[64..68].copy_from_slice(&1_u32.to_le_bytes()); // PT_LOAD
+        if with_abi_marker {
+            elf.extend_from_slice(GUEST_RUNTIME_ABI_MARKER);
+        }
+        elf
+    }
+
+    /// Build a realistic `stage-runtime-artifacts` source tree matching Dev's
+    /// `/opt/codewire/runtime/` (`runtime/` + sibling `cw`), including the
+    /// pre-baked `cw-runtimes/` catalog produced by `prepare_baked_catalog`
+    /// (whose `cw-runtimes/assets/` and `cw-runtimes/staging/` directories are
+    /// empty after baking).
+    fn build_dev_runtime_fixture(root: &Path) -> (PathBuf, PathBuf, String) {
+        let runtime_dir = root.join("runtime");
+        let artifacts_dir = runtime_dir.join("artifacts");
+        fs::create_dir_all(&artifacts_dir).unwrap();
+        fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&artifacts_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let ch_bytes = synthetic_cloud_hypervisor_elf();
+        let kernel_bytes = synthetic_kernel_image();
+        let init_elf = synthetic_guest_elf(true);
+        let helper_elf = synthetic_guest_elf(false);
+        let initramfs_bytes =
+            canonical_guest_root_newc(&init_elf, &helper_elf, &helper_elf).unwrap();
+
+        fs::write(artifacts_dir.join("cloud-hypervisor"), &ch_bytes).unwrap();
+        fs::set_permissions(
+            artifacts_dir.join("cloud-hypervisor"),
+            fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        fs::write(artifacts_dir.join("kernel"), &kernel_bytes).unwrap();
+        fs::set_permissions(
+            artifacts_dir.join("kernel"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        fs::write(artifacts_dir.join("initramfs"), &initramfs_bytes).unwrap();
+        fs::set_permissions(
+            artifacts_dir.join("initramfs"),
+            fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+
+        let arch = ArtifactArchitecture::host().unwrap();
+        let artifact_lock = ArtifactLock {
+            schema_version: ARTIFACT_LOCK_SCHEMA_VERSION,
+            cloud_hypervisor: ExecutableArtifactSpec {
+                artifact: ArtifactSpec {
+                    path: PathBuf::from("cloud-hypervisor"),
+                    size: u64::try_from(ch_bytes.len()).unwrap(),
+                    sha256: sha256_hex(&ch_bytes),
+                    architecture: arch,
+                },
+                version: CLOUD_HYPERVISOR_RELEASE.to_owned(),
+            },
+            virtiofsd: None,
+            wirevm: None,
+            kernel: ArtifactSpec {
+                path: PathBuf::from("kernel"),
+                size: u64::try_from(kernel_bytes.len()).unwrap(),
+                sha256: sha256_hex(&kernel_bytes),
+                architecture: arch,
+            },
+            initramfs: ArtifactSpec {
+                path: PathBuf::from("initramfs"),
+                size: u64::try_from(initramfs_bytes.len()).unwrap(),
+                sha256: sha256_hex(&initramfs_bytes),
+                architecture: arch,
+            },
+            igvm: None,
+        };
+        let artifact_lock_path = runtime_dir.join("artifacts.lock");
+        fs::write(
+            &artifact_lock_path,
+            serde_json::to_vec(&artifact_lock).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&artifact_lock_path, fs::Permissions::from_mode(0o400)).unwrap();
+
+        let cw_payload = synthetic_guest_elf(false);
+        let descriptor = CwImageDescriptor {
+            sha256: "a".repeat(64),
+            size: 10_240,
+        };
+        let provenance = CwRuntimeProvenance {
+            schema_version: 1,
+            image_index_sha256: "b".repeat(64),
+            image_manifest: descriptor.clone(),
+            image_config: descriptor.clone(),
+            image_layer: descriptor,
+            layer_diff_id: "a".repeat(64),
+            payload: CwImagePayload {
+                schema_version: 2,
+                protocol_version: 1,
+                record_version: 1,
+                package_version: "0.1.0".into(),
+                target: CW_RUNTIME_TARGET.into(),
+                source_revision: format!("{:040x}", 1_u8),
+                source_tree_sha256: "c".repeat(64),
+                rustc: "rustc 1.93.0 (synthetic fixture)".into(),
+                sha256: sha256_hex(&cw_payload),
+                size: u64::try_from(cw_payload.len()).unwrap(),
+            },
+        };
+        let provenance_bytes = serde_json::to_vec(&provenance).unwrap();
+        let mut pack = b"CWRPACK1".to_vec();
+        pack.extend_from_slice(&u64::try_from(provenance_bytes.len()).unwrap().to_le_bytes());
+        pack.extend_from_slice(&u64::try_from(cw_payload.len()).unwrap().to_le_bytes());
+        pack.extend_from_slice(&provenance_bytes);
+        pack.extend_from_slice(&cw_payload);
+        let cw_lock = CwRuntimeAssetLock {
+            schema_version: 1,
+            image_index_sha256: "b".repeat(64),
+            pack: CwRuntimeFileSpec {
+                path: PathBuf::from("runtime.pack"),
+                size: u64::try_from(pack.len()).unwrap(),
+                sha256: sha256_hex(&pack),
+            },
+        };
+        fs::write(runtime_dir.join("runtime.pack"), &pack).unwrap();
+        fs::set_permissions(
+            runtime_dir.join("runtime.pack"),
+            fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        let cw_lock_path = runtime_dir.join("cw-runtime.lock.json");
+        fs::write(&cw_lock_path, serde_json::to_vec(&cw_lock).unwrap()).unwrap();
+        fs::set_permissions(&cw_lock_path, fs::Permissions::from_mode(0o400)).unwrap();
+
+        let baked_gen = prepare_baked_catalog(&PodPaths {
+            cw_runtime_lock: cw_lock_path,
+            ..PodPaths::default()
+        })
+        .expect("prepare_baked_catalog must build real baked cw-runtimes store");
+        assert_eq!(
+            fs::read_dir(runtime_dir.join("cw-runtimes/assets"))
+                .unwrap()
+                .count(),
+            0,
+            "baked pod-runtime image leaves cw-runtimes/assets empty"
+        );
+        assert_eq!(
+            fs::read_dir(runtime_dir.join("cw-runtimes/staging"))
+                .unwrap()
+                .count(),
+            0,
+            "baked pod-runtime image leaves cw-runtimes/staging empty"
+        );
+
+        let cw_binary = root.join("cw");
+        fs::write(&cw_binary, &ch_bytes).unwrap();
+        fs::set_permissions(&cw_binary, fs::Permissions::from_mode(0o555)).unwrap();
+
+        (runtime_dir, cw_binary, baked_gen)
+    }
+
+    /// Normalize a sealed `0555`/`0444` tree to owner-private read-only
+    /// (`0500`/`0400`) when tests run unprivileged (`geteuid() != 0`), without
+    /// creating or deleting any entries, so `PrivateRoot::open` exercises the
+    /// exact directory structure staged into `runtime-cache/<sha256>/`.
+    fn normalize_owner_readonly_for_nonroot_private_root(dir: &Path) {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.file_type().is_dir() {
+                normalize_owner_readonly_for_nonroot_private_root(&path);
+            } else {
+                let is_exec = (meta.permissions().mode() & 0o111) != 0;
+                fs::set_permissions(
+                    &path,
+                    fs::Permissions::from_mode(if is_exec { 0o500 } else { 0o400 }),
+                )
+                .unwrap();
+            }
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn hosted_guest_metal_runtime_lookup_succeeds_against_staged_runtime_cache_bundle() {
+        let exec_tmp_root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        fs::create_dir_all(exec_tmp_root).unwrap();
+        let dir = tempfile::tempdir_in(exec_tmp_root).unwrap();
+        let state_root = dir.path().join("state");
+        let source_root = dir.path().join("opt-codewire-runtime");
+        fs::create_dir_all(&state_root).unwrap();
+        fs::create_dir_all(&source_root).unwrap();
+
+        let (runtime_dir, cw_binary, baked_gen) = build_dev_runtime_fixture(&source_root);
+        let worker_bin = dir.path().join("cw-metal-worker");
+        write_exec_script(&worker_bin, "#!/bin/sh\nexit 0\n");
+
+        // Stage via the exact startup path `HostedGuestVmmBackend::stage_into_runtime_cache` calls.
+        let staged_state = HostedRuntimeCacheState::stage(
+            &state_root,
+            &runtime_dir,
+            Some(&cw_binary),
+            &worker_bin,
+            None,
+        )
+        .expect("stage hosted runtime root into runtime-cache");
+        let staged_runtime = &staged_state.staged().guest_runtime;
+
+        // Verify the sealed runtime-cache bundle preserves the full baked
+        // `cw-runtimes/` directory tree (including empty `assets/` and
+        // `staging/`) with `0555` directory modes and passes SHA-256 verification.
+        assert!(
+            staged_runtime.dir.join("cw-runtimes/assets").is_dir(),
+            "staged runtime-cache bundle must preserve empty cw-runtimes/assets directory"
+        );
+        assert!(
+            staged_runtime.dir.join("cw-runtimes/staging").is_dir(),
+            "staged runtime-cache bundle must preserve empty cw-runtimes/staging directory"
+        );
+        for rel_dir in [
+            "",
+            "artifacts",
+            "cw-runtimes",
+            "cw-runtimes/assets",
+            "cw-runtimes/staging",
+            "cw-runtimes/catalogs",
+        ] {
+            let p = if rel_dir.is_empty() {
+                staged_runtime.dir.clone()
+            } else {
+                staged_runtime.dir.join(rel_dir)
+            };
+            assert_eq!(
+                fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o555,
+                "staged dir {} must be sealed 0555",
+                p.display()
+            );
+        }
+        staged_state
+            .cache()
+            .verify_bundle(&staged_runtime.sha256)
+            .expect("staged runtime-cache bundle with empty cw-runtimes dirs must verify");
+        assert_eq!(
+            compute_metal_runtime_digest(&staged_runtime.dir).unwrap(),
+            compute_metal_runtime_digest(&runtime_dir).unwrap(),
+        );
+
+        // Exercise the real `metal_guest::pre_admit_metal_hosted_runtime`
+        // lookup (`ArtifactLock::admit` + `baked_catalog::resolve_cw_runtime_admitted`
+        // -> `CwRuntimeStore::open_existing` opening `cw-runtimes/{assets,catalogs,staging}`
+        // + `cw_binary` executable digest) directly against the staged
+        // `runtime-cache/<sha256>/` directory.
+        // SAFETY: `geteuid` has no preconditions and cannot fail on Linux.
+        let is_root = unsafe { libc::geteuid() == 0 };
+        if !is_root {
+            normalize_owner_readonly_for_nonroot_private_root(&staged_runtime.dir);
+        }
+
+        let pre_admitted = pre_admit_metal_hosted_runtime(
+            &staged_runtime.dir,
+            &staged_runtime.cw_binary,
+        )
+        .await
+        .expect(
+            "metal_guest pre_admit_metal_hosted_runtime must admit staged runtime-cache bundle",
+        );
+        assert_eq!(pre_admitted.cw_runtime_root, staged_runtime.dir);
+        assert_eq!(pre_admitted.cw_runtime_disk.generation, baked_gen);
+        assert_eq!(
+            pre_admitted.artifacts.cloud_hypervisor.path(),
+            staged_runtime.dir.join("artifacts/cloud-hypervisor")
+        );
+        pre_admitted
+            .artifacts
+            .revalidate()
+            .expect("admitted runtime-cache artifacts must revalidate");
+        let reopened_root = PrivateRoot::open(&pre_admitted.cw_runtime_root).unwrap();
+        CwRuntimeStore::open_existing(&reopened_root)
+            .expect("CwRuntimeStore::open_existing must succeed on staged runtime-cache bundle")
+            .revalidate_attachment(&pre_admitted.cw_runtime_disk)
+            .expect("baked cw-runtime catalog must revalidate inside staged runtime-cache bundle");
+
+        // Negative control: removing the empty `cw-runtimes/assets` directory
+        // reproduces the exact Dev failure on `pre_admit_metal_hosted_runtime`.
+        let cw_runtimes_dir = staged_runtime.dir.join("cw-runtimes");
+        let assets_dir = cw_runtimes_dir.join("assets");
+        fs::set_permissions(&cw_runtimes_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&assets_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir(&assets_dir).unwrap();
+        fs::set_permissions(
+            &cw_runtimes_dir,
+            fs::Permissions::from_mode(if is_root { 0o555 } else { 0o500 }),
+        )
+        .unwrap();
+        let missing_assets_err =
+            pre_admit_metal_hosted_runtime(&staged_runtime.dir, &staged_runtime.cw_binary)
+                .await
+                .expect_err("missing cw-runtimes/assets must fail metal_guest pre-admission");
+        assert!(
+            missing_assets_err
+                .to_string()
+                .contains("cw-runtimes/assets"),
+            "unexpected error when cw-runtimes/assets is absent: {missing_assets_err}"
+        );
+    }
 }
