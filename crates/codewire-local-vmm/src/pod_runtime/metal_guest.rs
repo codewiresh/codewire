@@ -1557,7 +1557,7 @@ pub async fn execute_metal_oci_pull_on_warm_vm(
     Ok(admitted.record)
 }
 
-const GOLDEN_PULL_KEY_DOMAIN: &[u8] = b"codewire-metal-golden-pull-v1\0";
+const GOLDEN_PULL_KEY_DOMAIN: &[u8] = b"codewire-metal-golden-pull-v2\0";
 
 /// Compute the content-addressed cache key for the zero-secret Phase-1 OCI
 /// pull VM golden snapshot. Any change to `artifacts.lock`,

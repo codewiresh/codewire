@@ -410,6 +410,32 @@ pub(crate) enum PullExchangeError {
     Fatal(WorkerError),
 }
 
+/// Returns `true` when a `PullOciImageFromGolden` failure indicates a broken
+/// or incompatible golden pull VM fork (rather than an OCI image/registry
+/// pull failure at `SetupFailed`), so `cw-metal-worker` should invalidate the
+/// cached golden pull snapshot and fall back to a fresh cold Phase-1 pull VM.
+pub(crate) fn should_fallback_golden_pull_error(
+    err: &codewire_local_vmm::pod_runtime::PodRuntimeError,
+) -> bool {
+    match err {
+        codewire_local_vmm::pod_runtime::PodRuntimeError::OciPull(oci) => {
+            oci.should_fallback_from_golden()
+        }
+        codewire_local_vmm::pod_runtime::PodRuntimeError::Setting(msg) => {
+            msg.to_ascii_lowercase().contains("golden")
+        }
+        codewire_local_vmm::pod_runtime::PodRuntimeError::Io(_) => true,
+        _ => false,
+    }
+}
+
+/// Backwards-compatible fallback classifier for older supervisor error strings
+/// emitted without the typed `GoldenPullFallback` reply variant.
+pub(crate) fn is_legacy_golden_pull_fallback_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("golden") || lower.contains("exited before completing image unpack")
+}
+
 struct ReadyGoldenPull {
     key: String,
     bundle_dir: PathBuf,

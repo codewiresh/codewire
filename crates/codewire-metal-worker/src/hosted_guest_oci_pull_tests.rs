@@ -671,3 +671,58 @@ fn isolate_per_image_reuses_shared_base_keeps_upper_private_and_verifies_fail_cl
     // Restore permissions so tempdir cleanup succeeds as non-root.
     fs::set_permissions(&staged_layers, fs::Permissions::from_mode(0o700)).unwrap();
 }
+
+#[test]
+fn should_fallback_golden_pull_error_classifies_incomplete_and_preserves_setup_failed() {
+    use codewire_local_vmm::pod_runtime::PodRuntimeError;
+    use codewire_local_vmm::runner::OciPullError;
+    use codewire_vmm_guest_probe::GuestBootStage;
+
+    assert!(should_fallback_golden_pull_error(
+        &PodRuntimeError::OciPull(OciPullError::Incomplete)
+    ));
+    assert!(should_fallback_golden_pull_error(
+        &PodRuntimeError::OciPull(OciPullError::Timeout)
+    ));
+    assert!(should_fallback_golden_pull_error(
+        &PodRuntimeError::OciPull(OciPullError::Golden("fork failed"))
+    ));
+    assert!(should_fallback_golden_pull_error(
+        &PodRuntimeError::Setting("golden pull VM snapshot key mismatch")
+    ));
+
+    assert!(!should_fallback_golden_pull_error(
+        &PodRuntimeError::OciPull(OciPullError::GuestFailed(GuestBootStage::SetupFailed))
+    ));
+    assert!(!should_fallback_golden_pull_error(
+        &PodRuntimeError::OciPull(OciPullError::Cancelled)
+    ));
+}
+
+#[test]
+fn legacy_golden_pull_fallback_message_matches_early_exit_and_golden_only() {
+    assert!(is_legacy_golden_pull_fallback_message(
+        "the isolated OCI image pull VM failed: the OCI pull VM exited before completing image unpack"
+    ));
+    assert!(is_legacy_golden_pull_fallback_message(
+        "golden pull VM snapshot error: config.json changed on disk"
+    ));
+    assert!(!is_legacy_golden_pull_fallback_message(
+        "the isolated OCI image pull VM failed: the OCI pull VM failed at stage SetupFailed"
+    ));
+}
+
+#[test]
+fn golden_pull_fallback_reply_round_trips_distinct_from_error() {
+    let fallback = crate::hosted_guest::HostedSupervisorReply::GoldenPullFallback {
+        message: "the OCI pull VM exited before completing image unpack".to_owned(),
+    };
+    let encoded = serde_json::to_string(&fallback).unwrap();
+    let decoded: crate::hosted_guest::HostedSupervisorReply =
+        serde_json::from_str(&encoded).unwrap();
+    assert!(matches!(
+        decoded,
+        crate::hosted_guest::HostedSupervisorReply::GoldenPullFallback { message }
+            if message.contains("exited before completing image unpack")
+    ));
+}

@@ -11,9 +11,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
+use std::time::Duration;
 
 use codewire_vmm_guest_probe::Seed;
+use codewire_vmm_guest_probe::hosted_control::{
+    HOSTED_CONTROL_VSOCK_PORT, HOSTED_HELLO_LEN, HOSTED_REQUEST_HEADER_LEN, decode_hello,
+};
 use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -23,18 +28,20 @@ use super::oci_pull::{
     PULL_TEMPLATE_PARENT, PullWorkDir, WARM_BOOT_TIMEOUT, WarmOciPullVm, generate_pull_token,
     next_retry_delay, pull_cid, seed_or_format_sparse_ext4, wait_for_warm_pull_vm_ready,
 };
-use super::{CloudHypervisorRunner, RunnerError, spawn_cloud_hypervisor};
+use super::{CloudHypervisorRunner, RunnerError, VmmChild, spawn_cloud_hypervisor};
 use crate::ch_api::ChApiClient;
 use crate::cloud_hypervisor::{CommandSpec, OciPullVmConfig};
 use crate::cloud_hypervisor_restore::{
     PullRestoreTarget, admit_and_rewrite_pull_vm, restore_arguments,
 };
 use crate::host::path::set_socket_private;
+use crate::hybrid_vsock::{HybridVsockError, HybridVsockTarget};
 use crate::image_disk::{AdmittedCustomImageDisk, CUSTOM_IMAGE_DISK_BYTES};
 use crate::state::publish_seed;
 
-pub const GOLDEN_PULL_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+pub const GOLDEN_PULL_SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 pub const GOLDEN_PULL_MANIFEST_FILE: &str = "manifest.json";
+const CONTROL_PROBE_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Serializable metadata for a zero-secret Phase-1 OCI pull VM golden snapshot.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -405,9 +412,17 @@ impl CloudHypervisorRunner {
             self.vmm_netns_launcher.as_deref(),
         )?;
 
-        if let Err(err) =
-            wait_for_warm_pull_vm_ready(&mut child, &work, pull_vm_id, &auth_token, stop).await
-        {
+        tokio::pin!(stop);
+        let ready = async {
+            wait_for_warm_pull_vm_ready(&mut child, &work, pull_vm_id, &auth_token, stop.as_mut())
+                .await?;
+            // Confirm the guest has finished network-agent + egress-path setup
+            // and entered its control-vsock accept loop before pausing so no
+            // bounded monotonic startup timer is frozen inside the snapshot.
+            wait_for_pull_control_listener_ready(&mut child, &work, stop.as_mut()).await
+        }
+        .await;
+        if let Err(err) = ready {
             let _ = child.start_kill();
             let _ = child.wait().await;
             return Err(err);
@@ -619,6 +634,110 @@ impl CloudHypervisorRunner {
     }
 }
 
+async fn probe_pull_control_stream<S>(
+    stream: &mut S,
+    deadline: tokio::time::Instant,
+) -> Result<(), OciPullError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let io_deadline = deadline.min(tokio::time::Instant::now() + CONTROL_PROBE_IO_TIMEOUT);
+    let mut hello = [0_u8; HOSTED_HELLO_LEN];
+    tokio::time::timeout_at(io_deadline, stream.read_exact(&mut hello))
+        .await
+        .map_err(|_| OciPullError::Timeout)??;
+    decode_hello(&hello)
+        .map_err(|_| OciPullError::Golden("golden pull VM sent invalid hosted control hello"))?;
+    // Send an invalid-magic header so the guest's `handle_control_connection`
+    // rejects immediately, closes the stream, and returns to
+    // `listener.accept().await` with zero active connections or timers before
+    // we pause and snapshot the template VM.
+    let abort_header = [0_u8; HOSTED_REQUEST_HEADER_LEN];
+    tokio::time::timeout_at(io_deadline, stream.write_all(&abort_header))
+        .await
+        .map_err(|_| OciPullError::Timeout)??;
+    tokio::time::timeout_at(io_deadline, stream.flush())
+        .await
+        .map_err(|_| OciPullError::Timeout)??;
+    let mut drain = [0_u8; 16];
+    match tokio::time::timeout_at(io_deadline, stream.read(&mut drain)).await {
+        Ok(Ok(0)) => Ok(()),
+        Ok(Ok(_)) => Err(OciPullError::Golden(
+            "golden pull VM sent unexpected bytes after control probe abort",
+        )),
+        Ok(Err(err))
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            Ok(())
+        }
+        Ok(Err(err)) => Err(OciPullError::Io(err)),
+        Err(_) => Err(OciPullError::Timeout),
+    }
+}
+
+async fn wait_for_pull_control_listener_ready(
+    child: &mut VmmChild,
+    work: &PullWorkDir,
+    mut stop: std::pin::Pin<&mut (impl std::future::Future<Output = ()> + ?Sized)>,
+) -> Result<(), OciPullError> {
+    let hybrid = HybridVsockTarget::new(work.vsock_socket.clone(), HOSTED_CONTROL_VSOCK_PORT)?;
+    let deadline = tokio::time::Instant::now() + WARM_BOOT_TIMEOUT;
+    let mut delay = INITIAL_RETRY_DELAY;
+    loop {
+        if child.try_wait().map_err(|_| OciPullError::Spawn)?.is_some() {
+            return Err(OciPullError::Incomplete);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(OciPullError::Timeout);
+        }
+        let connect = tokio::select! {
+            () = stop.as_mut() => return Err(OciPullError::Cancelled),
+            res = tokio::time::timeout_at(
+                deadline,
+                hybrid.connect_guest_port(HOSTED_CONTROL_VSOCK_PORT),
+            ) => res,
+        };
+        match connect {
+            Ok(Ok(mut stream)) => {
+                let probe = tokio::select! {
+                    () = stop.as_mut() => return Err(OciPullError::Cancelled),
+                    res = probe_pull_control_stream(&mut stream, deadline) => res,
+                };
+                match probe {
+                    Ok(()) => return Ok(()),
+                    Err(OciPullError::Io(_)) if tokio::time::Instant::now() < deadline => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(Err(
+                HybridVsockError::InvalidSocketPath
+                | HybridVsockError::InvalidGuestPort
+                | HybridVsockError::PeerIdentity
+                | HybridVsockError::SocketIdentity(_),
+            )) => {
+                return Err(OciPullError::Golden(
+                    "golden pull VM control vsock identity check failed",
+                ));
+            }
+            Ok(Err(_)) if tokio::time::Instant::now() < deadline => {}
+            Ok(Err(_)) | Err(_) => return Err(OciPullError::Timeout),
+        }
+        if child.try_wait().map_err(|_| OciPullError::Spawn)?.is_some() {
+            return Err(OciPullError::Incomplete);
+        }
+        tokio::select! {
+            () = stop.as_mut() => return Err(OciPullError::Cancelled),
+            () = tokio::time::sleep(delay) => {}
+        }
+        delay = next_retry_delay(delay);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::symlink;
@@ -751,5 +870,108 @@ mod tests {
 
         set_socket_private(&api_socket).unwrap();
         assert!(ChApiClient::new(api_socket).is_ok());
+    }
+
+    #[test]
+    fn verify_sealed_golden_pull_handle_rejects_legacy_v1_schema_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle-v1");
+        let mut manifest = write_valid_golden_pull_bundle(&bundle);
+        manifest.schema_version = 1;
+        let manifest_path = bundle.join(GOLDEN_PULL_MANIFEST_FILE);
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o400)).unwrap();
+
+        let err = verify_sealed_golden_pull_handle(&bundle).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OciPullError::Golden("unsupported golden pull snapshot schema version")
+            ),
+            "expected legacy v1 schema rejection, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_pull_control_stream_validates_hello_aborts_cleanly_and_leaves_listener_reusable()
+    {
+        use codewire_vmm_guest_probe::hosted_control::{HostedMessage, encode_hello};
+
+        let (mut host_stream, mut guest_stream) = tokio::io::duplex(256);
+        let guest_task = tokio::spawn(async move {
+            let hello = encode_hello(&[0xAB; 32]);
+            guest_stream.write_all(&hello).await.unwrap();
+            let mut header = [0_u8; HOSTED_REQUEST_HEADER_LEN];
+            guest_stream.read_exact(&mut header).await.unwrap();
+            assert!(
+                HostedMessage::payload_len(&header).is_err(),
+                "probe abort header must fail magic validation so guest closes cleanly"
+            );
+            drop(guest_stream);
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        probe_pull_control_stream(&mut host_stream, deadline)
+            .await
+            .expect("probe must succeed after guest hello + clean close");
+        guest_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_pull_control_stream_rejects_corrupt_hello() {
+        let (mut host_stream, mut guest_stream) = tokio::io::duplex(256);
+        let guest_task = tokio::spawn(async move {
+            guest_stream
+                .write_all(&[0x55; HOSTED_HELLO_LEN])
+                .await
+                .unwrap();
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let err = probe_pull_control_stream(&mut host_stream, deadline)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OciPullError::Golden("golden pull VM sent invalid hosted control hello")
+            ),
+            "expected corrupt hello error, got {err:?}"
+        );
+        guest_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_for_pull_control_listener_ready_detects_early_vmm_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let state_root = crate::host::path::PrivateRoot::open(dir.path()).unwrap();
+        let work = PullWorkDir::create(&state_root, Uuid::new_v4()).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&work.vsock_socket).unwrap();
+        set_socket_private(&work.vsock_socket).unwrap();
+
+        let raw_child = tokio::process::Command::new("sh")
+            .args(["-c", "exit 1"])
+            .spawn()
+            .unwrap();
+        let mut vmm_child = VmmChild::local(raw_child);
+        // Ensure child has exited before or right as probing begins.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let stop = std::future::pending::<()>();
+        tokio::pin!(stop);
+        let started = tokio::time::Instant::now();
+        let err = wait_for_pull_control_listener_ready(&mut vmm_child, &work, stop)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, OciPullError::Incomplete),
+            "expected Incomplete on early VMM exit, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "early VMM exit must fail fast instead of waiting for WARM_BOOT_TIMEOUT"
+        );
     }
 }

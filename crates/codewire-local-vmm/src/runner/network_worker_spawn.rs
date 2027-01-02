@@ -238,7 +238,7 @@ impl RunningVm {
         }
         let deadline = tokio::time::Instant::now()
             + network_stack_attach_timeout(timeout, NetworkWorkerMode::Product);
-        match attach_guest_network(prestarted.worker, &self.hybrid, deadline).await {
+        match attach_guest_network(prestarted.worker, &self.hybrid, deadline, None).await {
             Ok(mut worker) => {
                 worker.broker = Some(prestarted.broker);
                 self.finish_attached_network_worker(
@@ -359,12 +359,23 @@ pub(super) async fn spawn_network_stack_processes(
     network_key: NetworkKey,
     mode: NetworkWorkerMode,
 ) -> Result<NetworkWorkerProcess, RunnerError> {
+    spawn_network_stack_processes_with_vmm(context, network_key, mode, None).await
+}
+
+pub(super) async fn spawn_network_stack_processes_with_vmm(
+    context: &NetworkStackLaunch<'_>,
+    network_key: NetworkKey,
+    mode: NetworkWorkerMode,
+    vmm_child: Option<&mut VmmChild>,
+) -> Result<NetworkWorkerProcess, RunnerError> {
     let spec = context.boot_spec();
     match mode {
         NetworkWorkerMode::Product => {
             let (mut broker, ready_worker) =
                 boot_product_stack_to_broker_ready(&spec, network_key).await?;
-            match attach_guest_network(ready_worker, context.hybrid, context.deadline).await {
+            match attach_guest_network(ready_worker, context.hybrid, context.deadline, vmm_child)
+                .await
+            {
                 Ok(mut worker) => {
                     worker.broker = Some(broker);
                     Ok(worker)
@@ -378,7 +389,7 @@ pub(super) async fn spawn_network_stack_processes(
         NetworkWorkerMode::InjectedVerification => {
             let prepared = boot_network_worker_to_prepared(&spec, network_key, None).await?;
             let ready_worker = attach_broker_and_udp_bridge(prepared, &spec, None).await?;
-            attach_guest_network(ready_worker, context.hybrid, context.deadline).await
+            attach_guest_network(ready_worker, context.hybrid, context.deadline, vmm_child).await
         }
     }
 }
@@ -629,6 +640,7 @@ async fn attach_guest_network(
     ready: BrokerReadyNetworkWorker,
     hybrid: &HybridVsockTarget,
     deadline: tokio::time::Instant,
+    mut vmm_child: Option<&mut VmmChild>,
 ) -> Result<NetworkWorkerProcess, RunnerError> {
     let BrokerReadyNetworkWorker {
         mut startup,
@@ -639,6 +651,12 @@ async fn attach_guest_network(
     } = ready;
 
     let network = loop {
+        if let Some(vmm) = vmm_child.as_deref_mut()
+            && !matches!(vmm.try_wait(), Ok(None))
+        {
+            reap_failed_network_worker_startup(&mut startup).await?;
+            return Err(RunnerError::ExitedDuringStart);
+        }
         match startup.child_mut().try_wait() {
             Ok(Some(status)) => return Err(network_worker_exit_error(status)),
             Ok(None) => {}
@@ -664,6 +682,12 @@ async fn attach_guest_network(
                 return Err(RunnerError::NetworkWorkerBootstrap);
             }
             Ok(Err(_)) if tokio::time::Instant::now() < deadline => {
+                if let Some(vmm) = vmm_child.as_deref_mut()
+                    && !matches!(vmm.try_wait(), Ok(None))
+                {
+                    reap_failed_network_worker_startup(&mut startup).await?;
+                    return Err(RunnerError::ExitedDuringStart);
+                }
                 tokio::time::sleep(NETWORK_WORKER_RETRY_DELAY).await;
             }
             Ok(Err(_)) | Err(_) => {

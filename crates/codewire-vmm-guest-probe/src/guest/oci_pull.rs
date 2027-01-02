@@ -107,10 +107,12 @@ pub(super) fn run(seed: &Seed, seed_device: &Path) -> Result<()> {
         .join(&active_cw.payload.sha256)
         .join("cw");
 
-    start_boot_progress(seed, GuestBootStage::RootMounted)?;
-
-    // Bring up the isolated network namespace (eth0 over vsock to host worker)
-    // and configure cwegress0 + broker routing inside it.
+    // Bring up the isolated network namespace (eth0 over vsock to host worker),
+    // configure cwegress0 + broker routing, publish /etc/resolv.conf, and bind
+    // the control vsock listener BEFORE advertising `RootMounted`. That ensures
+    // a golden Phase-1 pull VM snapshot paused on `RootMounted` never freezes
+    // mid-network-init with an active monotonic deadline (which would fire
+    // immediately on kvm-clock resume and power off the restored VM).
     let _network_agent = spawn_guest_network_agent()?;
     hosted::broker::make_shared_egress_path(0)?;
 
@@ -122,7 +124,10 @@ pub(super) fn run(seed: &Seed, seed_device: &Path) -> Result<()> {
     )
     .context("publish OCI pull guest resolver configuration")?;
 
-    let pull = receive_pull_request(seed)?;
+    let (control_runtime, control_listener) = bind_pull_control_listener()?;
+    start_boot_progress(seed, GuestBootStage::RootMounted)?;
+
+    let pull = receive_pull_request(&control_runtime, control_listener, seed)?;
     write_durable(
         Path::new(OCI_PULL_TOKEN_PATH),
         pull.egress_token.as_bytes(),
@@ -176,17 +181,26 @@ pub(super) fn run(seed: &Seed, seed_device: &Path) -> Result<()> {
     power_off()
 }
 
-fn receive_pull_request(seed: &Seed) -> Result<HostedOciPull> {
-    let key = HostedControlKey::derive(seed.auth_token(), seed.vm_id(), seed.generation())
-        .context("derive OCI pull control key")?;
+fn bind_pull_control_listener() -> Result<(tokio::runtime::Runtime, VsockListener)> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("start OCI pull control runtime")?;
+    let listener = runtime.block_on(async {
+        VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, HOSTED_CONTROL_VSOCK_PORT))
+            .context("bind OCI pull control listener")
+    })?;
+    Ok((runtime, listener))
+}
+
+fn receive_pull_request(
+    runtime: &tokio::runtime::Runtime,
+    listener: VsockListener,
+    seed: &Seed,
+) -> Result<HostedOciPull> {
+    let key = HostedControlKey::derive(seed.auth_token(), seed.vm_id(), seed.generation())
+        .context("derive OCI pull control key")?;
     runtime.block_on(async move {
-        let listener =
-            VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, HOSTED_CONTROL_VSOCK_PORT))
-                .context("bind OCI pull control listener")?;
         // Parked warm Phase-1 pull VMs may sit idle until claimed or terminated
         // by the host, so accept indefinitely while enforcing per-connection IO
         // timeouts inside `handle_control_connection`.
@@ -321,5 +335,14 @@ mod tests {
                 panic!("create {directory} failed (missing parent?): {err}");
             });
         }
+    }
+
+    /// The host golden-snapshot readiness probe sends a zeroed header to close
+    /// the probe connection cleanly before pausing the template VM; verify the
+    /// header decoder rejects it immediately as invalid magic.
+    #[test]
+    fn control_listener_probe_abort_header_is_rejected_immediately() {
+        let abort_header = [0_u8; HOSTED_REQUEST_HEADER_LEN];
+        assert!(HostedMessage::payload_len(&abort_header).is_err());
     }
 }

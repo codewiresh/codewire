@@ -75,9 +75,10 @@ use crate::hosted_guest_oci_preseed::{
 use crate::hosted_guest_oci_pull::{
     CW_METAL_EROFS_LAYERS_ENABLED_ENV, ErofsPromotionPolicy, GoldenPullVmConfig, GoldenPullVmState,
     PullExchangeError, WARM_PULL_VM_RETRY_BACKOFF, admit_image_erofs_layers,
-    exchange_pull_supervisor_command, parse_erofs_layers_enabled,
-    promote_staged_erofs_layers_into_cache, seal_golden_pull_bundle_for_publish,
-    select_erofs_promotion_policy, stage_golden_pull_bundle_for_vm,
+    exchange_pull_supervisor_command, is_legacy_golden_pull_fallback_message,
+    parse_erofs_layers_enabled, promote_staged_erofs_layers_into_cache,
+    seal_golden_pull_bundle_for_publish, select_erofs_promotion_policy,
+    should_fallback_golden_pull_error, stage_golden_pull_bundle_for_vm,
     validate_sealed_per_image_erofs_dir,
 };
 use crate::hosted_guest_sleep::{
@@ -368,6 +369,9 @@ pub(crate) enum HostedSupervisorReply {
         vmm_sha256: Option<String>,
         message: String,
     },
+    GoldenPullFallback {
+        message: String,
+    },
     Error {
         message: String,
     },
@@ -515,9 +519,16 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                     return Ok(());
                 }
                 Err(err) => {
-                    let _ = write_supervisor_reply(&HostedSupervisorReply::Error {
-                        message: err.to_string(),
-                    });
+                    let reply = if should_fallback_golden_pull_error(&err) {
+                        HostedSupervisorReply::GoldenPullFallback {
+                            message: err.to_string(),
+                        }
+                    } else {
+                        HostedSupervisorReply::Error {
+                            message: err.to_string(),
+                        }
+                    };
+                    let _ = write_supervisor_reply(&reply);
                     return Err(anyhow!(err));
                 }
             }
@@ -4903,8 +4914,17 @@ impl HostedGuestVmmBackend {
                         let _ = fs::remove_dir_all(&dir);
                     }
                     if is_golden
-                        && let HostedSupervisorReply::Error { message } = &reply
-                        && message.to_ascii_lowercase().contains("golden")
+                        && let Some(message) = match &reply {
+                            HostedSupervisorReply::GoldenPullFallback { message } => {
+                                Some(message.as_str())
+                            }
+                            HostedSupervisorReply::Error { message }
+                                if is_legacy_golden_pull_fallback_message(message) =>
+                            {
+                                Some(message.as_str())
+                            }
+                            _ => None,
+                        }
                     {
                         tracing::warn!(
                             error = %message,
@@ -4955,9 +4975,10 @@ impl HostedGuestVmmBackend {
                 })??;
                 Ok(published)
             }
-            HostedSupervisorReply::Error { message } => Err(WorkerError::Vmm(format!(
-                "pull custom OCI image {normalized_ref}: {message}"
-            ))),
+            HostedSupervisorReply::Error { message }
+            | HostedSupervisorReply::GoldenPullFallback { message } => Err(WorkerError::Vmm(
+                format!("pull custom OCI image {normalized_ref}: {message}"),
+            )),
             _ => Err(WorkerError::Vmm(
                 "unexpected reply from pull_oci_image supervisor".into(),
             )),

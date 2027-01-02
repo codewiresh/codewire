@@ -36,13 +36,14 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::hosted::{HostedSendError, send_hosted_to};
+use super::network_worker_spawn::spawn_network_stack_processes_with_vmm;
 use super::progress::{
     NetworkProgressAttemptError, NetworkProgressGoal, wait_for_network_progress_attempt,
 };
 use super::{
     CloudHypervisorRunner, NetworkStackLaunch, NetworkWorkerMode, NetworkWorkerProcess,
-    RunnerError, VmmChild, spawn_cloud_hypervisor, spawn_network_stack_processes,
-    stop_egress_broker_process, stop_network_worker_process,
+    RunnerError, VmmChild, spawn_cloud_hypervisor, stop_egress_broker_process,
+    stop_network_worker_process,
 };
 use crate::cloud_hypervisor::{CloudHypervisorConfigError, OciPullVmConfig};
 use crate::host::path::{PathError, PrivateRoot, set_socket_private};
@@ -112,6 +113,34 @@ pub enum OciPullError {
     Cancelled,
     #[error("golden OCI pull VM snapshot error: {0}")]
     Golden(&'static str),
+}
+
+impl OciPullError {
+    /// Returns `true` when this error reflects a VMM/restore/handover failure
+    /// of a golden-forked pull VM (rather than an image/registry failure
+    /// reported at `GuestBootStage::SetupFailed` or explicit cancellation),
+    /// indicating the caller should invalidate the cached golden pull snapshot
+    /// and fall back to a fresh cold Phase-1 pull VM.
+    pub fn should_fallback_from_golden(&self) -> bool {
+        match self {
+            Self::Golden(_)
+            | Self::Spawn
+            | Self::Incomplete
+            | Self::Timeout
+            | Self::ProgressRejected
+            | Self::Vsock(_)
+            | Self::HostedSend(_)
+            | Self::Runner(_)
+            | Self::Io(_) => true,
+            Self::GuestFailed(stage) => *stage != GuestBootStage::SetupFailed,
+            Self::Cancelled
+            | Self::ImageDisk(_)
+            | Self::Path(_)
+            | Self::State(_)
+            | Self::Config(_)
+            | Self::Policy(_) => false,
+        }
+    }
 }
 
 /// Parameters for one Phase 1 isolated arbitrary-OCI pull+unpack VM run.
@@ -523,9 +552,15 @@ async fn run_pull_session(
     };
     let worker = tokio::select! {
         () = &mut stop => return Err(OciPullError::Cancelled),
-        started = spawn_network_stack_processes(&launch, net_key, NetworkWorkerMode::Product) => {
+        started = spawn_network_stack_processes_with_vmm(
+            &launch,
+            net_key,
+            NetworkWorkerMode::Product,
+            Some(child),
+        ) => {
             match started {
                 Ok(worker) => worker,
+                Err(RunnerError::ExitedDuringStart) => return Err(OciPullError::Incomplete),
                 Err(error) => {
                     if child.try_wait().map_err(|_| OciPullError::Spawn)?.is_some() {
                         return Err(OciPullError::Incomplete);
@@ -841,5 +876,26 @@ mod tests {
                 .join(format!("{unreferenced}.erofs"))
                 .is_file()
         );
+    }
+
+    #[test]
+    fn oci_pull_error_should_fallback_from_golden_distinguishes_vm_health_from_image_failures() {
+        assert!(OciPullError::Incomplete.should_fallback_from_golden());
+        assert!(OciPullError::Spawn.should_fallback_from_golden());
+        assert!(OciPullError::Timeout.should_fallback_from_golden());
+        assert!(OciPullError::ProgressRejected.should_fallback_from_golden());
+        assert!(OciPullError::Golden("corrupt").should_fallback_from_golden());
+        assert!(OciPullError::Runner(RunnerError::ExitedDuringStart).should_fallback_from_golden());
+        assert!(
+            OciPullError::GuestFailed(GuestBootStage::WorkspaceNetVsockFailed)
+                .should_fallback_from_golden()
+        );
+
+        // Image/registry failures reported after cw __guest-oci-pull ran, and
+        // explicit cancellation, must not invalidate a healthy golden snapshot.
+        assert!(
+            !OciPullError::GuestFailed(GuestBootStage::SetupFailed).should_fallback_from_golden()
+        );
+        assert!(!OciPullError::Cancelled.should_fallback_from_golden());
     }
 }
