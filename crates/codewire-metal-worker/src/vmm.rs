@@ -1037,6 +1037,10 @@ pub trait VmmBackend: Send + Sync {
     /// so subsequent `vsock_socket`, `holder_vm_metadata`, `stop`, and `destroy`
     /// calls resolve the adopted process cleanly.
     fn register_adopted_vm(&self, _vm_id: &str, _adopted: AdoptedVmmRegistration) {}
+    /// Undo a prior [`Self::register_adopted_vm`] registration when a
+    /// post-commit adoption step (such as fail-closed kernel TC egress attach)
+    /// fails.
+    fn unregister_adopted_vm(&self, _vm_id: &str) {}
     /// Quarantine a warm-pool standby UID (if it belongs to the backend's
     /// warm-pool UID range) during holder adoption so newly spawned standbys
     /// never collide with live or draining holder processes.

@@ -9291,6 +9291,17 @@ impl VmmBackend for HostedGuestVmmBackend {
             );
     }
 
+    fn unregister_adopted_vm(&self, vm_id: &str) {
+        self.adopted_vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(vm_id);
+        self.engine_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(vm_id);
+    }
+
     fn quarantine_standby_uid(&self, uid: u32) {
         if let Some(pool) = self.warm_pool.as_ref() {
             pool.uid_pool.quarantine_uid_if_in_range(uid);

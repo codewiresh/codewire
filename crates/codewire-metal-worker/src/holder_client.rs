@@ -680,6 +680,21 @@ impl HolderBridge {
             .map_err(|err| WorkerError::Vmm(format!("holder BindVsockApi task panicked: {err}")))?
     }
 
+    /// Async wrapper for [`Self::clear_vm_egress_shaping`] running off the
+    /// Tokio reactor.
+    pub async fn clear_vm_egress_shaping_async(
+        self: &Arc<Self>,
+        owner_uid: u32,
+        ifname: Option<String>,
+    ) -> Result<ClearVmEgressShapingResponse, WorkerError> {
+        let bridge = Arc::clone(self);
+        tokio::task::spawn_blocking(move || bridge.clear_vm_egress_shaping(owner_uid, ifname))
+            .await
+            .map_err(|err| {
+                WorkerError::Vmm(format!("holder ClearVmEgressShaping task panicked: {err}"))
+            })?
+    }
+
     /// Offload a best-effort `TeardownVm` rollback off Tokio worker threads
     /// when invoked from synchronous `Drop` guards. Falls back to synchronous
     /// teardown only when no Tokio runtime is active.

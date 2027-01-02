@@ -376,9 +376,10 @@ pub struct LinuxTcBackend;
 pub struct HolderTcBackend {
     holder: Arc<crate::holder_client::HolderBridge>,
     local: LinuxTcBackend,
-    /// Optional explicit interface override forwarded to `cw-metal-holder`
-    /// when `CW_METAL_NET_EGRESS_IFACE` is set.
-    ifname_override: Mutex<Option<String>>,
+    /// Resolved holder-side egress interface name recorded per `(ifindex, owner_uid)`
+    /// on successful attach/update so subsequent resize and detach RPCs target
+    /// the exact interface where the filter was installed.
+    resolved_ifnames: Mutex<HashMap<(u32, u32), String>>,
 }
 
 impl HolderTcBackend {
@@ -386,26 +387,30 @@ impl HolderTcBackend {
         Self {
             holder,
             local: LinuxTcBackend,
-            ifname_override: Mutex::new(None),
+            resolved_ifnames: Mutex::new(HashMap::new()),
         }
     }
 
-    fn effective_ifname(&self, requested: Option<&str>) -> Option<String> {
-        let explicit = requested
+    fn normalize_ifname(ifname: Option<&str>) -> Option<String> {
+        ifname
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if let Some(name) = explicit {
-            *self
-                .ifname_override
+            .map(str::to_owned)
+    }
+
+    fn record_resolved_ifname(
+        &self,
+        ifindex: u32,
+        owner_uid: u32,
+        resp_ifname: &str,
+        fallback: Option<String>,
+    ) {
+        if let Some(name) = Self::normalize_ifname(Some(resp_ifname)).or(fallback) {
+            self.resolved_ifnames
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(name.clone());
-            return Some(name);
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert((ifindex, owner_uid), name);
         }
-        self.ifname_override
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
     }
 }
 
@@ -424,26 +429,39 @@ impl TcQdiscBackend for HolderTcBackend {
 
     fn install_host_egress_uid(
         &self,
-        _ifindex: u32,
+        ifindex: u32,
         owner_uid: u32,
         shaping: EffectiveEgressShaping,
     ) -> Result<(), WorkerError> {
-        let ifname = self.effective_ifname(None);
-        self.holder
-            .set_vm_egress_shaping(
-                owner_uid,
-                shaping.rate_bytes_per_sec,
-                shaping.burst_bytes,
-                ifname,
-            )
-            .map(|_| ())
+        let req_ifname = self
+            .resolved_ifnames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(ifindex, owner_uid))
+            .cloned();
+        let resp = self.holder.set_vm_egress_shaping(
+            owner_uid,
+            shaping.rate_bytes_per_sec,
+            shaping.burst_bytes,
+            req_ifname.clone(),
+        )?;
+        self.record_resolved_ifname(ifindex, owner_uid, &resp.ifname, req_ifname);
+        Ok(())
     }
 
-    fn remove_host_egress_uid(&self, _ifindex: u32, owner_uid: u32) -> Result<(), WorkerError> {
-        let ifname = self.effective_ifname(None);
-        self.holder
-            .clear_vm_egress_shaping(owner_uid, ifname)
-            .map(|_| ())
+    fn remove_host_egress_uid(&self, ifindex: u32, owner_uid: u32) -> Result<(), WorkerError> {
+        let ifname = self
+            .resolved_ifnames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(ifindex, owner_uid))
+            .cloned();
+        self.holder.clear_vm_egress_shaping(owner_uid, ifname)?;
+        self.resolved_ifnames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(ifindex, owner_uid));
+        Ok(())
     }
 
     fn install_host_egress_uid_by_name(
@@ -452,13 +470,14 @@ impl TcQdiscBackend for HolderTcBackend {
         owner_uid: u32,
         shaping: EffectiveEgressShaping,
     ) -> Result<u32, WorkerError> {
-        let req_ifname = self.effective_ifname(ifname);
+        let req_ifname = Self::normalize_ifname(ifname);
         let resp = self.holder.set_vm_egress_shaping(
             owner_uid,
             shaping.rate_bytes_per_sec,
             shaping.burst_bytes,
-            req_ifname,
+            req_ifname.clone(),
         )?;
+        self.record_resolved_ifname(resp.ifindex, owner_uid, &resp.ifname, req_ifname);
         Ok(resp.ifindex)
     }
 }
@@ -626,6 +645,30 @@ impl TcQdiscBackend for InMemoryTcBackend {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&(ifindex, owner_uid));
         Ok(())
+    }
+
+    fn install_host_egress_uid_by_name(
+        &self,
+        ifname: Option<&str>,
+        owner_uid: u32,
+        shaping: EffectiveEgressShaping,
+    ) -> Result<u32, WorkerError> {
+        // Assign a deterministic synthetic non-zero ifindex in memory so
+        // host-independent tests (including split-Pod holder adoption where
+        // the holder resolves the default egress netdev) never invoke OS ioctls.
+        let ifindex = match ifname.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => {
+                let mut hash: u32 = 2_166_136_261;
+                for byte in name.as_bytes() {
+                    hash ^= u32::from(*byte);
+                    hash = hash.wrapping_mul(16_777_619);
+                }
+                hash.max(1)
+            }
+            None => 1,
+        };
+        self.install_host_egress_uid(ifindex, owner_uid, shaping)?;
+        Ok(ifindex)
     }
 }
 

@@ -1281,3 +1281,1111 @@ async fn live_vm_launch_path_gates_tc_shaping_when_disabled_and_rolls_back_on_fa
     );
     assert_eq!(mgr_fc.capacity().active_vms, 0);
 }
+
+#[tokio::test]
+async fn destroy_vm_and_destroy_vm_async_tear_down_vmm_before_clearing_tc_egress() {
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    use super::{EffectiveEgressShaping, TcQdiscBackend};
+    use crate::cgroup::InMemoryCgroupManager;
+    use crate::ch_api::MigrationTransportUrl;
+    use crate::manager::{MetalVmManager, WorkerConfig};
+    use crate::netns::InMemoryNetnsManager;
+    use crate::types::{CreateVmRequest, LaunchMode};
+    use crate::vmm::{
+        InProcessVmmBackend, MigrationTransferStats, VmTapInterface, VmmBackend, VmmHandle,
+        VmmLaunchSpec,
+    };
+
+    struct OrderRecordingTcBackend {
+        inner: InMemoryTcBackend,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl TcQdiscBackend for OrderRecordingTcBackend {
+        fn install_qdisc(
+            &self,
+            ifindex: u32,
+            shaping: EffectiveEgressShaping,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.install_qdisc(ifindex, shaping)
+        }
+
+        fn remove_qdisc(&self, ifindex: u32) -> Result<(), crate::error::WorkerError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("tc.remove_qdisc:{ifindex}"));
+            self.inner.remove_qdisc(ifindex)
+        }
+
+        fn install_host_egress_uid(
+            &self,
+            ifindex: u32,
+            owner_uid: u32,
+            shaping: EffectiveEgressShaping,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner
+                .install_host_egress_uid(ifindex, owner_uid, shaping)
+        }
+
+        fn remove_host_egress_uid(
+            &self,
+            ifindex: u32,
+            owner_uid: u32,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("tc.remove_host_uid:{ifindex}:{owner_uid}"));
+            self.inner.remove_host_egress_uid(ifindex, owner_uid)
+        }
+    }
+
+    struct OrderRecordingVmm {
+        inner: InProcessVmmBackend,
+        tc: Arc<OrderRecordingTcBackend>,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl VmmBackend for OrderRecordingVmm {
+        async fn launch(
+            &self,
+            spec: &VmmLaunchSpec,
+        ) -> Result<VmmHandle, crate::error::WorkerError> {
+            self.inner.launch(spec).await
+        }
+
+        async fn stop(
+            &self,
+            vm_id: &str,
+            handle: &VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.stop(vm_id, handle).await
+        }
+
+        async fn pause(
+            &self,
+            vm_id: &str,
+            handle: &VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.pause(vm_id, handle).await
+        }
+
+        async fn resume(
+            &self,
+            vm_id: &str,
+            handle: &VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.resume(vm_id, handle).await
+        }
+
+        async fn destroy(
+            &self,
+            vm_id: &str,
+            handle: &VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            // While VMM teardown is in flight, TC egress policing must still be installed.
+            assert!(
+                self.tc.inner.installed_count() >= 1,
+                "TC egress filter was detached BEFORE vmm.destroy for {vm_id}"
+            );
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("vmm.destroy:{vm_id}"));
+            self.inner.destroy(vm_id, handle).await
+        }
+
+        async fn snapshot(
+            &self,
+            vm_id: &str,
+            handle: &VmmHandle,
+            destination_dir: &Path,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.snapshot(vm_id, handle, destination_dir).await
+        }
+
+        async fn receive_migration(
+            &self,
+            vm_id: &str,
+            handle: &VmmHandle,
+            receiver_url: &MigrationTransportUrl,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner
+                .receive_migration(vm_id, handle, receiver_url)
+                .await
+        }
+
+        async fn send_migration(
+            &self,
+            vm_id: &str,
+            handle: &VmmHandle,
+            destination_url: &MigrationTransportUrl,
+        ) -> Result<MigrationTransferStats, crate::error::WorkerError> {
+            self.inner
+                .send_migration(vm_id, handle, destination_url)
+                .await
+        }
+
+        fn verify_pagemap(&self) -> Result<bool, crate::error::WorkerError> {
+            self.inner.verify_pagemap()
+        }
+
+        fn tap_interface(&self, vm_id: &str) -> Option<VmTapInterface> {
+            self.inner.tap_interface(vm_id)
+        }
+
+        fn requires_existing_artifact_paths(&self) -> bool {
+            self.inner.requires_existing_artifact_paths()
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let tc = Arc::new(OrderRecordingTcBackend {
+        inner: InMemoryTcBackend::new(),
+        events: Arc::clone(&events),
+    });
+    let shaper = Arc::new(
+        NetworkEgressShaper::new(
+            NetworkEgressConfig::default(),
+            Arc::clone(&tc) as Arc<dyn TcQdiscBackend>,
+        )
+        .unwrap(),
+    );
+    let inner_vmm = InProcessVmmBackend::new();
+    inner_vmm.set_tap_interface("vm-order-sync", VmTapInterface::IfIndex(41));
+    inner_vmm.set_tap_interface("vm-order-async", VmTapInterface::IfIndex(42));
+    let vmm = Arc::new(OrderRecordingVmm {
+        inner: inner_vmm,
+        tc: Arc::clone(&tc),
+        events: Arc::clone(&events),
+    });
+
+    let manager = Arc::new(
+        MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-egress-destroy-order".into(),
+                state_root: tmp.path().join("state"),
+                snapshot_root: tmp.path().join("snapshots"),
+                kernel_path: tmp.path().join("vmlinux"),
+                total_vcpus: 16,
+                total_memory_mib: 16_384,
+                max_vms: 16,
+                uid_base: 100_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm,
+        )
+        .unwrap()
+        .with_net_egress_shaper(shaper),
+    );
+
+    let make_req = |vm_id: &str| CreateVmRequest {
+        vm_id: vm_id.into(),
+        environment_id: format!("env-{vm_id}"),
+        organization_id: "org-order".into(),
+        claim_uid: format!("claim-{vm_id}"),
+        operation_generation: 1,
+        resources: resources(2),
+        dedicated_cpu: false,
+        launch_mode: LaunchMode::ColdBoot,
+        daemon_token: "d-tok".into(),
+        egress_token: "e-tok".into(),
+        sandbox_api_token: None,
+        image_digest: None,
+        image_ref: None,
+        tenant_vni: None,
+        virtual_ip: None,
+        migration_epoch: None,
+        inline_binding: None,
+        confidential: None,
+        nested_kvm: false,
+        volumes: Vec::new(),
+        vmm_backend: Default::default(),
+    };
+
+    // 1. Synchronous destroy_vm must tear down VMM before removing TC egress.
+    manager.create_vm(make_req("vm-order-sync")).await.unwrap();
+    assert_eq!(tc.inner.installed_count(), 1);
+    manager.destroy_vm("vm-order-sync").await.unwrap();
+    assert_eq!(tc.inner.installed_count(), 0);
+    assert!(
+        manager
+            .net_egress_shaper()
+            .attached_for("vm-order-sync")
+            .is_none()
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["vmm.destroy:vm-order-sync", "tc.remove_qdisc:41"]
+    );
+
+    // 2. Async destroy_vm_async must also tear down VMM before removing TC egress.
+    events.lock().unwrap().clear();
+    manager.create_vm(make_req("vm-order-async")).await.unwrap();
+    assert_eq!(tc.inner.installed_count(), 1);
+    assert!(manager.destroy_vm_async("vm-order-async").await.unwrap());
+    manager.drain_teardown_queue().await;
+    assert_eq!(tc.inner.installed_count(), 0);
+    assert!(
+        manager
+            .net_egress_shaper()
+            .attached_for("vm-order-async")
+            .is_none()
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["vmm.destroy:vm-order-async", "tc.remove_qdisc:42"]
+    );
+}
+
+#[cfg(target_os = "linux")]
+mod mock_holder_egress_tests {
+    use std::collections::HashMap;
+    use std::net::Ipv4Addr;
+    use std::os::fd::AsFd as _;
+    use std::os::unix::net::UnixListener as StdUnixListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use codewire_metal_holder::protocol::{
+        AdoptInventoryResponse, AdoptedVmEntry, ClearVmEgressShapingResponse, ErrorCode,
+        HealthResponse, HolderRequest, HolderResponse, MIN_SUPPORTED_PROTOCOL_VERSION,
+        PROTOCOL_VERSION, ReattachFdsResponse, SetVmEgressShapingResponse, TeardownVmResponse,
+        VmRole, advertised_capabilities_for_hotswap,
+    };
+    use codewire_metal_holder::wire::linux::{recv_frame_with_fds, send_frame_with_fds};
+    use time::OffsetDateTime;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::UnixListener as TokioUnixListener;
+
+    use super::*;
+    use crate::cgroup::{DEFAULT_CPU_PERIOD_US, InMemoryCgroupManager};
+    use crate::ch_api::MigrationTransportUrl;
+    use crate::control_manifest::{
+        CONTROL_MANIFEST_SCHEMA_VERSION, ControlManifestStore, VmControlManifest,
+    };
+    use crate::credentials::ScopedVmCredentials;
+    use crate::holder_client::HolderBridge;
+    use crate::manager::{MetalVmManager, WorkerConfig};
+    use crate::netns::InMemoryNetnsManager;
+    use crate::types::{LaunchMode, VmPhase};
+    use crate::vmm::{
+        AdoptedVmmRegistration, InProcessVmmBackend, MigrationTransferStats, VmTapInterface,
+        VmmBackend, VmmHandle, VmmLaunchSpec,
+    };
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum RecordedHolderRpc {
+        SetEgress {
+            owner_uid: u32,
+            rate_bytes_per_sec: u64,
+            ifname: Option<String>,
+        },
+        ClearEgress {
+            owner_uid: u32,
+            ifname: Option<String>,
+        },
+        TeardownVm(String),
+    }
+
+    struct MockHolderState {
+        inventory: Vec<AdoptedVmEntry>,
+        fail_set_egress_for_ifname: Option<String>,
+        fail_all_set_egress: bool,
+        events: Vec<RecordedHolderRpc>,
+    }
+
+    struct MockHolderServer {
+        state: Arc<Mutex<MockHolderState>>,
+        shutdown: Arc<AtomicBool>,
+        sock_path: PathBuf,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockHolderServer {
+        fn start(sock_path: PathBuf, state: Arc<Mutex<MockHolderState>>) -> Self {
+            let listener = StdUnixListener::bind(&sock_path).expect("bind mock holder.sock");
+            listener
+                .set_nonblocking(true)
+                .expect("set mock holder nonblocking");
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown_bg = Arc::clone(&shutdown);
+            let state_bg = Arc::clone(&state);
+            let handle = std::thread::spawn(move || {
+                while !shutdown_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let state_conn = Arc::clone(&state_bg);
+                            let shutdown_conn = Arc::clone(&shutdown_bg);
+                            std::thread::spawn(move || {
+                                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                                while !shutdown_conn.load(Ordering::Acquire) {
+                                    match recv_frame_with_fds(stream.as_fd()) {
+                                        Ok(Some((payload, _fds))) => {
+                                            let req: HolderRequest =
+                                                serde_json::from_slice(&payload)
+                                                    .expect("decode HolderRequest");
+                                            let resp = handle_mock_holder_req(&state_conn, req);
+                                            let encoded = serde_json::to_vec(&resp)
+                                                .expect("encode HolderResponse");
+                                            if send_frame_with_fds(stream.as_fd(), &encoded, &[])
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Ok(None) => break,
+                                        Err(codewire_metal_holder::error::HolderError::Io(
+                                            ref e,
+                                        )) if matches!(
+                                            e.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        ) =>
+                                        {
+                                            continue;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            });
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                state,
+                shutdown,
+                sock_path,
+                handle: Some(handle),
+            }
+        }
+
+        fn events(&self) -> Vec<RecordedHolderRpc> {
+            self.state.lock().unwrap().events.clone()
+        }
+    }
+
+    impl Drop for MockHolderServer {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Release);
+            let _ = std::os::unix::net::UnixStream::connect(&self.sock_path);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn handle_mock_holder_req(
+        state: &Arc<Mutex<MockHolderState>>,
+        req: HolderRequest,
+    ) -> HolderResponse {
+        let mut guard = state.lock().unwrap();
+        match req {
+            HolderRequest::Ping => HolderResponse::Pong(HealthResponse {
+                protocol_version: PROTOCOL_VERSION,
+                min_protocol_version: Some(MIN_SUPPORTED_PROTOCOL_VERSION),
+                max_protocol_version: Some(PROTOCOL_VERSION),
+                binary_sha256: None,
+                capabilities: advertised_capabilities_for_hotswap(false),
+                holder_pid: std::process::id(),
+                uptime_secs: 1,
+                live_vms: guard.inventory.len(),
+                ready: true,
+            }),
+            HolderRequest::AdoptInventory => {
+                HolderResponse::AdoptInventory(AdoptInventoryResponse {
+                    vms: guard.inventory.clone(),
+                })
+            }
+            HolderRequest::ReattachFds(r) => HolderResponse::ReattachFds(ReattachFdsResponse {
+                vm_id: r.vm_id.clone(),
+                holder_vm_token: format!("tok-{}", r.vm_id),
+                fds: Vec::new(),
+            }),
+            HolderRequest::TeardownVm(r) => {
+                guard
+                    .events
+                    .push(RecordedHolderRpc::TeardownVm(r.vm_id.clone()));
+                HolderResponse::TeardownVm(TeardownVmResponse {
+                    vm_id: r.vm_id,
+                    exited_cleanly: true,
+                    cgroup_killed: true,
+                })
+            }
+            HolderRequest::SetVmEgressShaping(r) => {
+                guard.events.push(RecordedHolderRpc::SetEgress {
+                    owner_uid: r.owner_uid,
+                    rate_bytes_per_sec: r.rate_bytes_per_sec,
+                    ifname: r.ifname.clone(),
+                });
+                if guard.fail_all_set_egress
+                    || guard
+                        .fail_set_egress_for_ifname
+                        .as_deref()
+                        .is_some_and(|bad| r.ifname.as_deref() == Some(bad))
+                {
+                    return HolderResponse::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: format!("injected egress error for {:?}", r.ifname),
+                    };
+                }
+                let (resolved_name, ifindex) = match r.ifname.as_deref() {
+                    Some("eth1") => ("eth1".to_owned(), 9),
+                    Some(other) => (other.to_owned(), 11),
+                    None => ("eth0".to_owned(), 7),
+                };
+                HolderResponse::SetVmEgressShaping(SetVmEgressShapingResponse {
+                    ifname: resolved_name,
+                    ifindex,
+                    owner_uid: r.owner_uid,
+                })
+            }
+            HolderRequest::ClearVmEgressShaping(r) => {
+                guard.events.push(RecordedHolderRpc::ClearEgress {
+                    owner_uid: r.owner_uid,
+                    ifname: r.ifname,
+                });
+                HolderResponse::ClearVmEgressShaping(ClearVmEgressShapingResponse {
+                    owner_uid: r.owner_uid,
+                    removed: true,
+                })
+            }
+            other => HolderResponse::Error {
+                code: ErrorCode::InvalidRequest,
+                message: format!("unexpected mock holder request: {other:?}"),
+            },
+        }
+    }
+
+    /// Minimal VmmBackend mirroring `HostedGuestVmmBackend::tap_interface`:
+    /// returns `None` until `register_adopted_vm` records the VM's `owner_uid`,
+    /// then returns `Some(VmTapInterface::HostEgressUid { ifname: "", owner_uid })`.
+    struct AdoptOrderVmm {
+        inner: InProcessVmmBackend,
+        adopted: Mutex<HashMap<String, u32>>,
+    }
+
+    impl AdoptOrderVmm {
+        fn new() -> Self {
+            Self {
+                inner: InProcessVmmBackend::new(),
+                adopted: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VmmBackend for AdoptOrderVmm {
+        async fn launch(
+            &self,
+            spec: &VmmLaunchSpec,
+        ) -> Result<VmmHandle, crate::error::WorkerError> {
+            self.inner.launch(spec).await
+        }
+
+        async fn stop(
+            &self,
+            vm_id: &str,
+            handle: &VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.stop(vm_id, handle).await
+        }
+
+        async fn pause(
+            &self,
+            vm_id: &str,
+            handle: &VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.pause(vm_id, handle).await
+        }
+
+        async fn resume(
+            &self,
+            vm_id: &str,
+            handle: &VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.resume(vm_id, handle).await
+        }
+
+        async fn destroy(
+            &self,
+            vm_id: &str,
+            handle: &VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.adopted.lock().unwrap().remove(vm_id);
+            self.inner.destroy(vm_id, handle).await
+        }
+
+        async fn snapshot(
+            &self,
+            vm_id: &str,
+            handle: &VmmHandle,
+            destination_dir: &std::path::Path,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.snapshot(vm_id, handle, destination_dir).await
+        }
+
+        async fn receive_migration(
+            &self,
+            vm_id: &str,
+            handle: &VmmHandle,
+            receiver_url: &MigrationTransportUrl,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner
+                .receive_migration(vm_id, handle, receiver_url)
+                .await
+        }
+
+        async fn send_migration(
+            &self,
+            vm_id: &str,
+            handle: &VmmHandle,
+            destination_url: &MigrationTransportUrl,
+        ) -> Result<MigrationTransferStats, crate::error::WorkerError> {
+            self.inner
+                .send_migration(vm_id, handle, destination_url)
+                .await
+        }
+
+        fn verify_pagemap(&self) -> Result<bool, crate::error::WorkerError> {
+            self.inner.verify_pagemap()
+        }
+
+        fn requires_existing_artifact_paths(&self) -> bool {
+            self.inner.requires_existing_artifact_paths()
+        }
+
+        fn tap_interface(&self, vm_id: &str) -> Option<VmTapInterface> {
+            let owner_uid = self.adopted.lock().unwrap().get(vm_id).copied()?;
+            Some(VmTapInterface::HostEgressUid {
+                ifname: String::new(),
+                owner_uid,
+            })
+        }
+
+        fn register_adopted_vm(&self, vm_id: &str, adopted: AdoptedVmmRegistration) {
+            self.adopted
+                .lock()
+                .unwrap()
+                .insert(vm_id.to_owned(), adopted.owner_uid);
+        }
+
+        fn unregister_adopted_vm(&self, vm_id: &str) {
+            self.adopted.lock().unwrap().remove(vm_id);
+        }
+    }
+
+    async fn spawn_mock_ch_vm_info_server(ch_sock: PathBuf) -> tokio::task::JoinHandle<()> {
+        let listener = TokioUnixListener::bind(&ch_sock).expect("bind mock ch.sock");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept ch vm.info");
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let body = r#"{"state":"Running"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(resp.as_bytes())
+                .await
+                .expect("write ch vm.info response");
+        })
+    }
+
+    fn build_manifest(
+        state_root: &std::path::Path,
+        vm_id: &str,
+        uid_slot: u32,
+        uid: u32,
+        ch_api_socket: PathBuf,
+    ) -> VmControlManifest {
+        let vm_state_dir = state_root.join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_state_dir).expect("create vm_state_dir");
+        let euid = crate::fs_guard::current_euid();
+        let res = resources(2);
+        VmControlManifest {
+            schema_version: CONTROL_MANIFEST_SCHEMA_VERSION,
+            vm_id: vm_id.to_owned(),
+            environment_id: format!("env-{vm_id}"),
+            organization_id: "org-test".to_owned(),
+            claim_uid: format!("claim-{vm_id}"),
+            pod_uid: format!("pod-{vm_id}"),
+            incarnation_uid: None,
+            phase: VmPhase::Running,
+            launch_mode: LaunchMode::ColdBoot,
+            confidential: false,
+            nested_kvm: false,
+            vmm_backend: Default::default(),
+            migration_epoch: 1,
+            created_at: OffsetDateTime::now_utc(),
+            holder_vm_id: None,
+            holder_vm_token: Some(format!("tok-{vm_id}")),
+            supervisor_pid: Some(4000 + uid_slot),
+            supervisor_start_ticks: Some(12345),
+            launcher_pid: None,
+            launcher_start_ticks: None,
+            ch_pid: None,
+            ch_start_ticks: None,
+            uid_slot,
+            uid,
+            gid: uid,
+            vmm_uid: Some(uid),
+            vmm_gid: Some(uid),
+            cgroup_path: state_root.join("cgroups").join(format!("vm-{vm_id}")),
+            netns_path: None,
+            ch_api_socket: Some(ch_api_socket),
+            vsock_socket: Some(vm_state_dir.join("vsock.sock")),
+            disk_path: None,
+            dm_thin_lv: None,
+            attached_volumes: Vec::new(),
+            runtime_artifact_sha256: None,
+            runtime_dir_name: Some(format!("w-{vm_id}")),
+            resources: res,
+            baseline_cpu_quota_us: u64::from(res.vcpus) * DEFAULT_CPU_PERIOD_US,
+            throttled_cpu_percent: None,
+            quarantined: false,
+            balloon_target_mib: 0,
+            direct_udp_port: None,
+            tenant_vni: 100,
+            virtual_ip: Ipv4Addr::new(10, 200, 0, 10),
+            credentials: ScopedVmCredentials::materialize(
+                &vm_state_dir,
+                "d-tok",
+                "e-tok",
+                euid,
+                euid,
+            )
+            .expect("materialize credentials")
+            .persisted_hashes(),
+        }
+    }
+
+    #[test]
+    fn holder_tc_backend_preserves_resolved_ifname_per_vm_across_resize_detach_and_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("holder.sock");
+        let state = Arc::new(Mutex::new(MockHolderState {
+            inventory: Vec::new(),
+            fail_set_egress_for_ifname: Some("bad0".to_owned()),
+            fail_all_set_egress: false,
+            events: Vec::new(),
+        }));
+        let mock = MockHolderServer::start(sock_path.clone(), state);
+        let bridge = Arc::new(HolderBridge::connect(sock_path).expect("connect mock holder"));
+        let shaper =
+            NetworkEgressShaper::new_linux_with_holder(NetworkEgressConfig::default(), bridge)
+                .unwrap();
+
+        // 1. VM A attaches with empty ifname -> holder auto-resolves "eth0" (ifindex 7).
+        shaper.attach_vm("vm-a", resources(2)).unwrap();
+        shaper
+            .attach_vm_host_egress_uid_by_name("vm-a", "", 221_001)
+            .unwrap();
+
+        // 2. VM B attaches with explicit "eth1" -> holder resolves "eth1" (ifindex 9).
+        shaper.attach_vm("vm-b", resources(2)).unwrap();
+        shaper
+            .attach_vm_host_egress_uid_by_name("vm-b", "eth1", 221_002)
+            .unwrap();
+
+        // 3. Failing attach for VM C on "bad0" must NOT overwrite VM A/B ifnames.
+        shaper.attach_vm("vm-c", resources(2)).unwrap();
+        assert!(
+            shaper
+                .attach_vm_host_egress_uid_by_name("vm-c", "bad0", 221_003)
+                .is_err()
+        );
+
+        // 4. Resize VM A must forward its preserved resolved ifname "eth0" (not None or "eth1").
+        shaper.update_vm("vm-a", resources(8)).unwrap();
+
+        // 5. Detaching VM A and VM B must each target the exact ifname used on attach.
+        shaper.detach_vm("vm-a");
+        shaper.detach_vm("vm-b");
+
+        let events = mock.events();
+        assert_eq!(
+            events,
+            vec![
+                RecordedHolderRpc::SetEgress {
+                    owner_uid: 221_001,
+                    rate_bytes_per_sec: 62_500_000,
+                    ifname: None,
+                },
+                RecordedHolderRpc::SetEgress {
+                    owner_uid: 221_002,
+                    rate_bytes_per_sec: 62_500_000,
+                    ifname: Some("eth1".to_owned()),
+                },
+                RecordedHolderRpc::SetEgress {
+                    owner_uid: 221_003,
+                    rate_bytes_per_sec: 62_500_000,
+                    ifname: Some("bad0".to_owned()),
+                },
+                RecordedHolderRpc::SetEgress {
+                    owner_uid: 221_001,
+                    rate_bytes_per_sec: 250_000_000,
+                    ifname: Some("eth0".to_owned()),
+                },
+                RecordedHolderRpc::ClearEgress {
+                    owner_uid: 221_001,
+                    ifname: Some("eth0".to_owned()),
+                },
+                RecordedHolderRpc::ClearEgress {
+                    owner_uid: 221_002,
+                    ifname: Some("eth1".to_owned()),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn adopt_from_holder_attaches_tc_egress_clears_orphans_and_crashed_and_orders_destroy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_root = tmp.path().join("state");
+        let sock_path = tmp.path().join("holder.sock");
+        let ch_sock = state_root.join("vms/vm-adopted-tc/ch.sock");
+        let manifest_store = ControlManifestStore::new(&state_root).expect("manifest store");
+
+        let adopted_manifest =
+            build_manifest(&state_root, "vm-adopted-tc", 5, 220_005, ch_sock.clone());
+        manifest_store
+            .write_atomic(&adopted_manifest)
+            .expect("write adopted manifest");
+        // Stale live manifest whose holder VM crashed (absent from AdoptInventory).
+        let crashed_manifest = build_manifest(
+            &state_root,
+            "vm-crashed-tc",
+            11,
+            220_011,
+            state_root.join("vms/vm-crashed-tc/ch.sock"),
+        );
+        manifest_store
+            .write_atomic(&crashed_manifest)
+            .expect("write crashed manifest");
+
+        let ch_server = spawn_mock_ch_vm_info_server(ch_sock).await;
+
+        let holder_state = Arc::new(Mutex::new(MockHolderState {
+            inventory: vec![
+                AdoptedVmEntry {
+                    vm_id: "vm-adopted-tc".to_owned(),
+                    holder_vm_token: "tok-vm-adopted-tc".to_owned(),
+                    role: VmRole::Workload,
+                    supervisor_pid: 4005,
+                    supervisor_start_ticks: 12345,
+                    launcher_pid: None,
+                    launcher_start_ticks: None,
+                    ch_pid: None,
+                    ch_start_ticks: None,
+                    uid: Some(220_005),
+                    cgroup_path: Some(adopted_manifest.cgroup_path.clone()),
+                    direct_udp_port: None,
+                    has_vsock_api_fd: false,
+                    has_log_fds: false,
+                    runtime_artifact_sha256: None,
+                    image_disk_build_id: None,
+                },
+                AdoptedVmEntry {
+                    vm_id: "vm-orphan-tc".to_owned(),
+                    holder_vm_token: "tok-vm-orphan-tc".to_owned(),
+                    role: VmRole::Workload,
+                    supervisor_pid: 4009,
+                    supervisor_start_ticks: 99999,
+                    launcher_pid: None,
+                    launcher_start_ticks: None,
+                    ch_pid: None,
+                    ch_start_ticks: None,
+                    uid: Some(220_009),
+                    cgroup_path: None,
+                    direct_udp_port: None,
+                    has_vsock_api_fd: false,
+                    has_log_fds: false,
+                    runtime_artifact_sha256: None,
+                    image_disk_build_id: None,
+                },
+            ],
+            fail_set_egress_for_ifname: None,
+            fail_all_set_egress: false,
+            events: Vec::new(),
+        }));
+        let mock = MockHolderServer::start(sock_path.clone(), holder_state);
+        let bridge = Arc::new(HolderBridge::connect(sock_path).expect("connect mock holder"));
+        let shaper = Arc::new(
+            NetworkEgressShaper::new_linux_with_holder(
+                NetworkEgressConfig::default(),
+                Arc::clone(&bridge),
+            )
+            .unwrap(),
+        );
+        let manager = MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-adopt-tc".into(),
+                state_root,
+                snapshot_root: tmp.path().join("snapshots"),
+                kernel_path: tmp.path().join("vmlinux"),
+                total_vcpus: 16,
+                total_memory_mib: 16_384,
+                max_vms: 16,
+                uid_base: 220_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(AdoptOrderVmm::new()),
+        )
+        .unwrap()
+        .with_holder(Arc::clone(&bridge))
+        .with_net_egress_shaper(shaper);
+
+        let report = manager
+            .adopt_from_holder()
+            .await
+            .expect("adopt_from_holder");
+        ch_server.await.expect("mock ch server");
+        assert_eq!(
+            report.adopted_vms,
+            vec!["vm-adopted-tc"],
+            "skipped_manifests={:?}",
+            report.skipped_manifests
+        );
+        assert_eq!(report.orphan_holder_vms, vec!["vm-orphan-tc"]);
+
+        // 1. Adopted VM MUST have kernel TC egress attached via holder SetVmEgressShaping RPC.
+        let attached = manager
+            .net_egress_shaper()
+            .attached_for("vm-adopted-tc")
+            .expect("adopted VM egress policy");
+        assert!(
+            attached.kernel_attached,
+            "adoption must attach kernel TC egress after vmm.register_adopted_vm"
+        );
+        assert_eq!(attached.ifindex, Some(7));
+        assert_eq!(attached.owner_uid, Some(220_005));
+
+        // 2. Wait for background orphan & crashed holder VM TC cleanup RPCs.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let ev = mock.events();
+            let orphan_cleared = ev.iter().any(|e| {
+                matches!(
+                    e,
+                    RecordedHolderRpc::ClearEgress {
+                        owner_uid: 220_009,
+                        ..
+                    }
+                )
+            });
+            let crashed_cleared = ev.iter().any(|e| {
+                matches!(
+                    e,
+                    RecordedHolderRpc::ClearEgress {
+                        owner_uid: 220_011,
+                        ..
+                    }
+                )
+            });
+            if orphan_cleared && crashed_cleared {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for orphan/crashed TC cleanup RPCs; events={ev:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pre_destroy_events = mock.events();
+        assert!(
+            pre_destroy_events.contains(&RecordedHolderRpc::SetEgress {
+                owner_uid: 220_005,
+                rate_bytes_per_sec: 62_500_000,
+                ifname: None,
+            }),
+            "expected SetVmEgressShaping for adopted VM, got {pre_destroy_events:?}"
+        );
+        let orphan_td_pos = pre_destroy_events
+            .iter()
+            .position(|e| *e == RecordedHolderRpc::TeardownVm("vm-orphan-tc".to_owned()))
+            .expect("orphan TeardownVm");
+        let orphan_clear_pos = pre_destroy_events
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    RecordedHolderRpc::ClearEgress {
+                        owner_uid: 220_009,
+                        ..
+                    }
+                )
+            })
+            .expect("orphan ClearVmEgressShaping");
+        assert!(
+            orphan_td_pos < orphan_clear_pos,
+            "orphan VM must be torn down before clearing its TC egress filter: {pre_destroy_events:?}"
+        );
+
+        // 3. Destroying the adopted VM must call holder TeardownVm BEFORE
+        //    ClearVmEgressShaping, and ClearVmEgressShaping must preserve "eth0".
+        manager
+            .destroy_vm("vm-adopted-tc")
+            .await
+            .expect("destroy adopted VM");
+        let all_events = mock.events();
+        let adopted_td_pos = all_events
+            .iter()
+            .position(|e| *e == RecordedHolderRpc::TeardownVm("vm-adopted-tc".to_owned()))
+            .expect("adopted TeardownVm");
+        let adopted_clear_pos = all_events
+            .iter()
+            .position(|e| {
+                *e == RecordedHolderRpc::ClearEgress {
+                    owner_uid: 220_005,
+                    ifname: Some("eth0".to_owned()),
+                }
+            })
+            .expect("adopted ClearVmEgressShaping with preserved ifname eth0");
+        assert!(
+            adopted_td_pos < adopted_clear_pos,
+            "destroy_vm must tear down holder VM before clearing TC egress: {all_events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn adopt_from_holder_rolls_back_when_fail_closed_tc_egress_attach_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_root = tmp.path().join("state");
+        let sock_path = tmp.path().join("holder.sock");
+        let ch_sock = state_root.join("vms/vm-adopt-fc/ch.sock");
+        let manifest_store = ControlManifestStore::new(&state_root).expect("manifest store");
+
+        let manifest = build_manifest(&state_root, "vm-adopt-fc", 3, 222_003, ch_sock.clone());
+        manifest_store
+            .write_atomic(&manifest)
+            .expect("write manifest");
+        let ch_server = spawn_mock_ch_vm_info_server(ch_sock).await;
+
+        let holder_state = Arc::new(Mutex::new(MockHolderState {
+            inventory: vec![AdoptedVmEntry {
+                vm_id: "vm-adopt-fc".to_owned(),
+                holder_vm_token: "tok-vm-adopt-fc".to_owned(),
+                role: VmRole::Workload,
+                supervisor_pid: 4003,
+                supervisor_start_ticks: 12345,
+                launcher_pid: None,
+                launcher_start_ticks: None,
+                ch_pid: None,
+                ch_start_ticks: None,
+                uid: Some(222_003),
+                cgroup_path: Some(manifest.cgroup_path.clone()),
+                direct_udp_port: None,
+                has_vsock_api_fd: false,
+                has_log_fds: false,
+                runtime_artifact_sha256: None,
+                image_disk_build_id: None,
+            }],
+            fail_set_egress_for_ifname: None,
+            fail_all_set_egress: true,
+            events: Vec::new(),
+        }));
+        let mock = MockHolderServer::start(sock_path.clone(), holder_state);
+        let bridge = Arc::new(HolderBridge::connect(sock_path).expect("connect mock holder"));
+        let shaper = Arc::new(
+            NetworkEgressShaper::new_linux_with_holder(
+                NetworkEgressConfig {
+                    fail_closed: true,
+                    ..NetworkEgressConfig::default()
+                },
+                Arc::clone(&bridge),
+            )
+            .unwrap(),
+        );
+        let manager = MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-adopt-tc-fc".into(),
+                state_root,
+                snapshot_root: tmp.path().join("snapshots"),
+                kernel_path: tmp.path().join("vmlinux"),
+                total_vcpus: 16,
+                total_memory_mib: 16_384,
+                max_vms: 16,
+                uid_base: 222_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(AdoptOrderVmm::new()),
+        )
+        .unwrap()
+        .with_holder(Arc::clone(&bridge))
+        .with_net_egress_shaper(shaper);
+
+        let report = manager
+            .adopt_from_holder()
+            .await
+            .expect("adopt_from_holder");
+        ch_server.await.expect("mock ch server");
+        assert!(report.adopted_vms.is_empty());
+        assert_eq!(report.skipped_manifests.len(), 1);
+        assert!(
+            report.skipped_manifests[0]
+                .1
+                .contains("re-attach net_egress shaping"),
+            "expected fail-closed TC egress rejection, got {:?}",
+            report.skipped_manifests
+        );
+        assert!(
+            mock.events().iter().any(|e| matches!(
+                e,
+                RecordedHolderRpc::SetEgress {
+                    owner_uid: 222_003,
+                    ..
+                }
+            )),
+            "expected SetVmEgressShaping RPC before rollback; events={:?}",
+            mock.events()
+        );
+        assert!(manager.get_vm("vm-adopt-fc").is_err());
+        assert!(
+            manager
+                .net_egress_shaper()
+                .attached_for("vm-adopt-fc")
+                .is_none()
+        );
+        assert_eq!(manager.capacity().active_vms, 0);
+
+        // Unadoptable rollback cleanup must tear down the holder VM and clear TC egress.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let ev = mock.events();
+            if ev.iter().any(|e| {
+                matches!(
+                    e,
+                    RecordedHolderRpc::ClearEgress {
+                        owner_uid: 222_003,
+                        ..
+                    }
+                )
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for unadoptable TC cleanup; events={ev:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}

@@ -4376,7 +4376,6 @@ impl MetalVmManager {
             task.abort();
         }
         self.tap_ebpf.detach_vm(vm_id);
-        self.net_egress.detach_vm(vm_id);
         self.remove_control_manifest(vm_id);
         self.latest_telemetry
             .lock()
@@ -4469,11 +4468,12 @@ impl MetalVmManager {
         } else {
             true
         };
-        // Detach persistent volumes strictly AFTER confirmed VMM exit so Cloud
-        // Hypervisor has released its `lock_granularity=full` file lock and
-        // flushed buffers before immediate reattach (#8109). Retain the lock if
-        // VMM teardown failed.
+        // Detach TC egress policing and persistent volumes strictly AFTER
+        // confirmed VMM/holder teardown so a still-running VM never gets an
+        // unpoliced egress window and Cloud Hypervisor has released its
+        // `lock_granularity=full` file lock (#8109).
         if vmm_destroyed {
+            self.net_egress.detach_vm(vm_id);
             self.volumes.detach_all_for_vm(vm_id);
         } else {
             tracing::error!(
@@ -4518,6 +4518,9 @@ impl MetalVmManager {
         })
         .await
         .unwrap_or(false);
+        if !vmm_destroyed && cgroup_destroyed {
+            self.net_egress.detach_vm(vm_id);
+        }
         self.release_destroyed_vm_accounting(
             vm_id,
             managed.uid_slot,
@@ -4586,6 +4589,9 @@ impl MetalVmManager {
             } else {
                 true
             };
+            if vmm_destroyed {
+                self.net_egress.detach_vm(vm_id);
+            }
             self.volumes.detach_all_for_vm(vm_id);
             let cgroups = Arc::clone(&self.cgroups);
             let netns = Arc::clone(&self.netns);
@@ -4617,6 +4623,9 @@ impl MetalVmManager {
             })
             .await
             .unwrap_or(false);
+            if !vmm_destroyed && cgroup_destroyed {
+                self.net_egress.detach_vm(vm_id);
+            }
             self.release_destroyed_vm_accounting(
                 vm_id,
                 uid_slot,
@@ -4646,6 +4655,7 @@ impl MetalVmManager {
                 vmm_destroyed = false;
             }
             if vmm_destroyed {
+                self.net_egress.detach_vm(vm_id);
                 self.volumes.detach_all_for_vm(vm_id);
             } else {
                 tracing::error!(
@@ -4670,6 +4680,7 @@ impl MetalVmManager {
                 vmm_destroyed = false;
             }
             if vmm_destroyed {
+                manager.net_egress.detach_vm(&vm_id_owned);
                 manager.volumes.detach_all_for_vm(&vm_id_owned);
             } else {
                 tracing::error!(
@@ -4713,6 +4724,9 @@ impl MetalVmManager {
             })
             .await
             .unwrap_or(false);
+            if !vmm_destroyed && cgroup_destroyed {
+                manager.net_egress.detach_vm(&vm_id_owned);
+            }
             // Release/quarantine UID slot and compute capacity ONLY after
             // VMM and cgroup teardown finish so no surviving process or
             // leftover engine_root can collide with a future tenant's UID.
