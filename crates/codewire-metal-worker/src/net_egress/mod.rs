@@ -22,6 +22,7 @@
 //!   metric/log-only degradation (`fail_closed = false`), and exposes
 //!   Prometheus telemetry registered into `MetalVmManager::render_metrics`.
 
+mod holder_backend;
 pub(crate) mod linux;
 mod metrics;
 
@@ -30,6 +31,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
+pub use holder_backend::HolderTcBackend;
 pub use metrics::NetworkEgressMetrics;
 
 use crate::error::WorkerError;
@@ -342,6 +344,16 @@ pub trait TcQdiscBackend: Send + Sync {
     /// from host/Pod egress (`TC_H_CLSACT_EGRESS`).
     fn remove_host_egress_uid(&self, ifindex: u32, owner_uid: u32) -> Result<(), WorkerError>;
 
+    /// Returns `true` when this backend supports per-VM host/Pod egress UID
+    /// policing (`install_host_egress_uid*`).
+    ///
+    /// Returns `false` only when connected to a mixed-version `cw-metal-holder`
+    /// that does not advertise or support the optional `vm_egress_shaping`
+    /// capability.
+    fn supports_host_egress_uid(&self) -> bool {
+        true
+    }
+
     /// Resolve `ifname` (or the target Pod's default outbound netdev when
     /// `None`/empty) and install per-VM UID-scoped egress policing, returning
     /// the resolved kernel `ifindex`.
@@ -368,121 +380,6 @@ pub trait TcQdiscBackend: Send + Sync {
 /// Real Linux `AF_NETLINK` (`NETLINK_ROUTE`) TC egress policing backend.
 #[derive(Debug, Default)]
 pub struct LinuxTcBackend;
-
-/// Split-Pod TC egress policing backend that delegates `HostEgressUid`
-/// `cls_bpf` + `act_police` install/detach to `cw-metal-holder` over
-/// `holder.sock` so filters run in `cw-metal-vmm-holder`'s Pod network
-/// namespace (where `__network-worker` sockets live), while keeping TAP
-/// ingress policing local via [`LinuxTcBackend`].
-#[derive(Debug)]
-pub struct HolderTcBackend {
-    holder: Arc<crate::holder_client::HolderBridge>,
-    local: LinuxTcBackend,
-    /// Resolved holder-side egress interface name recorded per `(ifindex, owner_uid)`
-    /// on successful attach/update so subsequent resize and detach RPCs target
-    /// the exact interface where the filter was installed.
-    resolved_ifnames: Mutex<HashMap<(u32, u32), String>>,
-}
-
-impl HolderTcBackend {
-    pub fn new(holder: Arc<crate::holder_client::HolderBridge>) -> Self {
-        Self {
-            holder,
-            local: LinuxTcBackend,
-            resolved_ifnames: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn normalize_ifname(ifname: Option<&str>) -> Option<String> {
-        ifname
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    }
-
-    fn record_resolved_ifname(
-        &self,
-        ifindex: u32,
-        owner_uid: u32,
-        resp_ifname: &str,
-        fallback: Option<String>,
-    ) {
-        if let Some(name) = Self::normalize_ifname(Some(resp_ifname)).or(fallback) {
-            self.resolved_ifnames
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert((ifindex, owner_uid), name);
-        }
-    }
-}
-
-impl TcQdiscBackend for HolderTcBackend {
-    fn install_qdisc(
-        &self,
-        ifindex: u32,
-        shaping: EffectiveEgressShaping,
-    ) -> Result<(), WorkerError> {
-        self.local.install_qdisc(ifindex, shaping)
-    }
-
-    fn remove_qdisc(&self, ifindex: u32) -> Result<(), WorkerError> {
-        self.local.remove_qdisc(ifindex)
-    }
-
-    fn install_host_egress_uid(
-        &self,
-        ifindex: u32,
-        owner_uid: u32,
-        shaping: EffectiveEgressShaping,
-    ) -> Result<(), WorkerError> {
-        let req_ifname = self
-            .resolved_ifnames
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&(ifindex, owner_uid))
-            .cloned();
-        let resp = self.holder.set_vm_egress_shaping(
-            owner_uid,
-            shaping.rate_bytes_per_sec,
-            shaping.burst_bytes,
-            req_ifname.clone(),
-        )?;
-        self.record_resolved_ifname(ifindex, owner_uid, &resp.ifname, req_ifname);
-        Ok(())
-    }
-
-    fn remove_host_egress_uid(&self, ifindex: u32, owner_uid: u32) -> Result<(), WorkerError> {
-        let ifname = self
-            .resolved_ifnames
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&(ifindex, owner_uid))
-            .cloned();
-        self.holder.clear_vm_egress_shaping(owner_uid, ifname)?;
-        self.resolved_ifnames
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(ifindex, owner_uid));
-        Ok(())
-    }
-
-    fn install_host_egress_uid_by_name(
-        &self,
-        ifname: Option<&str>,
-        owner_uid: u32,
-        shaping: EffectiveEgressShaping,
-    ) -> Result<u32, WorkerError> {
-        let req_ifname = Self::normalize_ifname(ifname);
-        let resp = self.holder.set_vm_egress_shaping(
-            owner_uid,
-            shaping.rate_bytes_per_sec,
-            shaping.burst_bytes,
-            req_ifname.clone(),
-        )?;
-        self.record_resolved_ifname(resp.ifindex, owner_uid, &resp.ifname, req_ifname);
-        Ok(resp.ifindex)
-    }
-}
 
 impl TcQdiscBackend for LinuxTcBackend {
     fn install_qdisc(
@@ -868,6 +765,25 @@ impl NetworkEgressShaper {
         self.attach_vm_kernel_target(vm_id, ifindex, Some(owner_uid))
     }
 
+    fn record_host_egress_unsupported(
+        &self,
+        op: &'static str,
+        vm_id: &str,
+        owner_uid: Option<u32>,
+        rate_mbps: u64,
+        err: Option<&WorkerError>,
+    ) {
+        self.metrics.record_op_unsupported(op);
+        tracing::warn!(
+            op,
+            vm_id = %vm_id,
+            owner_uid = ?owner_uid,
+            rate_mbps,
+            error = ?err.map(ToString::to_string),
+            "connected cw-metal-holder does not support vm_egress_shaping capability; continuing unshaped"
+        );
+    }
+
     fn attach_vm_kernel_target(
         &self,
         vm_id: &str,
@@ -886,6 +802,17 @@ impl NetworkEgressShaper {
                     ))
                 })?
         };
+
+        if owner_uid.is_some() && !self.backend.supports_host_egress_uid() {
+            self.record_host_egress_unsupported(
+                "attach",
+                vm_id,
+                owner_uid,
+                shaping.rate_mbps,
+                None,
+            );
+            return Ok(());
+        }
 
         let install_res = match owner_uid {
             Some(uid) => self.backend.install_host_egress_uid(ifindex, uid, shaping),
@@ -941,6 +868,16 @@ impl NetworkEgressShaper {
                 Ok(())
             }
             Err(err) => {
+                if owner_uid.is_some() && !self.backend.supports_host_egress_uid() {
+                    self.record_host_egress_unsupported(
+                        "attach",
+                        vm_id,
+                        owner_uid,
+                        shaping.rate_mbps,
+                        Some(&err),
+                    );
+                    return Ok(());
+                }
                 self.metrics.record_op("attach", false);
                 if self.config.fail_closed {
                     tracing::error!(
@@ -1002,6 +939,17 @@ impl NetworkEgressShaper {
                 })?
         };
 
+        if !self.backend.supports_host_egress_uid() {
+            self.record_host_egress_unsupported(
+                "attach",
+                vm_id,
+                Some(owner_uid),
+                shaping.rate_mbps,
+                None,
+            );
+            return Ok(());
+        }
+
         let requested = (!ifname.trim().is_empty()).then_some(ifname);
         match self
             .backend
@@ -1050,6 +998,16 @@ impl NetworkEgressShaper {
                 Ok(())
             }
             Err(err) => {
+                if !self.backend.supports_host_egress_uid() {
+                    self.record_host_egress_unsupported(
+                        "attach",
+                        vm_id,
+                        Some(owner_uid),
+                        shaping.rate_mbps,
+                        Some(&err),
+                    );
+                    return Ok(());
+                }
                 self.metrics.record_op("attach", false);
                 if self.config.fail_closed {
                     tracing::error!(
@@ -1145,26 +1103,36 @@ impl NetworkEgressShaper {
             match update_res {
                 Ok(()) => install_succeeded = true,
                 Err(err) => {
-                    self.metrics.record_op("update", false);
-                    if self.config.fail_closed {
-                        tracing::error!(
+                    if owner_uid.is_some() && !self.backend.supports_host_egress_uid() {
+                        self.record_host_egress_unsupported(
+                            "update",
+                            vm_id,
+                            owner_uid,
+                            next_shaping.rate_mbps,
+                            Some(&err),
+                        );
+                    } else {
+                        self.metrics.record_op("update", false);
+                        if self.config.fail_closed {
+                            tracing::error!(
+                                vm_id = %vm_id,
+                                ifindex,
+                                owner_uid = ?owner_uid,
+                                rate_mbps = next_shaping.rate_mbps,
+                                error = %err,
+                                "fail-closed per-VM TC egress filter resize update failed"
+                            );
+                            return Err(err);
+                        }
+                        tracing::warn!(
                             vm_id = %vm_id,
                             ifindex,
                             owner_uid = ?owner_uid,
                             rate_mbps = next_shaping.rate_mbps,
                             error = %err,
-                            "fail-closed per-VM TC egress filter resize update failed"
+                            "per-VM TC egress filter resize update failed; keeping policy updated (fail_closed=false)"
                         );
-                        return Err(err);
                     }
-                    tracing::warn!(
-                        vm_id = %vm_id,
-                        ifindex,
-                        owner_uid = ?owner_uid,
-                        rate_mbps = next_shaping.rate_mbps,
-                        error = %err,
-                        "per-VM TC egress filter resize update failed; keeping policy updated (fail_closed=false)"
-                    );
                 }
             }
         }

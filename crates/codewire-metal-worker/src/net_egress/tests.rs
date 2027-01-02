@@ -1558,8 +1558,8 @@ mod mock_holder_egress_tests {
     use codewire_metal_holder::protocol::{
         AdoptInventoryResponse, AdoptedVmEntry, ClearVmEgressShapingResponse, ErrorCode,
         HealthResponse, HolderRequest, HolderResponse, MIN_SUPPORTED_PROTOCOL_VERSION,
-        PROTOCOL_VERSION, ReattachFdsResponse, SetVmEgressShapingResponse, TeardownVmResponse,
-        VmRole, advertised_capabilities_for_hotswap,
+        MemoryTelemetryResponse, PROTOCOL_VERSION, ReattachFdsResponse, SetVmEgressShapingResponse,
+        TeardownVmResponse, VmRole, advertised_capabilities_for_hotswap,
     };
     use codewire_metal_holder::wire::linux::{recv_frame_with_fds, send_frame_with_fds};
     use time::OffsetDateTime;
@@ -1598,6 +1598,8 @@ mod mock_holder_egress_tests {
 
     struct MockHolderState {
         inventory: Vec<AdoptedVmEntry>,
+        advertise_vm_egress_shaping: bool,
+        fail_set_egress_unsupported: bool,
         fail_set_egress_for_ifname: Option<String>,
         fail_all_set_egress: bool,
         events: Vec<RecordedHolderRpc>,
@@ -1694,17 +1696,35 @@ mod mock_holder_egress_tests {
     ) -> HolderResponse {
         let mut guard = state.lock().unwrap();
         match req {
-            HolderRequest::Ping => HolderResponse::Pong(HealthResponse {
-                protocol_version: PROTOCOL_VERSION,
-                min_protocol_version: Some(MIN_SUPPORTED_PROTOCOL_VERSION),
-                max_protocol_version: Some(PROTOCOL_VERSION),
-                binary_sha256: None,
-                capabilities: advertised_capabilities_for_hotswap(false),
-                holder_pid: std::process::id(),
-                uptime_secs: 1,
-                live_vms: guard.inventory.len(),
-                ready: true,
-            }),
+            HolderRequest::Ping => {
+                let mut capabilities = advertised_capabilities_for_hotswap(false);
+                if !guard.advertise_vm_egress_shaping {
+                    capabilities.retain(|cap| {
+                        cap != codewire_metal_holder::protocol::HolderCapability::VmEgressShaping
+                            .as_str()
+                    });
+                }
+                HolderResponse::Pong(HealthResponse {
+                    protocol_version: PROTOCOL_VERSION,
+                    min_protocol_version: Some(MIN_SUPPORTED_PROTOCOL_VERSION),
+                    max_protocol_version: Some(PROTOCOL_VERSION),
+                    binary_sha256: None,
+                    capabilities,
+                    holder_pid: std::process::id(),
+                    uptime_secs: 1,
+                    live_vms: guard.inventory.len(),
+                    ready: true,
+                })
+            }
+            HolderRequest::GetMemoryTelemetry => {
+                HolderResponse::MemoryTelemetry(MemoryTelemetryResponse {
+                    memory_current_bytes: Some(256 * 1024 * 1024),
+                    memory_max_bytes: Some(16 * 1024 * 1024 * 1024),
+                    memory_psi_some_avg10_bps: Some(0),
+                    memory_psi_full_avg10_bps: Some(0),
+                    vms: Vec::new(),
+                })
+            }
             HolderRequest::AdoptInventory => {
                 HolderResponse::AdoptInventory(AdoptInventoryResponse {
                     vms: guard.inventory.clone(),
@@ -1731,6 +1751,12 @@ mod mock_holder_egress_tests {
                     rate_bytes_per_sec: r.rate_bytes_per_sec,
                     ifname: r.ifname.clone(),
                 });
+                if guard.fail_set_egress_unsupported {
+                    return HolderResponse::Error {
+                        code: ErrorCode::UnsupportedOperation,
+                        message: "SetVmEgressShaping not supported by older holder".to_owned(),
+                    };
+                }
                 if guard.fail_all_set_egress
                     || guard
                         .fail_set_egress_for_ifname
@@ -1981,6 +2007,8 @@ mod mock_holder_egress_tests {
         let sock_path = tmp.path().join("holder.sock");
         let state = Arc::new(Mutex::new(MockHolderState {
             inventory: Vec::new(),
+            advertise_vm_egress_shaping: true,
+            fail_set_egress_unsupported: false,
             fail_set_egress_for_ifname: Some("bad0".to_owned()),
             fail_all_set_egress: false,
             events: Vec::new(),
@@ -2122,6 +2150,8 @@ mod mock_holder_egress_tests {
                     tearing_down: false,
                 },
             ],
+            advertise_vm_egress_shaping: true,
+            fail_set_egress_unsupported: false,
             fail_set_egress_for_ifname: None,
             fail_all_set_egress: false,
             events: Vec::new(),
@@ -2300,6 +2330,8 @@ mod mock_holder_egress_tests {
                 image_disk_build_id: None,
                 tearing_down: false,
             }],
+            advertise_vm_egress_shaping: true,
+            fail_set_egress_unsupported: false,
             fail_set_egress_for_ifname: None,
             fail_all_set_egress: true,
             events: Vec::new(),
@@ -2390,5 +2422,284 @@ mod mock_holder_egress_tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn mixed_version_holder_without_vm_egress_shaping_degrades_on_vm_create_and_adopt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_root = tmp.path().join("state");
+        let sock_path = tmp.path().join("holder.sock");
+        let holder_state = Arc::new(Mutex::new(MockHolderState {
+            inventory: Vec::new(),
+            advertise_vm_egress_shaping: false,
+            fail_set_egress_unsupported: false,
+            fail_set_egress_for_ifname: None,
+            fail_all_set_egress: false,
+            events: Vec::new(),
+        }));
+        let mock = MockHolderServer::start(sock_path.clone(), holder_state);
+        let bridge = Arc::new(HolderBridge::connect(sock_path).expect("connect legacy holder"));
+        assert!(
+            !bridge.supports_capability(
+                codewire_metal_holder::protocol::HolderCapability::VmEgressShaping
+            ),
+            "pre-#9177 holder must not advertise vm_egress_shaping"
+        );
+
+        let shaper = Arc::new(
+            NetworkEgressShaper::new_linux_with_holder(
+                NetworkEgressConfig {
+                    fail_closed: true,
+                    ..NetworkEgressConfig::default()
+                },
+                Arc::clone(&bridge),
+            )
+            .unwrap(),
+        );
+
+        let vmm = Arc::new(InProcessVmmBackend::new());
+        vmm.set_tap_interface(
+            "vm-mixed-create",
+            VmTapInterface::HostEgressUid {
+                ifname: String::new(),
+                owner_uid: 223_001,
+            },
+        );
+        let manager = MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-mixed-holder".into(),
+                state_root,
+                snapshot_root: tmp.path().join("snapshots"),
+                kernel_path: tmp.path().join("vmlinux"),
+                total_vcpus: 16,
+                total_memory_mib: 16_384,
+                max_vms: 16,
+                uid_base: 223_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm,
+        )
+        .unwrap()
+        .with_net_egress_shaper(Arc::clone(&shaper));
+
+        // 1. VM create must succeed (degrade with WARN) even with fail_closed=true
+        //    when talking to a pre-#9177 OnDelete holder without vm_egress_shaping.
+        let req = crate::types::CreateVmRequest {
+            vm_id: "vm-mixed-create".into(),
+            environment_id: "env-mixed-create".into(),
+            organization_id: "org-mixed".into(),
+            claim_uid: "claim-mixed-create".into(),
+            operation_generation: 1,
+            resources: resources(2),
+            dedicated_cpu: false,
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "d-tok".into(),
+            egress_token: "e-tok".into(),
+            sandbox_api_token: None,
+            image_digest: None,
+            image_ref: None,
+            tenant_vni: None,
+            virtual_ip: None,
+            migration_epoch: None,
+            inline_binding: None,
+            confidential: None,
+            nested_kvm: false,
+            volumes: Vec::new(),
+            vmm_backend: Default::default(),
+        };
+        manager
+            .create_vm(req)
+            .await
+            .expect("VM create must degrade cleanly on pre-#9177 holder without vm_egress_shaping");
+
+        let attached = shaper
+            .attached_for("vm-mixed-create")
+            .expect("policy registered");
+        assert!(
+            !attached.kernel_attached,
+            "kernel_attached must remain false when holder lacks vm_egress_shaping"
+        );
+        assert!(
+            mock.events().is_empty(),
+            "no SetVmEgressShaping RPC should be sent when capability is absent; events={:?}",
+            mock.events()
+        );
+        let prom = shaper.metrics().render_prometheus().unwrap();
+        assert!(
+            prom.contains(
+                "metal_worker_net_egress_operations_total{op=\"attach\",result=\"unsupported\"} 1"
+            ),
+            "expected unsupported attach metric, got:\n{prom}"
+        );
+        assert!(
+            !prom.contains("result=\"error\""),
+            "unsupported capability must not increment error metric, got:\n{prom}"
+        );
+
+        // 2. Direct attach_vm_host_egress_uid (ifindex variant) also degrades cleanly.
+        shaper.attach_vm("vm-mixed-ifindex", resources(2)).unwrap();
+        shaper
+            .attach_vm_host_egress_uid("vm-mixed-ifindex", 7, 223_002)
+            .expect("ifindex host egress attach must degrade cleanly on unsupported holder");
+        assert!(
+            !shaper
+                .attached_for("vm-mixed-ifindex")
+                .unwrap()
+                .kernel_attached
+        );
+    }
+
+    #[test]
+    fn runtime_unsupported_operation_on_set_egress_degrades_and_disables_capability() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("holder.sock");
+        let holder_state = Arc::new(Mutex::new(MockHolderState {
+            inventory: Vec::new(),
+            advertise_vm_egress_shaping: true,
+            fail_set_egress_unsupported: true,
+            fail_set_egress_for_ifname: None,
+            fail_all_set_egress: false,
+            events: Vec::new(),
+        }));
+        let mock = MockHolderServer::start(sock_path.clone(), holder_state);
+        let bridge = Arc::new(HolderBridge::connect(sock_path).expect("connect mock holder"));
+        let shaper = NetworkEgressShaper::new_linux_with_holder(
+            NetworkEgressConfig {
+                fail_closed: true,
+                ..NetworkEgressConfig::default()
+            },
+            Arc::clone(&bridge),
+        )
+        .unwrap();
+
+        // First VM hits runtime UnsupportedOperation -> degrades cleanly and disables capability.
+        shaper.attach_vm("vm-rt-unsup-1", resources(2)).unwrap();
+        shaper
+            .attach_vm_host_egress_uid_by_name("vm-rt-unsup-1", "", 224_001)
+            .expect("runtime UnsupportedOperation must degrade cleanly");
+        assert!(
+            !shaper
+                .attached_for("vm-rt-unsup-1")
+                .unwrap()
+                .kernel_attached
+        );
+        assert!(
+            !bridge.supports_capability(
+                codewire_metal_holder::protocol::HolderCapability::VmEgressShaping
+            ),
+            "HolderBridge must mark vm_egress_shaping unsupported after UnsupportedOperation"
+        );
+        assert_eq!(mock.events().len(), 1);
+
+        // Second VM sees capability already disabled and skips the RPC entirely.
+        shaper.attach_vm("vm-rt-unsup-2", resources(2)).unwrap();
+        shaper
+            .attach_vm_host_egress_uid_by_name("vm-rt-unsup-2", "", 224_002)
+            .expect("subsequent attach must degrade cleanly without RPC");
+        assert_eq!(mock.events().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn capable_holder_tc_egress_error_still_fails_closed_on_vm_create() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_root = tmp.path().join("state");
+        let sock_path = tmp.path().join("holder.sock");
+        let holder_state = Arc::new(Mutex::new(MockHolderState {
+            inventory: Vec::new(),
+            advertise_vm_egress_shaping: true,
+            fail_set_egress_unsupported: false,
+            fail_set_egress_for_ifname: None,
+            fail_all_set_egress: true,
+            events: Vec::new(),
+        }));
+        let mock = MockHolderServer::start(sock_path.clone(), holder_state);
+        let bridge = Arc::new(HolderBridge::connect(sock_path).expect("connect capable holder"));
+        assert!(bridge.supports_capability(
+            codewire_metal_holder::protocol::HolderCapability::VmEgressShaping
+        ));
+
+        let shaper = Arc::new(
+            NetworkEgressShaper::new_linux_with_holder(
+                NetworkEgressConfig {
+                    fail_closed: true,
+                    ..NetworkEgressConfig::default()
+                },
+                Arc::clone(&bridge),
+            )
+            .unwrap(),
+        );
+
+        let vmm = Arc::new(InProcessVmmBackend::new());
+        vmm.set_tap_interface(
+            "vm-capable-fail",
+            VmTapInterface::HostEgressUid {
+                ifname: String::new(),
+                owner_uid: 225_001,
+            },
+        );
+        let manager = MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-capable-fc".into(),
+                state_root,
+                snapshot_root: tmp.path().join("snapshots"),
+                kernel_path: tmp.path().join("vmlinux"),
+                total_vcpus: 16,
+                total_memory_mib: 16_384,
+                max_vms: 16,
+                uid_base: 225_000,
+            },
+            Arc::new(InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            vmm,
+        )
+        .unwrap()
+        .with_net_egress_shaper(Arc::clone(&shaper));
+
+        let req = crate::types::CreateVmRequest {
+            vm_id: "vm-capable-fail".into(),
+            environment_id: "env-capable-fail".into(),
+            organization_id: "org-capable".into(),
+            claim_uid: "claim-capable-fail".into(),
+            operation_generation: 1,
+            resources: resources(2),
+            dedicated_cpu: false,
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "d-tok".into(),
+            egress_token: "e-tok".into(),
+            sandbox_api_token: None,
+            image_digest: None,
+            image_ref: None,
+            tenant_vni: None,
+            virtual_ip: None,
+            migration_epoch: None,
+            inline_binding: None,
+            confidential: None,
+            nested_kvm: false,
+            volumes: Vec::new(),
+            vmm_backend: Default::default(),
+        };
+        let err = manager.create_vm(req).await.expect_err(
+            "real holder TC error when holder supports vm_egress_shaping MUST fail closed",
+        );
+        assert!(
+            err.to_string().contains("injected egress error"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            bridge.supports_capability(
+                codewire_metal_holder::protocol::HolderCapability::VmEgressShaping
+            ),
+            "real TC error must NOT mark vm_egress_shaping unsupported"
+        );
+        assert_eq!(mock.events().len(), 1);
+        assert!(manager.get_vm("vm-capable-fail").is_err());
+        let prom = shaper.metrics().render_prometheus().unwrap();
+        assert!(
+            prom.contains(
+                "metal_worker_net_egress_operations_total{op=\"attach\",result=\"error\"} 1"
+            ),
+            "expected error attach metric, got:\n{prom}"
+        );
     }
 }

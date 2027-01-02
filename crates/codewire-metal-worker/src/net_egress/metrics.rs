@@ -78,6 +78,12 @@ impl NetworkEgressMetrics {
         self.operations_total.with_label_values(&[op, result]).inc();
     }
 
+    pub fn record_op_unsupported(&self, op: &'static str) {
+        self.operations_total
+            .with_label_values(&[op, "unsupported"])
+            .inc();
+    }
+
     pub fn set_gauges(&self, shaped_vms: usize, kernel_qdiscs: usize, allocated_mbps: u64) {
         self.shaped_vms
             .set(i64::try_from(shaped_vms).unwrap_or(i64::MAX));

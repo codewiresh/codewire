@@ -1128,6 +1128,11 @@ async fn clear_holder_tc_egress_for_uids(
     uids: &[u32],
     ifname: Option<String>,
 ) {
+    if !holder
+        .supports_capability(codewire_metal_holder::protocol::HolderCapability::VmEgressShaping)
+    {
+        return;
+    }
     for &uid in uids {
         if uid == 0 {
             continue;
