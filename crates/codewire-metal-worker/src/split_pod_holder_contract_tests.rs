@@ -561,6 +561,7 @@ async fn contract_b_live_resize_on_claimed_holder_standby_routes_via_update_cgro
         daemon_ready: true,
         restore_generation: None,
         confidential: false,
+        dedicated_cpu: true,
         nested_kvm: false,
         vmm_backend: Default::default(),
         desired_resources: None,
@@ -569,8 +570,8 @@ async fn contract_b_live_resize_on_claimed_holder_standby_routes_via_update_cgro
     };
 
     manager
-        .used_vcpus
-        .fetch_add(initial_res.vcpus, Ordering::AcqRel);
+        .vcpu_accounting
+        .record_adopted(initial_res.vcpus, true);
     manager
         .used_memory_mib
         .fetch_add(initial_res.memory_mib, Ordering::AcqRel);
@@ -1976,6 +1977,7 @@ async fn contract_i_adopted_vm_restores_attached_volumes_and_takes_sync_teardown
         phase: VmPhase::Running,
         launch_mode: LaunchMode::ColdBoot,
         confidential: false,
+        dedicated_cpu: false,
         nested_kvm: false,
         vmm_backend: Default::default(),
         migration_epoch: 1,
@@ -3251,6 +3253,7 @@ async fn contract_l_adopted_warm_standby_preserves_standby_uid_reserves_verifies
         phase: VmPhase::Running,
         launch_mode: LaunchMode::ColdBoot,
         confidential: false,
+        dedicated_cpu: false,
         nested_kvm: false,
         vmm_backend: Default::default(),
         migration_epoch: 1,
@@ -4161,6 +4164,7 @@ async fn contract_r_restarted_standby_workload_survives_adopt_and_foreign_uid_fa
         phase: VmPhase::Running,
         launch_mode: LaunchMode::ColdBoot,
         confidential: false,
+        dedicated_cpu: false,
         nested_kvm: false,
         vmm_backend: Default::default(),
         migration_epoch: 1,

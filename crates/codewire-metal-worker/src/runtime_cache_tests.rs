@@ -350,6 +350,7 @@ fn startup_runtime_cache_gc_fails_closed_when_inventory_or_manifests_fail() {
             phase: VmPhase::Running,
             launch_mode: LaunchMode::ColdBoot,
             confidential: false,
+            dedicated_cpu: false,
             nested_kvm: false,
             vmm_backend: VmmBackend::CloudHypervisor,
             migration_epoch: 1,

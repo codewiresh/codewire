@@ -345,6 +345,8 @@ fn metal_capacities_to_peer_nodes_excludes_source_cordoned_and_full_workers() {
             total_vcpus: 32,
             used_vcpus,
             schedulable_vcpus: None,
+            reserved_vcpus: 0,
+            cpu_overcommit_ratio_bps: None,
             total_memory_mib: 65_536,
             used_memory_mib: used_mem,
             schedulable_memory_mib: None,

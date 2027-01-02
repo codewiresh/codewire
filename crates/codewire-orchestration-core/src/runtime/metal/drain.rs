@@ -53,8 +53,9 @@ pub struct MetalNodeDrainReport {
 
 #[derive(Clone, Debug)]
 struct PeerHeadroom {
-    node_name: String,
-    free_vcpus: u32,
+    cap: NodeCapacity,
+    added_vcpus: u32,
+    added_reserved_vcpus: u32,
     free_memory_mib: u32,
     free_vm_slots: u32,
 }
@@ -63,7 +64,6 @@ impl PeerHeadroom {
     fn from_capacity(cap: &NodeCapacity) -> Self {
         // Idle warm-pool standbys are evictable on demand, matching scheduler.rs
         // so migratable VMs are not stranded when peers hold evictable standbys.
-        let vcpu_ceiling = cap.effective_schedulable_vcpus(false, false);
         let memory_ceiling_mib = cap.effective_schedulable_memory_mib(false);
         let free_memory_mib = if memory_ceiling_mib == 0 {
             0
@@ -73,10 +73,29 @@ impl PeerHeadroom {
                 .saturating_add(cap.warm_pool_memory_mib.unwrap_or(0))
         };
         Self {
-            node_name: cap.node_name.clone(),
-            free_vcpus: vcpu_ceiling.saturating_sub(cap.used_vcpus),
+            cap: cap.clone(),
+            added_vcpus: 0,
+            added_reserved_vcpus: 0,
             free_memory_mib,
             free_vm_slots: cap.max_vms.saturating_sub(cap.active_vms),
+        }
+    }
+
+    fn free_vcpus_for(&self, dedicated_cpu: bool, is_confidential: bool) -> u32 {
+        let total_used = self.cap.used_vcpus.saturating_add(self.added_vcpus);
+        if dedicated_cpu || is_confidential {
+            self.cap
+                .effective_schedulable_vcpus(dedicated_cpu, is_confidential)
+                .saturating_sub(total_used)
+        } else {
+            let total_reserved = self
+                .cap
+                .reserved_vcpus
+                .saturating_add(self.added_reserved_vcpus);
+            let used_shared = total_used.saturating_sub(total_reserved);
+            self.cap
+                .effective_shared_pool_vcpus(self.added_reserved_vcpus)
+                .saturating_sub(used_shared)
         }
     }
 }
@@ -109,22 +128,31 @@ fn plan_peer_assignments(
             .iter()
             .enumerate()
             .filter(|(_, p)| {
-                p.free_vm_slots > 0 && p.free_vcpus >= need_vcpus && p.free_memory_mib >= need_mem
+                p.free_vm_slots > 0
+                    && need_vcpus <= p.cap.total_vcpus
+                    && p.free_vcpus_for(vm.dedicated_cpu, vm.confidential) >= need_vcpus
+                    && p.free_memory_mib >= need_mem
             })
             .max_by(|(_, a), (_, b)| {
                 a.free_memory_mib
                     .cmp(&b.free_memory_mib)
-                    .then_with(|| a.free_vcpus.cmp(&b.free_vcpus))
-                    .then_with(|| b.node_name.cmp(&a.node_name))
+                    .then_with(|| {
+                        a.free_vcpus_for(vm.dedicated_cpu, vm.confidential)
+                            .cmp(&b.free_vcpus_for(vm.dedicated_cpu, vm.confidential))
+                    })
+                    .then_with(|| b.cap.node_name.cmp(&a.cap.node_name))
             })
             .map(|(idx, _)| idx);
 
         if let Some(idx) = best {
             let peer = &mut peers[idx];
-            peer.free_vcpus = peer.free_vcpus.saturating_sub(need_vcpus);
+            peer.added_vcpus = peer.added_vcpus.saturating_add(need_vcpus);
+            if vm.dedicated_cpu || vm.confidential {
+                peer.added_reserved_vcpus = peer.added_reserved_vcpus.saturating_add(need_vcpus);
+            }
             peer.free_memory_mib = peer.free_memory_mib.saturating_sub(need_mem);
             peer.free_vm_slots = peer.free_vm_slots.saturating_sub(1);
-            assignments.push((vm.vm_id.clone(), peer.node_name.clone()));
+            assignments.push((vm.vm_id.clone(), peer.cap.node_name.clone()));
         } else {
             unplaced.push(vm.vm_id.clone());
         }
@@ -327,6 +355,8 @@ mod tests {
             total_vcpus: 64,
             used_vcpus: 0,
             schedulable_vcpus: None,
+            reserved_vcpus: 0,
+            cpu_overcommit_ratio_bps: None,
             total_memory_mib: 65_536,
             used_memory_mib: 65_536_u32.saturating_sub(free_mem),
             schedulable_memory_mib: None,
@@ -391,6 +421,7 @@ mod tests {
             daemon_ready: true,
             restore_generation: None,
             confidential,
+            dedicated_cpu: false,
             nested_kvm: false,
             vmm_backend: Default::default(),
             desired_resources: None,
@@ -446,5 +477,75 @@ mod tests {
         assert_eq!(assignments, vec![("vm-1".to_owned(), "node-b".to_owned())]);
         assert!(unmigratable.is_empty());
         assert!(unplaced.is_empty());
+    }
+
+    #[test]
+    fn planner_clamps_dedicated_cpu_enforces_physical_width_and_isolates_mixed_nodes() {
+        // 1. Dedicated-CPU VM must clamp to 1.0x physical cores even when peer
+        //    has 4.0x shared-CPU overcommit headroom.
+        let mut dedicated_vm = sample_vm("vm-ded", 1024, false);
+        dedicated_vm.dedicated_cpu = true;
+        dedicated_vm.resources.vcpus = 2;
+
+        let mut oversubscribed_peer = sample_cap("node-over", 32_768, false);
+        oversubscribed_peer.total_vcpus = 4;
+        oversubscribed_peer.used_vcpus = 4;
+        oversubscribed_peer.schedulable_vcpus = Some(16);
+        oversubscribed_peer.cpu_overcommit_ratio_bps = Some(40_000);
+
+        let mut clean_peer = sample_cap("node-clean", 16_384, false);
+        clean_peer.total_vcpus = 4;
+        clean_peer.used_vcpus = 2;
+        clean_peer.schedulable_vcpus = Some(16);
+        clean_peer.cpu_overcommit_ratio_bps = Some(40_000);
+
+        let (assignments, unmigratable, unplaced) = plan_peer_assignments(
+            &[dedicated_vm],
+            &[oversubscribed_peer.clone(), clean_peer],
+            "node-a",
+        );
+        assert_eq!(
+            assignments,
+            vec![("vm-ded".to_owned(), "node-clean".to_owned())],
+            "dedicated_cpu VM must skip oversubscribed peer and place on peer with 1.0x physical headroom"
+        );
+        assert!(unmigratable.is_empty());
+        assert!(unplaced.is_empty());
+
+        // 2. Single shared VM requesting more vCPUs than physical total_vcpus
+        //    must be unplaced even when schedulable_vcpus >= need_vcpus.
+        let mut wide_shared = sample_vm("vm-wide", 1024, false);
+        wide_shared.resources.vcpus = 6;
+        let mut small_4x_peer = sample_cap("node-4x", 32_768, false);
+        small_4x_peer.total_vcpus = 4;
+        small_4x_peer.used_vcpus = 0;
+        small_4x_peer.schedulable_vcpus = Some(16);
+        small_4x_peer.cpu_overcommit_ratio_bps = Some(40_000);
+
+        let (assignments, _, unplaced) =
+            plan_peer_assignments(&[wide_shared], &[small_4x_peer.clone()], "node-a");
+        assert!(assignments.is_empty());
+        assert_eq!(unplaced, vec!["vm-wide"]);
+
+        // 3. Mixed-node isolation across a single drain pass: placing a 4-vCPU
+        //    dedicated VM onto a 4-vCPU 4.0x peer leaves 0 unreserved physical
+        //    cores, so a subsequent 1-vCPU shared VM must NOT oversubscribe it.
+        let mut full_ded = sample_vm("vm-ded-4", 1024, false);
+        full_ded.dedicated_cpu = true;
+        full_ded.resources.vcpus = 4;
+        let mut shared_after = sample_vm("vm-shared-1", 1024, false);
+        shared_after.resources.vcpus = 1;
+
+        let (assignments, _, unplaced) =
+            plan_peer_assignments(&[full_ded, shared_after], &[small_4x_peer], "node-a");
+        assert_eq!(
+            assignments,
+            vec![("vm-ded-4".to_owned(), "node-4x".to_owned())]
+        );
+        assert_eq!(
+            unplaced,
+            vec!["vm-shared-1"],
+            "shared VM must not be co-placed onto cores reserved 1:1 by dedicated_cpu VM"
+        );
     }
 }

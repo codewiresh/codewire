@@ -512,6 +512,7 @@ async fn metal_driver_uffd_hibernate_and_wake_fail_closed_for_confidential_sev_s
         daemon_ready: false,
         restore_generation: None,
         confidential: true,
+        dedicated_cpu: false,
         nested_kvm: false,
         vmm_backend: Default::default(),
         desired_resources: None,

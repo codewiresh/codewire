@@ -23,6 +23,7 @@ fn standby_manifest(vmm_uid: Option<u32>, socket_uid: Option<u32>) -> VmControlM
         phase: VmPhase::Running,
         launch_mode: LaunchMode::ColdBoot,
         confidential: false,
+        dedicated_cpu: false,
         nested_kvm: false,
         vmm_backend: Default::default(),
         migration_epoch: 1,

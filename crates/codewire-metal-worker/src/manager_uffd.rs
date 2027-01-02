@@ -393,7 +393,7 @@ impl MetalVmManager {
         let latest_telemetry = Arc::clone(&self.latest_telemetry);
         let uid_pool = Arc::clone(&self.uid_pool);
         let active_vms = Arc::clone(&self.active_vms);
-        let used_vcpus = Arc::clone(&self.used_vcpus);
+        let vcpu_accounting = Arc::clone(&self.vcpu_accounting);
         let used_memory_mib = Arc::clone(&self.used_memory_mib);
         let capacity_version_tx = Arc::clone(&self.capacity_version_tx);
         let teardown_queue = Arc::clone(&self.teardown_queue);
@@ -418,7 +418,7 @@ impl MetalVmManager {
             let latest_telemetry = Arc::clone(&latest_telemetry);
             let uid_pool = Arc::clone(&uid_pool);
             let active_vms = Arc::clone(&active_vms);
-            let used_vcpus = Arc::clone(&used_vcpus);
+            let vcpu_accounting = Arc::clone(&vcpu_accounting);
             let used_memory_mib = Arc::clone(&used_memory_mib);
             let capacity_version_tx = Arc::clone(&capacity_version_tx);
             let teardown_queue = Arc::clone(&teardown_queue);
@@ -519,6 +519,7 @@ impl MetalVmManager {
                 let uid_slot = managed.uid_slot;
                 let phase = managed.record.phase;
                 let resources = managed.record.resources;
+                let is_reserved_cpu = managed.dedicated_cpu || managed.record.confidential;
                 let cgroup = managed.cgroup;
                 let vm_netns = managed.netns;
                 let vm_state_dir = managed.vm_state_dir;
@@ -563,7 +564,7 @@ impl MetalVmManager {
                             resources.memory_mib,
                         );
                     active_vms.fetch_sub(1, Ordering::AcqRel);
-                    used_vcpus.fetch_sub(resources.vcpus, Ordering::AcqRel);
+                    vcpu_accounting.release(resources.vcpus, is_reserved_cpu);
                     used_memory_mib.fetch_sub(footprint, Ordering::AcqRel);
                 }
                 capacity_version_tx.send_modify(|version| *version = version.wrapping_add(1));

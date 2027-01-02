@@ -418,6 +418,7 @@ async fn concurrent_32_ram_and_disk_migrations_over_single_mux_port() {
                     image_digest: None,
                     stream_key_hex: Some(stream_key_hex.clone()),
                     sync_disk: true,
+                    dedicated_cpu: false,
                 })
                 .await
                 .expect("prepare mux target");
@@ -849,6 +850,7 @@ async fn mux_enabled_source_falls_back_to_legacy_cwmig_target() {
             image_digest: None,
             stream_key_hex: Some(stream_key_hex.clone()),
             sync_disk: true,
+            dedicated_cpu: false,
         })
         .await
         .expect("prepare legacy target");

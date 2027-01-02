@@ -697,6 +697,10 @@ pub struct PrepareMigrationRequest {
     /// sync (#8109 M2). Defaults to `false` for rolling-upgrade compatibility.
     #[serde(default)]
     pub sync_disk: bool,
+    /// Preserve reserved 1:1 physical CPU allocation (`dedicated_cpu`) across
+    /// live migration. Defaults to `false` for rolling-upgrade compatibility.
+    #[serde(default)]
+    pub dedicated_cpu: bool,
 }
 
 impl std::fmt::Debug for PrepareMigrationRequest {
@@ -718,6 +722,7 @@ impl std::fmt::Debug for PrepareMigrationRequest {
                 &self.sandbox_api_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("host_public_key_openssh", &self.host_public_key_openssh)
+            .field("dedicated_cpu", &self.dedicated_cpu)
             .field(
                 "stream_key_hex",
                 &self.stream_key_hex.as_ref().map(|_| "[REDACTED]"),

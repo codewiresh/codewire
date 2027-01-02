@@ -1154,6 +1154,7 @@ async fn spawn_inline_cap_mock_worker(
                         daemon_ready: had_inline,
                         restore_generation: None,
                         confidential: false,
+                        dedicated_cpu: false,
                         nested_kvm: false,
                         vmm_backend: Default::default(),
                         desired_resources: None,
@@ -1461,6 +1462,8 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
             total_vcpus: 32,
             used_vcpus: 16,
             schedulable_vcpus: None,
+            reserved_vcpus: 0,
+            cpu_overcommit_ratio_bps: None,
             total_memory_mib: 65_536,
             used_memory_mib: 32_768,
             schedulable_memory_mib: None,
@@ -1490,6 +1493,8 @@ async fn scheduler_valkey_capacity_cache_serves_second_replica_invalidates_and_f
             total_vcpus: 32,
             used_vcpus: 2,
             schedulable_vcpus: None,
+            reserved_vcpus: 0,
+            cpu_overcommit_ratio_bps: None,
             total_memory_mib: 65_536,
             used_memory_mib: 4_096,
             schedulable_memory_mib: None,
@@ -1658,6 +1663,8 @@ fn mock_node_capacity(
         total_vcpus,
         used_vcpus,
         schedulable_vcpus: None,
+        reserved_vcpus: 0,
+        cpu_overcommit_ratio_bps: None,
         total_memory_mib,
         used_memory_mib,
         schedulable_memory_mib: None,
@@ -1843,7 +1850,7 @@ async fn refresh_preserves_in_flight_reservations_without_zeroing_deltas() {
         memory_mib: 8_192,
         disk_gib: 10,
     };
-    let receipt = sched.reserve("node-a", "org-1", big_res, None, false);
+    let receipt = sched.reserve("node-a", "org-1", big_res, None, false, false);
 
     // Wait past TTL so BOTH node-a and node-b are refreshed via HTTP.
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -2539,4 +2546,108 @@ async fn claim_with_details_populates_structured_claim_phase_timing() {
         timing.overlay_ms
     );
     node.shutdown();
+}
+
+#[tokio::test]
+async fn scheduler_isolates_shared_pool_from_reserved_and_inflight_dedicated_vcpus() {
+    let config = MetalDriverConfig {
+        endpoints: vec![
+            MetalWorkerEndpoint {
+                node_name: "fra-mixed".into(),
+                base_url: "http://127.0.0.1:1".into(),
+            },
+            MetalWorkerEndpoint {
+                node_name: "fra-free".into(),
+                base_url: "http://127.0.0.1:2".into(),
+            },
+        ],
+        discovery: None,
+        auth_token: "tok".into(),
+        default_golden_snapshot_id: None,
+        org_gate: MetalV2OrgGate::parse("org-1").unwrap(),
+        request_timeout: Duration::from_secs(5),
+        tls: None,
+        epoch_authority: None,
+        default_igvm_path: None,
+        r2_gateway_url: None,
+        confidential_render: None,
+    };
+    let client = reqwest::Client::new();
+    let registry = Arc::new(EndpointRegistry::new(config.endpoints.clone(), false).unwrap());
+    let sched = scheduler::MetalScheduler::with_valkey(registry, Duration::from_secs(60), None);
+
+    // fra-mixed: 4 physical vCPUs at 4.0x overcommit, with 2 vCPUs reserved 1:1
+    // (dedicated/SEV-SNP) and 8 vCPUs already used by shared VMs (used = 10).
+    // Shared pool ceiling is floor((4 - 2) * 4.0) = 8 -> 0 shared vCPUs free!
+    let mut cap_mixed = mock_node_capacity("fra-mixed", 4, 10, 65_536, 4_096, 3, BTreeMap::new());
+    cap_mixed.reserved_vcpus = 2;
+    cap_mixed.schedulable_vcpus = Some(10);
+    cap_mixed.cpu_overcommit_ratio_bps = Some(40_000);
+    cap_mixed.max_vms = 64;
+
+    // fra-free: 4 physical vCPUs at 4.0x overcommit, 0 used.
+    let mut cap_free = mock_node_capacity("fra-free", 4, 0, 65_536, 1_024, 0, BTreeMap::new());
+    cap_free.schedulable_vcpus = Some(16);
+    cap_free.cpu_overcommit_ratio_bps = Some(40_000);
+    cap_free.max_vms = 64;
+
+    sched.apply_pushed_capacity("fra-mixed", cap_mixed);
+    sched.apply_pushed_capacity("fra-free", cap_free);
+
+    let vm_1v = VmResources {
+        vcpus: 1,
+        memory_mib: 1_024,
+        disk_gib: 20,
+    };
+
+    // Shared VM must NOT land on fra-mixed (shared pool 8/8 full even though 10 < 16).
+    assert!(
+        !sched
+            .is_node_eligible(
+                &client,
+                &config,
+                "fra-mixed",
+                "org-1",
+                vm_1v,
+                None,
+                false,
+                false,
+                false
+            )
+            .await,
+        "shared VM must not oversubscribe cores already reserved 1:1"
+    );
+    let ranked = sched
+        .rank_candidates(
+            &client, &config, "org-1", vm_1v, None, false, false, false, 0,
+        )
+        .await;
+    assert_eq!(ranked, vec!["fra-free"]);
+
+    // Now reserve all 4 physical cores on fra-free via an in-flight dedicated VM.
+    let vm_4v = VmResources {
+        vcpus: 4,
+        memory_mib: 1_024,
+        disk_gib: 20,
+    };
+    let receipt = sched.reserve("fra-free", "org-1", vm_4v, None, false, true);
+    assert!(
+        !sched
+            .is_node_eligible(
+                &client, &config, "fra-free", "org-1", vm_1v, None, false, false, false
+            )
+            .await,
+        "in-flight 4-vCPU dedicated reservation must shrink shared pool to 0 immediately"
+    );
+
+    // Committing the dedicated reservation keeps fra-free ineligible for shared VMs.
+    sched.commit_reservation(receipt);
+    assert!(
+        !sched
+            .is_node_eligible(
+                &client, &config, "fra-free", "org-1", vm_1v, None, false, false, false
+            )
+            .await,
+        "committed 4-vCPU dedicated reservation must keep shared pool at 0"
+    );
 }

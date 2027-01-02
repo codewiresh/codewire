@@ -39,6 +39,7 @@ struct ReplaceAcquisition {
     old_handle: Option<VmmHandle>,
     old_resources: VmResources,
     was_active_compute: bool,
+    is_reserved_cpu: bool,
 }
 
 enum ReplaceOutcome {
@@ -258,7 +259,7 @@ impl MetalVmManager {
             confinement,
         );
         if let Err(err) = self.admission.admit(&admission_req) {
-            self.rollback_positive_compute_delta(old_resources, new_resources);
+            self.rollback_positive_compute_delta(old_resources, new_resources, dedicated_cpu);
             return Err(err);
         }
 
@@ -280,7 +281,11 @@ impl MetalVmManager {
             match self.cgroups.update(&old_cgroup, pre_resize_resources) {
                 Ok(cg) => Some(cg),
                 Err(err) => {
-                    self.rollback_positive_compute_delta(old_resources, new_resources);
+                    self.rollback_positive_compute_delta(
+                        old_resources,
+                        new_resources,
+                        dedicated_cpu,
+                    );
                     return Err(err);
                 }
             }
@@ -307,7 +312,7 @@ impl MetalVmManager {
                 // Best-effort rollback of cgroup limits on failed VMM resize.
                 let _ = self.cgroups.update(&old_cgroup, old_effective);
             }
-            self.rollback_positive_compute_delta(old_resources, new_resources);
+            self.rollback_positive_compute_delta(old_resources, new_resources, dedicated_cpu);
             return Err(err);
         }
 
@@ -354,7 +359,11 @@ impl MetalVmManager {
             let vm = match shard.get_mut(vm_id) {
                 Some(ShardSlot::Ready(vm)) => vm,
                 _ => {
-                    self.rollback_positive_compute_delta(old_resources, new_resources);
+                    self.rollback_positive_compute_delta(
+                        old_resources,
+                        new_resources,
+                        dedicated_cpu,
+                    );
                     return Err(WorkerError::NotFound(vm_id.to_owned()));
                 }
             };
@@ -370,7 +379,7 @@ impl MetalVmManager {
         };
 
         // Release any negative vCPU / memory delta only after live commit.
-        self.release_negative_compute_delta(old_resources, new_resources);
+        self.release_negative_compute_delta(old_resources, new_resources, dedicated_cpu);
         if let Some(err) = post_resize_cgroup_err {
             return Err(err);
         }
@@ -637,6 +646,7 @@ impl MetalVmManager {
             old_handle,
             old_resources: vm.record.resources,
             was_active_compute,
+            is_reserved_cpu: vm.dedicated_cpu || vm.record.confidential,
         })))
     }
 
@@ -673,7 +683,11 @@ impl MetalVmManager {
             vm.restore_generation = None;
             vm.record.restore_generation = None;
             if acq.was_active_compute {
-                self.release_compute(acq.old_resources.vcpus, acq.old_resources.memory_mib);
+                self.release_compute(
+                    acq.old_resources.vcpus,
+                    acq.old_resources.memory_mib,
+                    acq.is_reserved_cpu,
+                );
             }
             self.apply_pending_desired_resources_locked(vm)?;
             self.snapshot_control_manifest(vm)
@@ -760,17 +774,25 @@ impl MetalVmManager {
             let effective_cpu_ratio = self
                 .cpu_overcommit_ratio
                 .effective_for_workload(dedicated_cpu, false);
-            let vcpu_ceiling = effective_cpu_ratio.scale_vcpus(self.config.total_vcpus);
-            let vcpu_update =
-                self.used_vcpus
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        let next = cur.checked_add(add_vcpus)?;
-                        (next <= vcpu_ceiling).then_some(next)
-                    });
-            if vcpu_update.is_err() {
+            if let Err(usage) = self.vcpu_accounting.try_reserve(
+                add_vcpus,
+                self.config.total_vcpus,
+                self.cpu_overcommit_ratio,
+                dedicated_cpu,
+            ) {
+                let vcpu_ceiling = if dedicated_cpu {
+                    self.config.total_vcpus
+                } else {
+                    crate::cpu_budget::CpuVcpuAccounting::shared_pool_ceiling_for(
+                        self.config.total_vcpus,
+                        usage.reserved,
+                        self.cpu_overcommit_ratio,
+                    )
+                };
                 return Err(WorkerError::CapacityExhausted(format!(
-                    "vCPU capacity ({vcpu_ceiling}, physical {}, effective overcommit {:.2}x) exceeded on {}",
+                    "vCPU capacity ({vcpu_ceiling}, physical {}, reserved {}, effective overcommit {:.2}x) exceeded on {}",
                     self.config.total_vcpus,
+                    usage.reserved,
                     effective_cpu_ratio.as_f64(),
                     self.config.node_name
                 )));
@@ -788,7 +810,7 @@ impl MetalVmManager {
                     self.memory_budget_metrics.record_spillover_rejection();
                 }
                 if add_vcpus > 0 {
-                    self.used_vcpus.fetch_sub(add_vcpus, Ordering::AcqRel);
+                    self.vcpu_accounting.release(add_vcpus, dedicated_cpu);
                 }
                 if spillover {
                     return Err(WorkerError::CapacityExhausted(format!(
@@ -823,7 +845,7 @@ impl MetalVmManager {
                 effective_total_mib.saturating_sub(self.worker_memory_headroom_mib);
             if new_footprint > physical_node_allocatable_mib {
                 if add_vcpus > 0 {
-                    self.used_vcpus.fetch_sub(add_vcpus, Ordering::AcqRel);
+                    self.vcpu_accounting.release(add_vcpus, dedicated_cpu);
                 }
                 return Err(WorkerError::CapacityExhausted(format!(
                     "resized VM footprint ({new_footprint} MiB) exceeds physical allocatable memory ({physical_node_allocatable_mib} MiB) on {}",
@@ -846,7 +868,7 @@ impl MetalVmManager {
                     });
             if update.is_err() {
                 if add_vcpus > 0 {
-                    self.used_vcpus.fetch_sub(add_vcpus, Ordering::AcqRel);
+                    self.vcpu_accounting.release(add_vcpus, dedicated_cpu);
                 }
                 return Err(WorkerError::CapacityExhausted(format!(
                     "memory capacity ({} MiB) exceeded on {}: additional {} MiB requested",
@@ -860,7 +882,12 @@ impl MetalVmManager {
         Ok(())
     }
 
-    fn rollback_positive_compute_delta(&self, old: VmResources, new: VmResources) {
+    fn rollback_positive_compute_delta(
+        &self,
+        old: VmResources,
+        new: VmResources,
+        dedicated_cpu: bool,
+    ) {
         let add_vcpus = new.vcpus.saturating_sub(old.vcpus);
         let old_footprint =
             crate::memory_budget::vm_proportional_memory_footprint_mib(old.memory_mib);
@@ -868,11 +895,7 @@ impl MetalVmManager {
             crate::memory_budget::vm_proportional_memory_footprint_mib(new.memory_mib);
         let add_mem = new_footprint.saturating_sub(old_footprint);
         if add_vcpus > 0 {
-            let _ = self
-                .used_vcpus
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(add_vcpus))
-                });
+            self.vcpu_accounting.release(add_vcpus, dedicated_cpu);
         }
         if add_mem > 0 {
             let _ = self
@@ -886,7 +909,12 @@ impl MetalVmManager {
         }
     }
 
-    fn release_negative_compute_delta(&self, old: VmResources, new: VmResources) {
+    fn release_negative_compute_delta(
+        &self,
+        old: VmResources,
+        new: VmResources,
+        dedicated_cpu: bool,
+    ) {
         let sub_vcpus = old.vcpus.saturating_sub(new.vcpus);
         let old_footprint =
             crate::memory_budget::vm_proportional_memory_footprint_mib(old.memory_mib);
@@ -894,11 +922,7 @@ impl MetalVmManager {
             crate::memory_budget::vm_proportional_memory_footprint_mib(new.memory_mib);
         let sub_mem = old_footprint.saturating_sub(new_footprint);
         if sub_vcpus > 0 {
-            let _ = self
-                .used_vcpus
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(sub_vcpus))
-                });
+            self.vcpu_accounting.release(sub_vcpus, dedicated_cpu);
         }
         if sub_mem > 0 {
             let _ = self

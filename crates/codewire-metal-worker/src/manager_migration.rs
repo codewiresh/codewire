@@ -118,7 +118,7 @@ impl MetalVmManager {
             virtual_ip: Some(req.virtual_ip),
             tenant_vni: Some(req.tenant_vni),
             migration_epoch: Some(req.target_epoch),
-            dedicated_cpu: false,
+            dedicated_cpu: req.dedicated_cpu,
             inline_binding: None,
             confidential: None,
             nested_kvm: false,
@@ -738,6 +738,7 @@ impl MetalVmManager {
         self.release_capacity(
             managed.record.resources.vcpus,
             managed.record.resources.memory_mib,
+            managed.dedicated_cpu || managed.record.confidential,
         );
         // Persist the fence receipt BEFORE any disk GC and retain
         // `managed.vm_state_dir` until explicit post-commit GC runs so a

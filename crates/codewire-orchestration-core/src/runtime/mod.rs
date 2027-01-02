@@ -1628,6 +1628,7 @@ pub trait RuntimeSnapshots: Send + Sync {
         _memory_mib: i64,
         _disk_gib: i64,
         _nested_kvm: bool,
+        _dedicated_cpu: bool,
     ) -> anyhow::Result<bool> {
         Ok(false)
     }

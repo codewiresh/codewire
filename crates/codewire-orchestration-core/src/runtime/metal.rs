@@ -2712,6 +2712,7 @@ impl RuntimeSnapshots for MetalDriver {
         memory_mib: i64,
         disk_gib: i64,
         nested_kvm: bool,
+        dedicated_cpu: bool,
     ) -> anyhow::Result<bool> {
         self.metal_can_serve_local_capture_restore(
             kind,
@@ -2721,6 +2722,7 @@ impl RuntimeSnapshots for MetalDriver {
             memory_mib,
             disk_gib,
             nested_kvm,
+            dedicated_cpu,
         )
         .await
     }

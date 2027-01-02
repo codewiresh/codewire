@@ -525,6 +525,7 @@ mod tests {
             daemon_ready: false,
             restore_generation: None,
             confidential: false,
+            dedicated_cpu: false,
             nested_kvm: false,
             vmm_backend: Default::default(),
             desired_resources: None,

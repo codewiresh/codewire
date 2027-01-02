@@ -79,6 +79,9 @@ pub struct UffdLazyWakeRequest {
     pub operation_generation: i64,
     pub image_digest: Option<String>,
     pub claim_name_override: Option<String>,
+    /// Preserve reserved 1:1 physical CPU allocation (`dedicated_cpu`) on the
+    /// woken VM so 1.0x clamping is never dropped across UFFD wake.
+    pub dedicated_cpu: bool,
 }
 
 /// Verifiable receipt returned by [`MetalDriver::uffd_lazy_wake_vm`].
@@ -325,7 +328,7 @@ impl MetalDriver {
             virtual_ip: Some(virtual_ip),
             tenant_vni: Some(tenant_vni),
             migration_epoch: Some(INITIAL_MIGRATION_EPOCH),
-            dedicated_cpu: false,
+            dedicated_cpu: req.dedicated_cpu,
             inline_binding: None,
             confidential: None,
             nested_kvm: false,

@@ -728,10 +728,11 @@ impl MetalVmManager {
         let api_proxy = None;
 
         // Re-hydrate WorkerMemoryBudget and capacity counters.
+        let is_reserved_cpu = manifest.dedicated_cpu || is_confidential;
         let footprint_mib = vm_proportional_memory_footprint_mib(manifest.resources.memory_mib);
         self.active_vms.fetch_add(1, Ordering::AcqRel);
-        self.used_vcpus
-            .fetch_add(manifest.resources.vcpus, Ordering::AcqRel);
+        self.vcpu_accounting
+            .record_adopted(manifest.resources.vcpus, is_reserved_cpu);
         self.used_memory_mib
             .fetch_add(footprint_mib, Ordering::AcqRel);
 
@@ -756,7 +757,11 @@ impl MetalVmManager {
                 manifest.virtual_ip,
             )
             .map_err(|err| {
-                self.release_capacity(manifest.resources.vcpus, manifest.resources.memory_mib);
+                self.release_capacity(
+                    manifest.resources.vcpus,
+                    manifest.resources.memory_mib,
+                    is_reserved_cpu,
+                );
                 self.uid_pool.quarantine(uid_slot);
                 format!("re-attach tap_ebpf isolation for adopted VM: {err}")
             })?;
@@ -765,7 +770,11 @@ impl MetalVmManager {
             .attach_vm_with_generation(&manifest.vm_id, manifest.resources)
             .map_err(|err| {
                 self.tap_ebpf.detach_vm(&manifest.vm_id);
-                self.release_capacity(manifest.resources.vcpus, manifest.resources.memory_mib);
+                self.release_capacity(
+                    manifest.resources.vcpus,
+                    manifest.resources.memory_mib,
+                    is_reserved_cpu,
+                );
                 self.uid_pool.quarantine(uid_slot);
                 format!("re-attach net_egress shaping for adopted VM: {err}")
             })?;
@@ -775,7 +784,11 @@ impl MetalVmManager {
                 self.net_egress
                     .detach_vm_generation(&manifest.vm_id, net_egress_generation);
                 self.tap_ebpf.detach_vm(&manifest.vm_id);
-                self.release_capacity(manifest.resources.vcpus, manifest.resources.memory_mib);
+                self.release_capacity(
+                    manifest.resources.vcpus,
+                    manifest.resources.memory_mib,
+                    is_reserved_cpu,
+                );
                 self.uid_pool.quarantine(uid_slot);
                 format!("restore adopted attached_volumes: {err}")
             })?;
@@ -828,6 +841,7 @@ impl MetalVmManager {
             daemon_ready: adopted_phase == VmPhase::Running,
             restore_generation: None,
             confidential: is_confidential,
+            dedicated_cpu: manifest.dedicated_cpu,
             nested_kvm: manifest.nested_kvm,
             vmm_backend: manifest.vmm_backend,
             transport_zone: self.transport_zone.clone(),
@@ -854,7 +868,7 @@ impl MetalVmManager {
             restore_generation: None,
             stopping: false,
             replacing: false,
-            dedicated_cpu: false,
+            dedicated_cpu: manifest.dedicated_cpu,
             confidential: None,
             direct_sleep: crate::manager_sleep::DirectSleepTracker::default(),
             api_proxy,
@@ -884,7 +898,11 @@ impl MetalVmManager {
                 drop(shard);
                 // Never call `volumes.detach_all_for_vm`, `net_egress.detach_vm`,
                 // or `tap_ebpf.detach_vm` here: another live VM owns `vm_id`.
-                self.release_capacity(manifest.resources.vcpus, manifest.resources.memory_mib);
+                self.release_capacity(
+                    manifest.resources.vcpus,
+                    manifest.resources.memory_mib,
+                    is_reserved_cpu,
+                );
                 self.uid_pool.quarantine(uid_slot);
                 return Err(format!("vm_id {} already present in shard", manifest.vm_id));
             }
@@ -927,6 +945,7 @@ impl MetalVmManager {
                 uid_slot,
                 owner_uid,
                 manifest.resources,
+                is_reserved_cpu,
                 net_egress_generation,
             );
             return Err(format!(
@@ -955,6 +974,7 @@ impl MetalVmManager {
         uid_slot: UidSlot,
         owner_uid: u32,
         resources: crate::types::VmResources,
+        is_reserved_cpu: bool,
         net_egress_generation: u64,
     ) {
         let removed = {
@@ -980,7 +1000,7 @@ impl MetalVmManager {
         self.net_egress
             .detach_vm_generation(vm_id, net_egress_generation);
         self.tap_ebpf.detach_vm(vm_id);
-        self.release_capacity(resources.vcpus, resources.memory_mib);
+        self.release_capacity(resources.vcpus, resources.memory_mib, is_reserved_cpu);
         self.uid_pool.quarantine(uid_slot);
     }
 

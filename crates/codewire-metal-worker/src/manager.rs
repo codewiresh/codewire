@@ -21,7 +21,7 @@ use crate::cgroup::{CgroupHandle, CgroupManager};
 use crate::confidential::{
     ConfidentialLaunchSpec, ConfidentialVmmSpec, stage_init_data_disk, validate_sev_snp_resources,
 };
-use crate::cpu_budget::CpuOvercommitRatio;
+use crate::cpu_budget::{CpuOvercommitRatio, CpuVcpuAccounting};
 use crate::credentials::{ScopedVmCredentials, chown_if_root};
 use crate::epoch_watermark::{
     DEFAULT_EPOCH_WATERMARK_TTL_SECS, DEFAULT_MAX_EPOCH_WATERMARKS, EpochWatermarkMap,
@@ -205,6 +205,7 @@ struct StartVmJob {
     launch_spec: VmmLaunchSpec,
     organization_id: String,
     reserved_resources: crate::types::VmResources,
+    reserved_is_reserved_cpu: bool,
     previous_incarnation_uid: Option<String>,
     previous_pod_uid: String,
 }
@@ -325,7 +326,7 @@ pub(crate) struct ProvisioningGuard<M: std::borrow::Borrow<MetalVmManager>> {
     pub(crate) manager: M,
     pub(crate) vm_id: String,
     pub(crate) slot_reserved: bool,
-    pub(crate) capacity_reserved: Option<crate::types::VmResources>,
+    pub(crate) capacity_reserved: Option<(crate::types::VmResources, bool)>,
     pub(crate) warm_standby_credit: Option<(WarmStandbyCreditKey, u32)>,
     pub(crate) uid_slot: Option<UidSlot>,
     pub(crate) vm_state_dir: Option<PathBuf>,
@@ -890,8 +891,8 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                 self.uid_slot.take(),
             );
         }
-        if let Some(resources) = self.capacity_reserved.take() {
-            manager.release_capacity(resources.vcpus, resources.memory_mib);
+        if let Some((resources, is_reserved_cpu)) = self.capacity_reserved.take() {
+            manager.release_capacity(resources.vcpus, resources.memory_mib, is_reserved_cpu);
         }
     }
 }
@@ -1013,7 +1014,7 @@ pub struct MetalVmManager {
     /// to `1.0` for reserved-CPU and AMD SEV-SNP confidential VMs).
     pub(crate) cpu_overcommit_ratio: CpuOvercommitRatio,
     pub(crate) active_vms: Arc<AtomicU32>,
-    pub(crate) used_vcpus: Arc<AtomicU32>,
+    pub(crate) vcpu_accounting: Arc<CpuVcpuAccounting>,
     pub(crate) used_memory_mib: Arc<AtomicU32>,
     /// In-flight warm-standby claim credits held between `reserve_compute` and
     /// `vmm.launch()` completion so claiming a ready standby transfers its
@@ -1234,7 +1235,7 @@ impl MetalVmManager {
             overcommit_ratio: MemoryOvercommitRatio::ONE,
             cpu_overcommit_ratio: CpuOvercommitRatio::ONE,
             active_vms: Arc::new(AtomicU32::new(0)),
-            used_vcpus: Arc::new(AtomicU32::new(0)),
+            vcpu_accounting: Arc::new(CpuVcpuAccounting::new()),
             used_memory_mib,
             in_flight_warm_credits: Mutex::new(HashMap::new()),
             in_flight_warm_credit_mib: AtomicU32::new(0),
@@ -2483,20 +2484,29 @@ impl MetalVmManager {
                 self.config.total_vcpus, self.config.node_name
             )));
         }
+        let is_reserved_cpu = dedicated_cpu || is_confidential;
         let effective_cpu_ratio = self
             .cpu_overcommit_ratio
             .effective_for_workload(dedicated_cpu, is_confidential);
-        let vcpu_ceiling = effective_cpu_ratio.scale_vcpus(self.config.total_vcpus);
-        let vcpu_update = self
-            .used_vcpus
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let next = cur.checked_add(vcpus)?;
-                (next <= vcpu_ceiling).then_some(next)
-            });
-        if vcpu_update.is_err() {
+        if let Err(usage) = self.vcpu_accounting.try_reserve(
+            vcpus,
+            self.config.total_vcpus,
+            self.cpu_overcommit_ratio,
+            is_reserved_cpu,
+        ) {
+            let vcpu_ceiling = if is_reserved_cpu {
+                self.config.total_vcpus
+            } else {
+                CpuVcpuAccounting::shared_pool_ceiling_for(
+                    self.config.total_vcpus,
+                    usage.reserved,
+                    self.cpu_overcommit_ratio,
+                )
+            };
             return Err(WorkerError::CapacityExhausted(format!(
-                "vCPU capacity ({vcpu_ceiling}, physical {}, effective overcommit {:.2}x) exceeded on {}",
+                "vCPU capacity ({vcpu_ceiling}, physical {}, reserved {}, effective overcommit {:.2}x) exceeded on {}",
                 self.config.total_vcpus,
+                usage.reserved,
                 effective_cpu_ratio.as_f64(),
                 self.config.node_name
             )));
@@ -2520,7 +2530,7 @@ impl MetalVmManager {
             if let Some((ref key, credit_mib)) = acquired_credit {
                 self.release_warm_standby_credit(key, credit_mib);
             }
-            self.used_vcpus.fetch_sub(vcpus, Ordering::AcqRel);
+            self.vcpu_accounting.release(vcpus, is_reserved_cpu);
             if spillover {
                 return Err(WorkerError::CapacityExhausted(format!(
                     "memory spillover active on {}: real cgroup RSS ({} MiB) reached {}% of ceiling ({} MiB)",
@@ -2558,7 +2568,7 @@ impl MetalVmManager {
             if let Some((ref key, credit_mib)) = acquired_credit {
                 self.release_warm_standby_credit(key, credit_mib);
             }
-            self.used_vcpus.fetch_sub(vcpus, Ordering::AcqRel);
+            self.vcpu_accounting.release(vcpus, is_reserved_cpu);
             return Err(WorkerError::CapacityExhausted(format!(
                 "single VM footprint ({} MiB = {} MiB guest + {} MiB overhead) exceeds physical allocatable memory ({} MiB) on {}",
                 required_mib,
@@ -2591,7 +2601,7 @@ impl MetalVmManager {
                 self.release_warm_standby_credit(key, credit_mib);
             }
             let active_mib = self.used_memory_mib.load(Ordering::Acquire);
-            self.used_vcpus.fetch_sub(vcpus, Ordering::AcqRel);
+            self.vcpu_accounting.release(vcpus, is_reserved_cpu);
             return Err(WorkerError::CapacityExhausted(format!(
                 "memory capacity ({} MiB, effective overcommit {:.2}x, gate {:?}) exceeded on {}: requested {} MiB ({} MiB guest + {} MiB overhead), active {} MiB, warm_pool {} MiB, worker_headroom {} MiB",
                 effective_total_mib,
@@ -2610,18 +2620,14 @@ impl MetalVmManager {
         Ok(acquired_credit)
     }
 
-    pub(crate) fn release_compute(&self, vcpus: u32, memory_mib: u32) {
+    pub(crate) fn release_compute(&self, vcpus: u32, memory_mib: u32, is_reserved_cpu: bool) {
         let footprint_mib = vm_proportional_memory_footprint_mib(memory_mib);
         let _ = self
             .used_memory_mib
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 Some(cur.saturating_sub(footprint_mib))
             });
-        let _ = self
-            .used_vcpus
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(vcpus))
-            });
+        self.vcpu_accounting.release(vcpus, is_reserved_cpu);
         self.vmm.notify_capacity_available();
         self.notify_capacity_changed();
     }
@@ -2657,8 +2663,8 @@ impl MetalVmManager {
         }
     }
 
-    pub(crate) fn release_capacity(&self, vcpus: u32, memory_mib: u32) {
-        self.release_compute(vcpus, memory_mib);
+    pub(crate) fn release_capacity(&self, vcpus: u32, memory_mib: u32, is_reserved_cpu: bool) {
+        self.release_compute(vcpus, memory_mib, is_reserved_cpu);
         self.active_vms.fetch_sub(1, Ordering::AcqRel);
         self.notify_capacity_changed();
     }
@@ -2722,11 +2728,12 @@ impl MetalVmManager {
                 let warm_mib = self
                     .vmm
                     .warm_pool_memory_mib(self.per_vm_memory_overhead_mib);
-                let vcpu_fits = self
-                    .used_vcpus
-                    .load(Ordering::Acquire)
-                    .saturating_add(req.resources.vcpus)
-                    <= self.config.total_vcpus;
+                let vcpu_fits = self.vcpu_accounting.can_fit(
+                    req.resources.vcpus,
+                    self.config.total_vcpus,
+                    self.cpu_overcommit_ratio,
+                    req.dedicated_cpu || req.confidential.is_some(),
+                );
                 let vm_slot_fits = self.active_vms.load(Ordering::Acquire) < self.config.max_vms;
                 let mut admitted = None;
                 if warm_mib > 0 && vcpu_fits && vm_slot_fits {
@@ -2904,6 +2911,7 @@ impl MetalVmManager {
             )));
         }
         let warm_credit_key = self.warm_credit_key_for(&req);
+        let is_reserved_cpu = req.dedicated_cpu || req.confidential.is_some();
         let warm_credit = self.reserve_capacity_with_warm_credit(
             req.resources.vcpus,
             req.resources.memory_mib,
@@ -2911,7 +2919,7 @@ impl MetalVmManager {
             req.confidential.is_some(),
             warm_credit_key,
         )?;
-        guard.capacity_reserved = Some(req.resources);
+        guard.capacity_reserved = Some((req.resources, is_reserved_cpu));
         guard.warm_standby_credit = warm_credit;
 
         let uid_slot = self.uid_pool.allocate()?;
@@ -3360,6 +3368,7 @@ impl MetalVmManager {
             daemon_ready: false,
             restore_generation,
             confidential: confidential_vmm.is_some(),
+            dedicated_cpu: req.dedicated_cpu,
             nested_kvm: req.nested_kvm,
             vmm_backend: req.vmm_backend,
             desired_resources: None,
@@ -3500,7 +3509,11 @@ impl MetalVmManager {
             vm.record.phase = VmPhase::Stopped;
             vm.record.stopped_at = Some(OffsetDateTime::now_utc());
             if !was_stopped {
-                self.release_compute(vm.record.resources.vcpus, vm.record.resources.memory_mib);
+                self.release_compute(
+                    vm.record.resources.vcpus,
+                    vm.record.resources.memory_mib,
+                    vm.dedicated_cpu || vm.record.confidential,
+                );
             }
             (vm.record.clone(), self.snapshot_control_manifest(vm))
         };
@@ -3571,6 +3584,7 @@ impl MetalVmManager {
             organization_id,
             cgroup,
             reserved_resources,
+            reserved_is_reserved_cpu,
             previous_incarnation_uid,
             previous_pod_uid,
         ) = {
@@ -3617,12 +3631,14 @@ impl MetalVmManager {
                 vm.confidential = Some(conf_vmm);
             }
             self.apply_pending_desired_resources_locked(vm)?;
+            let is_confidential = vm.record.confidential || vm.confidential.is_some();
             self.reserve_compute(
                 vm.record.resources.vcpus,
                 vm.record.resources.memory_mib,
                 vm.dedicated_cpu,
-                vm.confidential.is_some(),
+                is_confidential,
             )?;
+            let reserved_is_reserved_cpu = vm.dedicated_cpu || is_confidential;
             let snapshot_dir = match &vm.launch_mode {
                 LaunchMode::ColdBoot
                 | LaunchMode::ReceiveMigration
@@ -3671,6 +3687,7 @@ impl MetalVmManager {
                 vm.record.organization_id.clone(),
                 vm.cgroup.clone(),
                 vm.record.resources,
+                reserved_is_reserved_cpu,
                 previous_incarnation_uid,
                 previous_pod_uid,
             )
@@ -3691,6 +3708,7 @@ impl MetalVmManager {
                 vm_id,
                 &launch_spec.vm_state_dir,
                 reserved_resources,
+                reserved_is_reserved_cpu,
                 previous_incarnation_uid,
                 &previous_pod_uid,
             );
@@ -3706,6 +3724,7 @@ impl MetalVmManager {
             launch_spec,
             organization_id,
             reserved_resources,
+            reserved_is_reserved_cpu,
             previous_incarnation_uid,
             previous_pod_uid,
         })))
@@ -3716,6 +3735,7 @@ impl MetalVmManager {
         vm_id: &str,
         vm_state_dir: &Path,
         reserved_resources: crate::types::VmResources,
+        reserved_is_reserved_cpu: bool,
         previous_incarnation_uid: Option<String>,
         previous_pod_uid: &str,
     ) {
@@ -3740,7 +3760,11 @@ impl MetalVmManager {
             self.persist_control_manifest(&manifest);
         }
         if released_here {
-            self.release_compute(reserved_resources.vcpus, reserved_resources.memory_mib);
+            self.release_compute(
+                reserved_resources.vcpus,
+                reserved_resources.memory_mib,
+                reserved_is_reserved_cpu,
+            );
         }
     }
 
@@ -3756,6 +3780,7 @@ impl MetalVmManager {
                     vm_id,
                     &job.launch_spec.vm_state_dir,
                     job.reserved_resources,
+                    job.reserved_is_reserved_cpu,
                     job.previous_incarnation_uid,
                     &job.previous_pod_uid,
                 );
@@ -3772,6 +3797,7 @@ impl MetalVmManager {
                 vm_id,
                 &job.launch_spec.vm_state_dir,
                 job.reserved_resources,
+                job.reserved_is_reserved_cpu,
                 job.previous_incarnation_uid,
                 &job.previous_pod_uid,
             );
@@ -4020,6 +4046,7 @@ impl MetalVmManager {
                         vm_id,
                         &job.launch_spec.vm_state_dir,
                         job.reserved_resources,
+                        job.reserved_is_reserved_cpu,
                         job.previous_incarnation_uid,
                         &job.previous_pod_uid,
                     );
@@ -4584,6 +4611,7 @@ impl MetalVmManager {
         uid_slot: UidSlot,
         phase: VmPhase,
         resources: crate::types::VmResources,
+        is_reserved_cpu: bool,
         cgroup_destroyed: bool,
     ) {
         self.vmm.on_vm_cgroup_destroyed(vm_id, cgroup_destroyed);
@@ -4595,7 +4623,7 @@ impl MetalVmManager {
         if phase == VmPhase::Stopped {
             self.active_vms.fetch_sub(1, Ordering::AcqRel);
         } else {
-            self.release_capacity(resources.vcpus, resources.memory_mib);
+            self.release_capacity(resources.vcpus, resources.memory_mib, is_reserved_cpu);
         }
     }
 
@@ -4717,6 +4745,7 @@ impl MetalVmManager {
             managed.uid_slot,
             managed.record.phase,
             managed.record.resources,
+            managed.dedicated_cpu || is_confidential,
             vmm_destroyed && cgroup_destroyed,
         );
 
@@ -4763,6 +4792,7 @@ impl MetalVmManager {
         let uid_slot = managed.uid_slot;
         let phase = managed.record.phase;
         let resources = managed.record.resources;
+        let is_reserved_cpu = managed.dedicated_cpu || is_confidential;
         let mut vmm_handle = managed.vmm.take();
         let cgroup = managed.cgroup;
         let vm_netns = managed.netns;
@@ -4830,6 +4860,7 @@ impl MetalVmManager {
                 uid_slot,
                 phase,
                 resources,
+                is_reserved_cpu,
                 vmm_destroyed && cgroup_destroyed,
             );
             return Ok(true);
@@ -4930,6 +4961,7 @@ impl MetalVmManager {
                 uid_slot,
                 phase,
                 resources,
+                is_reserved_cpu,
                 vmm_destroyed && cgroup_destroyed,
             );
         });
@@ -5219,15 +5251,27 @@ impl MetalVmManager {
         let nvme_available_bytes = disk_pressure
             .and_then(|snap| snap.stats)
             .map(|stats| stats.available_bytes);
-        let schedulable_vcpus = self.cpu_overcommit_ratio.is_overcommitted().then(|| {
-            self.cpu_overcommit_ratio
-                .scale_vcpus(self.config.total_vcpus)
-        });
+        let vcpu_usage = self.vcpu_accounting.snapshot();
+        let shared_pool_vcpus = CpuVcpuAccounting::shared_pool_ceiling_for(
+            self.config.total_vcpus,
+            vcpu_usage.reserved,
+            self.cpu_overcommit_ratio,
+        );
+        let schedulable_vcpus = self
+            .cpu_overcommit_ratio
+            .is_overcommitted()
+            .then_some(vcpu_usage.reserved.saturating_add(shared_pool_vcpus));
+        let cpu_overcommit_ratio_bps = self
+            .cpu_overcommit_ratio
+            .is_overcommitted()
+            .then_some(self.cpu_overcommit_ratio.as_bps());
         NodeCapacity {
             node_name: self.config.node_name.clone(),
             total_vcpus: self.config.total_vcpus,
-            used_vcpus: self.used_vcpus.load(Ordering::Acquire),
+            used_vcpus: vcpu_usage.total(),
+            reserved_vcpus: vcpu_usage.reserved,
             schedulable_vcpus,
+            cpu_overcommit_ratio_bps,
             total_memory_mib: effective_total_mib,
             used_memory_mib,
             schedulable_memory_mib,
@@ -7014,7 +7058,7 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert_eq!(manager.used_vcpus.load(Ordering::Acquire), 0);
+        assert_eq!(manager.vcpu_accounting.total_used(), 0);
         assert_eq!(manager.used_memory_mib.load(Ordering::Acquire), 0);
     }
 

@@ -53,6 +53,10 @@ pub struct VmControlManifest {
     pub phase: VmPhase,
     pub launch_mode: LaunchMode,
     pub confidential: bool,
+    /// True when this VM was provisioned with reserved 1:1 physical CPU cores
+    /// (`dedicated_cpu`). Defaults to `false` for pre-existing manifests.
+    #[serde(default)]
+    pub dedicated_cpu: bool,
     pub nested_kvm: bool,
     #[serde(default)]
     pub vmm_backend: VmmBackend,
@@ -175,6 +179,7 @@ impl VmControlManifest {
             phase: vm.record.phase,
             launch_mode: vm.launch_mode.clone(),
             confidential: vm.record.confidential,
+            dedicated_cpu: vm.dedicated_cpu,
             nested_kvm: vm.record.nested_kvm,
             vmm_backend: vm.record.vmm_backend,
             migration_epoch: vm.record.migration_epoch,

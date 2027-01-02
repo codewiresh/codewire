@@ -422,6 +422,7 @@ async fn dual_worker_live_migration_syncs_nvme_disk_and_ram_over_cwmig() {
             image_digest: None,
             stream_key_hex: Some(stream_key_hex.clone()),
             sync_disk: true,
+            dedicated_cpu: false,
         })
         .await
         .expect("prepare target");
@@ -607,6 +608,7 @@ async fn pre_fence_transfer_failure_resumes_source_and_aborts_target_cleanly() {
             image_digest: None,
             stream_key_hex: Some(stream_key_hex.clone()),
             sync_disk: true,
+            dedicated_cpu: false,
         })
         .await
         .expect("prepare target");

@@ -687,6 +687,7 @@ async fn m4_epoch_fencing_rejects_split_brain_and_stale_replayed_rpcs() {
         image_digest: create_req.image_digest.clone(),
         stream_key_hex: None,
         sync_disk: false,
+        dedicated_cpu: false,
     };
     let prep_resp = dst_app
         .clone()
@@ -1695,6 +1696,7 @@ async fn m4_auth_middleware_fails_closed_across_all_protected_routes_and_credent
         image_digest: None,
         stream_key_hex: None,
         sync_disk: false,
+        dedicated_cpu: false,
     })
     .expect("json");
     let json_uffd_fault = br#"{"guest_offset":0}"#.to_vec();

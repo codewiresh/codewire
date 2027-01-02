@@ -347,6 +347,7 @@ pub async fn prepare_metal_snapshot_r2_download_for_claim(
                     claim_opts.memory_mib,
                     claim_opts.disk_gib,
                     claim_opts.nested_kvm,
+                    claim_opts.dedicated_cpu,
                 )
                 .await
                 .unwrap_or(false),

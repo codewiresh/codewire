@@ -1607,6 +1607,7 @@ impl RuntimeSnapshots for RoutingRuntimeDriver {
         memory_mib: i64,
         disk_gib: i64,
         nested_kvm: bool,
+        dedicated_cpu: bool,
     ) -> anyhow::Result<bool> {
         self.driver_for_placement(placement)
             .can_serve_local_capture_restore(
@@ -1618,6 +1619,7 @@ impl RuntimeSnapshots for RoutingRuntimeDriver {
                 memory_mib,
                 disk_gib,
                 nested_kvm,
+                dedicated_cpu,
             )
             .await
     }

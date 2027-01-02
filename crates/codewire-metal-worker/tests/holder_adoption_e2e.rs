@@ -334,6 +334,7 @@ async fn worker_restart_adopts_live_vms_preserves_confidential_invariants_and_te
             phase: VmPhase::Running,
             launch_mode: LaunchMode::ColdBoot,
             confidential: false,
+            dedicated_cpu: true,
             nested_kvm: false,
             vmm_backend: Default::default(),
             migration_epoch: 1,
@@ -388,6 +389,7 @@ async fn worker_restart_adopts_live_vms_preserves_confidential_invariants_and_te
             phase: VmPhase::Running,
             launch_mode: LaunchMode::ColdBoot,
             confidential: true,
+            dedicated_cpu: false,
             nested_kvm: false,
             vmm_backend: Default::default(),
             migration_epoch: 1,
@@ -561,6 +563,10 @@ async fn worker_restart_adopts_live_vms_preserves_confidential_invariants_and_te
     let cap = worker_2.capacity();
     assert_eq!(cap.active_vms, 2);
     assert_eq!(cap.used_vcpus, 6);
+    assert_eq!(
+        cap.reserved_vcpus, 6,
+        "adopted dedicated_cpu (2) + confidential (4) VMs must re-hydrate reserved_vcpus"
+    );
     let expected_mem = DEFAULT_WORKER_MEMORY_HEADROOM_MIB
         + vm_proportional_memory_footprint_mib(512)
         + vm_proportional_memory_footprint_mib(1024);
@@ -584,6 +590,18 @@ async fn worker_restart_adopts_live_vms_preserves_confidential_invariants_and_te
     );
     let std_rec = worker_2.get_vm("vm-std-1").expect("get vm-std-1");
     assert!(!std_rec.confidential);
+    assert!(
+        std_rec.dedicated_cpu,
+        "adopted VM must preserve dedicated_cpu from VmControlManifest"
+    );
+    assert!(
+        store
+            .read("vm-std-1")
+            .expect("read refreshed std manifest")
+            .expect("refreshed std manifest present")
+            .dedicated_cpu,
+        "refreshed manifest persisted after adoption must preserve dedicated_cpu"
+    );
     assert_eq!(
         std_rec.direct_udp_endpoint.as_deref(),
         Some("198.51.100.10:45101")
@@ -621,6 +639,7 @@ async fn worker_restart_adopts_live_vms_preserves_confidential_invariants_and_te
     assert!(!is_pid_alive(conf_spawn.supervisor_pid));
     assert_eq!(worker_2.capacity().active_vms, 0);
     assert_eq!(worker_2.capacity().used_vcpus, 0);
+    assert_eq!(worker_2.capacity().reserved_vcpus, 0);
     assert_eq!(
         worker_2.capacity().used_memory_mib,
         DEFAULT_WORKER_MEMORY_HEADROOM_MIB
@@ -710,6 +729,7 @@ async fn adopted_vm_drains_over_64kib_stdio_without_pipe_deadlock() {
             phase: VmPhase::Running,
             launch_mode: LaunchMode::ColdBoot,
             confidential: false,
+            dedicated_cpu: false,
             nested_kvm: false,
             vmm_backend: Default::default(),
             migration_epoch: 1,
@@ -869,6 +889,7 @@ async fn adopt_reconciles_dead_manifests_orphan_holder_vms_and_drains_adopted_st
             phase: VmPhase::Stopped,
             launch_mode: LaunchMode::ColdBoot,
             confidential: false,
+            dedicated_cpu: false,
             nested_kvm: false,
             vmm_backend: Default::default(),
             migration_epoch: 1,
@@ -927,6 +948,7 @@ async fn adopt_reconciles_dead_manifests_orphan_holder_vms_and_drains_adopted_st
             phase: VmPhase::Running,
             launch_mode: LaunchMode::ColdBoot,
             confidential: false,
+            dedicated_cpu: false,
             nested_kvm: false,
             vmm_backend: Default::default(),
             migration_epoch: 1,
@@ -1094,6 +1116,7 @@ async fn holder_vsock_api_socket_keeps_single_inode_without_double_bind() {
             phase: VmPhase::Running,
             launch_mode: LaunchMode::ColdBoot,
             confidential: false,
+            dedicated_cpu: false,
             nested_kvm: false,
             vmm_backend: Default::default(),
             migration_epoch: 1,
@@ -1268,6 +1291,7 @@ async fn hosted_guest_vmm_backend_wires_holder_bridge_for_adopt_and_teardown() {
             phase: VmPhase::Running,
             launch_mode: LaunchMode::ColdBoot,
             confidential: false,
+            dedicated_cpu: false,
             nested_kvm: false,
             vmm_backend: Default::default(),
             migration_epoch: 1,
@@ -1570,6 +1594,7 @@ async fn parallel_adoption_completes_healthy_vms_quickly_despite_wedged_vm() {
                 phase: VmPhase::Running,
                 launch_mode: LaunchMode::ColdBoot,
                 confidential: false,
+                dedicated_cpu: false,
                 nested_kvm: false,
                 vmm_backend: Default::default(),
                 migration_epoch: 1,
@@ -1663,6 +1688,7 @@ async fn parallel_adoption_completes_healthy_vms_quickly_despite_wedged_vm() {
             phase: VmPhase::Running,
             launch_mode: LaunchMode::ColdBoot,
             confidential: false,
+            dedicated_cpu: false,
             nested_kvm: false,
             vmm_backend: Default::default(),
             migration_epoch: 1,
@@ -1915,6 +1941,7 @@ async fn holder_adoption_succeeds_across_separate_pid_namespaces_and_fails_close
                 phase: VmPhase::Running,
                 launch_mode: LaunchMode::ColdBoot,
                 confidential: false,
+                dedicated_cpu: false,
                 nested_kvm: false,
                 vmm_backend: Default::default(),
                 migration_epoch: 1,
@@ -2176,6 +2203,7 @@ async fn hosted_guest_adoption_preserves_ch_start_ticks_vsock_path_and_api_proxy
             phase: VmPhase::Running,
             launch_mode: LaunchMode::ColdBoot,
             confidential: false,
+            dedicated_cpu: false,
             nested_kvm: false,
             vmm_backend: Default::default(),
             migration_epoch: 1,

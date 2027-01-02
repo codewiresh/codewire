@@ -442,6 +442,7 @@ fn live_vm_record_propagates_inline_interception_to_member_facts_across_replicas
         daemon_ready: true,
         restore_generation: None,
         confidential: false,
+        dedicated_cpu: false,
         nested_kvm: false,
         vmm_backend: Default::default(),
         desired_resources: None,

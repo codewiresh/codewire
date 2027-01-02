@@ -86,7 +86,7 @@ spec:
           volumeMounts:
             - name: cgroup
               mountPath: /sys/fs/cgroup
-              readOnly: false
+              readOnly: true
             - name: holder-socket
               mountPath: /var/lib/cw-metal-holder
             - name: runtime-artifacts

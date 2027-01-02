@@ -388,6 +388,7 @@ async fn split_pod_workspace_disk_rebuild_across_restart_invalidates_stale_state
             phase: VmPhase::Running,
             launch_mode: LaunchMode::ColdBoot,
             confidential: false,
+            dedicated_cpu: false,
             nested_kvm: false,
             vmm_backend: VmmBackend::CloudHypervisor,
             migration_epoch: 1,

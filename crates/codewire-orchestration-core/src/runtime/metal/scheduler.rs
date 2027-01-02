@@ -70,6 +70,7 @@ struct NodeSnapshot {
     last_updated: Option<Instant>,
     last_local_commit: Option<Instant>,
     reserved_vcpus: u32,
+    reserved_dedicated_vcpus: u32,
     reserved_memory_mib: u32,
     reserved_vms: u32,
     reserved_vms_by_org: HashMap<String, u32>,
@@ -96,6 +97,7 @@ pub(super) struct ReservationReceipt {
     node_name: String,
     org_id: String,
     vcpus: u32,
+    is_reserved_cpu: bool,
     memory_mib: u32,
     warm_slot_idx: Option<usize>,
 }
@@ -605,14 +607,28 @@ impl MetalScheduler {
             if require_sev_snp && !cap.sev_snp_capable {
                 continue;
             }
+            let is_reserved_cpu = dedicated_cpu || require_sev_snp;
             let used_vcpus = cap.used_vcpus.saturating_add(snapshot.reserved_vcpus);
+            let used_reserved_vcpus = cap
+                .reserved_vcpus
+                .saturating_add(snapshot.reserved_dedicated_vcpus);
+            let used_shared_vcpus = used_vcpus.saturating_sub(used_reserved_vcpus);
             let used_memory_mib = cap
                 .used_memory_mib
                 .saturating_add(snapshot.reserved_memory_mib);
             let active_vms = cap.active_vms.saturating_add(snapshot.reserved_vms);
 
-            let vcpu_ceiling = cap.effective_schedulable_vcpus(dedicated_cpu, require_sev_snp);
-            let free_vcpus = vcpu_ceiling.saturating_sub(used_vcpus);
+            let (vcpu_ceiling, free_vcpus) = if is_reserved_cpu {
+                let ceiling = cap.effective_schedulable_vcpus(dedicated_cpu, require_sev_snp);
+                (ceiling, ceiling.saturating_sub(used_vcpus))
+            } else {
+                let shared_pool =
+                    cap.effective_shared_pool_vcpus(snapshot.reserved_dedicated_vcpus);
+                let ceiling = used_reserved_vcpus
+                    .min(cap.total_vcpus)
+                    .saturating_add(shared_pool);
+                (ceiling, shared_pool.saturating_sub(used_shared_vcpus))
+            };
             let memory_ceiling_mib = cap.effective_schedulable_memory_mib(require_sev_snp);
             let free_memory_mib = memory_ceiling_mib.saturating_sub(used_memory_mib);
             let free_vm_slots = cap.max_vms.saturating_sub(active_vms);
@@ -708,6 +724,7 @@ impl MetalScheduler {
         resources: VmResources,
         image_ref: Option<&str>,
         nested_kvm: bool,
+        is_reserved_cpu: bool,
     ) -> ReservationReceipt {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let reserved_memory_mib = vm_proportional_memory_footprint_mib(resources.memory_mib);
@@ -715,6 +732,11 @@ impl MetalScheduler {
         let mut charged_memory_mib = reserved_memory_mib;
         let slot = state.nodes.entry(node_name.to_owned()).or_default();
         slot.reserved_vcpus = slot.reserved_vcpus.saturating_add(resources.vcpus);
+        if is_reserved_cpu {
+            slot.reserved_dedicated_vcpus = slot
+                .reserved_dedicated_vcpus
+                .saturating_add(resources.vcpus);
+        }
         slot.reserved_vms = slot.reserved_vms.saturating_add(1);
         let org_reserved = slot
             .reserved_vms_by_org
@@ -748,6 +770,7 @@ impl MetalScheduler {
             node_name: node_name.to_owned(),
             org_id: org_id.to_owned(),
             vcpus: resources.vcpus,
+            is_reserved_cpu,
             memory_mib: charged_memory_mib,
             warm_slot_idx,
         }
@@ -761,6 +784,10 @@ impl MetalScheduler {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(slot) = state.nodes.get_mut(&receipt.node_name) {
             slot.reserved_vcpus = slot.reserved_vcpus.saturating_sub(receipt.vcpus);
+            if receipt.is_reserved_cpu {
+                slot.reserved_dedicated_vcpus =
+                    slot.reserved_dedicated_vcpus.saturating_sub(receipt.vcpus);
+            }
             slot.reserved_memory_mib = slot.reserved_memory_mib.saturating_sub(receipt.memory_mib);
             slot.reserved_vms = slot.reserved_vms.saturating_sub(1);
             if let Some(org_reserved) = slot.reserved_vms_by_org.get_mut(&receipt.org_id) {
@@ -770,6 +797,17 @@ impl MetalScheduler {
                 }
             }
             if let Some(cap) = slot.capacity.as_mut() {
+                if receipt.is_reserved_cpu {
+                    let next_shared_pool = cap.effective_shared_pool_vcpus(receipt.vcpus);
+                    cap.reserved_vcpus = cap.reserved_vcpus.saturating_add(receipt.vcpus);
+                    if cap.schedulable_vcpus.is_some() {
+                        cap.schedulable_vcpus = Some(
+                            cap.reserved_vcpus
+                                .min(cap.total_vcpus)
+                                .saturating_add(next_shared_pool),
+                        );
+                    }
+                }
                 cap.used_vcpus = cap.used_vcpus.saturating_add(receipt.vcpus);
                 cap.used_memory_mib = cap.used_memory_mib.saturating_add(receipt.memory_mib);
                 cap.active_vms = cap.active_vms.saturating_add(1);
@@ -783,6 +821,10 @@ impl MetalScheduler {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(slot) = state.nodes.get_mut(&receipt.node_name) {
             slot.reserved_vcpus = slot.reserved_vcpus.saturating_sub(receipt.vcpus);
+            if receipt.is_reserved_cpu {
+                slot.reserved_dedicated_vcpus =
+                    slot.reserved_dedicated_vcpus.saturating_sub(receipt.vcpus);
+            }
             slot.reserved_memory_mib = slot.reserved_memory_mib.saturating_sub(receipt.memory_mib);
             slot.reserved_vms = slot.reserved_vms.saturating_sub(1);
             if let Some(org_reserved) = slot.reserved_vms_by_org.get_mut(&receipt.org_id) {
@@ -996,6 +1038,7 @@ impl MetalDriver {
                 req.resources,
                 req.image_ref.as_deref(),
                 req.nested_kvm,
+                req.dedicated_cpu || require_sev_snp,
             );
             // Record the target worker before awaiting `POST /v1/vms` so guest
             // daemon `BindWorkspace` and `EgressService::Admit` attestation

@@ -910,6 +910,11 @@ class SandboxTestCase(unittest.TestCase):
         self.cw.sandboxes.create_and_exec(["uname"], image="alpine")
         self.assertEqual(self.harness.exec_timeout_headers[-1], "605000")
 
+        # Direct Environments.exec with timeout=0 also falls back to the 600s + 5s
+        # transport budget (matching Go/TS SDKs) instead of clamping to 5s.
+        self.cw.environments.exec("sb_1", command=["uname"], timeout=0)
+        self.assertEqual(self.harness.exec_timeout_headers[-1], "605000")
+
         # Confidential refusal fails closed without falling back.
         self.harness.create_and_exec_mode = "ok"
         self.harness.create_request = None

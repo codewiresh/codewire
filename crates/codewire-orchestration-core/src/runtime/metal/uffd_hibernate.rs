@@ -128,6 +128,7 @@ pub(super) struct StagedUffdHibernate {
     pub(super) upload: UploadSnapshotR2Response,
     pub(super) dek_hex: Zeroizing<String>,
     pub(super) image_digest: Option<String>,
+    pub(super) dedicated_cpu: bool,
 }
 
 impl std::fmt::Debug for StagedUffdHibernate {
@@ -409,6 +410,7 @@ impl MetalDriver {
                     upload,
                     dek_hex,
                     image_digest: record.image_digest,
+                    dedicated_cpu: record.dedicated_cpu,
                 },
             );
 
@@ -504,6 +506,7 @@ impl MetalDriver {
             operation_generation: req.operation_generation,
             image_digest: req.image_digest.or(staged.image_digest),
             claim_name_override,
+            dedicated_cpu: staged.dedicated_cpu,
         };
 
         match self.uffd_lazy_wake_vm(wake_req).await {

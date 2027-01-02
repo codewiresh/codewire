@@ -373,6 +373,7 @@ impl MetalDriver {
             req.resources,
             req.image_ref.as_deref(),
             req.nested_kvm,
+            req.dedicated_cpu || req.confidential.is_some(),
         );
         self.record_vm_endpoint(&req.vm_id, node_name);
         let (effective_req, inline_binding_skipped_for_capability) = if req.inline_binding.is_some()
@@ -849,6 +850,7 @@ impl MetalDriver {
         memory_mib: i64,
         disk_gib: i64,
         nested_kvm: bool,
+        dedicated_cpu: bool,
     ) -> anyhow::Result<bool> {
         let kept_name = kept_capture_name(kind, capture_id);
         let Some((node_name, _)) = self.find_capture_best_effort(&kept_name).await else {
@@ -869,7 +871,7 @@ impl MetalDriver {
                 resources,
                 None,
                 nested_kvm,
-                false,
+                dedicated_cpu,
                 false,
             )
             .await)
@@ -1912,6 +1914,7 @@ mod tests {
                     1_000,
                     1_024,
                     4,
+                    false,
                     false,
                 )
                 .await

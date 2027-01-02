@@ -603,6 +603,7 @@ impl MetalDriver {
             image_digest: source_record.image_digest.clone(),
             stream_key_hex: Some(stream_key_hex.to_owned()),
             sync_disk: true,
+            dedicated_cpu: source_record.dedicated_cpu,
         };
         let url = format!(
             "{}/v1/vms/{}/migrate/prepare",
@@ -1288,6 +1289,7 @@ mod tests {
             daemon_ready: true,
             restore_generation: None,
             confidential: false,
+            dedicated_cpu: false,
             nested_kvm: false,
             vmm_backend: Default::default(),
             desired_resources: None,
@@ -1434,6 +1436,7 @@ mod tests {
                 daemon_ready: true,
                 restore_generation: None,
                 confidential: false,
+                dedicated_cpu: false,
                 nested_kvm: false,
                 vmm_backend: Default::default(),
                 desired_resources: None,

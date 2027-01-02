@@ -380,6 +380,10 @@ pub struct VmRecord {
     /// True when this VM runs inside an AMD SEV-SNP confidential guest (#8399).
     #[serde(default)]
     pub confidential: bool,
+    /// True when this VM was provisioned with reserved 1:1 physical CPU cores
+    /// (`dedicated_cpu`). Defaults to `false` for rolling-upgrade compatibility.
+    #[serde(default)]
+    pub dedicated_cpu: bool,
     /// True when this VM was explicitly provisioned with opt-in nested KVM.
     #[serde(default)]
     pub nested_kvm: bool,
@@ -487,15 +491,31 @@ pub struct NodeCapacity {
     pub node_name: String,
     pub total_vcpus: u32,
     pub used_vcpus: u32,
+    /// Active vCPUs pinned 1:1 to physical cores by `dedicated_cpu` or AMD
+    /// SEV-SNP confidential VMs (subset of `used_vcpus`).
+    ///
+    /// Legacy workers omit this field (defaults to `0`).
+    #[serde(default)]
+    pub reserved_vcpus: u32,
     /// Effective schedulable vCPU ceiling for shared-CPU (non-dedicated,
-    /// non-confidential) VMs after applying the worker's fail-closed
-    /// `CW_METAL_CPU_OVERCOMMIT_RATIO`.
+    /// non-confidential) VMs after reserving 1:1 physical cores for
+    /// `reserved_vcpus` and applying the worker's fail-closed
+    /// `CW_METAL_CPU_OVERCOMMIT_RATIO`:
+    /// `reserved_vcpus + floor((total_vcpus - reserved_vcpus) * ratio)`.
     ///
     /// `None` on legacy workers or when CPU overcommit is `1.0x`. Reserved-CPU
     /// (`dedicated_cpu`) and AMD SEV-SNP confidential VMs never exceed physical
     /// `total_vcpus`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedulable_vcpus: Option<u32>,
+    /// Configured shared-CPU overcommit ratio in basis points (`10_000 = 1.00x`,
+    /// `40_000 = 4.00x`) when CPU overcommit is enabled (`> 1.0x`).
+    ///
+    /// Enables schedulers and drain planners to recompute exact
+    /// `floor((total_vcpus - reserved_vcpus) * ratio)` as in-flight reserved
+    /// VMs are placed before the next capacity refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_overcommit_ratio_bps: Option<u32>,
     pub total_memory_mib: u32,
     pub used_memory_mib: u32,
     /// Effective schedulable memory ceiling (MiB) for standard (non-confidential)
@@ -570,11 +590,63 @@ pub struct NodeCapacity {
 }
 
 impl NodeCapacity {
+    /// Effective shared-CPU pool vCPU ceiling after reserving 1:1 physical
+    /// cores for active `reserved_vcpus` plus `extra_reserved_vcpus` in-flight
+    /// reserved-CPU / confidential placements:
+    /// `floor((total_vcpus - (reserved_vcpus + extra_reserved_vcpus)) * ratio)`.
+    ///
+    /// Shared burstable VMs are bounded strictly to this shared pool so they
+    /// never oversubscribe cores pinned 1:1 by `dedicated_cpu` or SEV-SNP VMs.
+    pub const fn effective_shared_pool_vcpus(&self, extra_reserved_vcpus: u32) -> u32 {
+        let total_reserved = self.reserved_vcpus.saturating_add(extra_reserved_vcpus);
+        let unreserved_phys = self.total_vcpus.saturating_sub(total_reserved);
+        if unreserved_phys == 0 {
+            return 0;
+        }
+        if let Some(bps) = self.cpu_overcommit_ratio_bps {
+            let clamped_bps = if bps < 10_000 {
+                10_000
+            } else if bps > 80_000 {
+                80_000
+            } else {
+                bps
+            };
+            let scaled = (unreserved_phys as u64).saturating_mul(clamped_bps as u64) / 10_000;
+            return if scaled > u32::MAX as u64 {
+                u32::MAX
+            } else {
+                scaled as u32
+            };
+        }
+        match self.schedulable_vcpus {
+            Some(schedulable) => {
+                let base_unreserved = self.total_vcpus.saturating_sub(self.reserved_vcpus);
+                if base_unreserved == 0 {
+                    return 0;
+                }
+                let base_shared_pool = schedulable.saturating_sub(self.reserved_vcpus);
+                if extra_reserved_vcpus == 0 {
+                    base_shared_pool
+                } else {
+                    let scaled = (unreserved_phys as u64).saturating_mul(base_shared_pool as u64)
+                        / (base_unreserved as u64);
+                    if scaled > u32::MAX as u64 {
+                        u32::MAX
+                    } else {
+                        scaled as u32
+                    }
+                }
+            }
+            None => unreserved_phys,
+        }
+    }
+
     /// Effective schedulable vCPU ceiling for placing a VM on this node.
     ///
     /// Reserved-CPU (`dedicated_cpu`) and AMD SEV-SNP confidential VMs are
     /// strictly bounded to physical `total_vcpus` (`1.0x`), never oversubscribing
-    /// physical cores even when shared-CPU overcommit is enabled.
+    /// physical cores even when shared-CPU overcommit is enabled. Shared-CPU
+    /// VMs are bounded to `reserved_vcpus + floor((total_vcpus - reserved_vcpus) * ratio)`.
     pub const fn effective_schedulable_vcpus(
         &self,
         dedicated_cpu: bool,
@@ -583,10 +655,12 @@ impl NodeCapacity {
         if dedicated_cpu || is_confidential {
             self.total_vcpus
         } else {
-            match self.schedulable_vcpus {
-                Some(schedulable) => schedulable,
-                None => self.total_vcpus,
-            }
+            let clamped_reserved = if self.reserved_vcpus < self.total_vcpus {
+                self.reserved_vcpus
+            } else {
+                self.total_vcpus
+            };
+            clamped_reserved.saturating_add(self.effective_shared_pool_vcpus(0))
         }
     }
 

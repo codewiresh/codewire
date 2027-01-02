@@ -319,6 +319,7 @@ async fn metal_driver_r2_upload_and_uffd_wake_fail_closed_when_gateway_unconfigu
             operation_generation: 1,
             image_digest: None,
             claim_name_override: None,
+            dedicated_cpu: false,
         })
         .await
         .expect_err("R2 wake must fail closed when CW_METAL_R2_GATEWAY_URL is unset");
@@ -417,6 +418,7 @@ async fn metal_driver_end_to_end_r2_upload_and_cross_node_uffd_lazy_wake_with_nv
             operation_generation: 1,
             image_digest: None,
             claim_name_override: None,
+            dedicated_cpu: false,
         })
         .await
         .expect_err("mismatched R2 gateway URL must fail closed");
@@ -443,6 +445,7 @@ async fn metal_driver_end_to_end_r2_upload_and_cross_node_uffd_lazy_wake_with_nv
             operation_generation: 2,
             image_digest: None,
             claim_name_override: None,
+            dedicated_cpu: false,
         })
         .await
         .expect("wake VM from R2 over UFFD");

@@ -41,7 +41,9 @@ def exec_environment(
         duration.FromSeconds(timeout)
         request.timeout.CopyFrom(duration)
     effective_timeout = (
-        timeout if timeout is not None else _DEFAULT_EXEC_TIMEOUT_SECONDS
+        timeout
+        if timeout is not None and timeout > 0
+        else _DEFAULT_EXEC_TIMEOUT_SECONDS
     )
     timeout_ms = effective_timeout * 1000 + _SERVER_TIMEOUT_BUFFER_MS
     client = context.transport.client(ExecServiceClientSync)

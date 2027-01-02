@@ -38,6 +38,7 @@ fn sample_manifest(
         phase,
         launch_mode: LaunchMode::ColdBoot,
         confidential: false,
+        dedicated_cpu: false,
         nested_kvm: false,
         vmm_backend: Default::default(),
         migration_epoch: 1,

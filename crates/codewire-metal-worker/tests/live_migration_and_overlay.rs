@@ -410,6 +410,7 @@ async fn worker_blocks_unverified_target_unpause_and_permanently_fences_source_e
             image_digest: None,
             stream_key_hex: None,
             sync_disk: false,
+            dedicated_cpu: false,
         })
         .await
         .expect("prepare target");
@@ -642,6 +643,7 @@ async fn transfer_failure_rolls_back_source_and_prepare_failure_cleans_target() 
                 image_digest: None,
                 stream_key_hex: None,
                 sync_disk: false,
+                dedicated_cpu: false,
             })
             .await,
         Err(WorkerError::Migration(_))
@@ -672,6 +674,7 @@ async fn transfer_failure_rolls_back_source_and_prepare_failure_cleans_target() 
             image_digest: None,
             stream_key_hex: None,
             sync_disk: false,
+            dedicated_cpu: false,
         })
         .await
         .expect("prepare target");
@@ -1077,6 +1080,7 @@ async fn commit_migration_refuses_unpause_when_local_overlay_lags_behind_target_
             image_digest: None,
             stream_key_hex: None,
             sync_disk: false,
+            dedicated_cpu: false,
         })
         .await
         .expect("prepare target");
@@ -1452,6 +1456,7 @@ async fn encrypted_cross_node_stream_migration_end_to_end_and_nonblocking_prepar
             image_digest: None,
             stream_key_hex: Some(stream_key_hex.clone()),
             sync_disk: false,
+            dedicated_cpu: false,
         }),
     )
     .await
@@ -1606,6 +1611,7 @@ async fn encrypted_stream_migration_fails_closed_on_missing_or_wrong_key_and_abo
             image_digest: None,
             stream_key_hex: None,
             sync_disk: false,
+            dedicated_cpu: false,
         })
         .await
         .expect_err("missing stream_key_hex must fail closed");
@@ -1645,6 +1651,7 @@ async fn encrypted_stream_migration_fails_closed_on_missing_or_wrong_key_and_abo
             image_digest: None,
             stream_key_hex: Some(target_key.to_hex()),
             sync_disk: false,
+            dedicated_cpu: false,
         })
         .await
         .expect("stage target");
@@ -1738,6 +1745,7 @@ async fn cordoned_target_refuses_prepare_migration_and_propagates_worker_ip() {
         image_digest: None,
         stream_key_hex: None,
         sync_disk: false,
+        dedicated_cpu: false,
     };
 
     // Cordoned target must refuse incoming live migration staging with 503.

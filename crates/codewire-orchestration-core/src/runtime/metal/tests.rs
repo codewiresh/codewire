@@ -1053,6 +1053,7 @@ async fn metal_driver_orchestrates_cross_node_uffd_fork_and_enforces_org_gate() 
             operation_generation: 1,
             image_digest: None,
             claim_name_override: None,
+            dedicated_cpu: false,
         })
         .await;
     assert!(denied.is_err());
@@ -1075,6 +1076,7 @@ async fn metal_driver_orchestrates_cross_node_uffd_fork_and_enforces_org_gate() 
             operation_generation: 1,
             image_digest: None,
             claim_name_override: None,
+            dedicated_cpu: false,
         })
         .await;
     assert!(cross_tenant.is_err());
@@ -1097,6 +1099,7 @@ async fn metal_driver_orchestrates_cross_node_uffd_fork_and_enforces_org_gate() 
             operation_generation: 1,
             image_digest: None,
             claim_name_override: None,
+            dedicated_cpu: false,
         })
         .await
         .expect("cross-node UFFD fork");
@@ -1611,6 +1614,7 @@ fn record_to_member_facts_creating_oci_pull_passes_egress_image_pull_admission()
         daemon_ready: false,
         restore_generation: None,
         confidential: false,
+        dedicated_cpu: false,
         nested_kvm: false,
         vmm_backend: Default::default(),
         desired_resources: None,
@@ -2324,6 +2328,7 @@ async fn sync_overlay_route_to_workers_fans_out_concurrently() {
         daemon_ready: false,
         restore_generation: None,
         confidential: false,
+        dedicated_cpu: false,
         nested_kvm: false,
         vmm_backend: Default::default(),
         desired_resources: None,
@@ -2877,6 +2882,7 @@ async fn metal_driver_direct_udp_fails_closed_for_confidential_and_invalid_endpo
         daemon_ready: true,
         restore_generation: None,
         confidential,
+        dedicated_cpu: false,
         nested_kvm: false,
         vmm_backend: Default::default(),
         desired_resources: None,
