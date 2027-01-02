@@ -4,13 +4,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{ConnectInfo, MatchedPath, Path, Query, Request, State};
+use axum::extract::{MatchedPath, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use codewire_tls::TlsPeer;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
@@ -25,7 +24,7 @@ use crate::migration::{
     QuiesceAndFenceRequest, RemoveOverlayRouteRequest, SourceFenceReceipt, SyncOverlayRouteRequest,
     TransferMigrationRequest, TransferMigrationResponse,
 };
-use crate::mtls::{AuthorizedMtlsPeer, MtlsAuthorizer, MtlsCallerRole};
+use crate::mtls::{MtlsAuthorizer, MtlsCallerRole};
 use crate::overlay::OverlayRouteEntry;
 use crate::telemetry::{
     QuarantineVmRequest, QuarantineVmResponse, ThrottleVmRequest, ThrottleVmResponse,
@@ -130,8 +129,6 @@ fn build_control_plane_routes() -> Router<ServerState> {
         .route("/v1/vms/{vm_id}/logs", get(get_vm_logs))
         .route("/v1/vms/{vm_id}/runtime-logs", get(get_runtime_logs))
         .route("/v1/vms/{vm_id}/snapshot", post(snapshot_vm))
-        .route("/v1/vms/{vm_id}/connect/{target}", get(connect_vm_tunnel))
-        .route("/v1/vms/{vm_id}/tunnel/{target}", post(tunnel_vm_h2))
         .route("/v1/vms/{vm_id}/uffd/stats", get(get_vm_uffd_stats))
         .route("/v1/vms/{vm_id}/uffd/fault", post(post_vm_uffd_fault))
         .route("/v1/vms/{vm_id}/migrate/prepare", post(prepare_migration))
@@ -179,6 +176,12 @@ fn build_control_plane_routes() -> Router<ServerState> {
             get(get_volume).delete(delete_volume),
         )
         .route("/v1/attest", post(attest_vm))
+}
+
+fn build_data_plane_tunnel_routes() -> Router<ServerState> {
+    Router::new()
+        .route("/v1/vms/{vm_id}/connect/{target}", get(connect_vm_tunnel))
+        .route("/v1/vms/{vm_id}/tunnel/{target}", post(tunnel_vm_h2))
 }
 
 fn build_peer_snapshot_routes() -> Router<ServerState> {
@@ -252,14 +255,21 @@ pub fn build_mtls_router(state: ServerState, authorizer: MtlsAuthorizer) -> Rout
     let control_plane = build_control_plane_routes()
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&authorizer),
-            require_control_plane_mtls,
+            crate::server_capability::require_control_plane_mtls,
         ))
         .route_layer(middleware::from_fn(trace_http_request))
         .with_state(state.clone());
     let peer_snapshot = build_peer_snapshot_routes()
         .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&authorizer),
+            crate::server_capability::require_peer_or_control_mtls,
+        ))
+        .route_layer(middleware::from_fn(trace_http_request))
+        .with_state(state.clone());
+    let data_plane = build_data_plane_tunnel_routes()
+        .route_layer(middleware::from_fn_with_state(
             authorizer,
-            require_peer_or_control_mtls,
+            crate::server_capability::require_data_plane_mtls,
         ))
         .route_layer(middleware::from_fn(trace_http_request))
         .with_state(state.clone());
@@ -269,48 +279,7 @@ pub fn build_mtls_router(state: ServerState, authorizer: MtlsAuthorizer) -> Rout
         .route("/v1/readyz", get(readyz).with_state(state))
         .merge(control_plane)
         .merge(peer_snapshot)
-}
-
-fn resolve_mtls_role(
-    authorizer: &MtlsAuthorizer,
-    req: &Request,
-) -> Result<MtlsCallerRole, WorkerError> {
-    if let Some(ConnectInfo(cached)) = req.extensions().get::<ConnectInfo<AuthorizedMtlsPeer>>() {
-        return cached
-            .role
-            .clone()
-            .map_err(crate::mtls::AuthorizedMtlsError::into_worker_error);
-    }
-    let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<TlsPeer>>() else {
-        return Err(WorkerError::Unauthorized);
-    };
-    authorizer.authorize_peer(peer)
-}
-
-async fn require_control_plane_mtls(
-    State(authorizer): State<Arc<MtlsAuthorizer>>,
-    req: Request,
-    next: Next,
-) -> Response {
-    match resolve_mtls_role(&authorizer, &req) {
-        Ok(MtlsCallerRole::ControlPlane) => next.run(req).await,
-        Ok(MtlsCallerRole::PeerWorker) => WorkerError::Forbidden(
-            "peer worker mTLS identity is not permitted on control-plane routes".to_owned(),
-        )
-        .into_response(),
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn require_peer_or_control_mtls(
-    State(authorizer): State<Arc<MtlsAuthorizer>>,
-    req: Request,
-    next: Next,
-) -> Response {
-    match resolve_mtls_role(&authorizer, &req) {
-        Ok(MtlsCallerRole::ControlPlane | MtlsCallerRole::PeerWorker) => next.run(req).await,
-        Err(err) => err.into_response(),
-    }
+        .merge(data_plane)
 }
 
 /// Build the dedicated Prometheus metrics router serving only `GET /metrics`
@@ -331,6 +300,7 @@ pub fn build_router(state: ServerState) -> Router {
         .merge(
             build_control_plane_routes()
                 .merge(build_peer_snapshot_routes())
+                .merge(build_data_plane_tunnel_routes())
                 .route_layer(middleware::from_fn(trace_http_request))
                 .with_state(state),
         )
@@ -1387,7 +1357,14 @@ async fn connect_vm_tunnel(
     Path((vm_id, target)): Path<(String, String)>,
     req: Request,
 ) -> Result<Response, WorkerError> {
-    require_auth(req.headers(), &state.auth_token)?;
+    let caller_role = req.extensions().get::<MtlsCallerRole>().copied();
+    crate::server_capability::authorize_tunnel_request(
+        &state,
+        caller_role,
+        req.headers(),
+        &vm_id,
+        &target,
+    )?;
     let upgrade_proto = req
         .headers()
         .get(header::UPGRADE)
@@ -1452,7 +1429,14 @@ async fn tunnel_vm_h2(
     Path((vm_id, target)): Path<(String, String)>,
     req: Request,
 ) -> Result<Response, WorkerError> {
-    require_auth(req.headers(), &state.auth_token)?;
+    let caller_role = req.extensions().get::<MtlsCallerRole>().copied();
+    crate::server_capability::authorize_tunnel_request(
+        &state,
+        caller_role,
+        req.headers(),
+        &vm_id,
+        &target,
+    )?;
     let vsock_stream = resolve_and_open_vm_vsock(&state, &vm_id, &target).await?;
     Ok(crate::h2_tunnel::bridge_h2_to_vsock(
         vm_id,

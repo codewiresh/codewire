@@ -1,6 +1,7 @@
 //! Shared wire, protocol, and config types between `codewire-metal-worker` and
 //! `codewire-orchestration-core`.
 
+pub mod capability;
 pub mod cgroup;
 pub mod ch_api;
 pub mod confidential;

@@ -274,19 +274,27 @@ impl MetalDriver {
         // HTTP/2 connection (e.g. after worker restart or GOAWAY) reconnects
         // cleanly without surfacing a transient failure to the caller.
         let traffic_class = TunnelTrafficClass::for_target(target);
+        let capability_token = self
+            .resolve_tunnel_capability_header(node_name, vm_id, target)
+            .await?;
         for attempt in 0..2 {
             let (req_tx, req_rx) =
                 mpsc::channel::<Result<Bytes, io::Error>>(H2_TUNNEL_UPLOAD_CHANNEL_CAPACITY);
             let body = reqwest::Body::wrap_stream(req_rx);
-            let send_fut = self
+            let mut req_builder = self
                 .worker_pool
                 .h2_tunnel_client(traffic_class)
                 .post(&url)
                 .bearer_auth(&self.config.auth_token)
                 .with_trace_context()
-                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                .body(body)
-                .send();
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream");
+            if let Some(ref cap_tok) = capability_token {
+                req_builder = req_builder.header(
+                    codewire_metal_types::capability::CAPABILITY_TOKEN_HEADER,
+                    cap_tok,
+                );
+            }
+            let send_fut = req_builder.body(body).send();
 
             let resp = match tokio::time::timeout(self.config.request_timeout, send_fut).await {
                 Ok(Ok(resp)) => resp,
@@ -362,7 +370,10 @@ impl MetalDriver {
             "{}/v1/vms/{vm_id}/connect/{target}",
             ep.base_url.trim_end_matches('/')
         );
-        let resp = self
+        let capability_token = self
+            .resolve_tunnel_capability_header(node_name, vm_id, target)
+            .await?;
+        let mut req_builder = self
             .worker_pool
             .legacy_upgrade_client()
             .get(&url)
@@ -370,7 +381,14 @@ impl MetalDriver {
             .bearer_auth(&self.config.auth_token)
             .with_trace_context()
             .header(reqwest::header::CONNECTION, "upgrade")
-            .header(reqwest::header::UPGRADE, METAL_TUNNEL_PROTOCOL)
+            .header(reqwest::header::UPGRADE, METAL_TUNNEL_PROTOCOL);
+        if let Some(ref cap_tok) = capability_token {
+            req_builder = req_builder.header(
+                codewire_metal_types::capability::CAPABILITY_TOKEN_HEADER,
+                cap_tok,
+            );
+        }
+        let resp = req_builder
             .send()
             .await
             .with_context(|| format!("GET {url} (upgrade {METAL_TUNNEL_PROTOCOL})"))?;

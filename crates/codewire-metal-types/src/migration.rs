@@ -156,6 +156,12 @@ impl EpochAuthority {
         encode_hex(self.signing_key.verifying_key().as_bytes())
     }
 
+    /// Derive a domain-separated [`crate::capability::CapabilityAuthority`]
+    /// backed by this authority's Ed25519 signing key.
+    pub fn to_capability_authority(&self) -> crate::capability::CapabilityAuthority {
+        crate::capability::CapabilityAuthority::from_signing_key(self.signing_key.clone())
+    }
+
     /// Mint a cryptographically signed [`EpochCertificate`].
     pub fn issue_certificate(
         &self,
@@ -251,6 +257,12 @@ impl EpochVerifier {
 
     pub fn verifying_key_hex(&self) -> String {
         encode_hex(self.verifying_key.as_bytes())
+    }
+
+    /// Export a domain-separated [`crate::capability::CapabilityVerifier`]
+    /// trusting this verifier's Ed25519 public key.
+    pub fn to_capability_verifier(&self) -> crate::capability::CapabilityVerifier {
+        crate::capability::CapabilityVerifier::from_verifying_key(self.verifying_key)
     }
 
     /// Verify the Ed25519 signature, non-zero epoch, and validity window of

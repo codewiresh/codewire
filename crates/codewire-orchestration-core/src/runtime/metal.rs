@@ -60,9 +60,15 @@ pub use codewire_metal_types::types::{
 };
 mod anti_abuse;
 mod attestation_cache;
+mod capability;
 pub use anti_abuse::{
     AbusePolicyMode, AbuseScoreInput, AbuseSignalReason, AbuseVerdict, AntiAbuseScorer,
     ContainmentAction, EgressAbuseSignals, OrgTrustTier,
+};
+pub use capability::{
+    CW_METAL_CAPABILITY_SIGNING_SEED_FILE_ENV, CW_METAL_CAPABILITY_SIGNING_SEED_HEX_ENV,
+    CW_METAL_CAPABILITY_TOKENS_ENV, CW_METAL_CAPABILITY_TTL_SECS_ENV, CapabilityMintConfig,
+    MintedTunnelCapability,
 };
 mod confidential;
 mod config;
@@ -114,6 +120,8 @@ pub use uffd_wake::{
 
 #[cfg(test)]
 mod attestation_cache_tests;
+#[cfg(test)]
+mod capability_tests;
 #[cfg(test)]
 mod confidential_tests;
 #[cfg(test)]
@@ -263,6 +271,14 @@ pub struct MetalDriver {
     capture_record_cache: Mutex<HashMap<String, codewire_metal_types::types::CaptureRecord>>,
     /// Control-plane Ed25519 epoch authority for Guardrail #4 migration fencing.
     epoch_authority: EpochAuthority,
+    /// Control-plane Ed25519 authority minting short-lived (`<= 60 s`)
+    /// data-plane capability tokens (#9266).
+    capability_authority: codewire_metal_types::capability::CapabilityAuthority,
+    /// Feature flag (`CW_METAL_CAPABILITY_TOKENS`) controlling whether
+    /// `MetalDriver` attaches signed capability tokens on guest vsock tunnels.
+    capability_tokens_enabled: bool,
+    /// Lifetime in seconds (`1..=60`) for minted capability tokens.
+    capability_ttl_secs: i64,
     /// Stable tenant-scoped virtual IP allocator (`100.96.0.0/12`).
     vip_allocator: VirtualIpAllocator,
     /// eBPF-ready tenant-scoped overlay routing table.
@@ -393,6 +409,10 @@ impl MetalDriver {
         let route_cache = route_cache::MetalRouteCache::from_env();
         let overlay_publisher =
             codewire_metal_types::overlay_pubsub::OverlayPubSubPublisher::from_env().map(Arc::new);
+        let cap_cfg = CapabilityMintConfig::from_env()?;
+        let capability_authority = cap_cfg
+            .authority
+            .unwrap_or_else(|| epoch_authority.to_capability_authority());
         Ok(Self {
             worker_pool,
             config,
@@ -407,6 +427,9 @@ impl MetalDriver {
             capture_index: Mutex::new(HashMap::new()),
             capture_record_cache: Mutex::new(HashMap::new()),
             epoch_authority,
+            capability_authority,
+            capability_tokens_enabled: cap_cfg.enabled,
+            capability_ttl_secs: cap_cfg.ttl_secs,
             vip_allocator: VirtualIpAllocator::default(),
             overlay,
             sessions: Arc::new(SessionRegistry::new()),

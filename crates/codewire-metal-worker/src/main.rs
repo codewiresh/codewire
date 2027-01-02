@@ -20,8 +20,9 @@ use codewire_metal_worker::migration_tunnel::{
     DEFAULT_MIGRATION_PORT_END, DEFAULT_MIGRATION_PORT_START,
 };
 use codewire_metal_worker::mtls::{
-    AuthorizedMtlsPeer, CW_METAL_TLS_ALLOWED_CONTROL_SANS_ENV, CW_METAL_TLS_ALLOWED_PEER_SANS_ENV,
-    CW_METAL_TLS_PEER_ROLE_SANS_ENV, CW_METAL_TLS_PEER_SERVER_NAME_ENV, MtlsAuthorizer,
+    AuthorizedMtlsPeer, CW_METAL_TLS_ALLOWED_CONTROL_SANS_ENV, CW_METAL_TLS_ALLOWED_EDGE_SANS_ENV,
+    CW_METAL_TLS_ALLOWED_PEER_SANS_ENV, CW_METAL_TLS_PEER_ROLE_SANS_ENV,
+    CW_METAL_TLS_PEER_SERVER_NAME_ENV, MtlsAuthorizer,
 };
 use codewire_metal_worker::netns::LinuxNetnsManager;
 use codewire_metal_worker::nvme_cache::NvmeChunkCache;
@@ -103,6 +104,13 @@ struct Cli {
     #[arg(long)]
     epoch_verifier_pubkey: Option<String>,
 
+    /// Optional comma-separated hex-encoded Ed25519 public keys trusted for
+    /// zero-RTT local data-plane capability token verification
+    /// (`CW_METAL_CAPABILITY_VERIFIER_PUBKEYS`). Falls back to
+    /// `epoch_verifier_pubkey` with strict domain separation when unset.
+    #[arg(long)]
+    capability_verifier_pubkeys: Option<String>,
+
     /// Optional local IP for binding one-shot encrypted `cwmig://` migration
     /// tunnels (defaults to `listen_addr.ip()`).
     #[arg(long)]
@@ -139,6 +147,11 @@ struct Cli {
     /// callers (snapshot manifest/chunk routes only) when mTLS is enabled.
     #[arg(long)]
     tls_allowed_peer_sans: Option<String>,
+
+    /// Comma-separated exact DNS/URI SANs authorized as least-privilege Edge
+    /// data-plane gateways (tunnel routes only, capability token required).
+    #[arg(long)]
+    tls_allowed_edge_sans: Option<String>,
 
     /// Comma-separated role-scoped DNS or SPIFFE URI SANs authorized as peer
     /// `cw-metal-worker` callers alongside per-node SANs (`CW_METAL_TLS_PEER_ROLE_SANS`).
@@ -244,6 +257,10 @@ impl std::fmt::Debug for Cli {
                 &self.auth_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("epoch_verifier_pubkey", &self.epoch_verifier_pubkey)
+            .field(
+                "capability_verifier_pubkeys",
+                &self.capability_verifier_pubkeys,
+            )
             .field("migration_bind_ip", &self.migration_bind_ip)
             .field("migration_advertise_ip", &self.migration_advertise_ip)
             .field(
@@ -255,6 +272,7 @@ impl std::fmt::Debug for Cli {
             .field("tls_client_ca_path", &self.tls_client_ca_path)
             .field("tls_allowed_control_sans", &self.tls_allowed_control_sans)
             .field("tls_allowed_peer_sans", &self.tls_allowed_peer_sans)
+            .field("tls_allowed_edge_sans", &self.tls_allowed_edge_sans)
             .field("tls_peer_role_sans", &self.tls_peer_role_sans)
             .field("tls_peer_server_name", &self.tls_peer_server_name)
             .field("migration_port_start", &self.migration_port_start)
@@ -590,6 +608,17 @@ async fn run_worker() -> anyhow::Result<()> {
         )
     };
 
+    let capability_verifier_pubkeys = opt_env_string(
+        cli.capability_verifier_pubkeys,
+        codewire_metal_worker::server_capability::CW_METAL_CAPABILITY_VERIFIER_PUBKEYS_ENV,
+    );
+    let capability_verifier =
+        codewire_metal_worker::server_capability::parse_capability_verifier_from_config(
+            capability_verifier_pubkeys.as_deref(),
+            epoch_verifier.as_ref(),
+        )
+        .context("parse CW_METAL_CAPABILITY_VERIFIER_PUBKEYS")?;
+
     let migration_bind_ip: IpAddr = env_or(
         cli.migration_bind_ip,
         "CW_METAL_MIGRATION_BIND_IP",
@@ -669,6 +698,10 @@ async fn run_worker() -> anyhow::Result<()> {
         cli.tls_allowed_peer_sans,
         CW_METAL_TLS_ALLOWED_PEER_SANS_ENV,
     );
+    let tls_allowed_edge_sans = opt_env_string(
+        cli.tls_allowed_edge_sans,
+        CW_METAL_TLS_ALLOWED_EDGE_SANS_ENV,
+    );
     let tls_peer_role_sans =
         opt_env_string(cli.tls_peer_role_sans, CW_METAL_TLS_PEER_ROLE_SANS_ENV);
     let tls_peer_server_name =
@@ -691,10 +724,11 @@ async fn run_worker() -> anyhow::Result<()> {
                 files = files
                     .with_client_roots(ca.clone())
                     .context("configure cw-metal-worker mTLS client CA")?;
-                let auth = MtlsAuthorizer::from_csv_with_roles(
+                let auth = MtlsAuthorizer::from_csv_with_all_roles(
                     tls_allowed_control_sans.as_deref(),
                     tls_allowed_peer_sans.as_deref(),
                     tls_peer_role_sans.as_deref(),
+                    tls_allowed_edge_sans.as_deref(),
                 )
                 .context("configure cw-metal-worker mTLS caller SAN authorizer")?;
                 let peer_tls = PeerTlsConfig {
@@ -985,6 +1019,7 @@ async fn run_worker() -> anyhow::Result<()> {
     let mut manager =
         MetalVmManager::new_with_epoch_verifier(config, cgroups, netns, vmm, epoch_verifier)
             .context("initialize cw-metal-worker VM manager")?
+            .with_capability_verifier(capability_verifier)
             .with_memory_headroom_mib(memory_headroom_mib)
             .with_memory_overcommit_ratio(memory_overcommit_ratio)
             .with_cpu_overcommit_ratio(cpu_overcommit_ratio)

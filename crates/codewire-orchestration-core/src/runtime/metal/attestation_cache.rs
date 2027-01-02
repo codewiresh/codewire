@@ -218,7 +218,7 @@ impl MetalDriver {
             .invalidate_environment(environment_id);
     }
 
-    fn update_verified_claim_from_live(&self, record: &VmRecord) -> Option<bool> {
+    pub(super) fn update_verified_claim_from_live(&self, record: &VmRecord) -> Option<bool> {
         let record_inline = record
             .inline_bound
             .then_some(record.inline_interception)
@@ -285,7 +285,7 @@ impl MetalDriver {
         Ok(())
     }
 
-    fn lookup_verified_claim(&self, vm_id: &str) -> Option<(VmRecord, Option<bool>)> {
+    pub(super) fn lookup_verified_claim(&self, vm_id: &str) -> Option<(VmRecord, Option<bool>)> {
         let found = self
             .verified_claims
             .lock()

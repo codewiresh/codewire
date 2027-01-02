@@ -17,7 +17,7 @@ pub mod disk_snapshot_r2;
 pub mod disk_snapshot_r2_stream;
 pub mod dm_thin;
 pub use codewire_metal_types::{
-    epoch_watermark, error, migration, overlay, session, tunnel_slab, types,
+    capability, epoch_watermark, error, migration, overlay, session, tunnel_slab, types,
 };
 pub mod erofs_nvme_cache;
 pub mod erofs_peer;
@@ -51,6 +51,7 @@ pub(crate) mod hosted_guest_warm_pool;
 mod ipc_compat_tests;
 pub mod manager;
 pub mod manager_adopt;
+mod manager_capability;
 mod manager_captures;
 mod manager_containment;
 mod manager_migration;
@@ -75,6 +76,7 @@ pub mod periodic_fstrim;
 pub mod periodic_r2_backup;
 pub mod runtime_cache;
 pub mod server;
+pub mod server_capability;
 #[cfg(all(test, target_os = "linux", feature = "hosted-guest"))]
 mod split_pod_holder_contract_tests;
 pub mod tap_ebpf;

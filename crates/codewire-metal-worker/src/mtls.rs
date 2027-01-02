@@ -37,6 +37,11 @@ pub const CW_METAL_TLS_PEER_ROLE_SANS_ENV: &str = "CW_METAL_TLS_PEER_ROLE_SANS";
 /// `cw-metal-worker.prod.svc.cluster.local`, #9048).
 pub const CW_METAL_TLS_PEER_SERVER_NAME_ENV: &str = "CW_METAL_TLS_PEER_SERVER_NAME";
 
+/// Comma-separated exact DNS or URI (e.g. SPIFFE) SANs authorized as
+/// least-privilege Edge data-plane gateways (guest vsock tunnel routes only,
+/// always requiring a locally-verified signed capability token, #9266).
+pub const CW_METAL_TLS_ALLOWED_EDGE_SANS_ENV: &str = "CW_METAL_TLS_ALLOWED_EDGE_SANS";
+
 /// Distinct authorization roles for verified mTLS callers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MtlsCallerRole {
@@ -44,6 +49,9 @@ pub enum MtlsCallerRole {
     ControlPlane,
     /// Peer `cw-metal-worker` node: snapshot manifest and chunk fetch routes only.
     PeerWorker,
+    /// Edge data-plane gateway: guest vsock tunnel routes only, strictly gated
+    /// by short-lived Ed25519 capability tokens (never static `auth_token`).
+    EdgeGateway,
 }
 
 /// Fail-closed authorizer mapping verified mTLS leaf certificate SANs to
@@ -53,6 +61,7 @@ pub struct MtlsAuthorizer {
     control_plane_sans: BTreeSet<String>,
     peer_worker_sans: BTreeSet<String>,
     peer_role_sans: BTreeSet<String>,
+    edge_gateway_sans: BTreeSet<String>,
 }
 
 /// Cloneable connection-scoped mTLS authorization failure cached in
@@ -118,6 +127,25 @@ impl MtlsAuthorizer {
         peer_worker_sans: impl IntoIterator<Item = String>,
         peer_role_sans: impl IntoIterator<Item = String>,
     ) -> Result<Self, WorkerError> {
+        Self::with_all_roles(
+            control_plane_sans,
+            peer_worker_sans,
+            peer_role_sans,
+            std::iter::empty(),
+        )
+    }
+
+    /// Construct an authorizer with control-plane SANs, per-node and
+    /// role-scoped peer-worker SANs, and least-privilege Edge gateway SANs.
+    ///
+    /// Rejects empty control-plane lists, wildcard entries (`*`), malformed
+    /// entries, and any SAN overlapping across distinct roles.
+    pub fn with_all_roles(
+        control_plane_sans: impl IntoIterator<Item = String>,
+        peer_worker_sans: impl IntoIterator<Item = String>,
+        peer_role_sans: impl IntoIterator<Item = String>,
+        edge_gateway_sans: impl IntoIterator<Item = String>,
+    ) -> Result<Self, WorkerError> {
         let mut control = BTreeSet::new();
         for raw in control_plane_sans {
             control.insert(normalize_allowed_san(&raw)?);
@@ -150,15 +178,30 @@ impl MtlsAuthorizer {
             roles.insert(normalized);
         }
 
+        let mut edge = BTreeSet::new();
+        for raw in edge_gateway_sans {
+            let normalized = normalize_allowed_san(&raw)?;
+            if control.contains(&normalized)
+                || peer.contains(&normalized)
+                || roles.contains(&normalized)
+            {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "mTLS SAN {normalized:?} cannot be authorized as both edge-gateway and another role"
+                )));
+            }
+            edge.insert(normalized);
+        }
+
         Ok(Self {
             control_plane_sans: control,
             peer_worker_sans: peer,
             peer_role_sans: roles,
+            edge_gateway_sans: edge,
         })
     }
 
     /// Default authorizer permitting only [`DEFAULT_CONTROL_PLANE_SAN`] as
-    /// control-plane and no peer workers.
+    /// control-plane and no peer workers or Edge gateways.
     pub fn default_control_plane() -> Self {
         let mut control_plane_sans = BTreeSet::new();
         control_plane_sans.insert(DEFAULT_CONTROL_PLANE_SAN.to_owned());
@@ -166,6 +209,7 @@ impl MtlsAuthorizer {
             control_plane_sans,
             peer_worker_sans: BTreeSet::new(),
             peer_role_sans: BTreeSet::new(),
+            edge_gateway_sans: BTreeSet::new(),
         }
     }
 
@@ -186,6 +230,17 @@ impl MtlsAuthorizer {
         peer_csv: Option<&str>,
         peer_role_csv: Option<&str>,
     ) -> Result<Self, WorkerError> {
+        Self::from_csv_with_all_roles(control_csv, peer_csv, peer_role_csv, None)
+    }
+
+    /// Parse comma-separated control-plane, peer-worker, peer-role, and
+    /// Edge-gateway SAN allowlists from CLI flags or environment variables.
+    pub fn from_csv_with_all_roles(
+        control_csv: Option<&str>,
+        peer_csv: Option<&str>,
+        peer_role_csv: Option<&str>,
+        edge_csv: Option<&str>,
+    ) -> Result<Self, WorkerError> {
         let control_entries: Vec<String> =
             match control_csv.map(str::trim).filter(|s| !s.is_empty()) {
                 Some(raw) => split_csv(raw),
@@ -200,7 +255,11 @@ impl MtlsAuthorizer {
             Some(raw) => split_csv(raw),
             None => Vec::new(),
         };
-        Self::with_peer_roles(control_entries, peer_entries, role_entries)
+        let edge_entries: Vec<String> = match edge_csv.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => split_csv(raw),
+            None => Vec::new(),
+        };
+        Self::with_all_roles(control_entries, peer_entries, role_entries, edge_entries)
     }
 
     /// Return the configured role-scoped peer SANs.
@@ -208,12 +267,17 @@ impl MtlsAuthorizer {
         &self.peer_role_sans
     }
 
+    /// Return the configured Edge-gateway SANs.
+    pub fn edge_gateway_sans(&self) -> &BTreeSet<String> {
+        &self.edge_gateway_sans
+    }
+
     /// Resolve the authenticated caller role from a [`TlsPeer`].
     ///
     /// Returns [`WorkerError::Unauthorized`] (401) when no verified client
     /// certificate was presented, and [`WorkerError::Forbidden`] (403) when
     /// the certificate carries a wildcard DNS SAN, has no matching SAN, or
-    /// ambiguously matches both roles.
+    /// ambiguously matches multiple roles.
     pub fn authorize_peer(&self, peer: &TlsPeer) -> Result<MtlsCallerRole, WorkerError> {
         let client = peer.client.as_ref().ok_or(WorkerError::Unauthorized)?;
         self.authorize_client(client)
@@ -224,6 +288,7 @@ impl MtlsAuthorizer {
         let sans = extract_exact_sans(client.certificate_der())?;
         let mut matched_control = false;
         let mut matched_peer = false;
+        let mut matched_edge = false;
         for san in sans {
             if self.control_plane_sans.contains(&san) {
                 matched_control = true;
@@ -231,15 +296,19 @@ impl MtlsAuthorizer {
             if self.peer_worker_sans.contains(&san) || self.peer_role_sans.contains(&san) {
                 matched_peer = true;
             }
+            if self.edge_gateway_sans.contains(&san) {
+                matched_edge = true;
+            }
         }
-        match (matched_control, matched_peer) {
-            (true, false) => Ok(MtlsCallerRole::ControlPlane),
-            (false, true) => Ok(MtlsCallerRole::PeerWorker),
-            (true, true) => Err(WorkerError::Forbidden(
-                "mTLS client certificate ambiguously matches multiple roles".to_owned(),
-            )),
-            (false, false) => Err(WorkerError::Forbidden(
+        match (matched_control, matched_peer, matched_edge) {
+            (true, false, false) => Ok(MtlsCallerRole::ControlPlane),
+            (false, true, false) => Ok(MtlsCallerRole::PeerWorker),
+            (false, false, true) => Ok(MtlsCallerRole::EdgeGateway),
+            (false, false, false) => Err(WorkerError::Forbidden(
                 "mTLS client certificate SAN is not authorized".to_owned(),
+            )),
+            _ => Err(WorkerError::Forbidden(
+                "mTLS client certificate ambiguously matches multiple roles".to_owned(),
             )),
         }
     }
@@ -536,5 +605,40 @@ mod tests {
 
         let cached = auth.authorize_peer_once(peer);
         assert_eq!(cached.role, Err(AuthorizedMtlsError::Unauthorized));
+    }
+
+    #[test]
+    fn edge_gateway_role_san_is_isolated_and_disjoint_from_other_roles() {
+        let auth = MtlsAuthorizer::from_csv_with_all_roles(
+            Some("codewire-orchestration.prod.svc.cluster.local"),
+            Some("cw-metal-worker-1.prod.svc.cluster.local"),
+            None,
+            Some("codewire-edge.prod.svc.cluster.local"),
+        )
+        .expect("parse edge gateway authorizer");
+        assert!(
+            auth.edge_gateway_sans()
+                .contains("codewire-edge.prod.svc.cluster.local")
+        );
+
+        // Edge SAN cannot overlap with control-plane or peer-worker SANs.
+        assert!(
+            MtlsAuthorizer::from_csv_with_all_roles(
+                Some("codewire-orchestration.prod.svc.cluster.local"),
+                None,
+                None,
+                Some("codewire-orchestration.prod.svc.cluster.local"),
+            )
+            .is_err()
+        );
+        assert!(
+            MtlsAuthorizer::from_csv_with_all_roles(
+                Some("codewire-orchestration.prod.svc.cluster.local"),
+                Some("cw-metal-worker-1.prod.svc.cluster.local"),
+                None,
+                Some("cw-metal-worker-1.prod.svc.cluster.local"),
+            )
+            .is_err()
+        );
     }
 }

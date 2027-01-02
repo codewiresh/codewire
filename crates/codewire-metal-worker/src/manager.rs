@@ -955,6 +955,11 @@ pub struct MetalVmManager {
     /// Public-key-only Ed25519 verifier for cryptographic epoch fencing
     /// (Guardrail #4). Required before any staged migration target can unpause.
     pub(crate) epoch_verifier: Option<EpochVerifier>,
+    /// Public-key-only Ed25519 verifier for zero-RTT local data-plane
+    /// capability token checks (#9266).
+    pub(crate) capability_verifier: Option<codewire_metal_types::capability::CapabilityVerifier>,
+    /// Bounded in-memory replay cache for single-use capability token `jti`s.
+    pub(crate) capability_replay_cache: codewire_metal_types::capability::CapabilityReplayCache,
     /// Worker-local eBPF-ready overlay dataplane synced by `MetalDriver` via
     /// Ed25519-signed [`EpochCertificate`]s before target unpause.
     pub(crate) overlay: Option<Arc<dyn OverlayDataplane>>,
@@ -1169,6 +1174,9 @@ impl MetalVmManager {
             DEFAULT_EPOCH_WATERMARK_TTL_SECS,
             OffsetDateTime::now_utc().unix_timestamp(),
         );
+        let capability_verifier = epoch_verifier
+            .as_ref()
+            .map(EpochVerifier::to_capability_verifier);
         Ok(Self {
             config,
             uid_pool: Arc::new(uid_pool),
@@ -1199,6 +1207,9 @@ impl MetalVmManager {
             fenced_epochs_path,
             fenced_receipts: Mutex::new(HashMap::new()),
             epoch_verifier,
+            capability_verifier,
+            capability_replay_cache:
+                codewire_metal_types::capability::CapabilityReplayCache::default(),
             overlay,
             migration_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             migration_advertise_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),

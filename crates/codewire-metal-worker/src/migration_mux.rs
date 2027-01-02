@@ -380,11 +380,11 @@ impl MigrationMuxServer {
                     Ok(MtlsCallerRole::PeerWorker) => {
                         loop_accepted.fetch_add(1, Ordering::Relaxed);
                     }
-                    Ok(MtlsCallerRole::ControlPlane) => {
+                    Ok(MtlsCallerRole::ControlPlane | MtlsCallerRole::EdgeGateway) => {
                         loop_rejected.fetch_add(1, Ordering::Relaxed);
                         tracing::warn!(
                             peer_addr = %peer.address,
-                            "rejected control-plane mTLS cert on peer-only migration H2 mux listener"
+                            "rejected non-peer mTLS cert on peer-only migration H2 mux listener"
                         );
                         continue;
                     }
