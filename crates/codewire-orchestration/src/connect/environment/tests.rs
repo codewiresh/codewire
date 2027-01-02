@@ -1229,3 +1229,120 @@ fn preset_cache_scope_merges_when_unset_and_request_overrides() {
     crate::api::create::merge_project_spec_defaults(&mut overridden, &preset_spec).unwrap();
     assert_eq!(overridden.cache_scope.as_deref(), Some("user"));
 }
+
+#[test]
+fn connect_create_body_wirevm_admission_contract_gates_external_orgs_and_keeps_ch_default() {
+    use crate::api::create::wirevm::{
+        CW_WIREVM_ALLOWED_ORGS_ENV, evaluate_wirevm_admission_with_env,
+    };
+    use codewire_server_core::connect_error::{ConnectCode, ConnectError, ConnectErrorDetail};
+
+    let make_req = |vmm: Option<&str>| proto::CreateEnvironmentRequest {
+        project_spec: Some(proto::ProjectSpec {
+            schema_version: 1,
+            working_directory: "/workspace".into(),
+            ..Default::default()
+        })
+        .into(),
+        vmm: vmm.map(str::to_owned),
+        ..Default::default()
+    };
+
+    // 1. Default omitted vmm and explicit cloud-hypervisor pass create_body and
+    //    wirevm admission for all orgs even with CW_WIREVM_ALLOWED_ORGS unset.
+    for vmm in [None, Some("cloud-hypervisor")] {
+        let body = create_body(make_req(vmm)).expect("default/ch create_body");
+        evaluate_wirevm_admission_with_env(
+            body.project_spec.vmm.as_deref(),
+            &body.isolation_tier,
+            "org-external-customer",
+            Some("external-customer"),
+            |_| None,
+        )
+        .expect("default/cloud-hypervisor unaffected for external orgs");
+    }
+
+    // 2. Opt-in wirevm parsed from Connect request fails closed when unset or
+    //    when caller org is not allowlisted, mapping to Connect PermissionDenied.
+    let wirevm_body = create_body(make_req(Some("wirevm"))).expect("wirevm create_body");
+    assert_eq!(wirevm_body.project_spec.vmm.as_deref(), Some("wirevm"));
+
+    let unset_err = evaluate_wirevm_admission_with_env(
+        wirevm_body.project_spec.vmm.as_deref(),
+        &wirevm_body.isolation_tier,
+        "org-internal-1",
+        Some("codewire"),
+        |_| None,
+    )
+    .expect_err("wirevm must fail closed when CW_WIREVM_ALLOWED_ORGS is unset");
+    let rendered = ConnectError::from_app_error(&unset_err, Some("req-wirevm-unset"));
+    assert_eq!(rendered.code, ConnectCode::PermissionDenied);
+    assert!(rendered.details.iter().any(|detail| matches!(
+        detail,
+        ConnectErrorDetail::ErrorInfo(info) if info.reason == "WIREVM_NOT_ENABLED"
+    )));
+
+    let allowlist = |key: &str| {
+        (key == CW_WIREVM_ALLOWED_ORGS_ENV).then(|| "org-internal-1, codewire".to_owned())
+    };
+    evaluate_wirevm_admission_with_env(
+        wirevm_body.project_spec.vmm.as_deref(),
+        &wirevm_body.isolation_tier,
+        "org-internal-1",
+        Some("other-slug"),
+        allowlist,
+    )
+    .expect("allowlisted org_id admitted for wirevm");
+    evaluate_wirevm_admission_with_env(
+        wirevm_body.project_spec.vmm.as_deref(),
+        &wirevm_body.isolation_tier,
+        "org-opaque-id",
+        Some("codewire"),
+        allowlist,
+    )
+    .expect("allowlisted org_slug admitted for wirevm");
+
+    let ext_err = evaluate_wirevm_admission_with_env(
+        wirevm_body.project_spec.vmm.as_deref(),
+        &wirevm_body.isolation_tier,
+        "org-external-customer",
+        Some("external-customer"),
+        allowlist,
+    )
+    .expect_err("non-allowlisted external org refused wirevm");
+    assert_eq!(
+        ConnectError::from_app_error(&ext_err, None).code,
+        ConnectCode::PermissionDenied
+    );
+
+    // 3. Preset-merged vmm = "wirevm" is also gated identically after
+    //    merge_project_spec_defaults.
+    let mut merged = create_body(make_req(None)).expect("omitted vmm create_body");
+    let preset_spec = codewire_project::ProjectSpec {
+        vmm: Some("wirevm".to_owned()),
+        ..Default::default()
+    };
+    crate::api::create::merge_project_spec_defaults(&mut merged.project_spec, &preset_spec)
+        .expect("merge preset vmm");
+    assert_eq!(merged.project_spec.vmm.as_deref(), Some("wirevm"));
+    let preset_err = evaluate_wirevm_admission_with_env(
+        merged.project_spec.vmm.as_deref(),
+        &merged.isolation_tier,
+        "org-external-customer",
+        Some("external-customer"),
+        allowlist,
+    )
+    .expect_err("preset-merged wirevm must fail closed for non-allowlisted org");
+    assert_eq!(
+        ConnectError::from_app_error(&preset_err, None).code,
+        ConnectCode::PermissionDenied
+    );
+    evaluate_wirevm_admission_with_env(
+        merged.project_spec.vmm.as_deref(),
+        &merged.isolation_tier,
+        "org-internal-1",
+        None,
+        allowlist,
+    )
+    .expect("preset-merged wirevm admitted for allowlisted org");
+}

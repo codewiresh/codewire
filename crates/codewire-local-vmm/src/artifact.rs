@@ -91,7 +91,7 @@ pub struct ArtifactLock {
     #[cfg(target_os = "linux")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtiofsd: Option<ExecutableArtifactSpec>,
-    /// Optional pure-Zig `wirevm` VMM executable staged alongside Cloud
+    /// Optional pure-Rust `wirevm` VMM executable staged alongside Cloud
     /// Hypervisor for per-VM opt-in (`vmm = "wirevm"`). Omitted when absent.
     #[cfg(target_os = "linux")]
     #[serde(default, skip_serializing_if = "Option::is_none")]

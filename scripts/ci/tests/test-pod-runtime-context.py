@@ -124,7 +124,7 @@ class Context(unittest.TestCase):
             "size": len(wirevm_bytes),
             "sha256": wirevm_digest,
             "architecture": "x86_64",
-            "version": "v0.4.0",
+            "version": "v0.5.0",
         }
         shutil.rmtree(self.base / "dist")
         files = dict(self.files)

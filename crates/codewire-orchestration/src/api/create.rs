@@ -33,6 +33,7 @@ pub(crate) mod environment_name;
 pub mod mesh_admission;
 mod metal_v2;
 mod rate_limits;
+pub(crate) mod wirevm;
 use rate_limits::load_create_org_admission_context;
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use rate_limits::{take_create_limits, take_start_limit};
@@ -2703,6 +2704,15 @@ pub(crate) async fn create_environment_with_withheld_core(
         org_admission.org_active,
         org_admission.nested_kvm_enabled,
     )?;
+    if body.project_spec.vmm.is_some() {
+        Box::pin(wirevm::admit_wirevm_for_org(
+            pool,
+            org_id,
+            body.project_spec.vmm.as_deref(),
+            isolation_tier,
+        ))
+        .await?;
+    }
     if let Some(ref scope) = body.cache_scope {
         codewire_project::validate_opt_in_cache_scope(scope).map_err(|error| {
             super::environments::coded_owned(
@@ -2840,6 +2850,15 @@ pub(crate) async fn create_environment_with_withheld_core(
                         timeouts::validate(&body, &runtime.profile, isolation_tier)?;
                     }
                     body.project_spec.validate().map_err(invalid_project_spec)?;
+                    if body.project_spec.vmm.is_some() {
+                        Box::pin(wirevm::admit_wirevm_for_org(
+                            pool,
+                            org_id,
+                            body.project_spec.vmm.as_deref(),
+                            isolation_tier,
+                        ))
+                        .await?;
+                    }
                     if body.cache_scope.is_none() {
                         body.cache_scope = body.project_spec.cache_scope.clone();
                     }

@@ -1479,3 +1479,144 @@ async fn db_per_org_rate_limit_overrides_enforce_shared_caps_and_preserve_user_l
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_wirevm_org_gate_enforces_allowlist_for_create_and_slug_lookup() -> anyhow::Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let pool = &db.pool;
+        seed_user(pool, "wirevm-owner").await?;
+        seed_user(pool, "wirevm-customer").await?;
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_by) VALUES \
+             ('org-wirevm-internal', 'Internal', 'codewire-internal', 'wirevm-owner'), \
+             ('org-wirevm-external', 'External', 'customer-acme', 'wirevm-customer')",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO org_members (id, org_id, user_id, role) VALUES \
+             ($1, 'org-wirevm-internal', 'wirevm-owner', 'owner'), \
+             ($2, 'org-wirevm-external', 'wirevm-customer', 'owner')",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(uuid::Uuid::new_v4().to_string())
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO environment_presets (id, org_id, name, build_status, project_spec) VALUES \
+             ('preset-wirevm-ext', 'org-wirevm-external', 'Wirevm Preset', 'ready', \
+              '{\"schema_version\":1,\"working_directory\":\"/workspace\",\"image\":\"ghcr.io/example/dev:latest\",\"vmm\":\"wirevm\"}'::jsonb)",
+        )
+        .execute(pool)
+        .await?;
+
+        let state = crate::api::test_state::offline(pool.clone()).await;
+        let customer = AuthUser {
+            user_id: "wirevm-customer".to_owned(),
+            org_id: None,
+            is_admin: false,
+            via_api_key: false,
+        };
+
+        // 1. Direct vmm="wirevm" fails closed with 403 wirevm_not_enabled and zero DB writes.
+        let mut explicit_body = CreateEnvironmentBody::default();
+        explicit_body.project_spec.image = "ghcr.io/example/dev:latest".to_owned();
+        explicit_body.project_spec.vmm = Some("wirevm".to_owned());
+        let err = Box::pin(create_environment_core(
+            &state,
+            &customer,
+            "org-wirevm-external",
+            explicit_body,
+        ))
+        .await
+        .expect_err("external org must be refused explicit wirevm");
+        match err {
+            AppError::Coded { status, code, .. } => {
+                anyhow::ensure!(status == StatusCode::FORBIDDEN, "status={status}");
+                anyhow::ensure!(code == "wirevm_not_enabled", "code={code}");
+            }
+            other => anyhow::bail!("expected 403 wirevm_not_enabled, got {other:?}"),
+        }
+
+        // 2. Preset-inherited vmm="wirevm" also fails closed with zero DB writes.
+        let preset_body = CreateEnvironmentBody {
+            preset_id: Some("preset-wirevm-ext".to_owned()),
+            ..Default::default()
+        };
+        let err = Box::pin(create_environment_core(
+            &state,
+            &customer,
+            "org-wirevm-external",
+            preset_body,
+        ))
+        .await
+        .expect_err("external org must be refused preset-inherited wirevm");
+        match err {
+            AppError::Coded { status, code, .. } => {
+                anyhow::ensure!(status == StatusCode::FORBIDDEN, "status={status}");
+                anyhow::ensure!(code == "wirevm_not_enabled", "code={code}");
+            }
+            other => anyhow::bail!("expected 403 wirevm_not_enabled, got {other:?}"),
+        }
+
+        let env_count: i64 = sqlx::query_scalar("SELECT count(*) FROM environments")
+            .fetch_one(pool)
+            .await?;
+        anyhow::ensure!(env_count == 0, "denied wirevm creates must write zero rows");
+
+        // 3. Slug- and ID-based allowlist resolution against live Postgres `organizations.slug`.
+        let allow_by_slug = |k: &str| {
+            (k == wirevm::CW_WIREVM_ALLOWED_ORGS_ENV).then(|| "codewire-internal".to_owned())
+        };
+        wirevm::admit_wirevm_for_org_with_env(
+            pool,
+            "org-wirevm-internal",
+            Some("wirevm"),
+            "standard",
+            allow_by_slug,
+        )
+        .await?;
+        let err = wirevm::admit_wirevm_for_org_with_env(
+            pool,
+            "org-wirevm-external",
+            Some("wirevm"),
+            "standard",
+            allow_by_slug,
+        )
+        .await
+        .expect_err("external org slug must fail closed");
+        anyhow::ensure!(
+            matches!(err, AppError::Coded { status: StatusCode::FORBIDDEN, code: "wirevm_not_enabled", .. }),
+            "unexpected error: {err:?}"
+        );
+
+        // 4. Default cloud-hypervisor create is unaffected for external orgs.
+        let mut ch_body = CreateEnvironmentBody::default();
+        ch_body.project_spec.image = "ghcr.io/example/dev:latest".to_owned();
+        ch_body.project_spec.vmm = Some("cloud-hypervisor".to_owned());
+        if let Err(error) = Box::pin(create_environment_core(
+            &state,
+            &customer,
+            "org-wirevm-external",
+            ch_body,
+        ))
+        .await
+        {
+            anyhow::ensure!(
+                error
+                    .to_string()
+                    .contains("failed to start environment lifecycle"),
+                "expected offline temporal error after commit, got: {error}"
+            );
+        }
+        let env_count: i64 = sqlx::query_scalar("SELECT count(*) FROM environments")
+            .fetch_one(pool)
+            .await?;
+        anyhow::ensure!(env_count == 1, "cloud-hypervisor create must succeed");
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

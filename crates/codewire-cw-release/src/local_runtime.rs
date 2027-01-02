@@ -281,7 +281,7 @@ struct LinuxLock {
     cloud_hypervisor: VersionedSpec,
     #[serde(default)]
     virtiofsd: Option<VersionedSpec>,
-    /// Optional pure-Zig `wirevm` VMM binary staged alongside Cloud Hypervisor
+    /// Optional pure-Rust `wirevm` VMM binary staged alongside Cloud Hypervisor
     /// for per-VM opt-in. Omitted when absent; explicit `null` is rejected.
     #[serde(default, deserialize_with = "present_versioned")]
     wirevm: Option<VersionedSpec>,

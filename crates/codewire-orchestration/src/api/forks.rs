@@ -491,6 +491,21 @@ pub(crate) async fn admit_fork_environment(
             .await?;
     super::regions::enforce_same_region(input.region.as_deref(), &source.region, "environment")?;
 
+    let target_spec = build_target_project_spec(
+        &source,
+        input.project_spec.as_ref(),
+        input.omit_application_previews,
+    )?;
+    if target_spec.vmm.is_some() {
+        Box::pin(super::create::wirevm::admit_wirevm_for_org(
+            &mut *tx,
+            org_id,
+            target_spec.vmm.as_deref(),
+            &source.isolation_tier,
+        ))
+        .await?;
+    }
+
     reserve_capacity_with_org_state(
         &mut tx,
         org_id,
@@ -507,12 +522,6 @@ pub(crate) async fn admit_fork_environment(
         },
     )
     .await?;
-
-    let target_spec = build_target_project_spec(
-        &source,
-        input.project_spec.as_ref(),
-        input.omit_application_previews,
-    )?;
     let synthetic_create_body = CreateEnvironmentBody {
         preset_id: None,
         name: input.name.clone(),

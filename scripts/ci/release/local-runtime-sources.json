@@ -116,12 +116,12 @@
       "member_sha256": "15b2e72a78cc08a9bd8a6943e89fb69c88cb3cbeb63069efceade835342ac7d4"
     },
     "wirevm": {
-      "version": "v0.4.0",
-      "origin": "static x86_64-linux ReleaseSafe binary from the upstream v0.4.0 release",
-      "release": "https://github.com/noeljackson/wirevm/releases/tag/v0.4.0",
-      "url": "https://github.com/noeljackson/wirevm/releases/download/v0.4.0/wirevm-x86_64-linux",
-      "size": 2903136,
-      "sha256": "7e958121fa884a29831ba68a4b47a764f080a5776eabfc25f2313a77e2bdeed1"
+      "version": "v0.5.0",
+      "origin": "static x86_64-unknown-linux-musl pure-Rust release binary from the upstream v0.5.0 release",
+      "release": "https://github.com/noeljackson/wirevm/releases/tag/v0.5.0",
+      "url": "https://github.com/noeljackson/wirevm/releases/download/v0.5.0/wirevm-x86_64-linux",
+      "size": 790376,
+      "sha256": "23fcd07cebf98a15ba07a155c197039d589c7447bc967fdb93b3ab0af045a69d"
     }
   },
   "cw_runtime_builder": {
@@ -292,11 +292,11 @@
       "note": "the published crate, packaged from release commit c2540f8db14caba81c1e37fba23fc7bf2cd7f0dd"
     },
     "wirevm": {
-      "version": "0.4.0",
+      "version": "0.5.0",
       "license": "MIT",
-      "url": "https://github.com/noeljackson/wirevm/archive/refs/tags/v0.4.0.tar.gz",
-      "sha256": "7a1645bfa02478413b8ebf8777f14b8fb65eecf10a12a2c644761919d4652623",
-      "note": "the upstream v0.4.0 release source archive"
+      "url": "https://github.com/noeljackson/wirevm/archive/refs/tags/v0.5.0.tar.gz",
+      "sha256": "f959ba3385001e65f5ba8589f935070856e12d91b3388031702321d4ec447867",
+      "note": "the upstream v0.5.0 release source archive"
     }
   }
 }

@@ -434,7 +434,7 @@ fn linux_lock_accepts_optional_wirevm_and_rejects_explicit_null() {
                         "size": 150,
                         "sha256": digest(5),
                         "architecture": "x86_64",
-                        "version": "v0.4.0",
+                        "version": "v0.5.0",
                     },
                     "kernel": {
                         "path": "kernel",

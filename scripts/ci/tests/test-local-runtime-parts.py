@@ -1869,13 +1869,13 @@ class SourcesTest(unittest.TestCase):
         self.assertEqual(host["virtiofsd"]["member"], "target/x86_64-unknown-linux-musl/release/virtiofsd")
         self.assertTrue(host["virtiofsd"]["url"].startswith("https://gitlab.com/-/project/21523468/uploads/"))
         self.assertEqual(host["virtiofsd"]["release"], "https://gitlab.com/virtio-fs/virtiofsd/-/releases/v1.14.0")
-        self.assertEqual(host["wirevm"]["version"], "v0.4.0")
+        self.assertEqual(host["wirevm"]["version"], "v0.5.0")
         self.assertEqual(host["wirevm"]["url"],
-                         "https://github.com/noeljackson/wirevm/releases/download/v0.4.0/wirevm-x86_64-linux")
-        self.assertEqual(host["wirevm"]["release"], "https://github.com/noeljackson/wirevm/releases/tag/v0.4.0")
-        self.assertEqual(host["wirevm"]["size"], 2903136)
+                         "https://github.com/noeljackson/wirevm/releases/download/v0.5.0/wirevm-x86_64-linux")
+        self.assertEqual(host["wirevm"]["release"], "https://github.com/noeljackson/wirevm/releases/tag/v0.5.0")
+        self.assertEqual(host["wirevm"]["size"], 790376)
         self.assertEqual(host["wirevm"]["sha256"],
-                         "7e958121fa884a29831ba68a4b47a764f080a5776eabfc25f2313a77e2bdeed1")
+                         "23fcd07cebf98a15ba07a155c197039d589c7447bc967fdb93b3ab0af045a69d")
         # Each host program's source is a component of the Linux target.
         for name, source in (("cloud_hypervisor", "cloud-hypervisor"), ("virtiofsd", "virtiofsd"),
                              ("wirevm", "wirevm")):

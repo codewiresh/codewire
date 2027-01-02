@@ -242,19 +242,19 @@ class PackTests(unittest.TestCase):
             self.pack(output=self.base / "out-bad-igvm", igvm=bad_igvm)
 
     def test_pack_accepts_optional_wirevm_and_enforces_pin_and_static_elf(self):
-        good = elf(tag=b"wirevm 0.4.0")
+        good = elf(tag=b"wirevm 0.5.0")
         wirevm_path = self.inputs.set_wirevm(good)
         document = self.pack(wirevm_path=wirevm_path)
         lock = json.loads(document)["targets"]["linux-x86_64"]["lock"]
         self.assertEqual(
             lock["wirevm"],
-            {"path": "wirevm", "size": len(good), "sha256": sha(good), "architecture": "x86_64", "version": "v0.4.0"},
+            {"path": "wirevm", "size": len(good), "sha256": sha(good), "architecture": "x86_64", "version": "v0.5.0"},
         )
         self.assertEqual((self.output / "blobs/sha256" / sha(good)).read_bytes(), good)
 
         # Wrong digest is refused.
         wrong = self.inputs.set_wirevm(elf(tag=b"other"), pin=False)
-        with self.assertRaisesRegex(runtime.PackError, "is not the pinned wirevm v0.4.0"):
+        with self.assertRaisesRegex(runtime.PackError, "is not the pinned wirevm v0.5.0"):
             self.pack(output=self.base / "out-bad-wirevm-digest", wirevm_path=wrong)
 
         # Dynamic or wrong-architecture ELF is refused even if pinned.

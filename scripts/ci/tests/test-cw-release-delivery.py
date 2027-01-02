@@ -1107,7 +1107,7 @@ class LocalRuntimeTest(unittest.TestCase):
                 "size": len(data),
                 "sha256": fx.digest(data),
                 "architecture": "x86_64",
-                "version": "v0.4.0",
+                "version": "v0.5.0",
             }
             return [data]
 

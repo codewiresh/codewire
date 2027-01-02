@@ -1136,6 +1136,16 @@ impl proto::EnvironmentService for EnvironmentConnectService {
 
         let org_id = request.org_id;
         let draft = create_body(draft).map_err(|error| environment_rpc_error(&error, &ctx))?;
+        if draft.project_spec.vmm.is_some() {
+            crate::api::create::wirevm::admit_wirevm_for_org(
+                &self.state.pool,
+                &org_id,
+                draft.project_spec.vmm.as_deref(),
+                &draft.isolation_tier,
+            )
+            .await
+            .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        }
         let events = start_prepare_stream(self.state.clone(), org_id.clone(), draft);
         let request_id = request_id(&ctx).map(str::to_owned);
         let stream = futures::stream::unfold(events, move |mut events| {

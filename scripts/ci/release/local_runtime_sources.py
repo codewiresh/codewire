@@ -47,7 +47,7 @@ LINUX_RUNTIME = {
     "cloud_hypervisor": "v55.0",
     "igvm_stage0": "oak-stage0-84600929-codewire1",
     "virtiofsd": "v1.14.0",
-    "wirevm": "v0.4.0",
+    "wirevm": "v0.5.0",
 }
 TIMEOUT = 120
 
