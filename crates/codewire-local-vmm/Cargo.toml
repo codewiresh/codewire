@@ -16,6 +16,11 @@ name = "codewire-local-oci-import-smoke"
 path = "src/bin/codewire-local-oci-import-smoke.rs"
 required-features = ["synthetic-oci-input-smoke"]
 
+[[test]]
+name = "vmm_in_place_upgrade_contract"
+path = "tests/vmm_in_place_upgrade_contract.rs"
+harness = false
+
 [dependencies]
 prost = { workspace = true }
 thiserror = { workspace = true }

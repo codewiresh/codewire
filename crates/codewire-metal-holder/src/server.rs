@@ -32,10 +32,12 @@ pub mod linux {
         HealthResponse, HolderRequest, HolderResponse, MAX_TEARDOWN_GRACE_MS,
         MIN_SUPPORTED_PROTOCOL_VERSION, MemoryTelemetryResponse, PROTOCOL_VERSION, ProcessSpec,
         ReattachFdsResponse, SetVmEgressShapingRequest, SetVmEgressShapingResponse,
-        SignalVmResponse, SpawnVmRequest, SpawnVmResponse, TeardownVmResponse, VmRole, VmSignal,
+        SignalVmResponse, SpawnVmRequest, SpawnVmResponse, TeardownVmResponse, UpgradeVmmPhase,
+        UpgradeVmmRequest, UpgradeVmmResponse, VmRole, VmSignal,
         advertised_capabilities_for_hotswap, binary_sha256_from_env, classify_request_decode_error,
     };
     use crate::tc_egress;
+    use crate::vmm_upgrade::VmmUpgradeLeaseTracker;
     use crate::wire::linux as wire_linux;
 
     use super::hotswap::InitBridge;
@@ -177,6 +179,7 @@ pub mod linux {
         pub(super) pidfd_index: HashMap<u64, (String, PidfdRole)>,
         pub(super) init_bridge: Option<InitBridge>,
         pub(super) draining_for_hotswap: bool,
+        pub(super) vmm_upgrades: VmmUpgradeLeaseTracker,
     }
 
     impl HolderServer {
@@ -249,7 +252,15 @@ pub mod linux {
                 pidfd_index: HashMap::new(),
                 init_bridge: None,
                 draining_for_hotswap: false,
+                vmm_upgrades: VmmUpgradeLeaseTracker::default_bounded(),
             })
+        }
+
+        /// Override the maximum number of concurrent in-place VMM upgrades
+        /// allowed across this holder instance (default 2).
+        pub fn with_max_concurrent_vmm_upgrades(mut self, max_concurrent: usize) -> Self {
+            self.vmm_upgrades.set_max_concurrent(max_concurrent);
+            self
         }
 
         /// Return a [`ShutdownHandle`] that stops [`Self::run`] cleanly.
@@ -315,6 +326,7 @@ pub mod linux {
                     break;
                 }
                 self.poll_expired_teardowns();
+                self.vmm_upgrades.expire_overdue();
                 if should_exit {
                     break;
                 }
@@ -442,6 +454,7 @@ pub mod linux {
                     if let Some(mut vm) = self.vms.remove(&vm_id) {
                         self.sync_init_state();
                         self.remove_init_vm_fds(&vm_id);
+                        self.vmm_upgrades.on_vm_removed(&vm_id);
                         // Best-effort epoll delete and non-blocking child reap.
                         let _ = epoll::delete(self.epoll_fd.as_fd(), vm.supervisor.pidfd.as_fd());
                         let supervisor_to_reap = vm.supervisor.take_reapable_child();
@@ -563,6 +576,10 @@ pub mod linux {
                     self.handle_hot_upgrade(req, token, stream);
                     return;
                 }
+                HolderRequest::UpgradeVmm(req) => match self.handle_upgrade_vmm(req) {
+                    Ok(resp) => (HolderResponse::UpgradeVmm(resp), Vec::new()),
+                    Err(err) => (error_to_response(err), Vec::new()),
+                },
             };
             self.send_client_reply(token, stream, &response, outgoing_fds);
         }
@@ -1011,6 +1028,68 @@ pub mod linux {
             })
         }
 
+        fn handle_upgrade_vmm(
+            &mut self,
+            req: UpgradeVmmRequest,
+        ) -> Result<UpgradeVmmResponse, HolderError> {
+            req.validate()?;
+            self.vmm_upgrades.expire_overdue();
+            let vm = self
+                .vms
+                .get_mut(&req.vm_id)
+                .ok_or_else(|| HolderError::VmNotFound(req.vm_id.clone()))?;
+            let live_launcher = vm
+                .launcher
+                .as_ref()
+                .filter(|l| procfs::is_proc_alive_with_start_ticks(l.pid, l.start_ticks));
+            let (ch_pid, ch_start_ticks) =
+                match live_launcher.and_then(|l| procfs::find_first_child(l.pid)) {
+                    Some((pid, ticks)) => (Some(pid), Some(ticks)),
+                    None => (None, None),
+                };
+
+            let mut artifact_updated = false;
+            let (effective_memory_max_bytes, rolled_back) = match req.action {
+                UpgradeVmmPhase::Begin {
+                    extra_memory_bytes,
+                    timeout_ms,
+                    ..
+                } => {
+                    let effective = self.vmm_upgrades.begin(
+                        &req.vm_id,
+                        vm.cgroup_path.as_deref(),
+                        extra_memory_bytes,
+                        timeout_ms,
+                    )?;
+                    (effective, false)
+                }
+                UpgradeVmmPhase::Commit {
+                    target_runtime_artifact_sha256,
+                } => {
+                    let effective = self.vmm_upgrades.commit(&req.vm_id)?;
+                    if let Some(sha) = target_runtime_artifact_sha256 {
+                        vm.runtime_artifact_sha256 = Some(sha);
+                        artifact_updated = true;
+                    }
+                    (effective, false)
+                }
+                UpgradeVmmPhase::Rollback => self.vmm_upgrades.rollback(&req.vm_id)?,
+            };
+            if artifact_updated {
+                self.sync_init_state();
+            }
+
+            Ok(UpgradeVmmResponse {
+                vm_id: req.vm_id,
+                active_upgrades: self.vmm_upgrades.active_count(),
+                max_concurrent_upgrades: self.vmm_upgrades.max_concurrent(),
+                ch_pid,
+                ch_start_ticks,
+                effective_memory_max_bytes,
+                rolled_back,
+            })
+        }
+
         fn handle_reattach_fds(
             &self,
             vm_id: &str,
@@ -1089,6 +1168,7 @@ pub mod linux {
             };
             self.sync_init_state();
             self.remove_init_vm_fds(vm_id);
+            self.vmm_upgrades.on_vm_removed(vm_id);
 
             // Deregister the client UDS fd while parked in PendingTeardown or
             // TeardownFinalizeJob so a peer disconnect or timeout cannot busy-spin
@@ -1156,7 +1236,12 @@ pub mod linux {
         }
 
         fn next_teardown_timeout(&self) -> Option<Timespec> {
-            let earliest = self.pending_teardowns.values().map(|p| p.deadline).min()?;
+            let earliest_teardown = self.pending_teardowns.values().map(|p| p.deadline).min();
+            let earliest_upgrade = self.vmm_upgrades.next_deadline();
+            let earliest = match (earliest_teardown, earliest_upgrade) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }?;
             let remaining = earliest.saturating_duration_since(Instant::now());
             Some(Timespec {
                 tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
@@ -1626,6 +1711,7 @@ pub mod linux {
             HolderError::InvalidRequest(_) => ErrorCode::InvalidRequest,
             HolderError::VmAlreadyExists(_) => ErrorCode::AlreadyExists,
             HolderError::VmNotFound(_) => ErrorCode::NotFound,
+            HolderError::Busy(_) => ErrorCode::Busy,
             HolderError::Cgroup(_) => ErrorCode::CgroupFailed,
             HolderError::Spawn(_) => ErrorCode::SpawnFailed,
             HolderError::PeerAuthDenied(_) => ErrorCode::PeerAuthDenied,

@@ -922,6 +922,58 @@ pub struct ReplaceVmResponse {
     pub record: VmRecord,
 }
 
+/// Default bounded timeout (ms) for same-node in-place Cloud Hypervisor VMM
+/// upgrades (`POST /v1/vms/{vm_id}/upgrade-vmm`, #8109 Pillar 3).
+pub const DEFAULT_VMM_UPGRADE_TIMEOUT_MS: u64 = 30_000;
+
+/// Minimum allowed timeout (ms) for same-node in-place VMM upgrades.
+pub const MIN_VMM_UPGRADE_TIMEOUT_MS: u64 = 500;
+
+/// Maximum allowed timeout (ms) for same-node in-place VMM upgrades.
+pub const MAX_VMM_UPGRADE_TIMEOUT_MS: u64 = 120_000;
+
+/// Default maximum concurrent same-node in-place VMM upgrades permitted per
+/// worker node so active RAM headroom stays bounded to 1–2 VMs.
+pub const DEFAULT_MAX_CONCURRENT_VMM_UPGRADES: usize = 2;
+
+/// Request sent to `POST /v1/vms/{vm_id}/upgrade-vmm` to upgrade a running
+/// Cloud Hypervisor VMM binary in place on the same node (#8109 Pillar 3).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeVmmRequest {
+    /// Target `cloud-hypervisor` binary path (for example under
+    /// `runtime-cache/<sha256>/cloud-hypervisor`). When omitted, uses the
+    /// worker's currently staged `cloud-hypervisor` binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_vmm_binary: Option<std::path::PathBuf>,
+    /// Optional SHA-256 hex digest of the target VMM binary for post-upgrade
+    /// checkpoint/hibernate and holder metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_vmm_sha256: Option<String>,
+    /// Bounded timeout in milliseconds for transfer + cutover before automatic
+    /// rollback to CH v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Optional expected incarnation / pod UID fence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_incarnation_uid: Option<String>,
+}
+
+/// Response returned by `POST /v1/vms/{vm_id}/upgrade-vmm`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeVmmResponse {
+    pub vm_id: String,
+    pub old_pid: u32,
+    pub new_pid: u32,
+    pub transfer_ms: u64,
+    pub cutover_ms: u64,
+    pub network_reattach_ms: u64,
+    pub total_ms: u64,
+    pub network_worker_respawned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmm_sha256: Option<String>,
+    pub record: VmRecord,
+}
+
 /// Validate a VM identifier so it is safe in cgroup, netns, and state paths.
 pub fn validate_vm_id(vm_id: &str) -> Result<(), String> {
     if vm_id.is_empty() || vm_id.len() > 64 {

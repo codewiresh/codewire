@@ -23,6 +23,9 @@ pub enum HolderError {
     #[error("VM not found: {0}")]
     VmNotFound(String),
 
+    #[error("holder busy: {0}")]
+    Busy(String),
+
     #[error("cgroup error: {0}")]
     Cgroup(String),
 

@@ -21,6 +21,8 @@ pub struct ReceivingVm {
     api: ChApiClient,
     migration_socket: PathBuf,
     started_at: std::time::Instant,
+    isolate_vmm_netns: bool,
+    vmm_netns_launcher: Option<Arc<vmm_netns_launcher::VmmNetnsLauncherClient>>,
 }
 
 impl ReceivingVm {
@@ -165,6 +167,9 @@ impl ReceivingVm {
             wake_hook: None,
             restored: Some(report),
             hosted_egress: self.prepared.hosted_egress,
+            isolate_vmm_netns: self.isolate_vmm_netns,
+            vmm_netns_launcher: self.vmm_netns_launcher,
+            suppress_network_worker_exit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             _lock: self.prepared.lock,
         })
     }
@@ -285,6 +290,8 @@ impl CloudHypervisorRunner {
             api,
             migration_socket,
             started_at,
+            isolate_vmm_netns: self.isolate_vmm_netns,
+            vmm_netns_launcher: self.vmm_netns_launcher.clone(),
         })
     }
 }
@@ -311,8 +318,8 @@ impl RunningVm {
     }
 }
 
-async fn wait_for_api_socket(
-    paths: &VmPaths,
+pub(super) async fn wait_for_api_socket_at(
+    api_socket: &Path,
     process: &LiveProcess,
     timeout: Duration,
 ) -> Result<ChApiClient, RunnerError> {
@@ -322,10 +329,10 @@ async fn wait_for_api_socket(
         if process.is_exited()? {
             return Err(RunnerError::ExitedDuringStart);
         }
-        if paths.api_socket.exists() {
-            set_socket_private(&paths.api_socket)?;
+        if api_socket.exists() {
+            set_socket_private(api_socket)?;
             let expected_peer = process.identity().clone();
-            return Ok(ChApiClient::new(&paths.api_socket)?.with_expected_peer(expected_peer));
+            return Ok(ChApiClient::new(api_socket)?.with_expected_peer(expected_peer));
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
@@ -336,7 +343,15 @@ async fn wait_for_api_socket(
     }
 }
 
-async fn wait_for_vsock_socket(
+async fn wait_for_api_socket(
+    paths: &VmPaths,
+    process: &LiveProcess,
+    timeout: Duration,
+) -> Result<ChApiClient, RunnerError> {
+    wait_for_api_socket_at(&paths.api_socket, process, timeout).await
+}
+
+pub(super) async fn wait_for_vsock_socket(
     paths: &VmPaths,
     process: &LiveProcess,
     daemon_vsock_port: u32,

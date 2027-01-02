@@ -740,6 +740,24 @@ pub struct ClearVmEgressShapingResponse {
     pub removed: bool,
 }
 
+/// Default maximum concurrent same-node in-place VMM upgrades permitted per
+/// holder instance so node RAM headroom stays bounded to 1–2 VMs (#8109 Pillar 3).
+pub const DEFAULT_MAX_CONCURRENT_VMM_UPGRADES: usize = 2;
+
+/// Default holder-side VMM upgrade lease timeout (ms) before automatic cgroup
+/// headroom rollback and slot release.
+pub const DEFAULT_VMM_UPGRADE_LEASE_MS: u64 = 30_000;
+
+/// Minimum allowed holder-side VMM upgrade lease timeout (ms).
+pub const MIN_VMM_UPGRADE_LEASE_MS: u64 = 500;
+
+/// Maximum allowed holder-side VMM upgrade lease timeout (ms).
+pub const MAX_VMM_UPGRADE_LEASE_MS: u64 = 120_000;
+
+/// Maximum extra per-VM cgroup memory headroom (128 GiB) that `UpgradeVmm`
+/// may temporarily add during a sparse CH v1 -> CH v2 migration.
+pub const MAX_VMM_UPGRADE_EXTRA_MEMORY_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+
 /// Structured error codes returned over `holder.sock`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -748,6 +766,7 @@ pub enum ErrorCode {
     UnsupportedOperation,
     AlreadyExists,
     NotFound,
+    Busy,
     CgroupFailed,
     SpawnFailed,
     PeerAuthDenied,
@@ -892,6 +911,89 @@ pub struct HotUpgradeResponse {
     pub cutover_ms: u64,
 }
 
+const fn default_vmm_upgrade_lease_ms() -> u64 {
+    DEFAULT_VMM_UPGRADE_LEASE_MS
+}
+
+/// Phase transition for bounded same-node in-place VMM upgrades on
+/// `cw-metal-holder` (#8109 Pillar 3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum UpgradeVmmPhase {
+    /// Acquire a bounded concurrency slot and temporarily raise per-VM cgroup
+    /// `memory.max` / `memory.high` by `extra_memory_bytes` until `Commit`,
+    /// `Rollback`, or `timeout_ms` automatic lease expiration.
+    Begin {
+        #[serde(default)]
+        extra_memory_bytes: u64,
+        #[serde(default = "default_vmm_upgrade_lease_ms")]
+        timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_runtime_artifact_sha256: Option<String>,
+    },
+    /// Commit a completed CH v1 -> CH v2 upgrade, restore baseline cgroup
+    /// memory limits, update `runtime_artifact_sha256` if provided, and
+    /// release the concurrency slot.
+    Commit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_runtime_artifact_sha256: Option<String>,
+    },
+    /// Roll back a failed or timed-out CH v1 -> CH v2 upgrade, restore
+    /// baseline cgroup memory limits, and release the concurrency slot.
+    Rollback,
+}
+
+/// Request to coordinate a bounded same-node in-place VMM upgrade on a
+/// holder-owned VM (#8109 Pillar 3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeVmmRequest {
+    pub vm_id: String,
+    #[serde(flatten)]
+    pub action: UpgradeVmmPhase,
+}
+
+impl UpgradeVmmRequest {
+    /// Validate all fields at the RPC boundary before acquiring a lease or
+    /// mutating cgroup limits.
+    pub fn validate(&self) -> Result<(), HolderError> {
+        validate_vm_id(&self.vm_id)?;
+        if let UpgradeVmmPhase::Begin {
+            extra_memory_bytes,
+            timeout_ms,
+            ..
+        } = &self.action
+        {
+            if *extra_memory_bytes > MAX_VMM_UPGRADE_EXTRA_MEMORY_BYTES {
+                return Err(HolderError::InvalidRequest(format!(
+                    "extra_memory_bytes {extra_memory_bytes} exceeds maximum {MAX_VMM_UPGRADE_EXTRA_MEMORY_BYTES}"
+                )));
+            }
+            if !(MIN_VMM_UPGRADE_LEASE_MS..=MAX_VMM_UPGRADE_LEASE_MS).contains(timeout_ms) {
+                return Err(HolderError::InvalidRequest(format!(
+                    "timeout_ms {timeout_ms} must be in {MIN_VMM_UPGRADE_LEASE_MS}..={MAX_VMM_UPGRADE_LEASE_MS}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reply returned by `UpgradeVmm`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeVmmResponse {
+    pub vm_id: String,
+    pub active_upgrades: usize,
+    pub max_concurrent_upgrades: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ch_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ch_start_ticks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_memory_max_bytes: Option<u64>,
+    #[serde(default)]
+    pub rolled_back: bool,
+}
+
 /// Request envelope spoken over `holder.sock`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", content = "payload", rename_all = "snake_case")]
@@ -909,6 +1011,7 @@ pub enum HolderRequest {
     SetVmEgressShaping(SetVmEgressShapingRequest),
     ClearVmEgressShaping(ClearVmEgressShapingRequest),
     HotUpgrade(HotUpgradeRequest),
+    UpgradeVmm(UpgradeVmmRequest),
 }
 
 /// Response envelope returned over `holder.sock`.
@@ -928,6 +1031,7 @@ pub enum HolderResponse {
     SetVmEgressShaping(SetVmEgressShapingResponse),
     ClearVmEgressShaping(ClearVmEgressShapingResponse),
     HotUpgrade(HotUpgradeResponse),
+    UpgradeVmm(UpgradeVmmResponse),
     Error { code: ErrorCode, message: String },
 }
 

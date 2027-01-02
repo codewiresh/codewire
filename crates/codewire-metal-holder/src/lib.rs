@@ -12,4 +12,5 @@ pub mod protocol;
 pub mod rlimit;
 pub mod server;
 pub mod tc_egress;
+pub mod vmm_upgrade;
 pub mod wire;

@@ -16,7 +16,8 @@ pub mod linux {
         ReattachFdsRequest, ReattachFdsResponse, SetVmEgressShapingRequest,
         SetVmEgressShapingResponse, SignalVmRequest, SignalVmResponse, SpawnVmRequest,
         SpawnVmResponse, TeardownVmRequest, TeardownVmResponse, UpdateCgroupRequest,
-        UpdateCgroupResponse, VmSignal, VmStatusRequest, VmStatusResponse,
+        UpdateCgroupResponse, UpgradeVmmRequest, UpgradeVmmResponse, VmSignal, VmStatusRequest,
+        VmStatusResponse,
     };
     use crate::wire::linux as wire_linux;
 
@@ -238,6 +239,19 @@ pub mod linux {
             match self.call(&HolderRequest::HotUpgrade(req))?.0 {
                 HolderResponse::HotUpgrade(resp) => Ok(resp),
                 other => Err(unexpected_response("HotUpgrade", other)),
+            }
+        }
+
+        /// RPC 14: `UpgradeVmm` — coordinate a bounded same-node in-place VMM
+        /// upgrade lease (`begin` / `commit` / `rollback`) with concurrency
+        /// limit and automatic cgroup headroom rollback on timeout/error.
+        pub fn upgrade_vmm(
+            &mut self,
+            req: UpgradeVmmRequest,
+        ) -> Result<UpgradeVmmResponse, HolderError> {
+            match self.call(&HolderRequest::UpgradeVmm(req))?.0 {
+                HolderResponse::UpgradeVmm(resp) => Ok(resp),
+                other => Err(unexpected_response("UpgradeVmm", other)),
             }
         }
 

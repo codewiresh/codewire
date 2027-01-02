@@ -36,7 +36,8 @@ use crate::types::{
     CreateVmRequest, GrowDiskRequest, GrowDiskResponse, HOSTED_DAEMON_INGRESS_VSOCK_PORT,
     HOSTED_SSH_INGRESS_VSOCK_PORT, METAL_TUNNEL_PROTOCOL, NodeCapacity, ReplaceVmRequest,
     ReplaceVmResponse, ResizeVmRequest, SetDesiredSizeRequest, SetRestoreGenerationRequest,
-    SnapshotVmRequest, SnapshotVmResponse, StartVmRequest, VmRecord,
+    SnapshotVmRequest, SnapshotVmResponse, StartVmRequest, UpgradeVmmRequest, UpgradeVmmResponse,
+    VmRecord,
 };
 use crate::uffd::{CHUNK_SHA256_HEADER, ChunkManifest, SNAPSHOT_ORG_HEADER, UffdPagerStats};
 use crate::uffd_peer::{DemandFaultRequest, DemandFaultResponse};
@@ -121,6 +122,7 @@ fn build_control_plane_routes() -> Router<ServerState> {
         .route("/v1/vms/{vm_id}/resize", post(resize_vm))
         .route("/v1/vms/{vm_id}/grow-disk", post(grow_disk))
         .route("/v1/vms/{vm_id}/replace", post(replace_vm))
+        .route("/v1/vms/{vm_id}/upgrade-vmm", post(upgrade_vm_vmm))
         .route(
             "/v1/vms/{vm_id}/restore-generation",
             post(set_restore_generation),
@@ -671,6 +673,16 @@ async fn replace_vm(
     } else {
         Ok(Json(state.manager.replace_vm(&vm_id, req).await?))
     }
+}
+
+async fn upgrade_vm_vmm(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(vm_id): Path<String>,
+    Json(req): Json<UpgradeVmmRequest>,
+) -> Result<Json<UpgradeVmmResponse>, WorkerError> {
+    require_auth(&headers, &state.auth_token)?;
+    Ok(Json(state.manager.upgrade_vm_vmm(&vm_id, req).await?))
 }
 
 async fn set_restore_generation(

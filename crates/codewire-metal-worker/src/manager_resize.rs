@@ -149,7 +149,7 @@ impl MetalVmManager {
                     "VM {vm_id} is migrating and cannot be resized"
                 )));
             }
-            if vm.stopping || vm.replacing {
+            if vm.stopping || vm.replacing || self.is_upgrading_vmm(vm_id) {
                 return Err(WorkerError::InvalidStateTransition {
                     from: "transitioning",
                     action: "resize",

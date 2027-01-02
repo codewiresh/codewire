@@ -68,6 +68,7 @@ pub(super) struct MetalVmBootContext {
 /// `MetalHostedVm`.
 pub(super) struct MetalSleepControl {
     suspender: Arc<suspend::Suspender<crate::runner::SuspendControl>>,
+    suspend_control: crate::runner::SuspendControl,
     hibernate_control: Arc<hibernate::HibernateControl>,
     suspend_listener: tokio::task::JoinHandle<()>,
     boot: MetalVmBootContext,
@@ -120,9 +121,10 @@ impl MetalSleepControl {
             local_persistent_checkpoint_store: true,
             emit_line: Box::new(move |line| (sink_for_snapshot)(line)),
         };
+        let suspend_control = running.suspend_control(vmm_sha);
         let suspender = Arc::new(
             suspend::Suspender::new(
-                running.suspend_control(vmm_sha),
+                suspend_control.clone(),
                 running.generation(),
                 tokens,
                 Box::new(move || Ok(tokens_for_read.clone())),
@@ -151,11 +153,24 @@ impl MetalSleepControl {
         };
         Ok(Self {
             suspender,
+            suspend_control,
             hibernate_control,
             suspend_listener,
             boot,
             record_sink,
         })
+    }
+
+    pub(super) fn update_after_vmm_upgrade(
+        &self,
+        running: &RunningVm,
+        new_vmm_sha256: Option<String>,
+    ) {
+        self.suspend_control.update_vmm_endpoints(
+            running.api().clone(),
+            running.hybrid_target().clone(),
+            new_vmm_sha256,
+        );
     }
 
     pub(super) async fn wake(&self) -> Result<(), PodRuntimeError> {
@@ -308,6 +323,28 @@ impl MetalHostedVm {
         self.sleep.abort_listener();
         let _ = self.running.stop_discarding_guest_state().await?;
         Ok(())
+    }
+
+    /// Upgrades the live Cloud Hypervisor VMM process in place on the same
+    /// node (`CH v1 -> CH v2`) via sparse `MAP_PRIVATE` local `unix:`
+    /// migration under `checkpoints/upgrade-rx.sock`, suppressing
+    /// `ExitClass::NetworkWorkerFailure` while `__native-network-worker`
+    /// respawns onto CH v2 `vsock.sock:7775` and updating `MetalSleepControl`
+    /// to target CH v2 on commit (#8109 Pillar 3).
+    pub async fn upgrade_vmm_in_place(
+        &mut self,
+        options: crate::runner::VmmUpgradeOptions,
+    ) -> Result<crate::runner::VmmUpgradeReport, crate::runner::VmmUpgradeError> {
+        // If the VM is currently suspended/paused, wake it before upgrading.
+        if let Err(err) = self.sleep.wake().await {
+            return Err(crate::runner::VmmUpgradeError::Preparation(format!(
+                "wake suspended VM before VMM upgrade failed: {err}"
+            )));
+        }
+        let report = self.running.upgrade_vmm_in_place(options).await?;
+        self.sleep
+            .update_after_vmm_upgrade(&self.running, report.new_vmm_sha256.clone());
+        Ok(report)
     }
 }
 

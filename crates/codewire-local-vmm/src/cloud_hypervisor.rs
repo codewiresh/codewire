@@ -1041,8 +1041,7 @@ impl CloudHypervisorConfig {
             expected_balloon: self.uses_free_page_reporting(),
             expected_nested_kvm: self.nested_kvm,
             landlock_rules,
-            confidential_sev_snp: false,
-            restore_mode: false,
+            mode: CommandSpecMode::Standard,
         };
         command.validate_allowlist()?;
         Ok(command)
@@ -1128,6 +1127,14 @@ impl CloudHypervisorConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandSpecMode {
+    Standard,
+    Restore,
+    ReceiveMigration,
+    ConfidentialSevSnp,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct CommandSpec {
     program: PathBuf,
@@ -1137,8 +1144,7 @@ pub struct CommandSpec {
     expected_balloon: bool,
     expected_nested_kvm: bool,
     landlock_rules: Vec<String>,
-    confidential_sev_snp: bool,
-    restore_mode: bool,
+    mode: CommandSpecMode,
 }
 
 impl fmt::Debug for CommandSpec {
@@ -1171,16 +1177,17 @@ impl CommandSpec {
             expected_balloon: false,
             expected_nested_kvm: false,
             landlock_rules: Vec::new(),
-            confidential_sev_snp: false,
-            restore_mode: true,
+            mode: CommandSpecMode::Restore,
         }
     }
 
-    /// Bare `cloud-hypervisor --api-socket path=API --seccomp true` launcher
-    /// for a live-migration receiver (`PUT /api/v1/vm.receive-migration`,
-    /// #8023): the incoming VM state arrives over a local Unix socket bridged
-    /// by `pod-runtime`'s in-process mTLS tunnel.
-    pub(crate) fn receive_migration(
+    /// Bare `cloud-hypervisor --api-socket path=API --seccomp true --landlock`
+    /// launcher for a live-migration or in-place VMM-upgrade receiver
+    /// (`PUT /api/v1/vm.receive-migration`, #8023, #8109): the incoming VM
+    /// state arrives over a local Unix socket under the Landlock-admitted
+    /// `checkpoints/` directory, and Cloud Hypervisor applies Landlock using
+    /// the incoming VM configuration's admitted paths.
+    pub fn receive_migration(
         program: PathBuf,
         api_socket: &Path,
     ) -> Result<Self, CloudHypervisorConfigError> {
@@ -1196,22 +1203,24 @@ impl CommandSpec {
             ));
         }
         let api = display(api_socket)?;
-        Ok(Self {
+        let command = Self {
             program,
             arguments: vec![
                 OsString::from("--api-socket"),
                 OsString::from(format!("path={api}")),
                 OsString::from("--seccomp"),
                 OsString::from("true"),
+                OsString::from("--landlock"),
             ],
             expected_disk_count: 0,
             expected_fs_count: 0,
             expected_balloon: false,
             expected_nested_kvm: false,
             landlock_rules: Vec::new(),
-            confidential_sev_snp: false,
-            restore_mode: false,
-        })
+            mode: CommandSpecMode::ReceiveMigration,
+        };
+        command.validate_allowlist()?;
+        Ok(command)
     }
 
     #[cfg(test)]
@@ -1224,8 +1233,7 @@ impl CommandSpec {
             expected_balloon: false,
             expected_nested_kvm: false,
             landlock_rules: Vec::new(),
-            confidential_sev_snp: false,
-            restore_mode: false,
+            mode: CommandSpecMode::Standard,
         }
     }
 
@@ -1239,21 +1247,28 @@ impl CommandSpec {
             expected_balloon: false,
             expected_nested_kvm: false,
             landlock_rules: Vec::new(),
-            confidential_sev_snp: false,
-            restore_mode: false,
+            mode: CommandSpecMode::Standard,
         }
     }
 
     pub fn validate_allowlist(&self) -> Result<(), CloudHypervisorConfigError> {
-        if self.confidential_sev_snp {
-            sev_snp::validate_allowlist(self)?;
-            cli_contract::validate_os_args(&self.arguments)?;
-            return Ok(());
-        }
-        if self.restore_mode {
-            self.validate_restore_allowlist()?;
-            cli_contract::validate_os_args(&self.arguments)?;
-            return Ok(());
+        match self.mode {
+            CommandSpecMode::ConfidentialSevSnp => {
+                sev_snp::validate_allowlist(self)?;
+                cli_contract::validate_os_args(&self.arguments)?;
+                return Ok(());
+            }
+            CommandSpecMode::Restore => {
+                self.validate_restore_allowlist()?;
+                cli_contract::validate_os_args(&self.arguments)?;
+                return Ok(());
+            }
+            CommandSpecMode::ReceiveMigration => {
+                self.validate_receive_migration_allowlist()?;
+                cli_contract::validate_os_args(&self.arguments)?;
+                return Ok(());
+            }
+            CommandSpecMode::Standard => {}
         }
         let mut counts = std::collections::BTreeMap::<&str, usize>::new();
         let mut index = 0;
@@ -1389,6 +1404,60 @@ impl CommandSpec {
             index += 1;
         }
         for required in ALLOWED_RESTORE_FLAGS {
+            let actual_count = counts.get(required).copied().unwrap_or_default();
+            if actual_count != 1 {
+                return Err(CloudHypervisorConfigError::FlagCount {
+                    flag: required,
+                    expected: 1,
+                    actual: actual_count,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_receive_migration_allowlist(&self) -> Result<(), CloudHypervisorConfigError> {
+        const ALLOWED_RECEIVE_FLAGS: &[&str] = &["--api-socket", "--seccomp", "--landlock"];
+        let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+        let mut index = 0;
+        while index < self.arguments.len() {
+            let flag = self.arguments[index]
+                .to_str()
+                .ok_or(CloudHypervisorConfigError::InvalidArgumentStructure)?;
+            let Some(allowed) = ALLOWED_RECEIVE_FLAGS
+                .iter()
+                .copied()
+                .find(|allowed| *allowed == flag)
+            else {
+                if FORBIDDEN_FLAGS.contains(&flag) {
+                    return Err(CloudHypervisorConfigError::ForbiddenDevice(flag.to_owned()));
+                }
+                return Err(CloudHypervisorConfigError::UnexpectedFlag(flag.to_owned()));
+            };
+            *counts.entry(allowed).or_default() += 1;
+            index += 1;
+            if flag != "--landlock" {
+                let value = self
+                    .arguments
+                    .get(index)
+                    .and_then(|argument| argument.to_str())
+                    .filter(|value| !value.starts_with("--"))
+                    .ok_or(CloudHypervisorConfigError::InvalidArgumentStructure)?;
+                if value.is_empty() {
+                    return Err(CloudHypervisorConfigError::InvalidArgumentStructure);
+                }
+                if flag == "--seccomp" && value != "true" {
+                    return Err(CloudHypervisorConfigError::InvalidSeccompValue);
+                }
+                if flag == "--api-socket" && !value.starts_with("path=") {
+                    return Err(CloudHypervisorConfigError::InvalidFlagValue {
+                        flag: "--api-socket",
+                    });
+                }
+                index += 1;
+            }
+        }
+        for required in ALLOWED_RECEIVE_FLAGS {
             let actual_count = counts.get(required).copied().unwrap_or_default();
             if actual_count != 1 {
                 return Err(CloudHypervisorConfigError::FlagCount {

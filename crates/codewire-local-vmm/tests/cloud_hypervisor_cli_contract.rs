@@ -9,8 +9,8 @@ use codewire_local_vmm::cloud_hypervisor::cli_contract::{
     validate_args, validate_os_args, verify_args_with_binary, verify_binary_help_matches_schema,
 };
 use codewire_local_vmm::cloud_hypervisor::{
-    CloudHypervisorConfig, ConfidentialSnpVmConfig, DiskRateLimiter, ExportCaptureVmConfig,
-    ImageBuildVmConfig, OciPullVmConfig, VirtioFsConfig,
+    CloudHypervisorConfig, CommandSpec, ConfidentialSnpVmConfig, DiskRateLimiter,
+    ExportCaptureVmConfig, ImageBuildVmConfig, OciPullVmConfig, VirtioFsConfig,
 };
 use codewire_vmm_guest_probe::hosted_control::{
     HostedDiskLayout, HostedEgressMode, HostedWorkspaceInit,
@@ -239,6 +239,19 @@ fn all_generated_command_vectors() -> Vec<(&'static str, Vec<String>)> {
         "oci_pull_golden_capture",
         os_to_strings(oci_pull_golden.arguments()),
     ));
+
+    // 9. Live-migration / same-node VMM-upgrade receiver (must include `--landlock`).
+    let receive_migration = CommandSpec::receive_migration(
+        PathBuf::from("/opt/codewire/runtime/artifacts/cloud-hypervisor"),
+        std::path::Path::new("/run/codewire/vm-1-api/upgrade-api.sock"),
+    )
+    .unwrap();
+    let recv_args = os_to_strings(receive_migration.arguments());
+    assert!(
+        recv_args.iter().any(|arg| arg == "--landlock"),
+        "receive_migration must explicitly pass --landlock: {recv_args:?}"
+    );
+    cases.push(("receive_migration", recv_args));
 
     cases
 }

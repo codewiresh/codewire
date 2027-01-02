@@ -56,6 +56,7 @@ mod manager_migration;
 mod manager_resize;
 mod manager_sleep;
 mod manager_uffd;
+mod manager_vmm_upgrade;
 pub mod memory_budget;
 pub mod memory_budget_metrics;
 pub mod migration_disk;

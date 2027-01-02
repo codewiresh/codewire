@@ -113,11 +113,19 @@ mod hosted;
 #[cfg(target_os = "linux")]
 mod live_migration;
 #[cfg(target_os = "linux")]
+mod vmm_upgrade;
+#[cfg(target_os = "linux")]
 pub(crate) use hosted::HostedControlHandle;
 #[cfg(target_os = "linux")]
 pub use hosted::{FreezePauseTimings, HostedSendError, SnapshotCaptureOutcome, SuspendControl};
 #[cfg(target_os = "linux")]
 pub use live_migration::ReceivingVm;
+#[cfg(target_os = "linux")]
+pub use vmm_upgrade::{
+    UPGRADE_API_SOCKET_NAME, UPGRADE_RX_SOCKET_NAME, VSOCK_BACKUP_SUFFIX, VmmUpgradeError,
+    VmmUpgradeOptions, VmmUpgradeReport, attach_live_vmm_for_upgrade_contract_test,
+    upgrade_api_socket_path, upgrade_rx_socket_path, vsock_backup_path,
+};
 #[cfg(target_os = "linux")]
 mod oci_pull;
 #[cfg(target_os = "linux")]
@@ -1222,6 +1230,11 @@ impl CloudHypervisorRunner {
             wake_hook: None,
             restored,
             hosted_egress: prepared.hosted_egress,
+            #[cfg(target_os = "linux")]
+            isolate_vmm_netns: self.isolate_vmm_netns,
+            #[cfg(target_os = "linux")]
+            vmm_netns_launcher: self.vmm_netns_launcher.clone(),
+            suppress_network_worker_exit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             _lock: prepared.lock,
         })
     }
@@ -1640,6 +1653,14 @@ pub struct RunningVm {
     /// checkpoint's capture sends its requests.
     #[cfg(target_os = "macos")]
     control: Option<crate::vz::VzControl>,
+    #[cfg(target_os = "linux")]
+    isolate_vmm_netns: bool,
+    #[cfg(target_os = "linux")]
+    vmm_netns_launcher: Option<Arc<vmm_netns_launcher::VmmNetnsLauncherClient>>,
+    /// Suppresses `ExitClass::NetworkWorkerFailure` across an in-place CH
+    /// v1 -> v2 VMM upgrade cutover while `__native-network-worker` respawns
+    /// and reattaches onto CH v2's `vsock.sock:7775` (#8109 Pillar 3).
+    suppress_network_worker_exit: Arc<std::sync::atomic::AtomicBool>,
     _lock: VmLock,
 }
 
@@ -1776,6 +1797,11 @@ impl RunningVm {
     #[cfg(target_os = "linux")]
     pub fn api(&self) -> &ChApiClient {
         &self.api
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hybrid_target(&self) -> &HybridVsockTarget {
+        &self.hybrid
     }
 
     pub fn auth_token_fingerprint(&self) -> String {
@@ -2133,6 +2159,12 @@ impl RunningVm {
                 Err(_) => return Err(RunnerError::VirtiofsdWait),
             }
         }
+        if self
+            .suppress_network_worker_exit
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(ExitClass::StillRunning);
+        }
         let Some(worker) = self.network_worker.as_mut() else {
             return Ok(ExitClass::StillRunning);
         };
@@ -2178,6 +2210,9 @@ impl RunningVm {
         }
         let child = &mut self.child;
         let network_worker = &mut self.network_worker;
+        let suppress_network_worker_exit = self
+            .suppress_network_worker_exit
+            .load(std::sync::atomic::Ordering::Acquire);
         tokio::select! {
             res = child.wait() => match res {
                 Ok(status) if status.success() => Ok(ExitClass::GuestShutdown),
@@ -2185,6 +2220,9 @@ impl RunningVm {
                 Err(_) => Err(RunnerError::Wait),
             },
             res = async {
+                if suppress_network_worker_exit {
+                    return std::future::pending::<Result<ExitClass, RunnerError>>().await;
+                }
                 let Some(worker) = network_worker.as_mut() else {
                     return std::future::pending::<Result<ExitClass, RunnerError>>().await;
                 };
@@ -2502,6 +2540,9 @@ struct NetworkWorkerProcess {
     mesh_transport: Option<MeshTransportProcess>,
     udp_bridge: Option<udp_bridge::HostUdpBridge>,
     egress_status: egress_status::EgressStatusCell,
+    executable: PathBuf,
+    mode: NetworkWorkerMode,
+    mesh_credential_roots: Option<(PathBuf, PathBuf)>,
 }
 
 /// Publishes `add` and withdraws `remove` (host ports) on the running
@@ -2578,6 +2619,9 @@ impl NetworkWorkerStartup {
             host_port_commands: None,
             mesh_transport: None,
             udp_bridge,
+            executable: PathBuf::new(),
+            mode: NetworkWorkerMode::Product,
+            mesh_credential_roots: None,
         }
     }
 }
@@ -5689,6 +5733,9 @@ mod tests {
                 process: mesh_process,
                 ingress_receiver: Some(mesh_receiver),
             }),
+            executable: PathBuf::new(),
+            mode: NetworkWorkerMode::Product,
+            mesh_credential_roots: None,
         };
 
         stop_network_worker_process(&mut stack).await.unwrap();

@@ -165,8 +165,7 @@ impl ImageBuildVmConfig {
             expected_balloon: false,
             expected_nested_kvm: false,
             landlock_rules: Vec::new(),
-            confidential_sev_snp: false,
-            restore_mode: false,
+            mode: super::CommandSpecMode::Standard,
         };
         command.validate_allowlist()?;
         Ok(command)

@@ -345,6 +345,10 @@ impl RunningVm {
         } else if !self.host_port_listeners.is_empty() {
             return Err(RunnerError::InvalidNetworkWorker);
         }
+        worker.executable = executable.to_path_buf();
+        worker.mode = mode;
+        worker.mesh_credential_roots = mesh_credential_roots
+            .map(|(mesh, platform)| (mesh.to_path_buf(), platform.to_path_buf()));
         self.network_worker = Some(worker);
         Ok(())
     }

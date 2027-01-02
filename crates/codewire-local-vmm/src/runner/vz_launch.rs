@@ -140,6 +140,7 @@ impl CloudHypervisorRunner {
             front_door: prepared.front_door,
             restored,
             control,
+            suppress_network_worker_exit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             _lock: prepared.lock,
         })
     }

@@ -758,6 +758,31 @@ pub struct MigrationTransferStats {
     pub sparse_pagemap_enabled: bool,
 }
 
+/// Parameters for upgrading a running VM's VMM binary in place on the same
+/// node (`CH v1 -> CH v2`, #8109 Pillar 3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VmmUpgradeSpec {
+    pub target_vmm_binary: PathBuf,
+    pub target_vmm_sha256: Option<String>,
+    pub timeout: std::time::Duration,
+}
+
+/// Outcome returned by [`VmmBackend::upgrade_vmm`] after a successful
+/// same-node in-place VMM binary upgrade.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VmmUpgradeOutcome {
+    pub old_pid: u32,
+    pub new_pid: u32,
+    pub api_socket: PathBuf,
+    pub vsock_socket: PathBuf,
+    pub transfer_ms: u64,
+    pub cutover_ms: u64,
+    pub network_reattach_ms: u64,
+    pub total_ms: u64,
+    pub network_worker_respawned: bool,
+    pub vmm_sha256: Option<String>,
+}
+
 /// Abstract VMM supervisor backend (real Cloud Hypervisor on Linux KVM or
 /// in-process backend for unit/integration tests and control-plane benchmarks).
 /// Callback invoked by a [`VmmBackend`] once a pre-booted standby's fresh
@@ -943,6 +968,24 @@ pub trait VmmBackend: Send + Sync {
         handle: &VmmHandle,
         destination_url: &MigrationTransportUrl,
     ) -> Result<MigrationTransferStats, WorkerError>;
+    /// Upgrade a running Cloud Hypervisor VMM binary in place on the same node
+    /// (`CH v1 -> CH v2`) via sparse `MAP_PRIVATE` local `unix:` migration
+    /// (#8109 Pillar 3).
+    async fn upgrade_vmm(
+        &self,
+        _vm_id: &str,
+        _handle: &VmmHandle,
+        _spec: &VmmUpgradeSpec,
+    ) -> Result<VmmUpgradeOutcome, WorkerError> {
+        Err(WorkerError::InvalidRequest(
+            "in-place VMM upgrade is not supported by this backend".into(),
+        ))
+    }
+    /// Default target `cloud-hypervisor` binary path used when an `upgrade-vmm`
+    /// request omits `target_vmm_binary`.
+    fn default_vmm_upgrade_binary(&self) -> Option<PathBuf> {
+        None
+    }
     async fn stop(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
     async fn destroy(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
     /// Poll Cloud Hypervisor `GET /api/v1/vm.counters` (virtio-net/block counters).
@@ -1631,6 +1674,8 @@ pub struct InProcessVmmBackend {
     fail_receive_migration: AtomicBool,
     fail_resize: AtomicBool,
     fail_balloon: AtomicBool,
+    fail_upgrade_vmm: AtomicBool,
+    upgrade_vmm_delay_ms: std::sync::atomic::AtomicU64,
     online_disk_resize: AtomicBool,
     sev_snp_capable: AtomicBool,
     inline_async_access: AtomicBool,
@@ -1658,6 +1703,8 @@ impl InProcessVmmBackend {
             fail_receive_migration: AtomicBool::new(false),
             fail_resize: AtomicBool::new(false),
             fail_balloon: AtomicBool::new(false),
+            fail_upgrade_vmm: AtomicBool::new(false),
+            upgrade_vmm_delay_ms: std::sync::atomic::AtomicU64::new(0),
             online_disk_resize: AtomicBool::new(false),
             sev_snp_capable: AtomicBool::new(false),
             inline_async_access: AtomicBool::new(false),
@@ -1676,6 +1723,18 @@ impl InProcessVmmBackend {
             tap_interfaces: Mutex::new(HashMap::new()),
             next_auto_tap_ifindex: AtomicU32::new(0),
         }
+    }
+
+    /// Inject a failure on [`VmmBackend::upgrade_vmm`] for rollback tests.
+    pub fn set_fail_upgrade_vmm(&self, fail: bool) {
+        self.fail_upgrade_vmm.store(fail, Ordering::Release);
+    }
+
+    /// Inject an artificial delay on [`VmmBackend::upgrade_vmm`] for
+    /// concurrency-limit and timeout-rollback tests.
+    pub fn set_upgrade_vmm_delay(&self, delay: std::time::Duration) {
+        let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.upgrade_vmm_delay_ms.store(ms, Ordering::Release);
     }
 
     /// Return recorded `(vm_id, cgroup_destroyed)` calls to `on_vm_cgroup_destroyed`.
@@ -2060,6 +2119,45 @@ impl VmmBackend for InProcessVmmBackend {
             transfer_duration_ms: 1,
             sparse_pagemap_enabled,
         })
+    }
+
+    async fn upgrade_vmm(
+        &self,
+        vm_id: &str,
+        handle: &VmmHandle,
+        spec: &VmmUpgradeSpec,
+    ) -> Result<VmmUpgradeOutcome, WorkerError> {
+        let delay_ms = self.upgrade_vmm_delay_ms.load(Ordering::Acquire);
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+        if self.fail_upgrade_vmm.load(Ordering::Acquire) {
+            return Err(WorkerError::Vmm(format!(
+                "injected upgrade_vmm failure for VM {vm_id} (rolled back to CH v1)"
+            )));
+        }
+        let new_pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
+        let vsock_socket = handle
+            .api_socket
+            .parent()
+            .unwrap_or_else(|| Path::new("/tmp"))
+            .join("vsock.sock");
+        Ok(VmmUpgradeOutcome {
+            old_pid: handle.pid,
+            new_pid,
+            api_socket: handle.api_socket.clone(),
+            vsock_socket,
+            transfer_ms: delay_ms.max(12),
+            cutover_ms: 4,
+            network_reattach_ms: 6,
+            total_ms: delay_ms.saturating_add(22),
+            network_worker_respawned: true,
+            vmm_sha256: spec.target_vmm_sha256.clone(),
+        })
+    }
+
+    fn default_vmm_upgrade_binary(&self) -> Option<PathBuf> {
+        Some(PathBuf::from("/usr/bin/cloud-hypervisor"))
     }
 
     async fn stop(&self, _vm_id: &str, _handle: &VmmHandle) -> Result<(), WorkerError> {

@@ -168,8 +168,11 @@ impl RunningVm {
                     .and_then(|checkpoint| checkpoint.setup_disk_bytes)
             });
         SuspendControl {
-            api: self.api.clone(),
-            hybrid: self.hybrid.clone(),
+            target: std::sync::Arc::new(std::sync::RwLock::new(SuspendVmmTarget {
+                api: self.api.clone(),
+                hybrid: self.hybrid.clone(),
+                vmm_sha256,
+            })),
             token: self.token.clone(),
             vm_id: self.vm_id(),
             generation: self.generation(),
@@ -180,9 +183,15 @@ impl RunningVm {
             request: Box::new(self.request.clone()),
             setup_disk_bytes,
             docker: self.request.docker_disk_bytes.is_some(),
-            vmm_sha256,
         }
     }
+}
+
+#[derive(Clone)]
+struct SuspendVmmTarget {
+    api: ChApiClient,
+    hybrid: HybridVsockTarget,
+    vmm_sha256: String,
 }
 
 /// A boot's suspend, live snapshot checkpoint capture, and wake (#5529, #7242),
@@ -191,8 +200,7 @@ impl RunningVm {
 /// pause or snapshot-pause, never for a resume.
 #[derive(Clone)]
 pub struct SuspendControl {
-    api: ChApiClient,
-    hybrid: HybridVsockTarget,
+    target: std::sync::Arc<std::sync::RwLock<SuspendVmmTarget>>,
     token: Zeroizing<String>,
     vm_id: Uuid,
     generation: u64,
@@ -201,7 +209,6 @@ pub struct SuspendControl {
     request: Box<CreateVmRequest>,
     setup_disk_bytes: Option<u64>,
     docker: bool,
-    vmm_sha256: String,
 }
 
 /// Per-phase timings for [`SuspendControl::freeze_and_pause_timed`].
@@ -229,6 +236,50 @@ impl SuspendControl {
             .store(memory_mib, std::sync::atomic::Ordering::Release);
     }
 
+    /// Rebinds this [`SuspendControl`] to the replacement Cloud Hypervisor
+    /// process after an in-place same-node VMM upgrade (#8109) so future
+    /// suspend, wake, and snapshot operations target CH v2.
+    pub fn update_vmm_endpoints(
+        &self,
+        api: ChApiClient,
+        hybrid: HybridVsockTarget,
+        vmm_sha256: Option<String>,
+    ) {
+        let mut guard = self
+            .target
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.api = api;
+        guard.hybrid = hybrid;
+        if let Some(sha) = vmm_sha256 {
+            guard.vmm_sha256 = sha;
+        }
+    }
+
+    fn current_api(&self) -> ChApiClient {
+        self.target
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .api
+            .clone()
+    }
+
+    fn current_hybrid(&self) -> HybridVsockTarget {
+        self.target
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hybrid
+            .clone()
+    }
+
+    fn current_vmm_sha256(&self) -> String {
+        self.target
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .vmm_sha256
+            .clone()
+    }
+
     /// Freezes the workload through PID 1's checkpoint hook, then pauses
     /// every vCPU. A refused freeze leaves the VM running and thawed; a
     /// failed pause thaws it again.
@@ -251,7 +302,8 @@ impl SuspendControl {
             ));
         }
         let t_pause = Instant::now();
-        if let Err(error) = self.api.pause().await {
+        let api = self.current_api();
+        if let Err(error) = api.pause().await {
             let _ = self.hook(CheckpointAction::Thaw, operation).await;
             return Err(error.into());
         }
@@ -310,7 +362,8 @@ impl SuspendControl {
             .load(std::sync::atomic::Ordering::Acquire);
         let timeout = super::checkpoint::snapshot_timeout(memory_mib);
         let snapshot_started = Instant::now();
-        if let Err(error) = self.api.snapshot(&vmm, timeout).await {
+        let api = self.current_api();
+        if let Err(error) = api.snapshot(&vmm, timeout).await {
             // Best effort cleanup; the VM stays paused for disk-only capture.
             let _ = remove_checkpoint_tree(&checkpoints, &out_name);
             return Err(error.into());
@@ -378,7 +431,7 @@ impl SuspendControl {
             operation,
             self.setup_disk_bytes,
             self.docker,
-            self.vmm_sha256.clone(),
+            self.current_vmm_sha256(),
         );
         Ok(SnapshotCaptureOutcome {
             restore,
@@ -407,7 +460,8 @@ impl SuspendControl {
 
     /// Resumes every vCPU. The workload stays frozen until [`Self::thaw`].
     pub async fn resume(&self) -> Result<(), RunnerError> {
-        Ok(self.api.resume().await?)
+        let api = self.current_api();
+        Ok(api.resume().await?)
     }
 
     /// Thaws the workload. A Linux guest's clock runs on through a pause
@@ -419,14 +473,8 @@ impl SuspendControl {
 
     /// [`RunningVm::send_hosted`], for this boot.
     pub async fn send_hosted(&self, message: &HostedMessage) -> Result<(), HostedSendError> {
-        send_hosted_target(
-            &self.hybrid,
-            &self.token,
-            self.vm_id,
-            self.generation,
-            message,
-        )
-        .await
+        let hybrid = self.current_hybrid();
+        send_hosted_target(&hybrid, &self.token, self.vm_id, self.generation, message).await
     }
 
     async fn hook(
@@ -434,8 +482,9 @@ impl SuspendControl {
         action: CheckpointAction,
         operation_id: Uuid,
     ) -> Result<codewire_vmm_guest_probe::CheckpointReply, RunnerError> {
+        let hybrid = self.current_hybrid();
         super::checkpoint::hook_exchange_target(
-            &self.hybrid,
+            &hybrid,
             &self.token,
             CheckpointRequest {
                 abi: GUEST_CHECKPOINT_ABI,

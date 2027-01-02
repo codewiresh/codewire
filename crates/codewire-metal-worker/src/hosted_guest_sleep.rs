@@ -59,6 +59,14 @@ pub(crate) enum HostedSupervisorLiveCommand {
     /// hibernation so Cloud Hypervisor exits cleanly via `vmm.shutdown` /
     /// `SIGTERM` without waiting on guest poweroff or getting `SIGKILL`ed.
     Destroy,
+    /// Upgrade the running Cloud Hypervisor VMM binary in place on the same
+    /// node via sparse `MAP_PRIVATE` local `unix:` migration (#8109 Pillar 3).
+    UpgradeVmm {
+        target_vmm_binary: std::path::PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_vmm_sha256: Option<String>,
+        timeout_ms: u64,
+    },
 }
 
 /// Bounded timeout waiting for guest volume sync + unmount during destroy.
@@ -87,6 +95,9 @@ const UPDATE_RESOURCES_TIMEOUT: Duration = Duration::from_secs(2);
 /// Bounded timeout waiting for guest online `/state` ext4 expansion after
 /// host-side `vm.resize-disk` (#9109).
 const RESIZE_STATE_FILESYSTEM_TIMEOUT: Duration = Duration::from_secs(15);
+/// Extra slack added to an in-place `UpgradeVmm` timeout for local supervisor
+/// pipe round-trip + rollback completion.
+const UPGRADE_VMM_REPLY_SLACK: Duration = Duration::from_secs(10);
 
 /// Bounded timeout for sending a fire-and-forget `Destroy` command over stdin.
 const DESTROY_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -371,7 +382,10 @@ enum LiveReplyKind {
     ResizeStateFilesystem,
     UpdateResources,
     StartDirectUdp,
+    UpgradeVmm,
 }
+
+type UpgradeVmmWaiter = oneshot::Sender<Result<crate::vmm::VmmUpgradeOutcome, String>>;
 
 struct PendingLiveReply {
     kind: LiveReplyKind,
@@ -397,6 +411,7 @@ fn pop_pending_reply(
 pub(crate) struct SupervisorLiveBridge {
     stdin: tokio::sync::Mutex<ChildStdin>,
     pending_replies: Arc<Mutex<VecDeque<PendingLiveReply>>>,
+    pending_vmm_upgrades: Arc<Mutex<VecDeque<UpgradeVmmWaiter>>>,
     may_be_paused: Arc<AtomicBool>,
     hibernate_armed: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
@@ -412,11 +427,14 @@ impl SupervisorLiveBridge {
     ) -> Arc<Self> {
         let pending_replies: Arc<Mutex<VecDeque<PendingLiveReply>>> =
             Arc::new(Mutex::new(VecDeque::new()));
+        let pending_vmm_upgrades: Arc<Mutex<VecDeque<UpgradeVmmWaiter>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
         let may_be_paused = Arc::new(AtomicBool::new(false));
         let hibernate_armed = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
 
         let pending_bg = Arc::clone(&pending_replies);
+        let upgrades_bg = Arc::clone(&pending_vmm_upgrades);
         let paused_bg = Arc::clone(&may_be_paused);
         let armed_bg = Arc::clone(&hibernate_armed);
         let exited_bg = Arc::clone(&exited);
@@ -500,11 +518,58 @@ impl SupervisorLiveBridge {
                                     let _ = tx.send(Ok(()));
                                 }
                             }
+                            Ok(super::hosted_guest::HostedSupervisorReply::VmmUpgraded {
+                                old_pid,
+                                new_pid,
+                                api_socket,
+                                vsock_socket,
+                                transfer_ms,
+                                cutover_ms,
+                                network_reattach_ms,
+                                total_ms,
+                                network_worker_respawned,
+                                vmm_sha256,
+                            }) => {
+                                let _ =
+                                    pop_pending_reply(&pending_bg, Some(LiveReplyKind::UpgradeVmm));
+                                if let Some(tx) = upgrades_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .pop_front()
+                                {
+                                    let _ = tx.send(Ok(crate::vmm::VmmUpgradeOutcome {
+                                        old_pid,
+                                        new_pid,
+                                        api_socket,
+                                        vsock_socket,
+                                        transfer_ms,
+                                        cutover_ms,
+                                        network_reattach_ms,
+                                        total_ms,
+                                        network_worker_respawned,
+                                        vmm_sha256,
+                                    }));
+                                }
+                            }
                             Ok(super::hosted_guest::HostedSupervisorReply::Error { message }) => {
                                 // The supervisor executes live commands strictly sequentially
                                 // on one stdin/stdout pipe, so an `Error` reply always belongs
                                 // to the oldest in-flight command (even if its caller timed out).
-                                if let Some(tx) = pop_pending_reply(&pending_bg, None) {
+                                let oldest_kind = pending_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .front()
+                                    .map(|entry| entry.kind);
+                                if oldest_kind == Some(LiveReplyKind::UpgradeVmm) {
+                                    let _ = pop_pending_reply(&pending_bg, None);
+                                    if let Some(tx) = upgrades_bg
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .pop_front()
+                                    {
+                                        let _ = tx.send(Err(message));
+                                    }
+                                } else if let Some(tx) = pop_pending_reply(&pending_bg, None) {
                                     let _ = tx.send(Err(message));
                                 }
                             }
@@ -520,11 +585,16 @@ impl SupervisorLiveBridge {
                     .tx
                     .send(Err("hosted supervisor exited before replying".to_owned()));
             }
+            let mut upgrades = upgrades_bg.lock().unwrap_or_else(PoisonError::into_inner);
+            while let Some(tx) = upgrades.pop_front() {
+                let _ = tx.send(Err("hosted supervisor exited before replying".to_owned()));
+            }
         });
 
         Arc::new(Self {
             stdin: tokio::sync::Mutex::new(stdin),
             pending_replies,
+            pending_vmm_upgrades,
             may_be_paused,
             hibernate_armed,
             exited,
@@ -773,6 +843,93 @@ impl SupervisorLiveBridge {
             )),
             Err(_) => Err(WorkerError::Vmm(
                 "timed out waiting for supervisor start_direct_udp".to_owned(),
+            )),
+        }
+    }
+
+    /// Upgrades the supervisor's running Cloud Hypervisor VMM in place on the
+    /// same node (`CH v1 -> CH v2`) with bounded timeout and rollback (#8109
+    /// Pillar 3).
+    pub(crate) async fn upgrade_vmm(
+        &self,
+        spec: &crate::vmm::VmmUpgradeSpec,
+    ) -> Result<crate::vmm::VmmUpgradeOutcome, WorkerError> {
+        if self.exited.load(Ordering::Acquire) {
+            return Err(WorkerError::Vmm(
+                "hosted supervisor already exited before upgrade_vmm".to_owned(),
+            ));
+        }
+        let timeout_ms = u64::try_from(spec.timeout.as_millis())
+            .unwrap_or(crate::types::MAX_VMM_UPGRADE_TIMEOUT_MS)
+            .clamp(
+                crate::types::MIN_VMM_UPGRADE_TIMEOUT_MS,
+                crate::types::MAX_VMM_UPGRADE_TIMEOUT_MS,
+            );
+        let command = HostedSupervisorLiveCommand::UpgradeVmm {
+            target_vmm_binary: spec.target_vmm_binary.clone(),
+            target_vmm_sha256: spec.target_vmm_sha256.clone(),
+            timeout_ms,
+        };
+        let mut payload = serde_json::to_string(&command)
+            .map_err(|err| WorkerError::Vmm(format!("encode supervisor upgrade_vmm: {err}")))?;
+        payload.push('\n');
+        let (dummy_tx, _dummy_rx) = oneshot::channel();
+        let (upgrade_tx, upgrade_rx) = oneshot::channel();
+        {
+            let mut stdin = self.stdin.lock().await;
+            self.pending_replies
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_back(PendingLiveReply {
+                    kind: LiveReplyKind::UpgradeVmm,
+                    tx: dummy_tx,
+                });
+            self.pending_vmm_upgrades
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_back(upgrade_tx);
+            if let Err(err) = stdin.write_all(payload.as_bytes()).await {
+                let _ = self
+                    .pending_replies
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_back();
+                let _ = self
+                    .pending_vmm_upgrades
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_back();
+                return Err(WorkerError::Vmm(format!(
+                    "write supervisor upgrade_vmm: {err}"
+                )));
+            }
+            if let Err(err) = stdin.flush().await {
+                let _ = self
+                    .pending_replies
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_back();
+                let _ = self
+                    .pending_vmm_upgrades
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_back();
+                return Err(WorkerError::Vmm(format!(
+                    "flush supervisor upgrade_vmm: {err}"
+                )));
+            }
+        }
+        let wait = Duration::from_millis(timeout_ms).saturating_add(UPGRADE_VMM_REPLY_SLACK);
+        match tokio::time::timeout(wait, upgrade_rx).await {
+            Ok(Ok(Ok(outcome))) => Ok(outcome),
+            Ok(Ok(Err(message))) => Err(WorkerError::Vmm(format!(
+                "supervisor upgrade_vmm failed: {message}"
+            ))),
+            Ok(Err(_)) => Err(WorkerError::Vmm(
+                "supervisor upgrade_vmm reply channel closed".to_owned(),
+            )),
+            Err(_) => Err(WorkerError::Vmm(
+                "timed out waiting for supervisor upgrade_vmm".to_owned(),
             )),
         }
     }

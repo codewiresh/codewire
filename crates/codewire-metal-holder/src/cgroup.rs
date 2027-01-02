@@ -270,6 +270,56 @@ pub fn update_vm_cgroup(
     Ok(())
 }
 
+/// Read the current `(memory.max, memory.high)` limits (in bytes, `None` if
+/// `"max"` or absent) from a per-VM cgroup v2 directory.
+pub fn read_vm_memory_limits(dir: &Path) -> (Option<u64>, Option<u64>) {
+    (
+        read_cgroup_u64_max(&dir.join("memory.max")),
+        read_cgroup_u64_max(&dir.join("memory.high")),
+    )
+}
+
+/// Write `(memory.max, memory.high)` on a per-VM cgroup v2 directory.
+///
+/// When raising limits (`new_max > old_max`), writes `memory.max` before
+/// `memory.high`; when restoring/lowering limits, writes `memory.high` before
+/// `memory.max` so the kernel never observes `memory.high > memory.max`.
+pub fn write_vm_memory_limits(
+    dir: &Path,
+    memory_max_bytes: Option<u64>,
+    memory_high_bytes: Option<u64>,
+) -> Result<(), HolderError> {
+    let current_max = read_cgroup_u64_max(&dir.join("memory.max"));
+    let raising = match (current_max, memory_max_bytes) {
+        (Some(cur), Some(next)) => next >= cur,
+        _ => true,
+    };
+    let write_max = || -> Result<(), HolderError> {
+        if let Some(max_bytes) = memory_max_bytes {
+            fs::write(dir.join("memory.max"), format!("{max_bytes}\n")).map_err(|err| {
+                HolderError::Cgroup(format!("write memory.max in {}: {err}", dir.display()))
+            })?;
+        }
+        Ok(())
+    };
+    let write_high = || -> Result<(), HolderError> {
+        if let Some(high_bytes) = memory_high_bytes {
+            fs::write(dir.join("memory.high"), format!("{high_bytes}\n")).map_err(|err| {
+                HolderError::Cgroup(format!("write memory.high in {}: {err}", dir.display()))
+            })?;
+        }
+        Ok(())
+    };
+    if raising {
+        write_max()?;
+        write_high()?;
+    } else {
+        write_high()?;
+        write_max()?;
+    }
+    Ok(())
+}
+
 fn apply_limits(dir: &Path, limits: &CgroupLimits) -> Result<(), HolderError> {
     let cpu_max = format!("{} {}\n", limits.cpu_quota_us, limits.cpu_period_us);
     fs::write(dir.join("cpu.max"), cpu_max)

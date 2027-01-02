@@ -880,6 +880,9 @@ pub struct MetalVmManager {
     pub(crate) periodic_r2_backup_config: crate::periodic_r2_backup::PeriodicR2BackupConfig,
     pub(crate) periodic_r2_backup_hook: Arc<dyn crate::periodic_r2_backup::PeriodicR2BackupHook>,
     pub(crate) periodic_r2_backup_semaphore: Arc<tokio::sync::Semaphore>,
+    pub(crate) vmm_upgrade_semaphore: Arc<tokio::sync::Semaphore>,
+    pub(crate) vmm_upgrade_max_concurrent: usize,
+    pub(crate) upgrading_vmm_ids: Mutex<std::collections::HashSet<String>>,
     pub(crate) nvme_evictor: Option<Arc<NvmePressureEvictor>>,
     pub(crate) inline_binding_metrics: Arc<InlineBindingMetrics>,
     pub(crate) latest_telemetry: Arc<Mutex<HashMap<String, VmTelemetrySnapshot>>>,
@@ -1057,6 +1060,9 @@ impl MetalVmManager {
             crate::periodic_r2_backup::PeriodicR2BackupConfig::default();
         let periodic_r2_backup_semaphore =
             Self::new_periodic_r2_backup_semaphore(periodic_r2_backup_config.max_concurrent);
+        let vmm_upgrade_max_concurrent = crate::types::DEFAULT_MAX_CONCURRENT_VMM_UPGRADES;
+        let vmm_upgrade_semaphore =
+            Arc::new(tokio::sync::Semaphore::new(vmm_upgrade_max_concurrent));
         let periodic_r2_backup_hook: Arc<dyn crate::periodic_r2_backup::PeriodicR2BackupHook> =
             Arc::new(crate::periodic_r2_backup::NoopPeriodicR2BackupHook);
         let inline_binding_metrics = Arc::new(InlineBindingMetrics::new()?);
@@ -1115,6 +1121,9 @@ impl MetalVmManager {
             periodic_r2_backup_config,
             periodic_r2_backup_hook,
             periodic_r2_backup_semaphore,
+            vmm_upgrade_semaphore,
+            vmm_upgrade_max_concurrent,
+            upgrading_vmm_ids: Mutex::new(std::collections::HashSet::new()),
             nvme_evictor: None,
             inline_binding_metrics,
             latest_telemetry: Arc::new(Mutex::new(HashMap::new())),
@@ -2015,6 +2024,15 @@ impl MetalVmManager {
             Self::new_periodic_r2_backup_semaphore(config.max_concurrent);
         self.periodic_r2_backup_config = config;
         self.periodic_r2_backup_hook = hook;
+        self
+    }
+
+    /// Override the node-wide concurrency ceiling for same-node in-place VMM
+    /// upgrades (`POST /v1/vms/{vm_id}/upgrade-vmm`, default 2).
+    pub fn with_max_concurrent_vmm_upgrades(mut self, max_concurrent: usize) -> Self {
+        let bounded = max_concurrent.max(1);
+        self.vmm_upgrade_max_concurrent = bounded;
+        self.vmm_upgrade_semaphore = Arc::new(tokio::sync::Semaphore::new(bounded));
         self
     }
 

@@ -422,6 +422,15 @@ impl HolderBridge {
         })
     }
 
+    /// Coordinate a bounded same-node in-place VMM upgrade lease (`begin` /
+    /// `commit` / `rollback`) on `cw-metal-holder` (#8109 Pillar 3).
+    pub fn upgrade_vmm(
+        &self,
+        req: codewire_metal_holder::protocol::UpgradeVmmRequest,
+    ) -> Result<codewire_metal_holder::protocol::UpgradeVmmResponse, WorkerError> {
+        self.with_client_retry(|client| client.upgrade_vmm(req.clone()))
+    }
+
     /// Total `GetMemoryTelemetry` RPCs issued over `holder.sock` by this bridge.
     pub fn memory_telemetry_rpc_count(&self) -> u64 {
         self.telemetry_rpc_count.load(Ordering::Relaxed)
@@ -695,6 +704,17 @@ impl HolderBridge {
             })?
     }
 
+    /// Async wrapper for [`Self::upgrade_vmm`] running off the Tokio reactor.
+    pub async fn upgrade_vmm_async(
+        self: &Arc<Self>,
+        req: codewire_metal_holder::protocol::UpgradeVmmRequest,
+    ) -> Result<codewire_metal_holder::protocol::UpgradeVmmResponse, WorkerError> {
+        let bridge = Arc::clone(self);
+        tokio::task::spawn_blocking(move || bridge.upgrade_vmm(req))
+            .await
+            .map_err(|err| WorkerError::Vmm(format!("holder UpgradeVmm task panicked: {err}")))?
+    }
+
     /// Offload a best-effort `TeardownVm` rollback off Tokio worker threads
     /// when invoked from synchronous `Drop` guards. Falls back to synchronous
     /// teardown only when no Tokio runtime is active.
@@ -887,6 +907,10 @@ fn map_holder_error(op: &str, err: HolderError) -> WorkerError {
             code: ErrorCode::NotFound,
             message,
         } => WorkerError::NotFound(message),
+        HolderError::Remote {
+            code: ErrorCode::Busy,
+            message,
+        } => WorkerError::CapacityExhausted(format!("{op}: {message}")),
         HolderError::Remote {
             code: ErrorCode::CgroupFailed,
             message,

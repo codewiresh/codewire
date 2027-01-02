@@ -24,6 +24,7 @@ use crate::procfs;
 use crate::protocol::{
     FdDescriptor, HolderResponse, HotUpgradeRequest, HotUpgradeResponse, binary_sha256_from_env,
 };
+use crate::vmm_upgrade::VmmUpgradeLeaseTracker;
 
 use super::linux::{
     HeldVm, HolderConfig, HolderServer, PidfdRole, TOKEN_CLIENT_BASE, TOKEN_LISTENER,
@@ -137,6 +138,7 @@ impl HolderServer {
             pidfd_index: HashMap::new(),
             init_bridge: Some(init_bridge),
             draining_for_hotswap: false,
+            vmm_upgrades: VmmUpgradeLeaseTracker::default_bounded(),
         };
 
         if let Some(snap) = snapshot {

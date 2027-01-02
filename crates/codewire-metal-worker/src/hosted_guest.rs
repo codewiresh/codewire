@@ -346,6 +346,19 @@ pub(crate) enum HostedSupervisorReply {
     DirectUdpStarted {
         port: u16,
     },
+    VmmUpgraded {
+        old_pid: u32,
+        new_pid: u32,
+        api_socket: PathBuf,
+        vsock_socket: PathBuf,
+        transfer_ms: u64,
+        cutover_ms: u64,
+        network_reattach_ms: u64,
+        total_ms: u64,
+        network_worker_respawned: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vmm_sha256: Option<String>,
+    },
     Error {
         message: String,
     },
@@ -716,6 +729,49 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                                 HostedSupervisorLiveCommand::Destroy => {
                                     discard_guest_state = true;
                                     break;
+                                }
+                                HostedSupervisorLiveCommand::UpgradeVmm {
+                                    target_vmm_binary,
+                                    target_vmm_sha256,
+                                    timeout_ms,
+                                } => {
+                                    let transfer_timeout = Duration::from_millis(timeout_ms.clamp(
+                                        crate::types::MIN_VMM_UPGRADE_TIMEOUT_MS,
+                                        crate::types::MAX_VMM_UPGRADE_TIMEOUT_MS,
+                                    ));
+                                    let options = codewire_local_vmm::runner::VmmUpgradeOptions {
+                                        new_vmm_binary: target_vmm_binary,
+                                        new_vmm_sha256: target_vmm_sha256,
+                                        transfer_timeout,
+                                        network_reattach_timeout: Duration::from_secs(15),
+                                    };
+                                    match vm.upgrade_vmm_in_place(options).await {
+                                        Ok(report) => {
+                                            let _ = write_supervisor_reply(
+                                                &HostedSupervisorReply::VmmUpgraded {
+                                                    old_pid: report.old_pid,
+                                                    new_pid: report.new_pid,
+                                                    api_socket: report.api_socket,
+                                                    vsock_socket: report.vsock_socket,
+                                                    transfer_ms: report.transfer_ms,
+                                                    cutover_ms: report.cutover_ms,
+                                                    network_reattach_ms: report.network_reattach_ms,
+                                                    total_ms: report.total_ms,
+                                                    network_worker_respawned: report
+                                                        .network_worker_respawned,
+                                                    vmm_sha256: report.new_vmm_sha256,
+                                                },
+                                            );
+                                            trim_supervisor_heap();
+                                        }
+                                        Err(err) => {
+                                            let _ = write_supervisor_reply(
+                                                &HostedSupervisorReply::Error {
+                                                    message: err.to_string(),
+                                                },
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -8670,6 +8726,39 @@ impl VmmBackend for HostedGuestVmmBackend {
             live.trim_filesystems(budget).await?;
         }
         Ok(())
+    }
+
+    async fn upgrade_vmm(
+        &self,
+        vm_id: &str,
+        _handle: &VmmHandle,
+        spec: &crate::vmm::VmmUpgradeSpec,
+    ) -> Result<crate::vmm::VmmUpgradeOutcome, WorkerError> {
+        let live = {
+            let guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.get(vm_id).map(|active| Arc::clone(&active.live))
+        };
+        let live = live.ok_or_else(|| {
+            WorkerError::InvalidRequest(format!(
+                "VM {vm_id} does not have an active supervisor control bridge for in-place VMM upgrade"
+            ))
+        })?;
+        let outcome = live.upgrade_vmm(spec).await?;
+        let mut guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(active) = guard.get_mut(vm_id) {
+            active.vmm_pid = outcome.new_pid;
+            active.vsock_socket = outcome.vsock_socket.clone();
+        }
+        Ok(outcome)
+    }
+
+    fn default_vmm_upgrade_binary(&self) -> Option<PathBuf> {
+        let candidate = self
+            .config
+            .runtime_root
+            .join("artifacts")
+            .join("cloud-hypervisor");
+        candidate.exists().then_some(candidate)
     }
 
     async fn resume(&self, _vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {

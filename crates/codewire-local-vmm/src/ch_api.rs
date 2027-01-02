@@ -431,6 +431,14 @@ impl ChApiClient {
         Ok(response.body)
     }
 
+    /// Drops any pooled keep-alive Unix stream so the next request dials a
+    /// fresh connection (used during in-place VMM upgrade rollback after a
+    /// cancelled or failed `send-migration`).
+    pub async fn reset_connection(&self) {
+        let mut guard = self.connection.lock().await;
+        let _ = guard.take();
+    }
+
     async fn request(
         &self,
         method: Method,
