@@ -924,6 +924,16 @@ case "$1" in
     printf '{"workspace_root":"%s","workspace_members":["demo-id"],"packages":[{"id":"demo-id","name":"demo","manifest_path":"%s/crates/demo/Cargo.toml","dependencies":[]}]}\n' "$here" "$here" ;;
   check)
     printf '%s\n' "$*" >>"${FAKE_CARGO_LOG:?}"
+    if [[ -n "${FAKE_CARGO_LOCK_CHECK-}" ]]; then
+      if flock -n "$FAKE_CARGO_LOCK_CHECK" true; then
+        printf 'queue-pr.sh did not hold lock during cargo check\n' >&2
+        exit 1
+      fi
+    fi
+    if [[ -n "${FAKE_CARGO_BG_PID_FILE-}" ]]; then
+      sleep 30 </dev/null >/dev/null 2>&1 &
+      printf '%s\n' "$!" >"$FAKE_CARGO_BG_PID_FILE"
+    fi
     [[ -z "${FAKE_CARGO_HANG-}" ]] || exec sleep 30
     [[ -z "${FAKE_CARGO_ERROR-}" ]] || { printf 'error[E0063]: %s\n' "$FAKE_CARGO_ERROR" >&2; exit 101; } ;;
 esac
@@ -971,6 +981,29 @@ grep -qxF 'check --locked --all-targets --all-features -p demo' "$work/cargo.log
   fail "queue-pr.sh did not check the touched package: $(cat "$work/cargo.log")"
 grep -qP '\t44\t[0-9]+\t0\tdemo$' "$work/xdg/codewire-queue-pr/times.tsv" || fail 'queue-pr.sh did not record the check'
 [[ -z "$(ls -A "$work/queue-tmp")" ]] || fail "queue-pr.sh left main's copy behind: $(ls -A "$work/queue-tmp")"
+# A backgrounded child spawned during cargo check (such as sccache's daemon)
+# must not inherit the flock FD and keep the lock held after queue-pr.sh exits,
+# while queue-pr.sh itself still holds the lock during cargo check.
+if command -v flock >/dev/null; then
+  lock_key="$(printf '%s' "$(cd "$merge_repo" && pwd -P)" | sha256sum | cut -c1-16)"
+  lock_file="$work/xdg/codewire-queue-pr/$lock_key.lock"
+  bg_pid_file="$work/cargo-bg.pid"
+  rm -f "$MERGE_TEST_ARGS" "$bg_pid_file"
+  FAKE_CARGO_LOCK_CHECK="$lock_file" FAKE_CARGO_BG_PID_FILE="$bg_pid_file" \
+    rust_queue 44 'feat: a demo crate' >"$work/queue-rust-bg.out" 2>&1 || {
+      [[ -f "$bg_pid_file" ]] && kill "$(cat "$bg_pid_file")" 2>/dev/null || true
+      fail "queue-pr.sh failed with backgrounded child during cargo check: $(cat "$work/queue-rust-bg.out")"
+    }
+  bg_pid="$(cat "$bg_pid_file")"
+  if ! kill -0 "$bg_pid" 2>/dev/null; then
+    fail 'backgrounded child exited before flock check'
+  fi
+  if ! flock -n "$lock_file" true; then
+    kill "$bg_pid" 2>/dev/null || true
+    fail 'backgrounded child spawned during cargo check inherited FD 9 and held the lock after queue-pr.sh exited'
+  fi
+  kill "$bg_pid" 2>/dev/null || true
+fi
 # Shallow canonical checkouts (.git/shallow present) must still check out the
 # merge-tree commit created in $root without "fatal: unable to read tree", both
 # on a fresh cache entry and when self-healing a pre-existing cache dir lacking
@@ -1052,6 +1085,6 @@ rendered=Template(Path(sys.argv[1]).read_text()).substitute(
     PullRequestTitle='fix: safe title', PullRequestIndex='42')
 assert rendered == 'fix: safe title (#42)\n\nReviewed-on: #42\n', rendered
 PYTEST
-printf '[test-check-mirror-content] explicit merge metadata, the queue path and template: 14 cases passed\n'
+printf '[test-check-mirror-content] explicit merge metadata, the queue path and template: 15 cases passed\n'
 
 printf '[test-check-mirror-content] mirror content gate contract passed\n'

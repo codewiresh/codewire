@@ -165,23 +165,23 @@ fi
 # $root has .git/shallow, causing checkout of the merge-tree commit created in
 # $root to fail with "fatal: unable to read tree"). Also heals any existing
 # cached check_dir created before alternates were written explicitly.
-root_git_common="$(git -C "$root" rev-parse --git-common-dir)"
+root_git_common="$(git -C "$root" rev-parse --git-common-dir 9>&-)"
 [[ "$root_git_common" == /* ]] || root_git_common="$root/$root_git_common"
 root_objects="$(cd "$root_git_common/objects" && pwd -P)"
-[[ -d "$check_dir/.git" ]] || git init -q "$check_dir"
+[[ -d "$check_dir/.git" ]] || git init -q "$check_dir" 9>&-
 mkdir -p "$check_dir/.git/objects/info"
 if ! grep -qxF "$root_objects" "$check_dir/.git/objects/info/alternates" 2>/dev/null; then
   printf '%s\n' "$root_objects" >>"$check_dir/.git/objects/info/alternates"
 fi
-git -C "$check_dir" checkout -q -f --detach "$merge"
-git -C "$check_dir" clean -q -fdx
+git -C "$check_dir" checkout -q -f --detach "$merge" 9>&-
+git -C "$check_dir" clean -q -fdx 9>&-
 # Unreadable metadata stops here rather than checking nothing.
-if ! metadata="$(cd "$check_dir" && cargo metadata --locked --no-deps --format-version 1)"; then
+if ! metadata="$(cd "$check_dir" && cargo metadata --locked --no-deps --format-version 1 9>&-)"; then
   printf 'queue-pr.sh: cargo metadata failed on #%s merged with main\n' "$pr" >&2
   exit 1
 fi
 # A mapper that fails refuses too, rather than reading as "no package".
-if ! mapped="$(python3 "$here/scripts/dev/queue_pr_packages.py" "${changed[@]}" <<<"$metadata")"; then
+if ! mapped="$(python3 "$here/scripts/dev/queue_pr_packages.py" "${changed[@]}" <<<"$metadata" 9>&-)"; then
   printf 'queue-pr.sh: could not map #%s changed files to packages\n' "$pr" >&2
   exit 1
 fi
@@ -204,8 +204,10 @@ if [[ ${#packages[@]} -gt 0 ]]; then
   printf 'queue-pr.sh: compile-checking #%s merged with main: %s\n' "$pr" "${packages[*]}" >&2
   started="$(date +%s)"
   status=0
+  # Close the lock FD in the subshell so background daemons spawned by cargo
+  # (such as sccache) cannot inherit FD 9 and hold the lock after we exit.
   (cd "$check_dir" && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}" "${check[@]}" \
-    >"$cache/$key.log" 2>&1) || status=$?
+    >"$cache/$key.log" 2>&1) 9>&- || status=$?
   if [[ $status == 124 ]]; then
     # timeout's own status: the check ran out of time, which says nothing of the code.
     printf 'queue-pr.sh: the compile check of #%s timed out after %ss; nothing was queued, run it again\n' \
@@ -230,6 +232,7 @@ if [[ ${#packages[@]} -gt 0 ]]; then
   printf '%s\t%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$pr" "$(( $(date +%s) - started ))" "${waited:-0}" "${packages[*]}" \
     >>"$cache/times.tsv"
 fi
+exec 9>&-
 
 fj pr -R origin edit "$pr" title "$subject" >/dev/null
 fj pr -R origin edit "$pr" labels -a merge-queue >/dev/null
