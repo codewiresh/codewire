@@ -466,6 +466,7 @@ fn startup_runtime_cache_gc_fails_closed_when_inventory_or_manifests_fail() {
             has_log_fds: false,
             runtime_artifact_sha256: Some(adopted_bundle.sha256.clone()),
             image_disk_build_id: None,
+            tearing_down: false,
         }],
     };
     let report = run_startup_runtime_cache_gc(

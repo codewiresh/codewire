@@ -392,12 +392,17 @@ fn restore_snapshot_resumes_tearing_down_vm_and_coalesces_teardown_retry_without
 
     let mut client = HolderClient::connect(&sock_path).expect("connect");
 
-    // 1. Tearing-down VM must NOT appear as live in AdoptInventory.
+    // 1. Tearing-down VM must NOT appear as live in AdoptInventory, while
+    //    still being reported with `tearing_down: true` so the worker
+    //    quarantines its UID, preserves TC egress, and pins its runtime digest.
     let inv = client.adopt_inventory().expect("adopt_inventory");
     assert!(
-        inv.vms.is_empty(),
+        inv.vms.iter().all(|vm| vm.tearing_down),
         "tearing-down VM must not be offered for live adoption"
     );
+    assert_eq!(inv.vms.len(), 1);
+    assert_eq!(inv.vms[0].vm_id, "vm-mid-teardown");
+    assert!(inv.vms[0].tearing_down);
 
     // 2. VmStatus must report alive=true while teardown is still in flight.
     let status = client.vm_status("vm-mid-teardown").expect("vm_status");

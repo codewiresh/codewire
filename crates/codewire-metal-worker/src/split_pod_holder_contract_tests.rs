@@ -617,6 +617,7 @@ async fn contract_b_live_resize_on_claimed_holder_standby_routes_via_update_cgro
                 launcher_start_ticks: None,
                 ch_start_ticks: None,
                 runtime_dir_name: None,
+                net_egress_generation: None,
                 adopted_log_fds: None,
             })),
         );

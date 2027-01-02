@@ -269,6 +269,9 @@ pub(crate) struct ManagedVm {
     /// adoption re-registers `engine_root` for clean teardown and scrub
     /// exclusion.
     pub(crate) runtime_dir_name: Option<String>,
+    /// Monotonic generation token from [`NetworkEgressShaper`] fencing
+    /// deferred/async TC egress detaches for this VM instance.
+    pub(crate) net_egress_generation: Option<u64>,
     /// Active background tasks draining live supervisor log pipe FDs
     /// re-attached via `ReattachFds` (`SCM_RIGHTS`) so >64 KiB output never
     /// blocks the VMM on a full kernel pipe buffer.
@@ -330,7 +333,7 @@ pub(crate) struct ProvisioningGuard<M: std::borrow::Borrow<MetalVmManager>> {
     pub(crate) netns: Option<NetnsHandle>,
     pub(crate) uffd_session: Option<Arc<ActiveUffdSession>>,
     pub(crate) tap_attached: bool,
-    pub(crate) net_egress_attached: bool,
+    pub(crate) net_egress_generation: Option<u64>,
     pub(crate) dm_thin_vm_id: Option<String>,
     pub(crate) volumes_attached: bool,
     pub(crate) launched_vmm: Option<VmmHandle>,
@@ -352,7 +355,7 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
             netns: None,
             uffd_session: None,
             tap_attached: false,
-            net_egress_attached: false,
+            net_egress_generation: None,
             dm_thin_vm_id: None,
             volumes_attached: false,
             launched_vmm: None,
@@ -445,8 +448,20 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
         self.launched_vmm = None;
         self.holder_vm_id = None;
         self.cgroup = None;
-        let teardown_clean = holder_teardown_ok && vmm_destroy_ok && cgroup_destroyed;
+        let vmm_confirmed = holder_teardown_ok && vmm_destroy_ok;
+        let teardown_clean = vmm_confirmed && cgroup_destroyed;
         let manager = self.manager.borrow();
+        if let Some(egress_gen) = self.net_egress_generation.take() {
+            if vmm_confirmed {
+                manager
+                    .net_egress
+                    .detach_vm_generation(&self.vm_id, egress_gen);
+            } else {
+                manager
+                    .net_egress
+                    .begin_vm_teardown(&self.vm_id, egress_gen);
+            }
+        }
         let volumes =
             std::mem::take(&mut self.volumes_attached).then_some(manager.volumes.as_ref());
         let uid_slot = self.uid_slot.take();
@@ -475,7 +490,7 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
         self.netns = None;
         self.uffd_session = None;
         self.tap_attached = false;
-        self.net_egress_attached = false;
+        self.net_egress_generation = None;
         self.dm_thin_vm_id = None;
         self.volumes_attached = false;
         self.launched_vmm = None;
@@ -612,6 +627,11 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                 let vmm = Arc::clone(&manager.vmm);
                 let volumes = std::mem::take(&mut self.volumes_attached)
                     .then(|| Arc::clone(&manager.volumes));
+                let net_egress = Arc::clone(&manager.net_egress);
+                let net_egress_gen = self.net_egress_generation.take();
+                if let Some(egress_gen) = net_egress_gen {
+                    net_egress.begin_vm_teardown(&self.vm_id, egress_gen);
+                }
                 let cgroups = Arc::clone(&manager.cgroups);
                 let uid_pool = Arc::clone(&manager.uid_pool);
                 let cgroup = self.cgroup.take();
@@ -675,7 +695,11 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                     } else {
                         true
                     };
-                    let teardown_clean = holder_teardown_ok && vmm_destroy_ok && cgroup_destroyed;
+                    let vmm_confirmed = holder_teardown_ok && vmm_destroy_ok;
+                    if vmm_confirmed && let Some(egress_gen) = net_egress_gen {
+                        net_egress.detach_vm_generation(&vm_id, egress_gen);
+                    }
+                    let teardown_clean = vmm_confirmed && cgroup_destroyed;
                     finalize_rollback_isolation_resources(
                         &vm_id,
                         teardown_clean,
@@ -714,6 +738,11 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                     let vmm = Arc::clone(&manager.vmm);
                     let volumes = std::mem::take(&mut self.volumes_attached)
                         .then(|| Arc::clone(&manager.volumes));
+                    let net_egress = Arc::clone(&manager.net_egress);
+                    let net_egress_gen = self.net_egress_generation.take();
+                    if let Some(egress_gen) = net_egress_gen {
+                        net_egress.begin_vm_teardown(&self.vm_id, egress_gen);
+                    }
                     let cgroups = Arc::clone(&manager.cgroups);
                     let uid_pool = Arc::clone(&manager.uid_pool);
                     let cgroup = self.cgroup.take();
@@ -753,6 +782,9 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
                         } else {
                             true
                         };
+                        if teardowns_confirmed && let Some(egress_gen) = net_egress_gen {
+                            net_egress.detach_vm_generation(&vm_id, egress_gen);
+                        }
                         let teardown_clean = teardowns_confirmed && cgroup_destroyed;
                         finalize_rollback_isolation_resources(
                             &vm_id,
@@ -785,8 +817,16 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
         if self.tap_attached {
             manager.tap_ebpf.detach_vm(&self.vm_id);
         }
-        if self.net_egress_attached {
-            manager.net_egress.detach_vm(&self.vm_id);
+        if let Some(egress_gen) = self.net_egress_generation.take() {
+            if sync_vmm_teardown_confirmed {
+                manager
+                    .net_egress
+                    .detach_vm_generation(&self.vm_id, egress_gen);
+            } else {
+                manager
+                    .net_egress
+                    .begin_vm_teardown(&self.vm_id, egress_gen);
+            }
         }
         if let Some(dm_vm_id) = self.dm_thin_vm_id.take()
             && let Some(pool) = &manager.dm_thin
@@ -858,6 +898,7 @@ pub(crate) struct PreparedVmLaunch {
     pub(crate) dedicated_cpu: bool,
     pub(crate) confidential: Option<ConfidentialVmmSpec>,
     pub(crate) direct_udp_lease: Option<crate::direct_udp::DirectUdpLease>,
+    pub(crate) net_egress_generation: u64,
 }
 
 /// High-concurrency sharded VM manager for a single bare-metal Talos node.
@@ -3175,8 +3216,10 @@ impl MetalVmManager {
             virtual_ip,
         )?;
         guard.tap_attached = true;
-        self.net_egress.attach_vm(&req.vm_id, effective_resources)?;
-        guard.net_egress_attached = true;
+        let (_, net_egress_generation) = self
+            .net_egress
+            .attach_vm_with_generation(&req.vm_id, effective_resources)?;
+        guard.net_egress_generation = Some(net_egress_generation);
 
         let migration_epoch = req.migration_epoch.unwrap_or(INITIAL_MIGRATION_EPOCH);
         if let Some(fenced_epoch) = self.fenced_epoch_for(&req.vm_id)
@@ -3273,6 +3316,7 @@ impl MetalVmManager {
                 dedicated_cpu: req.dedicated_cpu,
                 confidential: confidential_vmm,
                 direct_udp_lease,
+                net_egress_generation,
             },
             guard,
         ))
@@ -4469,6 +4513,10 @@ impl MetalVmManager {
         let is_confidential = managed.record.confidential || managed.confidential.is_some();
         let holder_owned = managed.holder_vm_token.is_some();
         let holder_teardown_id = managed.effective_holder_vm_id().to_owned();
+        let net_egress_generation = managed.net_egress_generation;
+        if let Some(egress_gen) = net_egress_generation {
+            self.net_egress.begin_vm_teardown(vm_id, egress_gen);
+        }
         self.disarm_vm_in_memory(vm_id, &mut managed);
         managed.credentials.wipe();
         let vmm_destroyed = if let Some(handle) = managed.vmm.take() {
@@ -4518,7 +4566,9 @@ impl MetalVmManager {
         // unpoliced egress window and Cloud Hypervisor has released its
         // `lock_granularity=full` file lock (#8109).
         if vmm_destroyed {
-            self.net_egress.detach_vm(vm_id);
+            if let Some(egress_gen) = net_egress_generation {
+                self.net_egress.detach_vm_generation(vm_id, egress_gen);
+            }
             self.volumes.detach_all_for_vm(vm_id);
         } else {
             tracing::error!(
@@ -4563,9 +4613,6 @@ impl MetalVmManager {
         })
         .await
         .unwrap_or(false);
-        if !vmm_destroyed && cgroup_destroyed {
-            self.net_egress.detach_vm(vm_id);
-        }
         self.release_destroyed_vm_accounting(
             vm_id,
             managed.uid_slot,
@@ -4608,6 +4655,10 @@ impl MetalVmManager {
         };
         let is_confidential = managed.record.confidential || managed.confidential.is_some();
         let has_attached_volumes = self.volumes.has_attached_volumes_for_vm(vm_id);
+        let net_egress_generation = managed.net_egress_generation;
+        if let Some(egress_gen) = net_egress_generation {
+            self.net_egress.begin_vm_teardown(vm_id, egress_gen);
+        }
         self.disarm_vm_in_memory(vm_id, &mut managed);
         managed.credentials.wipe();
         let uid_slot = managed.uid_slot;
@@ -4635,7 +4686,9 @@ impl MetalVmManager {
                 true
             };
             if vmm_destroyed {
-                self.net_egress.detach_vm(vm_id);
+                if let Some(egress_gen) = net_egress_generation {
+                    self.net_egress.detach_vm_generation(vm_id, egress_gen);
+                }
                 self.volumes.detach_all_for_vm(vm_id);
             } else {
                 tracing::error!(
@@ -4673,9 +4726,6 @@ impl MetalVmManager {
             })
             .await
             .unwrap_or(false);
-            if !vmm_destroyed && cgroup_destroyed {
-                self.net_egress.detach_vm(vm_id);
-            }
             self.release_destroyed_vm_accounting(
                 vm_id,
                 uid_slot,
@@ -4704,7 +4754,9 @@ impl MetalVmManager {
                 vmm_destroyed = false;
             }
             if vmm_destroyed {
-                self.net_egress.detach_vm(vm_id);
+                if let Some(egress_gen) = net_egress_generation {
+                    self.net_egress.detach_vm_generation(vm_id, egress_gen);
+                }
                 self.volumes.detach_all_for_vm(vm_id);
             } else {
                 tracing::error!(
@@ -4729,8 +4781,10 @@ impl MetalVmManager {
                     );
                     vmm_destroyed = false;
                 }
-                if vmm_destroyed {
-                    manager.net_egress.detach_vm(&vm_id_owned);
+                if vmm_destroyed && let Some(egress_gen) = net_egress_generation {
+                    manager
+                        .net_egress
+                        .detach_vm_generation(&vm_id_owned, egress_gen);
                 }
             }
             let cgroups = Arc::clone(&manager.cgroups);
@@ -4769,9 +4823,6 @@ impl MetalVmManager {
             })
             .await
             .unwrap_or(false);
-            if !vmm_destroyed && cgroup_destroyed {
-                manager.net_egress.detach_vm(&vm_id_owned);
-            }
             // Release/quarantine UID slot and compute capacity ONLY after
             // VMM and cgroup teardown finish so no surviving process or
             // leftover engine_root can collide with a future tenant's UID.

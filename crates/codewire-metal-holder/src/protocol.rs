@@ -536,6 +536,12 @@ pub struct AdoptedVmEntry {
     pub runtime_artifact_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_disk_build_id: Option<String>,
+    /// True when the VM is currently tearing down (`pending_teardowns` or
+    /// `finalizing_teardowns`) so the worker must NOT adopt it as live, while
+    /// keeping its UID quarantined, its TC egress filter intact, and its
+    /// `runtime_artifact_sha256` pinned until teardown completes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tearing_down: bool,
 }
 
 /// Reply returned by `AdoptInventory`.

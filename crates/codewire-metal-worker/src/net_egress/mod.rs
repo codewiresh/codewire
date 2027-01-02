@@ -23,12 +23,14 @@
 //!   Prometheus telemetry registered into `MetalVmManager::render_metrics`.
 
 pub(crate) mod linux;
+mod metrics;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use prometheus::{Encoder as _, IntCounterVec, IntGauge, Opts, Registry, TextEncoder};
 use serde::{Deserialize, Serialize};
+
+pub use metrics::NetworkEgressMetrics;
 
 use crate::error::WorkerError;
 use crate::types::VmResources;
@@ -672,100 +674,12 @@ impl TcQdiscBackend for InMemoryTcBackend {
     }
 }
 
-/// Prometheus metrics for per-VM TC network egress shaping.
-#[derive(Debug)]
-pub struct NetworkEgressMetrics {
-    registry: Registry,
-    shaped_vms: IntGauge,
-    kernel_qdiscs: IntGauge,
-    allocated_mbps: IntGauge,
-    operations_total: IntCounterVec,
-}
-
-impl NetworkEgressMetrics {
-    pub fn new() -> Result<Self, WorkerError> {
-        let registry = Registry::new();
-        let shaped_vms = IntGauge::new(
-            NET_EGRESS_SHAPED_VMS_METRIC,
-            "Active VMs with per-VM network egress shaping policies tracked on this worker.",
-        )
-        .map_err(|err| WorkerError::Netns(format!("create net egress shaped_vms metric: {err}")))?;
-        let kernel_qdiscs = IntGauge::new(
-            NET_EGRESS_KERNEL_QDISCS_METRIC,
-            "Active VMs with live kernel TC tbf+fq_codel egress qdiscs installed on TAP interfaces.",
-        )
-        .map_err(|err| {
-            WorkerError::Netns(format!("create net egress kernel_qdiscs metric: {err}"))
-        })?;
-        let allocated_mbps = IntGauge::new(
-            NET_EGRESS_ALLOCATED_MBPS_METRIC,
-            "Sum of active per-VM network egress rate caps (Mbps) on this worker.",
-        )
-        .map_err(|err| {
-            WorkerError::Netns(format!("create net egress allocated_mbps metric: {err}"))
-        })?;
-        let operations_total = IntCounterVec::new(
-            Opts::new(
-                NET_EGRESS_OPERATIONS_METRIC,
-                "Total per-VM network egress TC shaping operations by op and result.",
-            ),
-            &["op", "result"],
-        )
-        .map_err(|err| WorkerError::Netns(format!("create net egress operations metric: {err}")))?;
-
-        registry
-            .register(Box::new(shaped_vms.clone()))
-            .map_err(|err| WorkerError::Netns(format!("register shaped_vms metric: {err}")))?;
-        registry
-            .register(Box::new(kernel_qdiscs.clone()))
-            .map_err(|err| WorkerError::Netns(format!("register kernel_qdiscs metric: {err}")))?;
-        registry
-            .register(Box::new(allocated_mbps.clone()))
-            .map_err(|err| WorkerError::Netns(format!("register allocated_mbps metric: {err}")))?;
-        registry
-            .register(Box::new(operations_total.clone()))
-            .map_err(|err| {
-                WorkerError::Netns(format!("register operations_total metric: {err}"))
-            })?;
-
-        Ok(Self {
-            registry,
-            shaped_vms,
-            kernel_qdiscs,
-            allocated_mbps,
-            operations_total,
-        })
-    }
-
-    pub fn record_op(&self, op: &'static str, ok: bool) {
-        let result = if ok { "ok" } else { "error" };
-        self.operations_total.with_label_values(&[op, result]).inc();
-    }
-
-    pub fn set_gauges(&self, shaped_vms: usize, kernel_qdiscs: usize, allocated_mbps: u64) {
-        self.shaped_vms
-            .set(i64::try_from(shaped_vms).unwrap_or(i64::MAX));
-        self.kernel_qdiscs
-            .set(i64::try_from(kernel_qdiscs).unwrap_or(i64::MAX));
-        self.allocated_mbps
-            .set(i64::try_from(allocated_mbps).unwrap_or(i64::MAX));
-    }
-
-    pub fn render_prometheus(&self) -> Result<String, WorkerError> {
-        let encoder = TextEncoder::new();
-        let metric_families = self.registry.gather();
-        let mut buf = Vec::new();
-        encoder
-            .encode(&metric_families, &mut buf)
-            .map_err(|err| WorkerError::Netns(format!("encode net egress metrics: {err}")))?;
-        String::from_utf8(buf)
-            .map_err(|err| WorkerError::Netns(format!("utf8 net egress metrics: {err}")))
-    }
-}
-
 /// Active per-VM egress shaping state tracked by [`NetworkEgressShaper`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttachedVmEgress {
+    /// Monotonic attachment generation fencing async teardowns so a stale
+    /// teardown can never detach a newly recreated same-`vm_id` VM's filter.
+    pub generation: u64,
     pub shaping: EffectiveEgressShaping,
     pub ifindex: Option<u32>,
     /// When `Some(uid)`, shaping is installed as a per-VM `cls_bpf` + `police`
@@ -776,10 +690,20 @@ pub struct AttachedVmEgress {
     pub kernel_attached: bool,
 }
 
+/// Kernel TC filter retained across async VMM teardown until VMM exit confirms.
+struct PendingEgressTeardown {
+    vm_id: String,
+    ifindex: Option<u32>,
+    owner_uid: Option<u32>,
+    kernel_attached: bool,
+}
+
 /// Lock-protected per-VM shaping map with O(1) incremental metric totals.
 #[derive(Default)]
 struct AttachedState {
+    next_generation: u64,
     vms: HashMap<String, AttachedVmEgress>,
+    pending_teardowns: HashMap<u64, PendingEgressTeardown>,
     kernel_qdiscs: usize,
     allocated_mbps: u64,
 }
@@ -852,13 +776,28 @@ impl NetworkEgressShaper {
         vm_id: &str,
         resources: VmResources,
     ) -> Result<EffectiveEgressShaping, WorkerError> {
+        self.attach_vm_with_generation(vm_id, resources)
+            .map(|(shaping, _)| shaping)
+    }
+
+    /// Compute and register the tier-scaled egress shaping policy for `vm_id`,
+    /// returning both the effective shaping parameters and a monotonic
+    /// generation token that fences subsequent teardowns.
+    pub fn attach_vm_with_generation(
+        &self,
+        vm_id: &str,
+        resources: VmResources,
+    ) -> Result<(EffectiveEgressShaping, u64), WorkerError> {
         resources.validate().map_err(WorkerError::InvalidRequest)?;
         let shaping = self.config.limits.tier_scaled(resources);
-        let stale_target = {
+        let (generation, stale_target) = {
             let mut guard = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
+            let generation = guard.next_generation.wrapping_add(1).max(1);
+            guard.next_generation = generation;
             let stale = if let Some(prev) = guard.vms.insert(
                 vm_id.to_owned(),
                 AttachedVmEgress {
+                    generation,
                     shaping,
                     ifindex: None,
                     owner_uid: None,
@@ -878,7 +817,7 @@ impl NetworkEgressShaper {
             guard.allocated_mbps = guard.allocated_mbps.saturating_add(shaping.rate_mbps);
             self.metrics
                 .set_gauges(guard.vms.len(), guard.kernel_qdiscs, guard.allocated_mbps);
-            stale
+            (generation, stale)
         };
         if let Some((old_ifindex, old_owner_uid)) = stale_target {
             let remove_res = match old_owner_uid {
@@ -898,13 +837,14 @@ impl NetworkEgressShaper {
         self.metrics.record_op("attach", true);
         tracing::debug!(
             vm_id = %vm_id,
+            generation,
             vcpus = resources.vcpus,
             rate_mbps = shaping.rate_mbps,
             burst_bytes = shaping.burst_bytes,
             limit_bytes = shaping.limit_bytes,
             "registered per-VM network egress shaping policy"
         );
-        Ok(shaping)
+        Ok((shaping, generation))
     }
 
     /// Install the VM's `clsact` + `matchall` + `act_police` filter onto
@@ -934,12 +874,12 @@ impl NetworkEgressShaper {
         ifindex: u32,
         owner_uid: Option<u32>,
     ) -> Result<(), WorkerError> {
-        let shaping = {
+        let (shaping, expected_gen) = {
             let guard = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
             guard
                 .vms
                 .get(vm_id)
-                .map(|entry| entry.shaping)
+                .map(|entry| (entry.shaping, entry.generation))
                 .ok_or_else(|| {
                     WorkerError::NotFound(format!(
                         "no network egress policy attached for VM {vm_id}"
@@ -955,7 +895,11 @@ impl NetworkEgressShaper {
         match install_res {
             Ok(()) => {
                 let mut guard = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(entry) = guard.vms.get_mut(vm_id) {
+                if let Some(entry) = guard
+                    .vms
+                    .get_mut(vm_id)
+                    .filter(|e| e.generation == expected_gen)
+                {
                     let was_attached = entry.kernel_attached;
                     entry.ifindex = Some(ifindex);
                     entry.owner_uid = owner_uid;
@@ -1045,12 +989,12 @@ impl NetworkEgressShaper {
         ifname: &str,
         owner_uid: u32,
     ) -> Result<(), WorkerError> {
-        let shaping = {
+        let (shaping, expected_gen) = {
             let guard = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
             guard
                 .vms
                 .get(vm_id)
-                .map(|entry| entry.shaping)
+                .map(|entry| (entry.shaping, entry.generation))
                 .ok_or_else(|| {
                     WorkerError::NotFound(format!(
                         "no network egress policy attached for VM {vm_id}"
@@ -1065,7 +1009,11 @@ impl NetworkEgressShaper {
         {
             Ok(ifindex) => {
                 let mut guard = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(entry) = guard.vms.get_mut(vm_id) {
+                if let Some(entry) = guard
+                    .vms
+                    .get_mut(vm_id)
+                    .filter(|e| e.generation == expected_gen)
+                {
                     let was_attached = entry.kernel_attached;
                     entry.ifindex = Some(ifindex);
                     entry.owner_uid = Some(owner_uid);
@@ -1169,7 +1117,7 @@ impl NetworkEgressShaper {
     ) -> Result<EffectiveEgressShaping, WorkerError> {
         resources.validate().map_err(WorkerError::InvalidRequest)?;
         let next_shaping = self.config.limits.tier_scaled(resources);
-        let kernel_target = {
+        let (expected_gen, kernel_target) = {
             let guard = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
             let entry = guard.vms.get(vm_id).ok_or_else(|| {
                 WorkerError::NotFound(format!("no network egress policy attached for VM {vm_id}"))
@@ -1177,10 +1125,13 @@ impl NetworkEgressShaper {
             if entry.shaping == next_shaping {
                 return Ok(next_shaping);
             }
-            entry
-                .kernel_attached
-                .then_some(entry.ifindex.map(|idx| (idx, entry.owner_uid)))
-                .flatten()
+            (
+                entry.generation,
+                entry
+                    .kernel_attached
+                    .then_some(entry.ifindex.map(|idx| (idx, entry.owner_uid)))
+                    .flatten(),
+            )
         };
 
         let mut install_succeeded = false;
@@ -1220,7 +1171,11 @@ impl NetworkEgressShaper {
 
         let (not_found, stale_cleanup) = {
             let mut guard = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = guard.vms.get_mut(vm_id) {
+            if let Some(entry) = guard
+                .vms
+                .get_mut(vm_id)
+                .filter(|e| e.generation == expected_gen)
+            {
                 let prev_rate = entry.shaping.rate_mbps;
                 entry.shaping = next_shaping;
                 let stale = if install_succeeded {
@@ -1330,6 +1285,86 @@ impl NetworkEgressShaper {
         }
     }
 
+    /// Move `vm_id`'s egress attachment for `generation` into pending teardown
+    /// without removing its kernel TC filter yet, so a concurrent recreate of
+    /// the same `vm_id` neither strips the dying VM's filter early nor collides
+    /// with the dying VM's deferred [`Self::detach_vm_generation`].
+    pub fn begin_vm_teardown(&self, vm_id: &str, generation: u64) -> bool {
+        let mut guard = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard
+            .vms
+            .get(vm_id)
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            return false;
+        }
+        let Some(entry) = guard.vms.remove(vm_id) else {
+            return false;
+        };
+        guard.allocated_mbps = guard.allocated_mbps.saturating_sub(entry.shaping.rate_mbps);
+        guard.pending_teardowns.insert(
+            generation,
+            PendingEgressTeardown {
+                vm_id: vm_id.to_owned(),
+                ifindex: entry.ifindex,
+                owner_uid: entry.owner_uid,
+                kernel_attached: entry.kernel_attached,
+            },
+        );
+        self.metrics
+            .set_gauges(guard.vms.len(), guard.kernel_qdiscs, guard.allocated_mbps);
+        true
+    }
+
+    /// Detach `vm_id` only if its attachment (active or pending teardown)
+    /// matches `generation`, removing its kernel TC egress filter best-effort.
+    /// Returns `true` when the matching generation was detached, or `false` if
+    /// `generation` is stale so a recreated same-`vm_id` VM stays untouched.
+    pub fn detach_vm_generation(&self, vm_id: &str, generation: u64) -> bool {
+        let target = {
+            let mut guard = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
+            let pending = guard
+                .pending_teardowns
+                .get(&generation)
+                .is_some_and(|p| p.vm_id == vm_id)
+                .then(|| guard.pending_teardowns.remove(&generation))
+                .flatten();
+            if let Some(prev) = pending {
+                if prev.kernel_attached {
+                    guard.kernel_qdiscs = guard.kernel_qdiscs.saturating_sub(1);
+                }
+                self.metrics
+                    .set_gauges(guard.vms.len(), guard.kernel_qdiscs, guard.allocated_mbps);
+                Some((prev.kernel_attached, prev.ifindex, prev.owner_uid))
+            } else if guard
+                .vms
+                .get(vm_id)
+                .is_some_and(|entry| entry.generation == generation)
+            {
+                guard.vms.remove(vm_id).map(|prev| {
+                    guard.allocated_mbps =
+                        guard.allocated_mbps.saturating_sub(prev.shaping.rate_mbps);
+                    if prev.kernel_attached {
+                        guard.kernel_qdiscs = guard.kernel_qdiscs.saturating_sub(1);
+                    }
+                    self.metrics.set_gauges(
+                        guard.vms.len(),
+                        guard.kernel_qdiscs,
+                        guard.allocated_mbps,
+                    );
+                    (prev.kernel_attached, prev.ifindex, prev.owner_uid)
+                })
+            } else {
+                None
+            }
+        };
+        let Some((kernel_attached, ifindex, owner_uid)) = target else {
+            return false;
+        };
+        self.remove_kernel_target(vm_id, kernel_attached, ifindex, owner_uid);
+        true
+    }
+
     /// Detach `vm_id`, removing its kernel TC egress filter (best-effort) if
     /// attached.
     pub fn detach_vm(&self, vm_id: &str) {
@@ -1349,10 +1384,18 @@ impl NetworkEgressShaper {
         let Some(entry) = removed else {
             return;
         };
-        if entry.kernel_attached
-            && let Some(ifindex) = entry.ifindex
-        {
-            let remove_res = match entry.owner_uid {
+        self.remove_kernel_target(vm_id, entry.kernel_attached, entry.ifindex, entry.owner_uid);
+    }
+
+    fn remove_kernel_target(
+        &self,
+        vm_id: &str,
+        kernel_attached: bool,
+        ifindex: Option<u32>,
+        owner_uid: Option<u32>,
+    ) {
+        if kernel_attached && let Some(ifindex) = ifindex {
+            let remove_res = match owner_uid {
                 Some(uid) => self.backend.remove_host_egress_uid(ifindex, uid),
                 None => self.backend.remove_qdisc(ifindex),
             };
@@ -1363,7 +1406,7 @@ impl NetworkEgressShaper {
                     tracing::warn!(
                         vm_id = %vm_id,
                         ifindex,
-                        owner_uid = ?entry.owner_uid,
+                        owner_uid = ?owner_uid,
                         error = %err,
                         "best-effort removal of per-VM TC egress filter failed"
                     );
@@ -1382,6 +1425,11 @@ impl NetworkEgressShaper {
             .vms
             .get(vm_id)
             .cloned()
+    }
+
+    /// Return the active egress attachment generation for `vm_id`, if attached.
+    pub fn generation_for(&self, vm_id: &str) -> Option<u64> {
+        self.attached_for(vm_id).map(|entry| entry.generation)
     }
 }
 

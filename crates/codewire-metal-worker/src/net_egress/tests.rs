@@ -2100,6 +2100,7 @@ mod mock_holder_egress_tests {
                     has_log_fds: false,
                     runtime_artifact_sha256: None,
                     image_disk_build_id: None,
+                    tearing_down: false,
                 },
                 AdoptedVmEntry {
                     vm_id: "vm-orphan-tc".to_owned(),
@@ -2118,6 +2119,7 @@ mod mock_holder_egress_tests {
                     has_log_fds: false,
                     runtime_artifact_sha256: None,
                     image_disk_build_id: None,
+                    tearing_down: false,
                 },
             ],
             fail_set_egress_for_ifname: None,
@@ -2296,6 +2298,7 @@ mod mock_holder_egress_tests {
                 has_log_fds: false,
                 runtime_artifact_sha256: None,
                 image_disk_build_id: None,
+                tearing_down: false,
             }],
             fail_set_egress_for_ifname: None,
             fail_all_set_egress: true,

@@ -457,6 +457,10 @@ impl MetalVmManager {
 
                 let holder_owned = managed.holder_vm_token.is_some();
                 let holder_teardown_id = managed.effective_holder_vm_id().to_owned();
+                let net_egress_generation = managed.net_egress_generation;
+                if let Some(egress_gen) = net_egress_generation {
+                    net_egress.begin_vm_teardown(&vm_id, egress_gen);
+                }
                 if let Some(proxy) = managed.api_proxy.take() {
                     proxy.shutdown();
                 }
@@ -472,7 +476,6 @@ impl MetalVmManager {
                     task.abort();
                 }
                 tap_ebpf.detach_vm(&vm_id);
-                net_egress.detach_vm(&vm_id);
                 if let Err(err) = control_manifests.remove(&vm_id) {
                     tracing::warn!(
                         vm_id = %vm_id,
@@ -506,7 +509,12 @@ impl MetalVmManager {
                 } else {
                     true
                 };
-                volumes.detach_all_for_vm(&vm_id);
+                if backend_ok && holder_ok {
+                    if let Some(egress_gen) = net_egress_generation {
+                        net_egress.detach_vm_generation(&vm_id, egress_gen);
+                    }
+                    volumes.detach_all_for_vm(&vm_id);
+                }
 
                 let uid_slot = managed.uid_slot;
                 let phase = managed.record.phase;

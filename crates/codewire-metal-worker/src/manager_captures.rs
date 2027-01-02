@@ -1424,6 +1424,7 @@ impl MetalVmManager {
             dedicated_cpu,
             confidential,
             direct_udp_lease,
+            net_egress_generation,
         } = prepared;
         let vm_id = record.vm_id.clone();
         let is_capture_restore = matches!(launch_mode, LaunchMode::CaptureRestore { .. });
@@ -1739,6 +1740,7 @@ impl MetalVmManager {
                     .and_then(|name| name.to_str())
                     .map(ToOwned::to_owned)
             }),
+            net_egress_generation: Some(net_egress_generation),
             #[cfg(target_os = "linux")]
             adopted_log_fds: None,
         };

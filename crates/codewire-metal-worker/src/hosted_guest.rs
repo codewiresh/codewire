@@ -5501,6 +5501,7 @@ impl HostedGuestVmmBackend {
                     let live_holder_vms: std::collections::HashSet<(String, String)> = inventory
                         .vms
                         .into_iter()
+                        .filter(|vm| !vm.tearing_down)
                         .map(|vm| (vm.vm_id, vm.holder_vm_token))
                         .collect();
                     let dead_holder_vms: std::collections::HashSet<(String, String)> =

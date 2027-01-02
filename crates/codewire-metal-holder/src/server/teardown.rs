@@ -18,8 +18,8 @@ use crate::error::HolderError;
 use crate::init_protocol::PersistedVmRecord;
 use crate::procfs;
 use crate::protocol::{
-    DEFAULT_TEARDOWN_GRACE_MS, HolderResponse, MAX_TEARDOWN_GRACE_MS, TeardownVmResponse,
-    VmStatusResponse,
+    AdoptedVmEntry, DEFAULT_TEARDOWN_GRACE_MS, HolderResponse, MAX_TEARDOWN_GRACE_MS,
+    TeardownVmResponse, VmStatusResponse,
 };
 
 use super::linux::{
@@ -68,6 +68,74 @@ impl HeldVm {
 }
 
 impl HolderServer {
+    /// Return `AdoptInventory` entries for VMs with in-flight teardowns
+    /// (`pending_teardowns` and `finalizing_teardowns`), marked
+    /// `tearing_down: true` so a restarted worker never adopts them as live
+    /// while still quarantining their UIDs, preserving their TC egress
+    /// filters, and pinning their runtime-cache digests until teardown finishes.
+    pub(super) fn adopt_inventory_teardown_entries(&self) -> Vec<AdoptedVmEntry> {
+        let mut out =
+            Vec::with_capacity(self.pending_teardowns.len() + self.finalizing_teardowns.len());
+        for pending in self.pending_teardowns.values() {
+            let live_launcher = pending
+                .launcher
+                .as_ref()
+                .filter(|l| procfs::is_proc_alive_with_start_ticks(l.pid, l.start_ticks));
+            let (ch_pid, ch_start_ticks) =
+                match live_launcher.and_then(|l| procfs::find_first_child(l.pid)) {
+                    Some((pid, ticks)) => (Some(pid), Some(ticks)),
+                    None => (None, None),
+                };
+            out.push(AdoptedVmEntry {
+                vm_id: pending.persisted.vm_id.clone(),
+                holder_vm_token: pending.persisted.holder_vm_token.clone(),
+                role: pending.persisted.role,
+                supervisor_pid: pending.supervisor.pid,
+                supervisor_start_ticks: pending.supervisor.start_ticks,
+                launcher_pid: pending.launcher.as_ref().map(|p| p.pid),
+                launcher_start_ticks: pending.launcher.as_ref().map(|p| p.start_ticks),
+                ch_pid,
+                ch_start_ticks,
+                uid: pending
+                    .persisted
+                    .uid
+                    .or_else(|| procfs::read_proc_uid(pending.supervisor.pid)),
+                cgroup_path: pending.cgroup_path.clone(),
+                direct_udp_port: pending.persisted.direct_udp_port,
+                has_vsock_api_fd: false,
+                has_log_fds: false,
+                runtime_artifact_sha256: pending.persisted.runtime_artifact_sha256.clone(),
+                image_disk_build_id: pending.persisted.image_disk_build_id.clone(),
+                tearing_down: true,
+            });
+        }
+        for fin in self.finalizing_teardowns.values() {
+            out.push(AdoptedVmEntry {
+                vm_id: fin.persisted.vm_id.clone(),
+                holder_vm_token: fin.persisted.holder_vm_token.clone(),
+                role: fin.persisted.role,
+                supervisor_pid: fin.persisted.supervisor_pid,
+                supervisor_start_ticks: fin.persisted.supervisor_start_ticks,
+                launcher_pid: fin.persisted.launcher_pid,
+                launcher_start_ticks: fin.persisted.launcher_start_ticks,
+                ch_pid: None,
+                ch_start_ticks: None,
+                uid: fin
+                    .persisted
+                    .uid
+                    .or_else(|| procfs::read_proc_uid(fin.persisted.supervisor_pid)),
+                cgroup_path: fin.persisted.cgroup_path.clone(),
+                direct_udp_port: fin.persisted.direct_udp_port,
+                has_vsock_api_fd: false,
+                has_log_fds: false,
+                runtime_artifact_sha256: fin.persisted.runtime_artifact_sha256.clone(),
+                image_disk_build_id: fin.persisted.image_disk_build_id.clone(),
+                tearing_down: true,
+            });
+        }
+        out
+    }
+
     pub(super) fn vm_status_for_teardown(&self, vm_id: &str) -> Option<VmStatusResponse> {
         if let Some(pending) = self.pending_teardowns.get(vm_id) {
             let supervisor_alive = procfs::is_proc_alive_with_start_ticks(

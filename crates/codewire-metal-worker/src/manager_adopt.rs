@@ -60,6 +60,9 @@ pub struct AdoptionReport {
     pub skipped_manifests: Vec<(String, String)>,
     /// Workload VMs present in `cw-metal-holder` with no matching control manifest.
     pub orphan_holder_vms: Vec<String>,
+    /// Holder VMs currently mid-teardown (`tearing_down: true`) whose UIDs were
+    /// quarantined and whose TC egress cleanup was deferred until teardown completes.
+    pub tearing_down_holder_vms: Vec<String>,
 }
 
 impl MetalVmManager {
@@ -92,12 +95,17 @@ impl MetalVmManager {
         let inventory = holder.adopt_inventory_async().await?;
         let mut workload_inventory: HashMap<String, AdoptedVmEntry> = HashMap::new();
         let mut standby_inventory: HashMap<String, AdoptedVmEntry> = HashMap::new();
+        let mut tearing_down_inventory: HashMap<String, AdoptedVmEntry> = HashMap::new();
         let mut live_holder_uids: HashSet<u32> = HashSet::new();
         for entry in inventory.vms {
             if let Some(uid) = entry.uid
                 && uid > 0
             {
                 live_holder_uids.insert(uid);
+            }
+            if entry.tearing_down {
+                tearing_down_inventory.insert(entry.vm_id.clone(), entry);
+                continue;
             }
             match entry.role {
                 VmRole::Workload => {
@@ -131,6 +139,43 @@ impl MetalVmManager {
                 continue;
             }
             let holder_id = manifest.effective_holder_vm_id().to_owned();
+            if let Some(td_entry) = tearing_down_inventory.remove(&holder_id) {
+                let candidate_uids =
+                    manifest_candidate_uids(&manifest, self.config.uid_base, td_entry.uid);
+                for &uid in &candidate_uids {
+                    live_holder_uids.insert(uid);
+                    self.uid_pool.quarantine_uid_if_in_range(uid);
+                    self.vmm.quarantine_standby_uid(uid);
+                }
+                if let Err(err) = self.control_manifests.remove(&manifest.vm_id) {
+                    tracing::warn!(
+                        vm_id = %manifest.vm_id,
+                        error = %err,
+                        "failed removing control manifest for tearing-down holder VM"
+                    );
+                }
+                let netns_path_for_cleanup = manifest.netns_path.clone().unwrap_or_else(|| {
+                    self.config
+                        .state_root
+                        .join("netns")
+                        .join(format!("cw-vm-{}", manifest.vm_id))
+                });
+                spawn_holder_vm_cleanup(
+                    Arc::clone(&holder),
+                    holder_id.clone(),
+                    candidate_uids,
+                    egress_ifname.clone(),
+                    Some(netns_path_for_cleanup),
+                    None,
+                    "in-flight tearing-down VM",
+                );
+                report.tearing_down_holder_vms.push(holder_id);
+                report.skipped_manifests.push((
+                    manifest.vm_id.clone(),
+                    "holder VM teardown in flight".to_owned(),
+                ));
+                continue;
+            }
             let Some(entry) = workload_inventory
                 .remove(&holder_id)
                 .or_else(|| standby_inventory.remove(&holder_id))
@@ -255,6 +300,7 @@ impl MetalVmManager {
                         cleanup_uids,
                         egress_ifname.clone(),
                         Some(netns_path_for_cleanup),
+                        Some(2_000),
                         "unadoptable workload VM",
                     );
                     report.skipped_manifests.push((manifest.vm_id, reason));
@@ -308,6 +354,7 @@ impl MetalVmManager {
                     standby.uid.into_iter().collect(),
                     egress_ifname.clone(),
                     None,
+                    Some(2_000),
                     "digest-mismatched warm standby",
                 );
             }
@@ -339,11 +386,40 @@ impl MetalVmManager {
                 orphan_uid.into_iter().collect(),
                 egress_ifname.clone(),
                 Some(orphan_netns_path),
+                Some(2_000),
                 "orphan workload VM",
             );
             orphan_ids.push(orphan_id);
         }
         report.orphan_holder_vms = orphan_ids;
+
+        let mut remaining_teardowns: Vec<AdoptedVmEntry> =
+            tearing_down_inventory.into_values().collect();
+        remaining_teardowns.sort_by(|a, b| a.vm_id.cmp(&b.vm_id));
+        for entry in remaining_teardowns {
+            if let Some(proc_uid) = entry.uid {
+                self.uid_pool.quarantine_uid_if_in_range(proc_uid);
+                self.vmm.quarantine_standby_uid(proc_uid);
+            }
+            let netns_path = (entry.role == VmRole::Workload).then(|| {
+                self.config
+                    .state_root
+                    .join("netns")
+                    .join(format!("cw-vm-{}", entry.vm_id))
+            });
+            let vm_id = entry.vm_id.clone();
+            spawn_holder_vm_cleanup(
+                Arc::clone(&holder),
+                vm_id.clone(),
+                entry.uid.into_iter().collect(),
+                egress_ifname.clone(),
+                netns_path,
+                None,
+                "in-flight tearing-down VM",
+            );
+            report.tearing_down_holder_vms.push(vm_id);
+        }
+        report.tearing_down_holder_vms.sort();
 
         if !report.adopted_vms.is_empty() || !report.adopted_standbys.is_empty() {
             self.notify_capacity_changed();
@@ -658,10 +734,10 @@ impl MetalVmManager {
                 self.uid_pool.quarantine(uid_slot);
                 format!("re-attach tap_ebpf isolation for adopted VM: {err}")
             })?;
-        self.net_egress
-            .attach_vm(&manifest.vm_id, manifest.resources)
+        let (_, net_egress_generation) = self
+            .net_egress
+            .attach_vm_with_generation(&manifest.vm_id, manifest.resources)
             .map_err(|err| {
-                self.net_egress.detach_vm(&manifest.vm_id);
                 self.tap_ebpf.detach_vm(&manifest.vm_id);
                 self.release_capacity(manifest.resources.vcpus, manifest.resources.memory_mib);
                 self.uid_pool.quarantine(uid_slot);
@@ -670,7 +746,8 @@ impl MetalVmManager {
         self.volumes
             .restore_adopted_attachments(&manifest.vm_id, &manifest.attached_volumes)
             .map_err(|err| {
-                self.net_egress.detach_vm(&manifest.vm_id);
+                self.net_egress
+                    .detach_vm_generation(&manifest.vm_id, net_egress_generation);
                 self.tap_ebpf.detach_vm(&manifest.vm_id);
                 self.release_capacity(manifest.resources.vcpus, manifest.resources.memory_mib);
                 self.uid_pool.quarantine(uid_slot);
@@ -767,6 +844,7 @@ impl MetalVmManager {
             launcher_start_ticks: entry.launcher_start_ticks,
             ch_start_ticks: live_start_ticks,
             runtime_dir_name: manifest.runtime_dir_name.clone(),
+            net_egress_generation: Some(net_egress_generation),
             #[cfg(target_os = "linux")]
             adopted_log_fds,
         };
@@ -819,6 +897,7 @@ impl MetalVmManager {
                 uid_slot,
                 owner_uid,
                 manifest.resources,
+                net_egress_generation,
             );
             return Err(format!(
                 "re-attach net_egress shaping for adopted VM: {err}"
@@ -846,6 +925,7 @@ impl MetalVmManager {
         uid_slot: UidSlot,
         owner_uid: u32,
         resources: crate::types::VmResources,
+        net_egress_generation: u64,
     ) {
         let removed = {
             let mut shard = self
@@ -867,7 +947,8 @@ impl MetalVmManager {
             self.vmm.quarantine_adopted_standby_uid(vm_id, owner_uid);
         }
         self.volumes.detach_all_for_vm(vm_id);
-        self.net_egress.detach_vm(vm_id);
+        self.net_egress
+            .detach_vm_generation(vm_id, net_egress_generation);
         self.tap_ebpf.detach_vm(vm_id);
         self.release_capacity(resources.vcpus, resources.memory_mib);
         self.uid_pool.quarantine(uid_slot);
@@ -1041,20 +1122,28 @@ fn spawn_holder_vm_cleanup(
     cleanup_uids: Vec<u32>,
     egress_ifname: Option<String>,
     netns_path: Option<PathBuf>,
+    grace_timeout_ms: Option<u64>,
     kind: &'static str,
 ) {
     tokio::spawn(async move {
-        if let Err(err) = holder.teardown_vm_async(vm_id.clone(), Some(2_000)).await {
-            tracing::warn!(
-                vm_id = %vm_id,
-                error = %err,
-                "failed tearing down {kind} from holder"
-            );
-        }
-        if !cleanup_uids.is_empty() {
+        let teardown_ok = match holder
+            .teardown_vm_async(vm_id.clone(), grace_timeout_ms)
+            .await
+        {
+            Ok(_) => true,
+            Err(err) => {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    error = %err,
+                    "failed tearing down {kind} from holder; retaining holder TC egress filter"
+                );
+                false
+            }
+        };
+        if teardown_ok && !cleanup_uids.is_empty() {
             clear_holder_tc_egress_for_uids(&holder, &vm_id, &cleanup_uids, egress_ifname).await;
         }
-        if let Some(path) = netns_path {
+        if teardown_ok && let Some(path) = netns_path {
             let _ = tokio::task::spawn_blocking(move || {
                 // Best-effort cleanup of orphaned netns bind-mount.
                 let _ = crate::netns::unmount_and_remove_netns_path(&path);
@@ -1381,233 +1470,5 @@ fn attach_reattached_api_proxy(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::net::Ipv4Addr;
-    use std::path::PathBuf;
-
-    use codewire_metal_holder::protocol::{AdoptedVmEntry, VmRole};
-    use time::OffsetDateTime;
-
-    use super::{parse_uid_from_socket_path, resolve_adopted_vmm_owner_uid};
-    use crate::control_manifest::{CONTROL_MANIFEST_SCHEMA_VERSION, VmControlManifest};
-    use crate::credentials::{PersistedCredentialHashes, SaltedTokenHash};
-    use crate::types::{LaunchMode, VmPhase, VmResources};
-    use crate::uid_pool::UidSlot;
-
-    fn standby_manifest(vmm_uid: Option<u32>, socket_uid: Option<u32>) -> VmControlManifest {
-        let sock_prefix =
-            socket_uid.map(|uid| format!("/var/lib/cw-metal-holder/s/cw-{uid}/h/vms/v"));
-        VmControlManifest {
-            schema_version: CONTROL_MANIFEST_SCHEMA_VERSION,
-            vm_id: "vm-standby-1".to_owned(),
-            environment_id: "env-1".to_owned(),
-            organization_id: "org-1".to_owned(),
-            claim_uid: "claim-1".to_owned(),
-            pod_uid: "pod-1".to_owned(),
-            incarnation_uid: None,
-            phase: VmPhase::Running,
-            launch_mode: LaunchMode::ColdBoot,
-            confidential: false,
-            nested_kvm: false,
-            vmm_backend: Default::default(),
-            migration_epoch: 1,
-            created_at: OffsetDateTime::now_utc(),
-            holder_vm_id: Some("standby-abc123".to_owned()),
-            holder_vm_token: Some("hvm-tok-1".to_owned()),
-            supervisor_pid: Some(100),
-            supervisor_start_ticks: Some(10),
-            launcher_pid: Some(101),
-            launcher_start_ticks: Some(11),
-            ch_pid: Some(102),
-            ch_start_ticks: Some(12),
-            uid_slot: 12,
-            uid: 200_012,
-            gid: 200_012,
-            vmm_uid,
-            vmm_gid: vmm_uid,
-            cgroup_path: PathBuf::from("/sys/fs/cgroup/vm-standby-abc123"),
-            netns_path: None,
-            ch_api_socket: sock_prefix
-                .as_ref()
-                .map(|p| PathBuf::from(format!("{p}/api.sock"))),
-            vsock_socket: sock_prefix
-                .as_ref()
-                .map(|p| PathBuf::from(format!("{p}/vsock/vsock.sock"))),
-            disk_path: None,
-            dm_thin_lv: None,
-            attached_volumes: Vec::new(),
-            runtime_artifact_sha256: None,
-            runtime_dir_name: Some("wabc123456789".to_owned()),
-            resources: VmResources {
-                vcpus: 2,
-                memory_mib: 1024,
-                disk_gib: 32,
-            },
-            baseline_cpu_quota_us: 200_000,
-            throttled_cpu_percent: None,
-            quarantined: false,
-            balloon_target_mib: 0,
-            direct_udp_port: None,
-            tenant_vni: 10,
-            virtual_ip: Ipv4Addr::new(10, 240, 0, 12),
-            credentials: PersistedCredentialHashes {
-                daemon_token: SaltedTokenHash::from_plaintext("daemon-tok"),
-                egress_token: SaltedTokenHash::from_plaintext("egress-tok"),
-                sandbox_api_token: None,
-            },
-        }
-    }
-
-    fn standby_entry(uid: Option<u32>) -> AdoptedVmEntry {
-        AdoptedVmEntry {
-            vm_id: "standby-abc123".to_owned(),
-            holder_vm_token: "hvm-tok-1".to_owned(),
-            role: VmRole::Standby,
-            supervisor_pid: 100,
-            supervisor_start_ticks: 10,
-            launcher_pid: Some(101),
-            launcher_start_ticks: Some(11),
-            ch_pid: Some(102),
-            ch_start_ticks: Some(12),
-            uid,
-            cgroup_path: None,
-            direct_udp_port: None,
-            has_vsock_api_fd: false,
-            has_log_fds: false,
-            runtime_artifact_sha256: None,
-            image_disk_build_id: None,
-        }
-    }
-
-    #[test]
-    fn parse_uid_from_socket_path_matches_only_cw_numeric_parent_dir() {
-        assert_eq!(
-            parse_uid_from_socket_path(
-                std::path::Path::new(
-                    "/var/lib/cw-metal-holder/s/cw-210025/abcd/vms/v/vsock/vsock.sock"
-                ),
-                200_000,
-            ),
-            Some(210_025)
-        );
-        assert_eq!(
-            parse_uid_from_socket_path(
-                std::path::Path::new("/var/lib/cw-metal-worker/netns/cw-vm-123/vsock.sock"),
-                200_000,
-            ),
-            None
-        );
-        assert_eq!(
-            parse_uid_from_socket_path(std::path::Path::new("/tmp/cw-0/vsock.sock"), 200_000,),
-            None
-        );
-    }
-
-    #[test]
-    fn resolve_adopted_vmm_owner_uid_covers_persisted_legacy_and_fail_closed_cases() {
-        let regular_slot = UidSlot {
-            slot_index: 12,
-            uid: 200_012,
-            gid: 200_012,
-        };
-
-        // 1. Persisted vmm_uid succeeds even when an older OnDelete holder omits entry.uid.
-        let m_persisted = standby_manifest(Some(210_025), Some(210_025));
-        let e_old_holder = standby_entry(None);
-        assert_eq!(
-            resolve_adopted_vmm_owner_uid(
-                &m_persisted,
-                &e_old_holder,
-                regular_slot,
-                200_000,
-                Some(210_025),
-                true,
-            ),
-            Ok((210_025, 210_025))
-        );
-
-        // 2. Legacy pre-fix manifest (vmm_uid=None) + old holder (entry.uid=None)
-        //    recovers 210025 from tamper-isolated cw-<uid> socket path and verifies SO_PEERCRED.
-        let m_legacy = standby_manifest(None, Some(210_025));
-        assert_eq!(
-            resolve_adopted_vmm_owner_uid(
-                &m_legacy,
-                &e_old_holder,
-                regular_slot,
-                200_000,
-                Some(210_025),
-                true,
-            ),
-            Ok((210_025, 210_025))
-        );
-
-        // 3. Mismatched SO_PEERCRED fails closed (never accepts regular slot 200012 or wrong UID).
-        let err = resolve_adopted_vmm_owner_uid(
-            &m_persisted,
-            &e_old_holder,
-            regular_slot,
-            200_000,
-            Some(200_012),
-            true,
-        )
-        .expect_err("SO_PEERCRED mismatch must fail closed");
-        assert!(err.contains("peer UID mismatch"), "unexpected err: {err}");
-
-        // 4. Conflicting manifest.vmm_uid vs holder entry.uid fails closed.
-        let e_conflict = standby_entry(Some(210_099));
-        let err = resolve_adopted_vmm_owner_uid(
-            &m_persisted,
-            &e_conflict,
-            regular_slot,
-            200_000,
-            Some(210_025),
-            true,
-        )
-        .expect_err("conflicting manifest and holder UIDs must fail closed");
-        assert!(
-            err.contains("manifest.vmm_uid=210025"),
-            "unexpected err: {err}"
-        );
-
-        // 5. Privileged vmm_uid=0 fails closed.
-        let m_root = standby_manifest(Some(0), None);
-        let err = resolve_adopted_vmm_owner_uid(
-            &m_root,
-            &e_old_holder,
-            regular_slot,
-            200_000,
-            Some(0),
-            true,
-        )
-        .expect_err("privileged vmm_uid=0 must fail closed");
-        assert!(err.contains("below uid_base"), "unexpected err: {err}");
-
-        // 6. Conflicting ch_api_socket vs vsock_socket cw-<uid> paths fail closed.
-        let mut m_split_socks = standby_manifest(None, Some(210_025));
-        m_split_socks.vsock_socket = Some(PathBuf::from(
-            "/var/lib/cw-metal-holder/s/cw-210099/h/vms/v/vsock/vsock.sock",
-        ));
-        let err = resolve_adopted_vmm_owner_uid(
-            &m_split_socks,
-            &e_old_holder,
-            regular_slot,
-            200_000,
-            Some(210_025),
-            true,
-        )
-        .expect_err("disagreeing ch_api_socket and vsock_socket UIDs must fail closed");
-        assert!(err.contains("disagrees"), "unexpected err: {err}");
-
-        // 7. Missing SO_PEERCRED on root enforcement fails closed.
-        let err = resolve_adopted_vmm_owner_uid(
-            &m_persisted,
-            &e_old_holder,
-            regular_slot,
-            200_000,
-            None,
-            true,
-        )
-        .expect_err("missing SO_PEERCRED under root enforcement must fail closed");
-        assert!(err.contains("SO_PEERCRED"), "unexpected err: {err}");
-    }
-}
+#[path = "manager_adopt_tests.rs"]
+mod tests;

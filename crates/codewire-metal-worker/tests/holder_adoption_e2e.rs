@@ -1816,6 +1816,7 @@ async fn holder_adoption_succeeds_across_separate_pid_namespaces_and_fails_close
                 has_log_fds: false,
                 runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
                 image_disk_build_id: None,
+                tearing_down: false,
             },
             AdoptedVmEntry {
                 vm_id: "vm-remote-ticks-mismatch".to_owned(),
@@ -1834,6 +1835,7 @@ async fn holder_adoption_succeeds_across_separate_pid_namespaces_and_fails_close
                 has_log_fds: false,
                 runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
                 image_disk_build_id: None,
+                tearing_down: false,
             },
         ],
     };
@@ -2334,6 +2336,7 @@ async fn split_pid_namespace_delegates_uid_quarantine_and_vmm_liveness_to_holder
             has_log_fds: false,
             runtime_artifact_sha256: Some(CURRENT_RUNTIME_SHA.to_owned()),
             image_disk_build_id: None,
+            tearing_down: false,
         }],
     };
 

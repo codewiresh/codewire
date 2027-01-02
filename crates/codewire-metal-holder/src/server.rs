@@ -904,7 +904,9 @@ pub mod linux {
         }
 
         fn handle_adopt_inventory(&self) -> AdoptInventoryResponse {
-            let mut vms = Vec::with_capacity(self.vms.len());
+            let mut vms = Vec::with_capacity(
+                self.vms.len() + self.pending_teardowns.len() + self.finalizing_teardowns.len(),
+            );
             for vm in self.vms.values() {
                 // Verify supervisor liveness and anti-PID-reuse starttime in
                 // the holder's PID namespace before advertising the VM for
@@ -942,8 +944,10 @@ pub mod linux {
                     has_log_fds: vm.stdout_read.is_some() || vm.stderr_read.is_some(),
                     runtime_artifact_sha256: vm.runtime_artifact_sha256.clone(),
                     image_disk_build_id: vm.image_disk_build_id.clone(),
+                    tearing_down: false,
                 });
             }
+            vms.extend(self.adopt_inventory_teardown_entries());
             vms.sort_by(|a, b| a.vm_id.cmp(&b.vm_id));
             AdoptInventoryResponse { vms }
         }
