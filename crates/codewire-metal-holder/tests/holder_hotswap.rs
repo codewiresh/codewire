@@ -48,6 +48,20 @@ struct InitHarness {
 
 impl InitHarness {
     fn start(ready_timeout_ms: u64, rollback_window_ms: u64) -> Self {
+        Self::start_with_options(
+            Path::new(env!("CARGO_BIN_EXE_cw-metal-holder")),
+            ready_timeout_ms,
+            rollback_window_ms,
+            &[],
+        )
+    }
+
+    fn start_with_options(
+        holder_bin: &Path,
+        ready_timeout_ms: u64,
+        rollback_window_ms: u64,
+        extra_env: &[(&str, &str)],
+    ) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let sock_path = tmp.path().join("holder.sock");
         let cache_dir = tmp.path().join("runtime-cache");
@@ -63,9 +77,9 @@ impl InitHarness {
         )
         .expect("write pubkey");
 
-        let mut child = Command::new(env!("CARGO_BIN_EXE_cw-holder-init"))
-            .arg("--holder-bin")
-            .arg(env!("CARGO_BIN_EXE_cw-metal-holder"))
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_cw-holder-init"));
+        cmd.arg("--holder-bin")
+            .arg(holder_bin)
             .arg("--socket")
             .arg(&sock_path)
             .arg("--release-pubkey-file")
@@ -82,9 +96,11 @@ impl InitHarness {
             .arg("--allow-any-selinux")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn cw-holder-init");
+            .stderr(Stdio::piped());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn cw-holder-init");
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -715,4 +731,489 @@ fn automatic_rollback_when_new_pid2_exits_nonzero_before_ready_and_on_post_ready
     client_rb
         .teardown_vm("vm-rollback-1", Some(1_000))
         .expect("cleanup vm-rollback-1");
+}
+
+fn compile_rust_test_helper(dir: &Path, name: &str, source: &str) -> PathBuf {
+    let src_path = dir.join(format!("{name}.rs"));
+    let bin_path = dir.join(name);
+    fs::write(&src_path, source).expect("write helper source");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = Command::new(rustc)
+        .arg("-o")
+        .arg(&bin_path)
+        .arg(&src_path)
+        .output()
+        .expect("invoke rustc for helper");
+    assert!(
+        output.status.success(),
+        "rustc failed compiling {name}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    bin_path
+}
+
+#[test]
+fn hotswap_rejects_with_upgrade_busy_while_teardown_in_flight_and_preserves_teardown_reply() {
+    let harness = InitHarness::start(5_000, 10_000);
+    let mut client = harness.connect();
+    let pid_v1 = client.ping().expect("ping v1").holder_pid;
+
+    // Spawn a VM that traps SIGTERM for 400ms before exiting cleanly so it
+    // stays parked in `pending_teardowns` while HotUpgrade arrives.
+    let spawned = client
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-busy-teardown".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    "trap 'sleep 0.4; exit 0' TERM; while true; do sleep 0.05; done".to_owned(),
+                ],
+                env: vec![],
+                working_dir: harness.work_dir.clone(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn_vm");
+    // Give /bin/sh a moment to install the SIGTERM trap.
+    thread::sleep(Duration::from_millis(80));
+
+    let (sha_v2, path_v2, _) = harness.stage_signed_candidate(
+        Path::new(env!("CARGO_BIN_EXE_cw-metal-holder")),
+        b"\0cw-busy-teardown-v2",
+        &harness.signing_key,
+    );
+
+    let sock_for_td = harness.sock_path.clone();
+    let td_handle = thread::spawn(move || {
+        let mut td_client = HolderClient::connect(&sock_for_td).expect("connect td client");
+        td_client.teardown_vm("vm-busy-teardown", Some(5_000))
+    });
+
+    // Wait briefly for TeardownVm to enter `pending_teardowns`.
+    thread::sleep(Duration::from_millis(80));
+
+    let busy_err = client
+        .hot_upgrade(HotUpgradeRequest {
+            binary_sha256: sha_v2.clone(),
+            candidate_path: path_v2.clone(),
+            signature_hex: None,
+        })
+        .expect_err("HotUpgrade must return retryable UpgradeBusy while teardown is in flight");
+    assert!(
+        matches!(
+            busy_err,
+            HolderError::Remote {
+                code: ErrorCode::UpgradeBusy,
+                ..
+            }
+        ),
+        "expected ErrorCode::UpgradeBusy, got {busy_err:?}"
+    );
+
+    // Teardown client MUST still receive its clean reply (not dropped!), and
+    // the VM must be fully terminated (not orphaned).
+    let td_resp = td_handle
+        .join()
+        .expect("join teardown thread")
+        .expect("TeardownVm must complete cleanly without being dropped");
+    assert_eq!(td_resp.vm_id, "vm-busy-teardown");
+    assert!(td_resp.exited_cleanly);
+    assert!(
+        !is_proc_alive_with_start_ticks(spawned.supervisor_pid, spawned.supervisor_start_ticks),
+        "torn-down VM must not remain alive as an orphan"
+    );
+
+    // Once teardown finishes, retrying HotUpgrade succeeds cleanly.
+    let up = client
+        .hot_upgrade(HotUpgradeRequest {
+            binary_sha256: sha_v2,
+            candidate_path: path_v2,
+            signature_hex: None,
+        })
+        .expect("HotUpgrade retry after teardown completion must succeed");
+    assert!(up.upgraded);
+    assert_eq!(up.old_pid, pid_v1);
+    assert_ne!(up.new_pid, pid_v1);
+}
+
+#[test]
+fn tainted_digest_is_rejected_on_retry_after_pre_ready_failure_and_crash_rollback() {
+    let harness = InitHarness::start(2_000, 10_000);
+    let mut client = harness.connect();
+
+    // Case 1: Pre-READY failure taints the candidate digest.
+    let false_bin = fs::canonicalize("/bin/false").expect("canonicalize /bin/false");
+    let (sha_false, path_false, _) =
+        harness.stage_signed_candidate(&false_bin, b"", &harness.signing_key);
+
+    let first_err = client
+        .hot_upgrade(HotUpgradeRequest {
+            binary_sha256: sha_false.clone(),
+            candidate_path: path_false.clone(),
+            signature_hex: None,
+        })
+        .expect_err("first attempt with /bin/false must roll back");
+    assert!(matches!(
+        first_err,
+        HolderError::Remote {
+            code: ErrorCode::UpgradeRolledBack,
+            ..
+        }
+    ));
+
+    // Retrying the exact same signed digest MUST be rejected immediately as tainted.
+    let second_err = client
+        .hot_upgrade(HotUpgradeRequest {
+            binary_sha256: sha_false,
+            candidate_path: path_false,
+            signature_hex: None,
+        })
+        .expect_err("tainted digest retry must be rejected");
+    assert!(
+        matches!(
+            &second_err,
+            HolderError::Remote {
+                code: ErrorCode::SignatureRejected,
+                message,
+            } if message.contains("tainted")
+        ),
+        "expected SignatureRejected mentioning tainted, got {second_err:?}"
+    );
+
+    // Case 2: Post-READY crash inside rollback_window taints the upgraded digest.
+    let (sha_v2, path_v2, _) = harness.stage_signed_candidate(
+        Path::new(env!("CARGO_BIN_EXE_cw-metal-holder")),
+        b"\0cw-taint-crash-v2",
+        &harness.signing_key,
+    );
+    let up = client
+        .hot_upgrade(HotUpgradeRequest {
+            binary_sha256: sha_v2.clone(),
+            candidate_path: path_v2.clone(),
+            signature_hex: None,
+        })
+        .expect("upgrade to v2");
+    let pid_v2 = up.new_pid;
+    let raw_v2 = libc::pid_t::try_from(pid_v2).expect("pid_t");
+    // SAFETY: simulate sudden crash of upgraded PID 2 inside rollback window.
+    unsafe {
+        libc::kill(raw_v2, libc::SIGKILL);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(mut c) = HolderClient::connect(&harness.sock_path)
+            && let Ok(h) = c.ping()
+            && h.holder_pid != pid_v2
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let mut client_after_rb = harness.connect();
+    let retry_v2_err = client_after_rb
+        .hot_upgrade(HotUpgradeRequest {
+            binary_sha256: sha_v2,
+            candidate_path: path_v2,
+            signature_hex: None,
+        })
+        .expect_err("rolled-back v2 digest must be rejected as tainted");
+    assert!(
+        matches!(
+            &retry_v2_err,
+            HolderError::Remote {
+                code: ErrorCode::SignatureRejected,
+                message,
+            } if message.contains("tainted")
+        ),
+        "expected SignatureRejected mentioning tainted, got {retry_v2_err:?}"
+    );
+}
+
+#[test]
+fn active_holder_exit_during_failed_hotswap_respawns_immediately_without_pollhup_wedge() {
+    let harness = InitHarness::start(2_000, 10_000);
+    let mut client = harness.connect();
+    let pid_v1 = client.ping().expect("ping v1").holder_pid;
+
+    let spawned = client
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-p0-3-survive".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["60".to_owned()],
+                env: vec![],
+                working_dir: harness.work_dir.clone(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn_vm");
+
+    // Compile a signed candidate ELF that sleeps 450ms and exits 1 before READY,
+    // giving us a deterministic window to kill active PID 2 inside wait_for_ready.
+    let helper_dir = tempfile::tempdir().expect("helper tempdir");
+    let slow_fail_bin = compile_rust_test_helper(
+        helper_dir.path(),
+        "slow_fail_candidate",
+        r#"fn main() {
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    std::process::exit(1);
+}"#,
+    );
+    let (sha_bad, path_bad, _) =
+        harness.stage_signed_candidate(&slow_fail_bin, b"", &harness.signing_key);
+
+    let sock_for_up = harness.sock_path.clone();
+    let up_thread = thread::spawn(move || {
+        let mut up_client = HolderClient::connect(&sock_for_up).expect("connect up client");
+        up_client.hot_upgrade(HotUpgradeRequest {
+            binary_sha256: sha_bad,
+            candidate_path: path_bad,
+            signature_hex: None,
+        })
+    });
+
+    // Wait until cw-holder-init is inside wait_for_ready() for the candidate,
+    // then SIGKILL active_holder (pid_v1).
+    thread::sleep(Duration::from_millis(120));
+    let raw_v1 = libc::pid_t::try_from(pid_v1).expect("pid_t");
+    // SAFETY: simulate active_holder crash while PID 1 awaits candidate READY.
+    unsafe {
+        libc::kill(raw_v1, libc::SIGKILL);
+    }
+
+    // The in-flight HotUpgrade RPC fails because active_holder died.
+    let _ = up_thread.join().expect("join upgrade thread");
+
+    // PID 1 must NOT wedge in a POLLHUP loop: once the candidate fails at ~450ms,
+    // PID 1 must immediately respawn v1 and serve pings + live VM inventory!
+    let recover_deadline = Instant::now() + Duration::from_secs(4);
+    let mut recovered = None;
+    while Instant::now() < recover_deadline {
+        if let Ok(mut c) = HolderClient::connect(&harness.sock_path)
+            && let Ok(h) = c.ping()
+            && h.holder_pid != pid_v1
+        {
+            recovered = Some(h);
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let health = recovered.expect(
+        "cw-holder-init must record active_holder exit during wait_for_ready and respawn immediately",
+    );
+    assert!(health.ready);
+    assert_eq!(health.live_vms, 1);
+    assert!(is_proc_alive_with_start_ticks(
+        spawned.supervisor_pid,
+        spawned.supervisor_start_ticks
+    ));
+
+    let mut c2 = harness.connect();
+    c2.teardown_vm("vm-p0-3-survive", Some(1_000))
+        .expect("cleanup vm-p0-3-survive");
+}
+
+#[test]
+fn cw_holder_init_preserves_safe_cw_metal_env_vars_across_startup_and_hotswap() {
+    let harness = InitHarness::start_with_options(
+        Path::new(env!("CARGO_BIN_EXE_cw-metal-holder")),
+        5_000,
+        10_000,
+        &[
+            ("CW_METAL_NET_EGRESS_IFACE", "eth99"),
+            ("CW_METAL_TEST_OPTION", "preserved-value"),
+            ("CW_UNSAFE_TEST_SECRET", "must-not-forward"),
+        ],
+    );
+    let read_proc_env = |pid: u32| -> Vec<(String, String)> {
+        let raw = fs::read(format!("/proc/{pid}/environ")).expect("read /proc/<pid>/environ");
+        raw.split(|&b| b == 0)
+            .filter(|entry| !entry.is_empty())
+            .filter_map(|entry| {
+                let s = std::str::from_utf8(entry).ok()?;
+                let (k, v) = s.split_once('=')?;
+                Some((k.to_owned(), v.to_owned()))
+            })
+            .collect()
+    };
+
+    let mut client = harness.connect();
+    let pid_v1 = client.ping().expect("ping v1").holder_pid;
+    let env_v1 = read_proc_env(pid_v1);
+    assert!(env_v1.contains(&("CW_METAL_NET_EGRESS_IFACE".to_owned(), "eth99".to_owned())));
+    assert!(env_v1.contains(&(
+        "CW_METAL_TEST_OPTION".to_owned(),
+        "preserved-value".to_owned()
+    )));
+    assert!(
+        !env_v1.iter().any(|(k, _)| k == "CW_UNSAFE_TEST_SECRET"),
+        "non-allowlisted parent env vars must not be forwarded to PID 2"
+    );
+
+    // Hot-swap to v2 and confirm preserved env vars survive into the new PID 2.
+    let (sha_v2, path_v2, _) = harness.stage_signed_candidate(
+        Path::new(env!("CARGO_BIN_EXE_cw-metal-holder")),
+        b"\0cw-env-preserve-v2",
+        &harness.signing_key,
+    );
+    let up = client
+        .hot_upgrade(HotUpgradeRequest {
+            binary_sha256: sha_v2,
+            candidate_path: path_v2,
+            signature_hex: None,
+        })
+        .expect("hot_upgrade v1 -> v2");
+    let env_v2 = read_proc_env(up.new_pid);
+    assert!(env_v2.contains(&("CW_METAL_NET_EGRESS_IFACE".to_owned(), "eth99".to_owned())));
+    assert!(env_v2.contains(&(
+        "CW_METAL_TEST_OPTION".to_owned(),
+        "preserved-value".to_owned()
+    )));
+    assert!(!env_v2.iter().any(|(k, _)| k == "CW_UNSAFE_TEST_SECRET"));
+}
+
+#[test]
+fn cw_holder_init_retries_respawn_with_backoff_without_exiting_pid1_and_preserves_live_vms() {
+    let helper_dir = tempfile::tempdir().expect("helper tempdir");
+    let state_file = helper_dir.path().join("respawn-counter");
+    let wrapper_bin = compile_rust_test_helper(
+        helper_dir.path(),
+        "flaky_respawn_holder",
+        r#"use std::fs;
+use std::os::unix::process::CommandExt;
+use std::process::Command;
+
+fn main() {
+    let state_path = std::env::var("CW_METAL_TEST_RESPAWN_STATE").expect("state path");
+    let real_holder = std::env::var("CW_METAL_TEST_REAL_HOLDER").expect("real holder");
+    let count: u32 = fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+        + 1;
+    fs::write(&state_path, count.to_string()).expect("write counter");
+    if count == 2 {
+        std::process::exit(1);
+    }
+    let err = Command::new(&real_holder)
+        .args(std::env::args().skip(1))
+        .exec();
+    eprintln!("exec real holder failed: {err}");
+    std::process::exit(127);
+}"#,
+    );
+
+    let state_str = state_file.to_string_lossy().into_owned();
+    let mut harness = InitHarness::start_with_options(
+        &wrapper_bin,
+        2_000,
+        10_000,
+        &[
+            ("CW_METAL_TEST_RESPAWN_STATE", &state_str),
+            (
+                "CW_METAL_TEST_REAL_HOLDER",
+                env!("CARGO_BIN_EXE_cw-metal-holder"),
+            ),
+        ],
+    );
+
+    let mut client = harness.connect();
+    let pid_v1 = client.ping().expect("ping initial").holder_pid;
+    let spawned = client
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-p1-9-backoff".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["60".to_owned()],
+                env: vec![],
+                working_dir: harness.work_dir.clone(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn_vm");
+
+    // SIGKILL PID 2: attempt #2 exits 1 (transient respawn failure), so PID 1
+    // MUST stay alive, back off, and succeed on attempt #3 without killing VMs.
+    let raw_v1 = libc::pid_t::try_from(pid_v1).expect("pid_t");
+    // SAFETY: simulate crash of PID 2 to exercise respawn retry backoff.
+    unsafe {
+        libc::kill(raw_v1, libc::SIGKILL);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut recovered = None;
+    while Instant::now() < deadline {
+        assert!(
+            matches!(harness.child.try_wait(), Ok(None)),
+            "cw-holder-init (PID 1) must NEVER exit on transient PID 2 respawn failure"
+        );
+        if let Ok(mut c) = HolderClient::connect(&harness.sock_path)
+            && let Ok(h) = c.ping()
+            && h.holder_pid != pid_v1
+        {
+            recovered = Some(h);
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let health = recovered.expect("PID 1 must retry respawn with backoff until PID 2 recovers");
+    assert!(health.ready);
+    assert_eq!(health.live_vms, 1);
+
+    let final_count: u32 = fs::read_to_string(&state_file)
+        .expect("read counter")
+        .trim()
+        .parse()
+        .expect("parse counter");
+    assert!(
+        final_count >= 3,
+        "expected >= 3 launch attempts (initial + failed respawn + backoff retry), got {final_count}"
+    );
+    assert!(
+        is_proc_alive_with_start_ticks(spawned.supervisor_pid, spawned.supervisor_start_ticks),
+        "live VM must survive transient PID 2 respawn failure and backoff recovery"
+    );
+
+    let mut c2 = harness.connect();
+    c2.teardown_vm("vm-p1-9-backoff", Some(1_000))
+        .expect("cleanup vm-p1-9-backoff");
 }

@@ -101,3 +101,35 @@ fn stage_and_verify_seals_memfd_and_rejects_unsealed_or_tampered() {
         "unsealed memfd must fail closed"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn seal_binary_file_into_memfd_sets_exec_and_runs_via_execveat() {
+    use std::os::fd::AsFd as _;
+
+    let true_bin = fs::canonicalize("/bin/true").expect("canonicalize /bin/true");
+    let (memfd, _digest, _sha) =
+        linux::seal_binary_file_into_memfd(&true_bin, c"cw-test-exec-memfd")
+            .expect("seal /bin/true into executable memfd");
+
+    let seals = rustix::fs::fcntl_get_seals(memfd.as_fd()).expect("get seals");
+    assert!(seals.contains(linux::REQUIRED_MEMFD_SEALS));
+
+    // Prove the sealed MFD_EXEC memfd is actually executable via execveat.
+    let pid = crate::init_protocol::linux::spawn_via_execveat(
+        memfd.as_fd(),
+        &["true".to_owned()],
+        &[],
+        &[],
+    )
+    .expect("spawn sealed /bin/true via execveat");
+    let raw_pid = libc::pid_t::try_from(pid).expect("pid_t");
+    let mut status: libc::c_int = 0;
+    // SAFETY: wait for our direct child spawned above.
+    let reaped = unsafe { libc::waitpid(raw_pid, &raw mut status, 0) };
+    assert_eq!(reaped, raw_pid);
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "sealed MFD_EXEC memfd must execute cleanly (status=0x{status:x})"
+    );
+}

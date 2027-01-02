@@ -38,6 +38,9 @@ pub enum HolderError {
     #[error("hot-upgrade unavailable: {0}")]
     UpgradeUnavailable(String),
 
+    #[error("hot-upgrade busy (retryable): {0}")]
+    UpgradeBusy(String),
+
     #[error("message size {len} exceeds maximum {max} bytes")]
     MessageTooLarge { len: usize, max: usize },
 

@@ -754,6 +754,7 @@ pub enum ErrorCode {
     SignatureRejected,
     UpgradeRolledBack,
     UpgradeUnavailable,
+    UpgradeBusy,
     Internal,
     /// Forward-compatibility catch-all for error codes added by newer holders.
     #[serde(other)]

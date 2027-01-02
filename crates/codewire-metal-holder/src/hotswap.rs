@@ -272,6 +272,20 @@ pub mod linux {
         parse_signature_bytes(&buf)
     }
 
+    /// Create an executable sealed-capable anonymous `memfd`, explicitly
+    /// requesting `MFD_EXEC` on Linux 6.3+ kernels (where `vm.memfd_noexec`
+    /// may default memfds to non-executable). Falls back without `MFD_EXEC`
+    /// only on `EINVAL` (older kernels); permission failures never fall back.
+    pub fn create_exec_memfd(memfd_name: &std::ffi::CStr) -> Result<OwnedFd, HolderError> {
+        let base_flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
+        match memfd_create(memfd_name, base_flags | MemfdFlags::EXEC) {
+            Ok(fd) => Ok(fd),
+            Err(rustix::io::Errno::INVAL) => memfd_create(memfd_name, base_flags)
+                .map_err(|err| HolderError::Io(io::Error::from(err))),
+            Err(err) => Err(HolderError::Io(io::Error::from(err))),
+        }
+    }
+
     /// Copy a regular file into a freshly sealed anonymous `memfd` and return
     /// `(sealed_memfd, sha256_bytes, sha256_hex)`.
     ///
@@ -313,8 +327,7 @@ pub mod linux {
             )));
         }
 
-        let memfd = memfd_create(memfd_name, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)
-            .map_err(|err| HolderError::Io(io::Error::from(err)))?;
+        let memfd = create_exec_memfd(memfd_name)?;
         let mut src_file = File::from(src_fd);
         let mut dst_file = File::from(memfd);
         let mut hasher = Sha256::new();

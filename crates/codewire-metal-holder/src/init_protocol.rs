@@ -85,6 +85,9 @@ pub struct PersistedVmRecord {
 pub enum HolderToInit {
     /// Sent once PID 2 has restored state/FDSTORE and registered `holder.sock`.
     Ready { pid: u32, binary_sha256: String },
+    /// Atomically replace PID 1's active VM registry snapshot with a newly
+    /// created, sealed `memfd` passed via `SCM_RIGHTS` (1 fd).
+    UpdateStateSnapshot,
     /// Persist or replace a VM's retained FDs (`SCM_RIGHTS` in 1:1 `fds` order).
     StoreVmFds {
         vm_id: String,
@@ -92,12 +95,45 @@ pub enum HolderToInit {
     },
     /// Drop all FDSTORE entries belonging to a torn-down or exited VM.
     RemoveVmFds { vm_id: String },
-    /// Initiate a verified PID 2 hot-swap; carries 1 sealed candidate `memfd`
-    /// via `SCM_RIGHTS`.
+    /// Initiate a verified PID 2 hot-swap; carries 2 sealed `memfd`s via
+    /// `SCM_RIGHTS`: `[candidate_binary_memfd, state_snapshot_memfd]`.
     BeginHotSwap {
         binary_sha256: String,
         signature_hex: String,
     },
+}
+
+/// Return `true` when `key` is a safe parent Pod environment variable that
+/// `cw-holder-init` should preserve when spawning PID 2 `cw-metal-holder`.
+///
+/// Preserves all `CW_METAL_*` runtime configuration (including
+/// `CW_METAL_NET_EGRESS_IFACE`) and standard non-security-sensitive runtime
+/// variables while excluding `CW_HOLDER_*` (set authoritatively by PID 1),
+/// dynamic loader hooks (`LD_*`), and arbitrary Pod secrets.
+pub fn is_preserved_holder_env_key(key: &str) -> bool {
+    if key.is_empty() || key.contains('\0') || key.starts_with("CW_HOLDER_") {
+        return false;
+    }
+    key.starts_with("CW_METAL_")
+        || matches!(
+            key,
+            "PATH" | "TZ" | "LANG" | "LC_ALL" | "RUST_LOG" | "RUST_BACKTRACE"
+        )
+}
+
+/// Filter and deterministically sort parent Pod environment variables to
+/// forward from `cw-holder-init` into PID 2 `cw-metal-holder`.
+pub fn collect_preserved_holder_env<I>(parent_env: I) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut kept: Vec<(String, String)> = parent_env
+        .into_iter()
+        .filter(|(k, v)| is_preserved_holder_env_key(k) && !v.contains('\0'))
+        .collect();
+    kept.sort_by(|a, b| a.0.cmp(&b.0));
+    kept.dedup_by(|a, b| a.0 == b.0);
+    kept
 }
 
 /// Messages sent from PID 1 (`cw-holder-init`) to PID 2 (`cw-metal-holder`)
@@ -132,13 +168,14 @@ pub mod linux {
     use std::io;
     use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 
-    use rustix::fs::{MemfdFlags, memfd_create};
+    use rustix::fs::{MemfdFlags, fcntl_add_seals, fcntl_get_seals, memfd_create};
 
     use super::{
         ENV_BINARY_SHA256, ENV_INHERITED_LISTENER_FD, ENV_INHERITED_STATE_FD, ENV_INIT_CONTROL_FD,
-        ENV_INIT_PID, HolderStateSnapshot, HolderToInit, InitToHolder,
+        ENV_INIT_PID, HolderStateSnapshot, HolderToInit, InitToHolder, STATE_SNAPSHOT_VERSION,
     };
     use crate::error::HolderError;
+    use crate::hotswap::linux::REQUIRED_MEMFD_SEALS;
     use crate::protocol::MAX_MESSAGE_BYTES;
     use crate::wire::linux as wire_linux;
 
@@ -153,18 +190,36 @@ pub mod linux {
         pub binary_sha256: String,
     }
 
-    /// Create an anonymous `memfd` for storing [`HolderStateSnapshot`].
-    pub fn create_state_memfd() -> Result<OwnedFd, HolderError> {
-        memfd_create(c"cw-holder-state", MemfdFlags::CLOEXEC)
-            .map_err(|err| HolderError::Io(io::Error::from(err)))
+    fn create_data_sealable_memfd() -> Result<OwnedFd, HolderError> {
+        let base_flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
+        match memfd_create(c"cw-holder-state", base_flags | MemfdFlags::NOEXEC_SEAL) {
+            Ok(fd) => Ok(fd),
+            Err(rustix::io::Errno::INVAL) => memfd_create(c"cw-holder-state", base_flags)
+                .map_err(|err| HolderError::Io(io::Error::from(err))),
+            Err(err) => Err(HolderError::Io(io::Error::from(err))),
+        }
     }
 
-    /// Atomically overwrite `state_fd` from offset 0 with the serialized JSON
-    /// snapshot and truncate any trailing bytes.
-    pub fn write_state_snapshot(
-        state_fd: BorrowedFd<'_>,
+    /// Create an empty, immutable (sealed) anonymous `memfd` for initial
+    /// startup before any VMs exist.
+    pub fn create_state_memfd() -> Result<OwnedFd, HolderError> {
+        let memfd = create_data_sealable_memfd()?;
+        fcntl_add_seals(&memfd, REQUIRED_MEMFD_SEALS)
+            .map_err(|err| HolderError::Io(io::Error::from(err)))?;
+        Ok(memfd)
+    }
+
+    /// Serialize `snapshot` into a brand-new, sealed immutable `memfd` so an
+    /// active `state_fd` is never truncated or overwritten in place.
+    pub fn create_sealed_state_snapshot_memfd(
         snapshot: &HolderStateSnapshot,
-    ) -> Result<(), HolderError> {
+    ) -> Result<OwnedFd, HolderError> {
+        if snapshot.version != STATE_SNAPSHOT_VERSION {
+            return Err(HolderError::Protocol(format!(
+                "refusing to serialize unsupported state snapshot version {} (expected {STATE_SNAPSHOT_VERSION})",
+                snapshot.version
+            )));
+        }
         let bytes =
             serde_json::to_vec(snapshot).map_err(|err| HolderError::Protocol(err.to_string()))?;
         if bytes.len() > MAX_MESSAGE_BYTES {
@@ -173,11 +228,8 @@ pub mod linux {
                 max: MAX_MESSAGE_BYTES,
             });
         }
-        let raw_fd = state_fd.as_raw_fd();
-        // SAFETY: `lseek` operates on a valid borrowed fd.
-        if unsafe { libc::lseek(raw_fd, 0, libc::SEEK_SET) } < 0 {
-            return Err(HolderError::Io(io::Error::last_os_error()));
-        }
+        let memfd = create_data_sealable_memfd()?;
+        let raw_fd = memfd.as_raw_fd();
         let mut written = 0_usize;
         while written < bytes.len() {
             // SAFETY: `bytes[written..]` is valid readable memory and `raw_fd` is valid.
@@ -199,36 +251,60 @@ pub mod linux {
             if count == 0 {
                 return Err(HolderError::Io(io::Error::new(
                     io::ErrorKind::WriteZero,
-                    "short write to state_fd",
+                    "short write to state snapshot memfd",
                 )));
             }
             written += count;
         }
-        let new_len = libc::off_t::try_from(bytes.len())
-            .map_err(|_| HolderError::Protocol("state snapshot length overflow".to_owned()))?;
-        // SAFETY: `ftruncate` shrinks/sets `state_fd` to exact snapshot byte length.
-        if unsafe { libc::ftruncate(raw_fd, new_len) } != 0 {
+        // SAFETY: `lseek` rewinds our newly created memfd to offset 0 before sealing.
+        if unsafe { libc::lseek(raw_fd, 0, libc::SEEK_SET) } < 0 {
             return Err(HolderError::Io(io::Error::last_os_error()));
         }
-        Ok(())
+        fcntl_add_seals(&memfd, REQUIRED_MEMFD_SEALS)
+            .map_err(|err| HolderError::Io(io::Error::from(err)))?;
+        Ok(memfd)
     }
 
-    /// Read and deserialize [`HolderStateSnapshot`] from offset 0 of `state_fd`.
-    /// Returns `Ok(None)` when `state_fd` is empty (fresh startup).
+    /// Verify that `state_fd` carries [`REQUIRED_MEMFD_SEALS`] and decodes cleanly
+    /// as a valid [`HolderStateSnapshot`] (or empty initial memfd).
+    pub fn validate_sealed_state_snapshot(
+        state_fd: BorrowedFd<'_>,
+    ) -> Result<Option<HolderStateSnapshot>, HolderError> {
+        let seals = fcntl_get_seals(state_fd).map_err(|err| {
+            HolderError::Protocol(format!(
+                "state_fd is not a sealable memfd: {}",
+                io::Error::from(err)
+            ))
+        })?;
+        if !seals.contains(REQUIRED_MEMFD_SEALS) {
+            return Err(HolderError::Protocol(format!(
+                "state_fd missing required seals (got {seals:?})"
+            )));
+        }
+        read_state_snapshot(state_fd)
+    }
+
+    /// Read and deserialize [`HolderStateSnapshot`] from offset 0 of `state_fd`
+    /// using `pread` so shared open-file-description offsets are never mutated.
+    /// Returns `Ok(None)` when `state_fd` is empty (fresh startup), and rejects
+    /// unsupported `snapshot.version` values fail-closed.
     pub fn read_state_snapshot(
         state_fd: BorrowedFd<'_>,
     ) -> Result<Option<HolderStateSnapshot>, HolderError> {
         let raw_fd = state_fd.as_raw_fd();
-        // SAFETY: `lseek` rewinds valid borrowed `state_fd` to offset 0.
-        if unsafe { libc::lseek(raw_fd, 0, libc::SEEK_SET) } < 0 {
-            return Err(HolderError::Io(io::Error::last_os_error()));
-        }
         let mut out = Vec::new();
         let mut buf = [0_u8; 8192];
+        let mut offset: libc::off_t = 0;
         loop {
-            // SAFETY: `buf` is valid writable memory and `raw_fd` is valid.
-            let n =
-                unsafe { libc::read(raw_fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+            // SAFETY: `buf` is valid writable memory and `raw_fd` is a valid borrowed fd.
+            let n = unsafe {
+                libc::pread(
+                    raw_fd,
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                    offset,
+                )
+            };
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
@@ -247,12 +323,23 @@ pub mod linux {
                 });
             }
             out.extend_from_slice(&buf[..count]);
+            let delta = libc::off_t::try_from(count)
+                .map_err(|_| HolderError::Protocol("state snapshot offset overflow".to_owned()))?;
+            offset = offset.checked_add(delta).ok_or_else(|| {
+                HolderError::Protocol("state snapshot offset overflow".to_owned())
+            })?;
         }
         if out.is_empty() {
             return Ok(None);
         }
         let snapshot: HolderStateSnapshot = serde_json::from_slice(&out)
             .map_err(|err| HolderError::Protocol(format!("decode state snapshot: {err}")))?;
+        if snapshot.version != STATE_SNAPSHOT_VERSION {
+            return Err(HolderError::Protocol(format!(
+                "unsupported state snapshot version {} (expected {STATE_SNAPSHOT_VERSION})",
+                snapshot.version
+            )));
+        }
         Ok(Some(snapshot))
     }
 
@@ -602,10 +689,12 @@ pub mod linux {
         }
     }
 
-    /// Reap all exited direct or reparented children non-blockingly, returning
-    /// the raw wait status if `target_pid` (when > 0) was reaped.
-    pub fn reap_matching_or_orphans(target_pid: u32) -> Option<libc::c_int> {
-        let mut target_status = None;
+    /// Reap all exited direct or reparented children non-blockingly and return
+    /// every `(pid, raw_wait_status)` pair so callers never lose a tracked
+    /// child's exit status (such as `active_holder` exiting while awaiting a
+    /// hot-swap candidate).
+    pub fn reap_all_nonblocking() -> Vec<(u32, libc::c_int)> {
+        let mut reaped_list = Vec::new();
         loop {
             let mut status: libc::c_int = 0;
             // SAFETY: non-blocking `waitpid(-1, &status, WNOHANG)` reaps exited children.
@@ -613,16 +702,27 @@ pub mod linux {
             if reaped <= 0 {
                 break;
             }
-            if target_pid > 0 && u32::try_from(reaped).ok() == Some(target_pid) {
-                target_status = Some(status);
+            if let Ok(pid) = u32::try_from(reaped) {
+                reaped_list.push((pid, status));
             }
         }
-        target_status
+        reaped_list
     }
 
-    /// Reap `pid` if already exited; otherwise send `SIGKILL` and reap it.
+    /// Reap direct child `pid` if already exited; otherwise send `SIGKILL` and
+    /// synchronously reap `pid`. Targets only `pid` so unrelated children (such
+    /// as `active_holder`) are never reaped and discarded.
     pub fn reap_or_kill_pid(pid: u32) -> libc::c_int {
-        reap_matching_or_orphans(pid).unwrap_or_else(|| kill_and_reap_pid(pid))
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return -1;
+        };
+        let mut status: libc::c_int = 0;
+        // SAFETY: non-blocking `waitpid` scoped exclusively to direct child `raw_pid`.
+        let reaped = unsafe { libc::waitpid(raw_pid, &raw mut status, libc::WNOHANG) };
+        if reaped == raw_pid {
+            return status;
+        }
+        kill_and_reap_pid(pid)
     }
 
     /// Send `SIGKILL` to direct child `pid` and synchronously reap it.
@@ -632,9 +732,16 @@ pub mod linux {
         };
         // SAFETY: sending `SIGKILL` and reaping our direct child PID `raw_pid`.
         unsafe {
+            // Best-effort SIGKILL; child may already have exited before kill.
             let _ = libc::kill(raw_pid, libc::SIGKILL);
             let mut status: libc::c_int = 0;
-            let _ = libc::waitpid(raw_pid, &raw mut status, 0);
+            loop {
+                let rc = libc::waitpid(raw_pid, &raw mut status, 0);
+                if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
             status
         }
     }

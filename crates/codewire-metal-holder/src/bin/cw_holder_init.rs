@@ -18,14 +18,16 @@ mod linux_init {
         DEFAULT_READY_TIMEOUT_MS, DEFAULT_ROLLBACK_WINDOW_MS, ENV_BINARY_SHA256,
         ENV_INHERITED_LISTENER_FD, ENV_INHERITED_STATE_FD, ENV_INIT_CONTROL_FD, ENV_INIT_PID,
         ENV_RELEASE_PUBKEY_FILE, ENV_RUNTIME_CACHE_DIR, HolderToInit, InitToHolder,
-        linux as ip_linux,
+        collect_preserved_holder_env, linux as ip_linux,
     };
     use codewire_metal_holder::protocol::FdDescriptor;
     use codewire_metal_holder::rlimit::{MIN_NOFILE_SOFT_LIMIT, raise_nofile_rlimit};
 
     const DEFAULT_HOLDER_BIN: &str = "/cw-metal-holder";
     const DEFAULT_SOCKET_PATH: &str = "/var/lib/cw-metal-worker/holder.sock";
-    const CRASH_RESPAWN_BACKOFF: Duration = Duration::from_millis(50);
+    const CRASH_RESPAWN_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
+    const CRASH_RESPAWN_MAX_BACKOFF: Duration = Duration::from_secs(5);
+    const CONTROL_CLOSE_GRACE: Duration = Duration::from_secs(2);
 
     struct InitConfig {
         holder_bin: PathBuf,
@@ -45,6 +47,13 @@ mod linux_init {
     struct RunningHolder {
         pid: u32,
         control_fd: OwnedFd,
+        control_closed_at: Option<Instant>,
+    }
+
+    #[derive(Default)]
+    struct CandidateStartupUpdates {
+        latest_state_fd: Option<OwnedFd>,
+        removed_vm_fds: Vec<String>,
     }
 
     struct Supervisor {
@@ -59,6 +68,10 @@ mod linux_init {
         upgraded_at: Option<Instant>,
         tainted_digests: HashSet<String>,
         active_holder: Option<RunningHolder>,
+        active_holder_exited: Option<libc::c_int>,
+        next_respawn_at: Option<Instant>,
+        respawn_backoff: Duration,
+        respawn_immediately: bool,
         shutting_down: bool,
     }
 
@@ -93,6 +106,10 @@ mod linux_init {
             upgraded_at: None,
             tainted_digests: HashSet::new(),
             active_holder: None,
+            active_holder_exited: None,
+            next_respawn_at: None,
+            respawn_backoff: CRASH_RESPAWN_INITIAL_BACKOFF,
+            respawn_immediately: false,
             shutting_down: false,
         };
         let res = sup.run_loop();
@@ -103,12 +120,18 @@ mod linux_init {
 
     impl Supervisor {
         fn run_loop(&mut self) -> Result<(), String> {
-            let first = self
+            let (first, updates) = self
                 .spawn_active_and_await_ready()
                 .map_err(|e| format!("initial PID 2 startup failed: {e}"))?;
+            self.apply_startup_updates(updates);
             self.active_holder = Some(first);
 
             while !self.shutting_down {
+                let control_fd = self
+                    .active_holder
+                    .as_ref()
+                    .filter(|h| h.control_closed_at.is_none())
+                    .map_or(-1, |h| h.control_fd.as_raw_fd());
                 let mut fds = [
                     libc::pollfd {
                         fd: self.signal_fd.as_raw_fd(),
@@ -116,17 +139,15 @@ mod linux_init {
                         revents: 0,
                     },
                     libc::pollfd {
-                        fd: self
-                            .active_holder
-                            .as_ref()
-                            .map_or(-1, |h| h.control_fd.as_raw_fd()),
+                        fd: control_fd,
                         events: libc::POLLIN,
                         revents: 0,
                     },
                 ];
-                let nfds: libc::nfds_t = if self.active_holder.is_some() { 2 } else { 1 };
+                let nfds: libc::nfds_t = if control_fd >= 0 { 2 } else { 1 };
+                let timeout_ms = self.next_poll_timeout_ms();
                 // SAFETY: `fds` is a valid stack array of length >= `nfds`.
-                let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, 100) };
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
                 if rc < 0 {
                     let err = io::Error::last_os_error();
                     if err.kind() == io::ErrorKind::Interrupted {
@@ -143,37 +164,114 @@ mod linux_init {
                 if nfds == 2
                     && (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
                 {
-                    self.handle_control_event();
+                    self.drain_control_events();
                 }
-                self.reap_and_supervise()?;
+                self.reap_and_supervise();
             }
             self.shutdown_active_holder();
             Ok(())
         }
 
-        fn handle_control_event(&mut self) {
-            let msg = match self.active_holder.as_ref() {
-                Some(h) => ip_linux::recv_from_holder(h.control_fd.as_fd()),
-                None => return,
-            };
-            match msg {
-                Ok(Some((HolderToInit::StoreVmFds { vm_id, fds }, mut received))) => {
-                    if fds.len() == received.len() {
-                        self.vm_fds
-                            .insert(vm_id, fds.into_iter().zip(received.drain(..)).collect());
+        fn next_poll_timeout_ms(&self) -> libc::c_int {
+            let mut timeout_ms: u128 = 100;
+            if self.active_holder.is_none()
+                && let Some(at) = self.next_respawn_at
+            {
+                let rem = at.saturating_duration_since(Instant::now()).as_millis();
+                timeout_ms = timeout_ms.min(rem);
+            }
+            if self
+                .active_holder
+                .as_ref()
+                .is_some_and(|h| h.control_closed_at.is_some())
+            {
+                timeout_ms = timeout_ms.min(25);
+            }
+            libc::c_int::try_from(timeout_ms).unwrap_or(100)
+        }
+
+        fn apply_startup_updates(&mut self, updates: CandidateStartupUpdates) {
+            if let Some(state_fd) = updates.latest_state_fd {
+                self.state_fd = state_fd;
+            }
+            for vm_id in updates.removed_vm_fds {
+                self.vm_fds.remove(&vm_id);
+            }
+        }
+
+        fn reap_children_recording_active(
+            &mut self,
+            watch_pid: Option<u32>,
+        ) -> Option<libc::c_int> {
+            let active_pid = self.active_holder.as_ref().map(|h| h.pid);
+            let mut watched_status = None;
+            for (pid, status) in ip_linux::reap_all_nonblocking() {
+                if active_pid == Some(pid) {
+                    self.active_holder_exited = Some(status);
+                }
+                if watch_pid == Some(pid) {
+                    watched_status = Some(status);
+                }
+            }
+            watched_status
+        }
+
+        fn drain_control_events(&mut self) {
+            loop {
+                let raw_fd = match self
+                    .active_holder
+                    .as_ref()
+                    .filter(|h| h.control_closed_at.is_none())
+                {
+                    Some(h) => h.control_fd.as_raw_fd(),
+                    None => return,
+                };
+                if !is_fd_readable_or_closed(raw_fd) {
+                    return;
+                }
+                let msg = match self.active_holder.as_ref() {
+                    Some(h) => ip_linux::recv_from_holder(h.control_fd.as_fd()),
+                    None => return,
+                };
+                match msg {
+                    Ok(Some((HolderToInit::StoreVmFds { vm_id, fds }, mut received))) => {
+                        if fds.len() == received.len() {
+                            self.vm_fds
+                                .insert(vm_id, fds.into_iter().zip(received.drain(..)).collect());
+                        }
+                    }
+                    Ok(Some((HolderToInit::RemoveVmFds { vm_id }, _))) => {
+                        self.vm_fds.remove(&vm_id);
+                    }
+                    Ok(Some((HolderToInit::UpdateStateSnapshot, mut received))) => {
+                        if received.len() == 1 {
+                            let new_fd = received.remove(0);
+                            if ip_linux::validate_sealed_state_snapshot(new_fd.as_fd()).is_ok() {
+                                self.state_fd = new_fd;
+                            }
+                        }
+                    }
+                    Ok(Some((
+                        HolderToInit::BeginHotSwap {
+                            binary_sha256,
+                            signature_hex,
+                        },
+                        mut received,
+                    ))) => {
+                        self.handle_hot_swap(binary_sha256, signature_hex, &mut received);
+                        return;
+                    }
+                    Ok(Some((HolderToInit::Ready { .. }, _))) => {}
+                    Ok(None) | Err(_) => {
+                        // Stop polling the closed control socket to avoid a
+                        // 100% CPU POLLHUP loop while waiting for SIGCHLD/reap.
+                        if let Some(holder) = self.active_holder.as_mut() {
+                            holder.control_closed_at = Some(Instant::now());
+                        }
+                        self.reap_children_recording_active(None);
+                        return;
                     }
                 }
-                Ok(Some((HolderToInit::RemoveVmFds { vm_id }, _))) => {
-                    self.vm_fds.remove(&vm_id);
-                }
-                Ok(Some((
-                    HolderToInit::BeginHotSwap {
-                        binary_sha256,
-                        signature_hex,
-                    },
-                    mut received,
-                ))) => self.handle_hot_swap(binary_sha256, signature_hex, &mut received),
-                Ok(Some((HolderToInit::Ready { .. }, _))) | Ok(None) | Err(_) => {}
             }
         }
 
@@ -189,16 +287,33 @@ mod linux_init {
                     let _ = ip_linux::send_to_holder(h.control_fd.as_fd(), msg, &[]);
                 }
             };
-            if received.len() != 1 {
+            if received.len() != 2 {
                 reply(
                     &self.active_holder,
                     &InitToHolder::SwapRejected {
-                        reason: format!("expected 1 sealed memfd, got {}", received.len()),
+                        reason: format!(
+                            "expected 2 sealed memfds (candidate + state snapshot), got {}",
+                            received.len()
+                        ),
                     },
                 );
                 return;
             }
             let candidate_fd = received.remove(0);
+            let snapshot_fd = received.remove(0);
+
+            if self.tainted_digests.contains(&binary_sha256) {
+                reply(
+                    &self.active_holder,
+                    &InitToHolder::SwapRejected {
+                        reason: format!(
+                            "candidate binary {binary_sha256} is tainted after a previous failed upgrade or rollback"
+                        ),
+                    },
+                );
+                return;
+            }
+
             let sig = match hotswap::decode_hex_fixed::<64>(&signature_hex, "signature_hex") {
                 Ok(s) => s,
                 Err(e) => {
@@ -211,32 +326,65 @@ mod linux_init {
                     return;
                 }
             };
-            if let Err(e) = hs_linux::verify_sealed_memfd(
+            let actual_digest = match hs_linux::verify_sealed_memfd(
                 candidate_fd.as_fd(),
                 &binary_sha256,
                 &sig,
                 &self.verifying_key,
             ) {
+                Ok(d) => d,
+                Err(e) => {
+                    reply(
+                        &self.active_holder,
+                        &InitToHolder::SwapRejected {
+                            reason: e.to_string(),
+                        },
+                    );
+                    return;
+                }
+            };
+            let canonical_sha256 = hotswap::hex_encode(&actual_digest);
+            if self.tainted_digests.contains(&canonical_sha256) {
                 reply(
                     &self.active_holder,
                     &InitToHolder::SwapRejected {
-                        reason: e.to_string(),
+                        reason: format!(
+                            "candidate binary {canonical_sha256} is tainted after a previous failed upgrade or rollback"
+                        ),
                     },
                 );
                 return;
             }
 
+            if let Err(e) = ip_linux::validate_sealed_state_snapshot(snapshot_fd.as_fd()) {
+                reply(
+                    &self.active_holder,
+                    &InitToHolder::SwapRejected {
+                        reason: format!("invalid hot-swap state snapshot memfd: {e}"),
+                    },
+                );
+                return;
+            }
+            // Atomically swap in the validated sealed snapshot memfd; the
+            // previous `state_fd` is never truncated or overwritten in place.
+            self.state_fd = snapshot_fd;
+
             let candidate = BinarySlot {
                 memfd: candidate_fd,
-                sha256_hex: binary_sha256.clone(),
+                sha256_hex: canonical_sha256.clone(),
             };
             let started = Instant::now();
             match self.spawn_slot_and_await_ready(candidate.memfd.as_fd(), &candidate.sha256_hex) {
-                Ok(new_holder) => {
+                Ok((new_holder, updates)) => {
+                    self.apply_startup_updates(updates);
                     let cutover_ms =
                         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     let new_pid = new_holder.pid;
                     let old_holder = self.active_holder.replace(new_holder);
+                    self.active_holder_exited = None;
+                    self.respawn_immediately = false;
+                    self.next_respawn_at = None;
+                    self.respawn_backoff = CRASH_RESPAWN_INITIAL_BACKOFF;
                     self.previous_binary =
                         Some(std::mem::replace(&mut self.active_binary, candidate));
                     self.upgraded_at = Some(Instant::now());
@@ -244,22 +392,32 @@ mod linux_init {
                         &old_holder,
                         &InitToHolder::SwapCommitted {
                             new_pid,
-                            binary_sha256,
+                            binary_sha256: canonical_sha256,
                             cutover_ms,
                         },
                     );
                 }
                 Err(reason) => {
-                    self.tainted_digests.insert(binary_sha256);
-                    reply(
-                        &self.active_holder,
-                        &InitToHolder::SwapRolledBack { reason },
-                    );
+                    self.tainted_digests.insert(canonical_sha256);
+                    self.reap_children_recording_active(None);
+                    if self.active_holder_exited.is_some() {
+                        // Active PID 2 exited while awaiting the failed
+                        // candidate: trigger immediate respawn in
+                        // `reap_and_supervise` instead of replying to a dead fd.
+                        self.respawn_immediately = true;
+                    } else {
+                        reply(
+                            &self.active_holder,
+                            &InitToHolder::SwapRolledBack { reason },
+                        );
+                    }
                 }
             }
         }
 
-        fn spawn_active_and_await_ready(&mut self) -> Result<RunningHolder, String> {
+        fn spawn_active_and_await_ready(
+            &mut self,
+        ) -> Result<(RunningHolder, CandidateStartupUpdates), String> {
             let dup = ip_linux::dup_fd_cloexec(self.active_binary.memfd.as_fd())
                 .map_err(|e| format!("dup active memfd: {e}"))?;
             let sha = self.active_binary.sha256_hex.clone();
@@ -270,7 +428,7 @@ mod linux_init {
             &mut self,
             binary_fd: BorrowedFd<'_>,
             sha256_hex: &str,
-        ) -> Result<RunningHolder, String> {
+        ) -> Result<(RunningHolder, CandidateStartupUpdates), String> {
             let (parent_ctrl, child_ctrl) = socketpair(
                 AddressFamily::UNIX,
                 SocketType::STREAM,
@@ -287,7 +445,8 @@ mod linux_init {
             ];
             argv.extend(self.config.forwarded_args.iter().cloned());
 
-            let mut env = vec![
+            let mut env = collect_preserved_holder_env(std::env::vars());
+            env.extend([
                 (
                     ENV_INHERITED_LISTENER_FD.to_owned(),
                     self.listener_fd.as_raw_fd().to_string(),
@@ -302,7 +461,7 @@ mod linux_init {
                 ),
                 (ENV_INIT_PID.to_owned(), std::process::id().to_string()),
                 (ENV_BINARY_SHA256.to_owned(), sha256_hex.to_owned()),
-            ];
+            ]);
             if let Some(pk) = &self.config.release_pubkey_file {
                 env.push((
                     ENV_RELEASE_PUBKEY_FILE.to_owned(),
@@ -354,9 +513,14 @@ mod linux_init {
             &mut self,
             pid: u32,
             control_fd: OwnedFd,
-        ) -> Result<RunningHolder, String> {
+        ) -> Result<(RunningHolder, CandidateStartupUpdates), String> {
             let deadline = Instant::now() + self.config.ready_timeout;
+            let mut updates = CandidateStartupUpdates::default();
             loop {
+                if self.shutting_down {
+                    ip_linux::kill_and_reap_pid(pid);
+                    return Err("cw-holder-init shutting down while waiting for READY".to_owned());
+                }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     ip_linux::kill_and_reap_pid(pid);
@@ -393,7 +557,7 @@ mod linux_init {
                         self.shutting_down = true;
                     }
                 }
-                if let Some(st) = ip_linux::reap_matching_or_orphans(pid) {
+                if let Some(st) = self.reap_children_recording_active(Some(pid)) {
                     return Err(format!(
                         "PID 2 ({pid}) exited before READY (status=0x{st:x})"
                     ));
@@ -401,10 +565,26 @@ mod linux_init {
                 if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
                     match ip_linux::recv_from_holder(control_fd.as_fd()) {
                         Ok(Some((HolderToInit::Ready { .. }, _))) => {
-                            return Ok(RunningHolder { pid, control_fd });
+                            return Ok((
+                                RunningHolder {
+                                    pid,
+                                    control_fd,
+                                    control_closed_at: None,
+                                },
+                                updates,
+                            ));
                         }
                         Ok(Some((HolderToInit::RemoveVmFds { vm_id }, _))) => {
-                            self.vm_fds.remove(&vm_id);
+                            updates.removed_vm_fds.push(vm_id);
+                        }
+                        Ok(Some((HolderToInit::UpdateStateSnapshot, mut received))) => {
+                            if received.len() == 1 {
+                                let new_fd = received.remove(0);
+                                if ip_linux::validate_sealed_state_snapshot(new_fd.as_fd()).is_ok()
+                                {
+                                    updates.latest_state_fd = Some(new_fd);
+                                }
+                            }
                         }
                         Ok(Some(_)) => {}
                         Ok(None) => {
@@ -424,40 +604,91 @@ mod linux_init {
             }
         }
 
-        fn reap_and_supervise(&mut self) -> Result<(), String> {
-            let active_pid = self.active_holder.as_ref().map(|h| h.pid).unwrap_or(0);
-            let active_exited = ip_linux::reap_matching_or_orphans(active_pid);
-            let Some(status) = active_exited.filter(|_| active_pid > 0) else {
-                return Ok(());
-            };
-            self.active_holder = None;
-            if self.shutting_down {
-                return Ok(());
-            }
-            let in_window = self
-                .upgraded_at
-                .is_some_and(|t| t.elapsed() <= self.config.rollback_window);
-            if in_window && let Some(prev) = self.previous_binary.take() {
+        fn reap_and_supervise(&mut self) {
+            self.reap_children_recording_active(None);
+            if self.active_holder_exited.is_none()
+                && let Some(holder) = self.active_holder.as_ref()
+                && let Some(closed_at) = holder.control_closed_at
+                && closed_at.elapsed() >= CONTROL_CLOSE_GRACE
+            {
                 eprintln!(
-                    "cw-holder-init: upgraded PID 2 crashed (status=0x{status:x}) within rollback window; rolling back to {}",
-                    prev.sha256_hex
+                    "cw-holder-init: PID 2 ({}) closed control_fd without exiting; killing to recover",
+                    holder.pid
                 );
-                self.tainted_digests
-                    .insert(self.active_binary.sha256_hex.clone());
-                self.active_binary = prev;
-                self.upgraded_at = None;
-            } else {
-                eprintln!(
-                    "cw-holder-init: PID 2 exited (status=0x{status:x}); respawning {}",
-                    self.active_binary.sha256_hex
-                );
-                std::thread::sleep(CRASH_RESPAWN_BACKOFF);
+                let st = ip_linux::reap_or_kill_pid(holder.pid);
+                self.active_holder_exited = Some(st);
             }
-            let respawned = self
-                .spawn_active_and_await_ready()
-                .map_err(|e| format!("respawn PID 2 failed: {e}"))?;
-            self.active_holder = Some(respawned);
-            Ok(())
+
+            if let Some(status) = self.active_holder_exited.take() {
+                self.active_holder = None;
+                if self.shutting_down {
+                    return;
+                }
+                let in_window = self
+                    .upgraded_at
+                    .is_some_and(|t| t.elapsed() <= self.config.rollback_window);
+                if in_window && let Some(prev) = self.previous_binary.take() {
+                    eprintln!(
+                        "cw-holder-init: upgraded PID 2 crashed (status=0x{status:x}) within rollback window; rolling back to {}",
+                        prev.sha256_hex
+                    );
+                    self.tainted_digests
+                        .insert(self.active_binary.sha256_hex.clone());
+                    self.active_binary = prev;
+                    self.upgraded_at = None;
+                    self.respawn_backoff = CRASH_RESPAWN_INITIAL_BACKOFF;
+                    self.next_respawn_at = Some(Instant::now());
+                } else if std::mem::take(&mut self.respawn_immediately) {
+                    eprintln!(
+                        "cw-holder-init: active PID 2 exited (status=0x{status:x}) during failed hot-swap; respawning {} immediately",
+                        self.active_binary.sha256_hex
+                    );
+                    self.next_respawn_at = Some(Instant::now());
+                } else {
+                    eprintln!(
+                        "cw-holder-init: PID 2 exited (status=0x{status:x}); scheduling respawn of {} in {}ms",
+                        self.active_binary.sha256_hex,
+                        self.respawn_backoff.as_millis()
+                    );
+                    self.next_respawn_at = Some(Instant::now() + self.respawn_backoff);
+                }
+            }
+
+            if self.active_holder.is_none() && !self.shutting_down {
+                let due = self.next_respawn_at.is_none_or(|at| Instant::now() >= at);
+                if due {
+                    match self.spawn_active_and_await_ready() {
+                        Ok((respawned, updates)) => {
+                            self.apply_startup_updates(updates);
+                            self.active_holder = Some(respawned);
+                            self.next_respawn_at = None;
+                            self.respawn_backoff = CRASH_RESPAWN_INITIAL_BACKOFF;
+                        }
+                        Err(err) => {
+                            // NEVER return Err and exit PID 1 on respawn failure:
+                            // PID 1 exiting kills every live VM in the Pod's PID
+                            // namespace. Retry with bounded exponential backoff.
+                            eprintln!(
+                                "cw-holder-init: respawn PID 2 failed (retrying in {}ms): {err}",
+                                self.respawn_backoff.as_millis()
+                            );
+                            if let Some(prev) = self.previous_binary.take() {
+                                eprintln!(
+                                    "cw-holder-init: falling back to previous binary {} after respawn failure",
+                                    prev.sha256_hex
+                                );
+                                self.tainted_digests
+                                    .insert(self.active_binary.sha256_hex.clone());
+                                self.active_binary = prev;
+                                self.upgraded_at = None;
+                            }
+                            self.next_respawn_at = Some(Instant::now() + self.respawn_backoff);
+                            self.respawn_backoff =
+                                (self.respawn_backoff * 2).min(CRASH_RESPAWN_MAX_BACKOFF);
+                        }
+                    }
+                }
+            }
         }
 
         fn shutdown_active_holder(&mut self) {
@@ -472,13 +703,27 @@ mod linux_init {
             }
             let deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < deadline {
-                if ip_linux::reap_matching_or_orphans(holder.pid).is_some() {
+                if self
+                    .reap_children_recording_active(Some(holder.pid))
+                    .is_some()
+                {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             ip_linux::kill_and_reap_pid(holder.pid);
         }
+    }
+
+    fn is_fd_readable_or_closed(raw_fd: libc::c_int) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: raw_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid 1-element stack pollfd with 0ms timeout.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+        rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
     }
 
     fn setup_process() -> Result<(), String> {

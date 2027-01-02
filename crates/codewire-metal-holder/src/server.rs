@@ -2,10 +2,12 @@
 
 #[cfg(target_os = "linux")]
 mod hotswap;
+#[cfg(target_os = "linux")]
+mod teardown_pool;
 
 #[cfg(target_os = "linux")]
 pub mod linux {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::HashMap;
     use std::fs;
     use std::io;
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
@@ -13,8 +15,6 @@ pub mod linux {
     use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
-    use std::sync::{Arc, Condvar, Mutex, PoisonError};
-    use std::thread;
     use std::time::{Duration, Instant};
 
     use rustix::event::epoll::{self, CreateFlags, Event, EventData, EventFlags};
@@ -39,6 +39,7 @@ pub mod linux {
     use crate::wire::linux as wire_linux;
 
     use super::hotswap::InitBridge;
+    pub(super) use super::teardown_pool::{TeardownFinalizeJob, TeardownPool};
 
     pub(super) const TOKEN_LISTENER: u64 = 1;
     pub(super) const TOKEN_SHUTDOWN: u64 = 2;
@@ -46,7 +47,6 @@ pub mod linux {
     pub(super) const TOKEN_PIDFD_BASE: u64 = 1 << 20;
     pub(super) const TOKEN_CLIENT_BASE: u64 = 1 << 40;
     const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
-    const TEARDOWN_WORKER_THREADS: usize = 8;
 
     /// Runtime configuration for [`HolderServer`].
     #[derive(Clone, Debug)]
@@ -142,174 +142,6 @@ pub mod linux {
     pub(super) enum PidfdRole {
         Supervisor,
         Launcher,
-    }
-
-    pub(super) struct TeardownFinalizeJob {
-        pub(super) vm_id: String,
-        pub(super) client: Option<(u64, UnixStream)>,
-        pub(super) exited_cleanly: bool,
-        pub(super) supervisor_to_reap: Option<Child>,
-        pub(super) launcher_to_reap: Option<Child>,
-        pub(super) cgroup_path: Option<PathBuf>,
-        pub(super) vsock_api_socket_path: Option<PathBuf>,
-    }
-
-    struct TeardownCompleted {
-        vm_id: String,
-        client: (u64, UnixStream),
-        exited_cleanly: bool,
-        cgroup_killed: bool,
-    }
-
-    struct TeardownQueueState {
-        jobs: VecDeque<TeardownFinalizeJob>,
-        shutdown: bool,
-    }
-
-    /// Bounded background worker pool that executes blocking child `wait()`
-    /// reaps and cgroup drain/removal off the single-threaded `epoll` loop,
-    /// waking `epoll` via an `eventfd` when client replies are ready.
-    pub(super) struct TeardownPool {
-        queue: Arc<(Mutex<TeardownQueueState>, Condvar)>,
-        completed: Arc<Mutex<VecDeque<TeardownCompleted>>>,
-        workers: Vec<thread::JoinHandle<()>>,
-    }
-
-    impl TeardownPool {
-        pub(super) fn new(done_eventfd: OwnedFd) -> Result<Self, HolderError> {
-            let queue = Arc::new((
-                Mutex::new(TeardownQueueState {
-                    jobs: VecDeque::new(),
-                    shutdown: false,
-                }),
-                Condvar::new(),
-            ));
-            let completed = Arc::new(Mutex::new(VecDeque::new()));
-            let notify_fd = Arc::new(done_eventfd);
-            let mut workers = Vec::with_capacity(TEARDOWN_WORKER_THREADS);
-
-            for idx in 0..TEARDOWN_WORKER_THREADS {
-                let queue_ref = Arc::clone(&queue);
-                let completed_ref = Arc::clone(&completed);
-                let notify_ref = Arc::clone(&notify_fd);
-                let handle = thread::Builder::new()
-                    .name(format!("holder-teardown-{idx}"))
-                    .spawn(move || {
-                        loop {
-                            let job = {
-                                let (lock, cvar) = &*queue_ref;
-                                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                                loop {
-                                    if let Some(job) = state.jobs.pop_front() {
-                                        break Some(job);
-                                    }
-                                    if state.shutdown {
-                                        break None;
-                                    }
-                                    state =
-                                        cvar.wait(state).unwrap_or_else(PoisonError::into_inner);
-                                }
-                            };
-                            let Some(job) = job else {
-                                break;
-                            };
-                            run_teardown_finalize_job(job, &completed_ref, notify_ref.as_fd());
-                        }
-                    })
-                    .map_err(HolderError::Io)?;
-                workers.push(handle);
-            }
-
-            Ok(Self {
-                queue,
-                completed,
-                workers,
-            })
-        }
-
-        pub(super) fn submit(&self, job: TeardownFinalizeJob) {
-            let (lock, cvar) = &*self.queue;
-            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            state.jobs.push_back(job);
-            cvar.notify_one();
-        }
-
-        fn drain_completed(&self) -> Vec<TeardownCompleted> {
-            let mut guard = self
-                .completed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard.drain(..).collect()
-        }
-    }
-
-    impl Drop for TeardownPool {
-        fn drop(&mut self) {
-            {
-                let (lock, cvar) = &*self.queue;
-                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                state.shutdown = true;
-                cvar.notify_all();
-            }
-            for worker in self.workers.drain(..) {
-                // Best-effort join on server shutdown.
-                let _ = worker.join();
-            }
-        }
-    }
-
-    fn run_teardown_finalize_job(
-        mut job: TeardownFinalizeJob,
-        completed: &Mutex<VecDeque<TeardownCompleted>>,
-        notify_fd: BorrowedFd<'_>,
-    ) {
-        if let Some(mut sup) = job.supervisor_to_reap.take() {
-            // Reap SIGKILLed direct child off the epoll thread.
-            let _ = sup.wait();
-        }
-        if let Some(mut launcher) = job.launcher_to_reap.take() {
-            // Reap SIGKILLed direct child off the epoll thread.
-            let _ = launcher.wait();
-        }
-        let cgroup_killed = match &job.cgroup_path {
-            Some(cg_dir) => cgroup::kill_and_remove_cgroup(cg_dir).unwrap_or(false),
-            None => false,
-        };
-        if let Some(sock_path) = &job.vsock_api_socket_path {
-            // Best-effort removal of holder-owned vsock_api socket on teardown.
-            let _ = fs::remove_file(sock_path);
-        }
-        if let Some(client) = job.client.take() {
-            completed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push_back(TeardownCompleted {
-                    vm_id: job.vm_id,
-                    client,
-                    exited_cleanly: job.exited_cleanly,
-                    cgroup_killed,
-                });
-            // Best-effort eventfd wakeup; non-blocking eventfd only fails if
-            // saturated, in which case epoll is already readable.
-            let _ = write_eventfd_one(notify_fd);
-        }
-    }
-
-    fn write_eventfd_one(fd: BorrowedFd<'_>) -> io::Result<()> {
-        let val: u64 = 1;
-        let bytes = val.to_ne_bytes();
-        // SAFETY: `bytes` is a valid 8-byte buffer for writing to an `eventfd`.
-        let rc = unsafe {
-            libc::write(
-                fd.as_raw_fd(),
-                bytes.as_ptr().cast::<libc::c_void>(),
-                bytes.len(),
-            )
-        };
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
     }
 
     fn drain_eventfd(fd: BorrowedFd<'_>) {
@@ -471,16 +303,26 @@ pub mod linux {
                     } else if token >= TOKEN_PIDFD_BASE {
                         self.handle_pidfd_event(token);
                     }
+                    // Immediately abort processing remaining events in the batch
+                    // once `SwapCommitted` flips `draining_for_hotswap` so zero
+                    // further client RPCs, accepts, or state updates run on the
+                    // outgoing PID 2.
+                    if self.draining_for_hotswap {
+                        break;
+                    }
+                }
+                if self.draining_for_hotswap {
+                    break;
                 }
                 self.poll_expired_teardowns();
-                if should_exit || self.draining_for_hotswap {
+                if should_exit {
                     break;
                 }
             }
             Ok(())
         }
 
-        fn accept_pending_clients(&mut self) {
+        pub(super) fn accept_pending_clients(&mut self) {
             loop {
                 match self.listener.accept() {
                     Ok((stream, _addr)) => {
@@ -1369,7 +1211,7 @@ pub mod linux {
             }
         }
 
-        fn poll_expired_teardowns(&mut self) {
+        pub(super) fn poll_expired_teardowns(&mut self) {
             if self.pending_teardowns.is_empty() {
                 return;
             }
@@ -1387,7 +1229,7 @@ pub mod linux {
             }
         }
 
-        fn handle_teardown_completions(&mut self) {
+        pub(super) fn handle_teardown_completions(&mut self) {
             drain_eventfd(self.teardown_done_fd.as_fd());
             for done in self.teardown_pool.drain_completed() {
                 let (token, stream) = done.client;
@@ -1790,6 +1632,7 @@ pub mod linux {
             HolderError::SignatureRejected(_) => ErrorCode::SignatureRejected,
             HolderError::UpgradeRolledBack(_) => ErrorCode::UpgradeRolledBack,
             HolderError::UpgradeUnavailable(_) => ErrorCode::UpgradeUnavailable,
+            HolderError::UpgradeBusy(_) => ErrorCode::UpgradeBusy,
             HolderError::Io(_)
             | HolderError::Protocol(_)
             | HolderError::MessageTooLarge { .. }

@@ -33,7 +33,6 @@ use super::linux::{
 
 /// Active PID 1 (`cw-holder-init`) supervision handles owned by PID 2.
 pub(super) struct InitBridge {
-    pub(super) state_fd: OwnedFd,
     pub(super) control_fd: OwnedFd,
     pub(super) _init_pid: u32,
     pub(super) binary_sha256: String,
@@ -104,12 +103,14 @@ impl HolderServer {
 
         let restored_fds = recv_restored_fdstore(&inherited.control_fd)?;
         let snapshot = ip_linux::read_state_snapshot(inherited.state_fd.as_fd())?;
+        // Inherited state_fd is a sealed, read-only snapshot; drop it after
+        // reading so PID 2 never holds or mutates an active state_fd in place.
+        drop(inherited.state_fd);
 
         let binary_sha256 = (!inherited.binary_sha256.is_empty())
             .then(|| inherited.binary_sha256.clone())
             .or_else(binary_sha256_from_env);
         let init_bridge = InitBridge {
-            state_fd: inherited.state_fd,
             control_fd: inherited.control_fd,
             _init_pid: inherited.init_pid,
             binary_sha256: inherited.binary_sha256,
@@ -170,6 +171,12 @@ impl HolderServer {
         snapshot: HolderStateSnapshot,
         mut restored_fds: HashMap<String, Vec<(FdDescriptor, OwnedFd)>>,
     ) -> Result<(), HolderError> {
+        if snapshot.version != STATE_SNAPSHOT_VERSION {
+            return Err(HolderError::Protocol(format!(
+                "unsupported state snapshot version {} (expected {STATE_SNAPSHOT_VERSION})",
+                snapshot.version
+            )));
+        }
         self.next_vm_seq = self.next_vm_seq.max(snapshot.next_vm_seq);
         let mut pruned_any = false;
 
@@ -182,12 +189,11 @@ impl HolderServer {
             ) else {
                 pruned_any = true;
                 // Supervisor exited during swap window: clean up companion
-                // launcher, cgroup, vsock_api socket, and FDSTORE entry.
-                if let (Some(lpid), Some(lticks)) = (rec.launcher_pid, rec.launcher_start_ticks)
-                    && procfs::is_proc_alive_with_start_ticks(lpid, lticks)
-                    && let Ok(lfd) = open_pidfd(lpid)
-                {
-                    send_pidfd_signal(&lfd, lpid, libc::SIGKILL);
+                // launcher (verifying pidfd + start_ticks + cgroup before
+                // signaling to eliminate PID-reuse TOCTOU), cgroup, vsock_api
+                // socket, and FDSTORE entry.
+                if let (Some(lpid), Some(lticks)) = (rec.launcher_pid, rec.launcher_start_ticks) {
+                    verify_and_kill_orphaned_launcher(lpid, lticks, rec.cgroup_path.as_deref());
                 }
                 if rec.cgroup_path.is_some() || rec.vsock_api_socket_path.is_some() {
                     self.teardown_pool.submit(TeardownFinalizeJob {
@@ -293,14 +299,27 @@ impl HolderServer {
         })
     }
 
-    /// Persist the current VM registry snapshot to PID 1's inherited `state_fd`.
+    /// Atomically persist the current VM registry snapshot to PID 1 by sealing
+    /// a fresh `memfd` and handing it over `control_fd` (`UpdateStateSnapshot`).
+    /// Never truncates or overwrites an active `state_fd` in place.
     pub(super) fn sync_init_state(&self) {
         let Some(bridge) = self.init_bridge.as_ref() else {
             return;
         };
         let snapshot = self.build_state_snapshot();
-        if let Err(err) = ip_linux::write_state_snapshot(bridge.state_fd.as_fd(), &snapshot) {
-            eprintln!("cw-metal-holder: failed updating state_fd: {err}");
+        let fresh_fd = match ip_linux::create_sealed_state_snapshot_memfd(&snapshot) {
+            Ok(fd) => fd,
+            Err(err) => {
+                eprintln!("cw-metal-holder: failed creating sealed state snapshot memfd: {err}");
+                return;
+            }
+        };
+        if let Err(err) = ip_linux::send_to_init(
+            bridge.control_fd.as_fd(),
+            &HolderToInit::UpdateStateSnapshot,
+            &[fresh_fd.as_fd()],
+        ) {
+            eprintln!("cw-metal-holder: failed sending UpdateStateSnapshot to PID 1: {err}");
         }
     }
 
@@ -410,6 +429,19 @@ impl HolderServer {
             }
         };
 
+        // Flush any already-completed teardown replies and expired deadlines
+        // before checking whether teardowns are still active.
+        self.handle_teardown_completions();
+        self.poll_expired_teardowns();
+        if !self.pending_teardowns.is_empty() || self.teardown_pool.has_pending_work() {
+            let resp = error_to_response(HolderError::UpgradeBusy(format!(
+                "cannot hot-swap while {} pending teardown(s) or background teardown finalizations are in flight; retry after teardowns finish",
+                self.pending_teardowns.len()
+            )));
+            self.send_client_reply(token, stream, &resp, Vec::new());
+            return;
+        }
+
         let sig_bytes = match hs_linux::resolve_candidate_signature(
             &req.candidate_path,
             req.signature_hex.as_deref(),
@@ -437,15 +469,27 @@ impl HolderServer {
             }
         };
 
-        // Flush latest live VM registry to state_fd before handing off.
-        self.sync_init_state();
+        // Serialize the latest live VM registry into a brand-new sealed memfd
+        // BEFORE pausing `listener_fd` so an active `state_fd` is never
+        // truncated or overwritten in place.
+        let snapshot = self.build_state_snapshot();
+        let snapshot_memfd = match ip_linux::create_sealed_state_snapshot_memfd(&snapshot) {
+            Ok(fd) => fd,
+            Err(err) => {
+                let resp = error_to_response(err);
+                self.send_client_reply(token, stream, &resp, Vec::new());
+                return;
+            }
+        };
 
         // Pause accept() on this PID 2 while keeping listener_fd open in the
         // kernel so incoming connections queue cleanly for new PID 2.
+        // Best-effort epoll delete; listener_fd remains registered in PID 1.
         let _ = epoll::delete(self.epoll_fd.as_fd(), self.listener.as_fd());
 
         let init_reply = {
             let Some(bridge) = self.init_bridge.as_ref() else {
+                // Best-effort re-registration on impossible bridge absence.
                 let _ = self.reregister_listener();
                 let resp = error_to_response(HolderError::UpgradeUnavailable(
                     "init bridge unavailable".to_owned(),
@@ -457,8 +501,12 @@ impl HolderServer {
                 binary_sha256: verified.sha256_hex.clone(),
                 signature_hex: hotswap::hex_encode(&verified.signature_bytes),
             };
-            ip_linux::send_to_init(bridge.control_fd.as_fd(), &msg, &[verified.memfd.as_fd()])
-                .and_then(|()| ip_linux::recv_from_init(bridge.control_fd.as_fd()))
+            ip_linux::send_to_init(
+                bridge.control_fd.as_fd(),
+                &msg,
+                &[verified.memfd.as_fd(), snapshot_memfd.as_fd()],
+            )
+            .and_then(|()| ip_linux::recv_from_init(bridge.control_fd.as_fd()))
         };
 
         match init_reply {
@@ -548,3 +596,31 @@ fn recv_restored_fdstore(
         }
     }
 }
+
+/// Safely `SIGKILL` an orphaned companion launcher by pinning the process with
+/// `pidfd_open` FIRST and verifying `start_ticks` and optional cgroup
+/// membership AFTER opening `pidfd`, eliminating the PID-reuse TOCTOU race.
+pub(super) fn verify_and_kill_orphaned_launcher(
+    lpid: u32,
+    lticks: u64,
+    cgroup_path: Option<&Path>,
+) -> bool {
+    if lticks == 0 {
+        return false;
+    }
+    let Ok(lfd) = open_pidfd(lpid) else {
+        return false;
+    };
+    if !procfs::is_proc_alive_with_start_ticks(lpid, lticks) {
+        return false;
+    }
+    if let Some(cg_dir) = cgroup_path
+        && !procfs::is_proc_in_cgroup(lpid, cg_dir)
+    {
+        return false;
+    }
+    send_pidfd_signal(&lfd, lpid, libc::SIGKILL)
+}
+
+#[cfg(test)]
+mod tests;

@@ -104,6 +104,38 @@ pub fn read_proc_uid(pid: u32) -> Option<u32> {
         .map(|meta| meta.uid())
 }
 
+/// Return `true` when `pid` is confirmed to belong to `cgroup_dir`.
+///
+/// Checks `<cgroup_dir>/cgroup.procs` first (authoritative on Linux cgroup v2
+/// mounts and testable with synthetic cgroup directories). If `cgroup.procs` is
+/// absent, falls back to matching `/proc/<pid>/cgroup`'s unified `0::` path
+/// against `cgroup_dir`'s leaf directory name. Fails closed on any read error
+/// or mismatch.
+pub fn is_proc_in_cgroup(pid: u32, cgroup_dir: &std::path::Path) -> bool {
+    let procs_path = cgroup_dir.join("cgroup.procs");
+    if procs_path.exists() {
+        let Ok(raw) = fs::read_to_string(&procs_path) else {
+            return false;
+        };
+        return raw
+            .lines()
+            .filter_map(|line| line.trim().parse::<u32>().ok())
+            .any(|entry_pid| entry_pid == pid);
+    }
+    let Some(leaf) = cgroup_dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Ok(proc_cg) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+        return false;
+    };
+    proc_cg.lines().any(|line| {
+        line.strip_prefix("0::").is_some_and(|rel| {
+            let trimmed = rel.trim_end_matches('/');
+            trimmed == format!("/{leaf}") || trimmed.ends_with(&format!("/{leaf}"))
+        })
+    })
+}
+
 /// Best-effort lookup of the first live direct child `(pid, start_ticks)` of
 /// `parent_pid`. Uses `/proc/<pid>/task/<pid>/children` when available and
 /// falls back to scanning `/proc/*/stat` by `ppid` on kernels built without
