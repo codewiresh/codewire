@@ -1,11 +1,238 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::HolderError;
 
-/// Wire protocol version spoken over `holder.sock`.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Lowest wire protocol version supported over `holder.sock`.
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 1;
+
+/// Current wire protocol version spoken over `holder.sock`.
+///
+/// Protocol v2 extends `Pong` (`HealthResponse`) with backward-compatible
+/// `min_protocol_version`, `max_protocol_version`, `binary_sha256`, and
+/// `capabilities` fields, and adds structured `ErrorCode::UnsupportedOperation`
+/// replies for unrecognized RPC `op` names without closing `holder.sock`.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Optional environment variable advertising the running holder binary's
+/// lowercase 64-hex SHA-256 digest in `Pong` (`HealthResponse.binary_sha256`).
+pub const CW_METAL_HOLDER_BINARY_SHA256_ENV: &str = "CW_METAL_HOLDER_BINARY_SHA256";
+
+/// Typed capability tokens advertised by `cw-metal-holder` in `Pong`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HolderCapability {
+    MemoryTelemetry,
+    VmStatus,
+    BindVsockApi,
+    UpdateCgroup,
+    VmEgressShaping,
+    RuntimeCacheExec,
+    UnsupportedOpError,
+    HotUpgrade,
+}
+
+impl HolderCapability {
+    /// Base capabilities implemented by every `cw-metal-holder` server instance
+    /// (standalone or PID 2 under `cw-holder-init`). `HotUpgrade` is additionally
+    /// advertised when running as PID 2 under `cw-holder-init`.
+    pub const ALL: &'static [Self] = &[
+        Self::MemoryTelemetry,
+        Self::VmStatus,
+        Self::BindVsockApi,
+        Self::UpdateCgroup,
+        Self::VmEgressShaping,
+        Self::RuntimeCacheExec,
+        Self::UnsupportedOpError,
+    ];
+
+    /// Canonical wire token for this capability.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MemoryTelemetry => "memory_telemetry",
+            Self::VmStatus => "vm_status",
+            Self::BindVsockApi => "bind_vsock_api",
+            Self::UpdateCgroup => "update_cgroup",
+            Self::VmEgressShaping => "vm_egress_shaping",
+            Self::RuntimeCacheExec => "runtime_cache_exec",
+            Self::UnsupportedOpError => "unsupported_op_error",
+            Self::HotUpgrade => "hot_upgrade",
+        }
+    }
+}
+
+/// Canonical base capability set advertised by this `cw-metal-holder` build.
+pub fn advertised_capabilities() -> BTreeSet<String> {
+    HolderCapability::ALL
+        .iter()
+        .map(|cap| cap.as_str().to_owned())
+        .collect()
+}
+
+/// Canonical capability set advertised by `cw-metal-holder`, adding
+/// [`HolderCapability::HotUpgrade`] when supervised by `cw-holder-init`.
+pub fn advertised_capabilities_for_hotswap(hotswap_enabled: bool) -> BTreeSet<String> {
+    let mut caps = advertised_capabilities();
+    if hotswap_enabled {
+        caps.insert(HolderCapability::HotUpgrade.as_str().to_owned());
+    }
+    caps
+}
+
+/// Read and validate `CW_METAL_HOLDER_BINARY_SHA256` from the process
+/// environment, returning `None` if unset or not a 64-hex lowercase digest.
+pub fn binary_sha256_from_env() -> Option<String> {
+    let raw = std::env::var(CW_METAL_HOLDER_BINARY_SHA256_ENV).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.len() == 64
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Known `HolderRequest` `"op"` tags handled by this build.
+const KNOWN_HOLDER_OPS: &[&str] = &[
+    "ping",
+    "spawn_vm",
+    "adopt_inventory",
+    "reattach_fds",
+    "signal_vm",
+    "teardown_vm",
+    "get_memory_telemetry",
+    "vm_status",
+    "bind_vsock_api",
+    "update_cgroup",
+    "set_vm_egress_shaping",
+    "clear_vm_egress_shaping",
+    "hot_upgrade",
+];
+
+/// Classify a `HolderRequest` JSON decode error into either
+/// [`ErrorCode::UnsupportedOperation`] (when the payload is a valid JSON object
+/// naming an unrecognized `"op"` string) or [`ErrorCode::InvalidRequest`].
+pub fn classify_request_decode_error(
+    payload: &[u8],
+    err: &serde_json::Error,
+) -> (ErrorCode, String) {
+    if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(payload)
+        && let Some(serde_json::Value::String(op)) = map.get("op")
+        && !KNOWN_HOLDER_OPS.contains(&op.as_str())
+    {
+        return (
+            ErrorCode::UnsupportedOperation,
+            format!("unsupported holder operation {op:?}"),
+        );
+    }
+    (
+        ErrorCode::InvalidRequest,
+        format!("invalid JSON request: {err}"),
+    )
+}
+
+/// Effective negotiated protocol version and capability set between
+/// `cw-metal-worker` and `cw-metal-holder`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NegotiatedHolderProtocol {
+    pub protocol_version: u32,
+    pub holder_protocol_version: u32,
+    pub holder_binary_sha256: Option<String>,
+    pub capabilities: BTreeSet<String>,
+    pub legacy_v1_holder: bool,
+    disabled_legacy_caps: BTreeSet<String>,
+}
+
+impl NegotiatedHolderProtocol {
+    /// Negotiate protocol version and capabilities from a `Ping` [`HealthResponse`].
+    ///
+    /// Accepts legacy v1 holders (whose `Pong` omits `min_protocol_version`,
+    /// `max_protocol_version`, and `capabilities`), v2 holders, and forward v3+
+    /// holders whose `min_protocol_version <= PROTOCOL_VERSION`. Fails closed
+    /// when protocol version ranges do not overlap.
+    pub fn negotiate(health: &HealthResponse) -> Result<Self, HolderError> {
+        if health.protocol_version < MIN_SUPPORTED_PROTOCOL_VERSION {
+            return Err(HolderError::Protocol(format!(
+                "unsupported cw-metal-holder protocol_version {}",
+                health.protocol_version
+            )));
+        }
+        let server_min = health
+            .min_protocol_version
+            .unwrap_or(health.protocol_version);
+        let server_max = health
+            .max_protocol_version
+            .unwrap_or(health.protocol_version);
+        if server_min == 0 || server_min > server_max {
+            return Err(HolderError::Protocol(format!(
+                "invalid cw-metal-holder protocol range [{server_min}, {server_max}]"
+            )));
+        }
+        let overlap_min = MIN_SUPPORTED_PROTOCOL_VERSION.max(server_min);
+        let overlap_max = PROTOCOL_VERSION.min(server_max);
+        if overlap_min > overlap_max {
+            return Err(HolderError::Protocol(format!(
+                "incompatible cw-metal-holder protocol range [{server_min}, {server_max}] (worker supports [{MIN_SUPPORTED_PROTOCOL_VERSION}, {PROTOCOL_VERSION}])"
+            )));
+        }
+        Ok(Self {
+            protocol_version: overlap_max,
+            holder_protocol_version: health.protocol_version,
+            holder_binary_sha256: health.binary_sha256.clone(),
+            legacy_v1_holder: health.capabilities.is_empty(),
+            capabilities: health.capabilities.clone(),
+            disabled_legacy_caps: BTreeSet::new(),
+        })
+    }
+
+    /// Build a negotiated view matching the current local build (for unit tests).
+    pub fn default_current() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            holder_protocol_version: PROTOCOL_VERSION,
+            holder_binary_sha256: None,
+            capabilities: advertised_capabilities(),
+            legacy_v1_holder: false,
+            disabled_legacy_caps: BTreeSet::new(),
+        }
+    }
+
+    /// Returns `true` when the connected holder supports `cap`.
+    ///
+    /// For v2+ holders that explicitly advertise `capabilities`, this checks
+    /// exact membership. For legacy v1 holders (empty `capabilities`), optional
+    /// RPCs are optimistically permitted until the holder reports
+    /// `UnsupportedOperation` / unknown-variant, at which point
+    /// [`Self::mark_unsupported`] disables that capability deterministically.
+    pub fn supports(&self, cap: HolderCapability) -> bool {
+        if self.legacy_v1_holder {
+            if matches!(
+                cap,
+                HolderCapability::UnsupportedOpError | HolderCapability::HotUpgrade
+            ) {
+                return false;
+            }
+            return !self.disabled_legacy_caps.contains(cap.as_str());
+        }
+        self.capabilities.contains(cap.as_str())
+    }
+
+    /// Returns `true` when the holder explicitly advertised `capability_name`.
+    pub fn has_advertised_capability(&self, capability_name: &str) -> bool {
+        self.capabilities.contains(capability_name)
+    }
+
+    /// Record that the connected holder rejected `cap` as unsupported so later
+    /// calls degrade immediately without re-sending failing RPCs.
+    pub fn mark_unsupported(&mut self, cap: HolderCapability) {
+        self.capabilities.remove(cap.as_str());
+        self.disabled_legacy_caps.insert(cap.as_str().to_owned());
+    }
+}
 
 /// Maximum serialized JSON payload size for a single RPC frame (4 MiB, enough
 /// for `AdoptInventory` across 500+ VMs).
@@ -226,7 +453,7 @@ pub struct SpawnVmRequest {
     pub capture_stdio: bool,
     /// When true, create an OS pipe for supervisor stdin and retain the write
     /// end in the holder for `ReattachFds` (`FdDescriptor::SupervisorStdin`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pipe_stdin: bool,
     /// When set alongside `launcher`, create an `AF_UNIX` `SOCK_SEQPACKET`
     /// socketpair between supervisor and launcher, exposing the supervisor end
@@ -235,7 +462,7 @@ pub struct SpawnVmRequest {
     pub launcher_fd_env_var: Option<String>,
     /// When true, call `unshare(CLONE_NEWNET)` in `launcher`'s `pre_exec`
     /// before dropping privileges (when running as root).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub launcher_isolate_netns: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_artifact_sha256: Option<String>,
@@ -375,6 +602,14 @@ pub struct TeardownVmResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub protocol_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_protocol_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_protocol_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub capabilities: BTreeSet<String>,
     pub holder_pid: u32,
     pub uptime_secs: u64,
     pub live_vms: usize,
@@ -510,6 +745,7 @@ pub struct ClearVmEgressShapingResponse {
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     InvalidRequest,
+    UnsupportedOperation,
     AlreadyExists,
     NotFound,
     CgroupFailed,
@@ -519,6 +755,9 @@ pub enum ErrorCode {
     UpgradeRolledBack,
     UpgradeUnavailable,
     Internal,
+    /// Forward-compatibility catch-all for error codes added by newer holders.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Request to query liveness and process identity for a single holder-owned VM
@@ -771,6 +1010,10 @@ mod tests {
 
         let resp = HolderResponse::Pong(HealthResponse {
             protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: Some(MIN_SUPPORTED_PROTOCOL_VERSION),
+            max_protocol_version: Some(PROTOCOL_VERSION),
+            binary_sha256: None,
+            capabilities: advertised_capabilities(),
             holder_pid: 42,
             uptime_secs: 10,
             live_vms: 2,

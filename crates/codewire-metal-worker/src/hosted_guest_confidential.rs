@@ -164,6 +164,7 @@ pub(crate) async fn run_confidential_supervisor(
         api_socket: vm.api_socket().to_path_buf(),
         vsock_socket: vm.vsock_socket().to_path_buf(),
         tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck::default(),
+        protocol_version: Some(crate::hosted_guest::SUPERVISOR_IPC_PROTOCOL_VERSION),
     })?;
     crate::hosted_guest::trim_supervisor_heap();
 

@@ -20,10 +20,10 @@ use codewire_metal_holder::error::HolderError;
 use codewire_metal_holder::protocol::{
     AdoptInventoryResponse, BindVsockApiRequest, BindVsockApiResponse, CgroupLimits,
     ClearVmEgressShapingRequest, ClearVmEgressShapingResponse, ErrorCode, HealthResponse,
-    MemoryTelemetryResponse, ProcessSpec, ReattachFdsResponse, SetVmEgressShapingRequest,
-    SetVmEgressShapingResponse, SignalVmResponse, SpawnVmRequest, SpawnVmResponse,
-    TeardownVmResponse, UpdateCgroupRequest, UpdateCgroupResponse, VmRole, VmSignal,
-    VmStatusResponse,
+    HolderCapability, MemoryTelemetryResponse, NegotiatedHolderProtocol, ProcessSpec,
+    ReattachFdsResponse, SetVmEgressShapingRequest, SetVmEgressShapingResponse, SignalVmResponse,
+    SpawnVmRequest, SpawnVmResponse, TeardownVmResponse, UpdateCgroupRequest, UpdateCgroupResponse,
+    VmRole, VmSignal, VmStatusResponse,
 };
 
 use crate::api_proxy::host_api_proxy_socket_path;
@@ -121,6 +121,7 @@ pub struct HolderBridge {
     socket_path: PathBuf,
     #[cfg(target_os = "linux")]
     client: Mutex<Option<codewire_metal_holder::client::linux::HolderClient>>,
+    negotiated: Mutex<NegotiatedHolderProtocol>,
     telemetry_cache: Mutex<Option<Arc<CachedMemoryTelemetry>>>,
     telemetry_cache_ttl: Duration,
     telemetry_rpc_count: AtomicU64,
@@ -143,13 +144,15 @@ impl HolderBridge {
             socket_path,
             #[cfg(target_os = "linux")]
             client: Mutex::new(None),
+            negotiated: Mutex::new(NegotiatedHolderProtocol::default_current()),
             telemetry_cache: Mutex::new(None),
             telemetry_cache_ttl: DEFAULT_MEMORY_TELEMETRY_CACHE_TTL,
             telemetry_rpc_count: AtomicU64::new(0),
         }
     }
 
-    /// Connect to `holder.sock` and verify readiness via `Ping`.
+    /// Connect to `holder.sock`, verify readiness via `Ping`, and negotiate
+    /// protocol version + capabilities with the connected holder.
     pub fn connect(socket_path: PathBuf) -> Result<Self, WorkerError> {
         #[cfg(target_os = "linux")]
         {
@@ -162,9 +165,9 @@ impl HolderBridge {
                     socket_path.display()
                 ))
             })?;
-            let health = client.ping().map_err(|err| {
+            let (health, negotiated) = client.negotiate().map_err(|err| {
                 WorkerError::Vmm(format!(
-                    "ping cw-metal-holder at {}: {err}",
+                    "negotiate cw-metal-holder at {}: {err}",
                     socket_path.display()
                 ))
             })?;
@@ -174,9 +177,19 @@ impl HolderBridge {
                     socket_path.display()
                 )));
             }
+            tracing::info!(
+                holder_socket = %socket_path.display(),
+                negotiated_protocol_version = negotiated.protocol_version,
+                holder_protocol_version = negotiated.holder_protocol_version,
+                legacy_v1_holder = negotiated.legacy_v1_holder,
+                holder_binary_sha256 = negotiated.holder_binary_sha256.as_deref().unwrap_or("none"),
+                capabilities = ?negotiated.capabilities,
+                "negotiated cw-metal-holder protocol and capabilities"
+            );
             Ok(Self {
                 socket_path,
                 client: Mutex::new(Some(client)),
+                negotiated: Mutex::new(negotiated),
                 telemetry_cache: Mutex::new(None),
                 telemetry_cache_ttl: DEFAULT_MEMORY_TELEMETRY_CACHE_TTL,
                 telemetry_rpc_count: AtomicU64::new(0),
@@ -206,6 +219,38 @@ impl HolderBridge {
     /// Path of the connected `holder.sock`.
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// Snapshot of the negotiated protocol version and capability set.
+    pub fn negotiated_protocol(&self) -> NegotiatedHolderProtocol {
+        self.negotiated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns `true` when the connected holder supports `cap`.
+    pub fn supports_capability(&self, cap: HolderCapability) -> bool {
+        self.negotiated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .supports(cap)
+    }
+
+    /// SHA-256 digest of the running holder binary advertised in `Pong`, if any.
+    pub fn holder_binary_sha256(&self) -> Option<String> {
+        self.negotiated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .holder_binary_sha256
+            .clone()
+    }
+
+    fn mark_capability_unsupported(&self, cap: HolderCapability) {
+        self.negotiated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mark_unsupported(cap);
     }
 
     /// Shared per-UID socket base directory (`<holder_socket_dir>/s`) on the
@@ -323,14 +368,26 @@ impl HolderBridge {
     /// RPC 7: `GetMemoryTelemetry` — aggregate holder cgroup memory/PSI and
     /// per-VM memory usage from `cw-metal-holder`'s cgroup root.
     pub fn get_memory_telemetry(&self) -> Result<MemoryTelemetryResponse, WorkerError> {
+        if !self.supports_capability(HolderCapability::MemoryTelemetry) {
+            return Err(WorkerError::Vmm(
+                "GetMemoryTelemetry: unsupported by connected cw-metal-holder".to_owned(),
+            ));
+        }
         self.telemetry_rpc_count.fetch_add(1, Ordering::Relaxed);
-        self.with_client_retry(|client| client.get_memory_telemetry())
+        self.with_capability_retry(HolderCapability::MemoryTelemetry, |client| {
+            client.get_memory_telemetry()
+        })
     }
 
     /// RPC 8: `VmStatus` — query liveness, UID, and Cloud Hypervisor child
     /// identity for `vm_id` inside `cw-metal-holder`'s PID namespace.
     pub fn vm_status(&self, vm_id: &str) -> Result<VmStatusResponse, WorkerError> {
-        self.with_client_retry(|client| client.vm_status(vm_id))
+        if !self.supports_capability(HolderCapability::VmStatus) {
+            return Err(WorkerError::Vmm(
+                "VmStatus: unsupported by connected cw-metal-holder".to_owned(),
+            ));
+        }
+        self.with_capability_retry(HolderCapability::VmStatus, |client| client.vm_status(vm_id))
     }
 
     /// RPC 9: `BindVsockApi` — bind and retain `<vsock_socket>_7785` on an
@@ -339,7 +396,14 @@ impl HolderBridge {
         &self,
         req: BindVsockApiRequest,
     ) -> Result<BindVsockApiResponse, WorkerError> {
-        self.with_client_retry(|client| client.bind_vsock_api(req.clone()))
+        if !self.supports_capability(HolderCapability::BindVsockApi) {
+            return Err(WorkerError::Vmm(
+                "BindVsockApi: unsupported by connected cw-metal-holder".to_owned(),
+            ));
+        }
+        self.with_capability_retry(HolderCapability::BindVsockApi, |client| {
+            client.bind_vsock_api(req.clone())
+        })
     }
 
     /// RPC 10: `UpdateCgroup` — update bounded cgroup v2 limits on an
@@ -348,7 +412,14 @@ impl HolderBridge {
         &self,
         req: UpdateCgroupRequest,
     ) -> Result<UpdateCgroupResponse, WorkerError> {
-        self.with_client_retry(|client| client.update_cgroup(req.clone()))
+        if !self.supports_capability(HolderCapability::UpdateCgroup) {
+            return Err(WorkerError::Cgroup(
+                "UpdateCgroup: unsupported by connected cw-metal-holder".to_owned(),
+            ));
+        }
+        self.with_capability_retry(HolderCapability::UpdateCgroup, |client| {
+            client.update_cgroup(req.clone())
+        })
     }
 
     /// Total `GetMemoryTelemetry` RPCs issued over `holder.sock` by this bridge.
@@ -398,13 +469,20 @@ impl HolderBridge {
         burst_bytes: u32,
         ifname: Option<String>,
     ) -> Result<SetVmEgressShapingResponse, WorkerError> {
+        if !self.supports_capability(HolderCapability::VmEgressShaping) {
+            return Err(WorkerError::Vmm(
+                "SetVmEgressShaping: unsupported by connected cw-metal-holder".to_owned(),
+            ));
+        }
         let req = SetVmEgressShapingRequest {
             owner_uid,
             rate_bytes_per_sec,
             burst_bytes,
             ifname,
         };
-        self.with_client_retry(|client| client.set_vm_egress_shaping(req.clone()))
+        self.with_capability_retry(HolderCapability::VmEgressShaping, |client| {
+            client.set_vm_egress_shaping(req.clone())
+        })
     }
 
     /// RPC 12: `ClearVmEgressShaping` — remove a single VM's UID-scoped
@@ -414,8 +492,15 @@ impl HolderBridge {
         owner_uid: u32,
         ifname: Option<String>,
     ) -> Result<ClearVmEgressShapingResponse, WorkerError> {
+        if !self.supports_capability(HolderCapability::VmEgressShaping) {
+            return Err(WorkerError::Vmm(
+                "ClearVmEgressShaping: unsupported by connected cw-metal-holder".to_owned(),
+            ));
+        }
         let req = ClearVmEgressShapingRequest { owner_uid, ifname };
-        self.with_client_retry(|client| client.clear_vm_egress_shaping(req.clone()))
+        self.with_capability_retry(HolderCapability::VmEgressShaping, |client| {
+            client.clear_vm_egress_shaping(req.clone())
+        })
     }
 
     /// Query the holder's finite cgroup v2 `memory.max` ceiling in MiB,
@@ -693,6 +778,56 @@ impl HolderBridge {
         ))
     }
 
+    #[cfg(target_os = "linux")]
+    fn with_capability_retry<T>(
+        &self,
+        cap: HolderCapability,
+        mut f: impl FnMut(
+            &mut codewire_metal_holder::client::linux::HolderClient,
+        ) -> Result<T, HolderError>,
+    ) -> Result<T, WorkerError> {
+        let mut guard = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+        for attempt in 0..2 {
+            let client = self.ensure_connected_locked(&mut guard)?;
+            match f(client) {
+                Ok(val) => return Ok(val),
+                Err(err) if attempt == 0 && is_transport_error(&err) => {
+                    *guard = None;
+                    continue;
+                }
+                Err(err) => {
+                    if err.is_unsupported_operation() {
+                        tracing::warn!(
+                            holder_socket = %self.socket_path.display(),
+                            capability = cap.as_str(),
+                            error = %err,
+                            "connected cw-metal-holder does not support optional capability; disabling for future calls"
+                        );
+                        self.mark_capability_unsupported(cap);
+                    }
+                    if is_transport_error(&err) {
+                        *guard = None;
+                    }
+                    return Err(map_holder_error(cap.as_str(), err));
+                }
+            }
+        }
+        Err(WorkerError::Vmm(
+            "holder RPC retry loop exhausted".to_owned(),
+        ))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn with_capability_retry<T>(
+        &self,
+        _cap: HolderCapability,
+        _f: impl FnMut(&mut ()) -> Result<T, HolderError>,
+    ) -> Result<T, WorkerError> {
+        Err(WorkerError::Vmm(
+            "cw-metal-holder is only supported on Linux".to_owned(),
+        ))
+    }
+
     #[cfg(not(target_os = "linux"))]
     fn with_client_once<T>(
         &self,
@@ -725,6 +860,10 @@ fn map_holder_error(op: &str, err: HolderError) -> WorkerError {
             code: ErrorCode::InvalidRequest,
             message,
         } => WorkerError::InvalidRequest(format!("{op}: {message}")),
+        HolderError::Remote {
+            code: ErrorCode::UnsupportedOperation,
+            message,
+        } => WorkerError::Vmm(format!("{op}: unsupported by holder: {message}")),
         HolderError::Remote {
             code: ErrorCode::AlreadyExists,
             message,

@@ -46,6 +46,8 @@ pub mod hosted_guest_uffd;
 pub(crate) mod hosted_guest_volumes;
 #[cfg(feature = "hosted-guest")]
 pub(crate) mod hosted_guest_warm_pool;
+#[cfg(all(test, target_os = "linux", feature = "hosted-guest"))]
+mod ipc_compat_tests;
 pub mod manager;
 pub mod manager_adopt;
 mod manager_captures;

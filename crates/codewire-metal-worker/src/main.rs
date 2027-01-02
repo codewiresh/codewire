@@ -801,6 +801,17 @@ async fn run_worker() -> anyhow::Result<()> {
     let mut hosted_backend: Option<
         Arc<codewire_metal_worker::hosted_guest::HostedGuestVmmBackend>,
     > = None;
+    let mut active_runtime_artifact_sha256: Option<String> = None;
+    #[cfg(feature = "hosted-guest")]
+    let mut hosted_runtime_cache_state: Option<
+        Arc<codewire_metal_worker::runtime_cache::HostedRuntimeCacheState>,
+    > = None;
+    let mut bare_runtime_cache_pin: Option<(
+        codewire_metal_worker::runtime_cache::RuntimeArtifactCache,
+        codewire_metal_worker::runtime_cache::RuntimeCachePin,
+    )> = None;
+    let runtime_cache_enabled =
+        !codewire_metal_worker::runtime_cache::is_runtime_cache_disabled_from_env();
     let vmm: Arc<dyn codewire_metal_worker::vmm::VmmBackend> = {
         #[cfg(feature = "hosted-guest")]
         {
@@ -812,6 +823,23 @@ async fn run_worker() -> anyhow::Result<()> {
             {
                 if let Some(holder) = holder_bridge.as_ref() {
                     hosted = hosted.with_holder(Arc::clone(holder));
+                    if runtime_cache_enabled
+                        && holder.supports_capability(
+                            codewire_metal_holder::protocol::HolderCapability::RuntimeCacheExec,
+                        )
+                    {
+                        let state = hosted
+                            .stage_into_runtime_cache()
+                            .context("stage runtime-cache bundles")?;
+                        tracing::info!(
+                            guest_runtime_sha256 = %state.guest_runtime_sha256(),
+                            worker_binaries_sha256 = %state.worker_binaries_sha256(),
+                            "staged content-addressed runtime-cache bundles on hostPath XFS"
+                        );
+                        active_runtime_artifact_sha256 =
+                            Some(state.guest_runtime_sha256().to_owned());
+                        hosted_runtime_cache_state = Some(state);
+                    }
                     tracing::info!(
                         "cw-metal-worker hosted-guest VMM backend wired to cw-metal-holder"
                     );
@@ -822,11 +850,21 @@ async fn run_worker() -> anyhow::Result<()> {
                 hosted_backend = Some(Arc::clone(&hosted));
                 hosted
             } else if let Some(holder) = holder_bridge.as_ref() {
+                let staged_vmm = codewire_metal_worker::runtime_cache::stage_bare_vmm_for_holder(
+                    &config.state_root,
+                    holder,
+                    cloud_hypervisor_binary,
+                    runtime_cache_enabled,
+                )
+                .context("stage cloud-hypervisor into runtime-cache")?;
+                bare_runtime_cache_pin = staged_vmm.cache_pin;
+                active_runtime_artifact_sha256 = staged_vmm.sha256.clone();
                 Arc::new(
                     codewire_metal_worker::holder_client::HolderVmmBackend::new(
                         Arc::clone(holder),
-                        cloud_hypervisor_binary,
+                        staged_vmm.binary_path,
                     )
+                    .with_runtime_artifact_sha256(staged_vmm.sha256)
                     .with_disk_io_limits(disk_io_limits),
                 )
             } else {
@@ -836,11 +874,21 @@ async fn run_worker() -> anyhow::Result<()> {
         #[cfg(not(feature = "hosted-guest"))]
         {
             if let Some(holder) = holder_bridge.as_ref() {
+                let staged_vmm = codewire_metal_worker::runtime_cache::stage_bare_vmm_for_holder(
+                    &config.state_root,
+                    holder,
+                    cloud_hypervisor_binary,
+                    runtime_cache_enabled,
+                )
+                .context("stage cloud-hypervisor into runtime-cache")?;
+                bare_runtime_cache_pin = staged_vmm.cache_pin;
+                active_runtime_artifact_sha256 = staged_vmm.sha256.clone();
                 Arc::new(
                     codewire_metal_worker::holder_client::HolderVmmBackend::new(
                         Arc::clone(holder),
-                        cloud_hypervisor_binary,
+                        staged_vmm.binary_path,
                     )
+                    .with_runtime_artifact_sha256(staged_vmm.sha256)
                     .with_disk_io_limits(disk_io_limits),
                 )
             } else {
@@ -1044,8 +1092,11 @@ async fn run_worker() -> anyhow::Result<()> {
     if let Some(holder) = holder_bridge.as_ref() {
         manager = manager.with_holder(Arc::clone(holder));
     }
+    if let Some(sha) = active_runtime_artifact_sha256 {
+        manager = manager.with_runtime_artifact_sha256(sha);
+    }
     let manager = Arc::new(manager);
-    if manager.holder().is_some() {
+    if let Some(holder) = manager.holder().cloned() {
         let report = manager
             .adopt_from_holder()
             .await
@@ -1060,7 +1111,49 @@ async fn run_worker() -> anyhow::Result<()> {
             orphan_holder_vms = report.orphan_holder_vms.len(),
             "completed cw-metal-holder startup adoption"
         );
+        let holder_live_digests: Vec<String> = holder
+            .adopt_inventory_async()
+            .await
+            .map(|inv| {
+                inv.vms
+                    .into_iter()
+                    .filter_map(|vm| vm.runtime_artifact_sha256)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let max_unreferenced = codewire_metal_worker::runtime_cache::max_unreferenced_from_env();
+        #[cfg(feature = "hosted-guest")]
+        if let Some(cache_state) = hosted_runtime_cache_state.as_ref() {
+            match cache_state.gc_after_adoption(
+                manager.control_manifests(),
+                holder_live_digests.clone(),
+                max_unreferenced,
+            ) {
+                Ok(gc) => tracing::info!(
+                    retained = gc.retained,
+                    removed = gc.removed,
+                    removed_staging = gc.removed_staging,
+                    max_unreferenced,
+                    "completed startup runtime-cache LRU/refcount GC"
+                ),
+                Err(err) => tracing::warn!(
+                    error = %err,
+                    "startup runtime-cache LRU/refcount GC failed"
+                ),
+            }
+        }
+        if let Some((ref cache, ref _pin)) = bare_runtime_cache_pin {
+            let mut refs = manager
+                .control_manifests()
+                .referenced_runtime_artifact_digests()
+                .unwrap_or_default();
+            refs.extend(holder_live_digests);
+            if let Err(err) = cache.gc_with_lru(&refs, max_unreferenced) {
+                tracing::warn!(error = %err, "startup bare runtime-cache GC failed");
+            }
+        }
     }
+    let _retain_bare_runtime_cache_pin = bare_runtime_cache_pin;
     // Start warm-pool refill strictly AFTER holder startup adoption & standby
     // drain so adopted claimed-standby UIDs are reserved in `warm_pool.uid_pool`
     // and unclaimed old standbys are torn down before new standbys spawn.

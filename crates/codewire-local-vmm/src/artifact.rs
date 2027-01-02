@@ -179,7 +179,6 @@ pub struct AdmittedE2fsprogs {
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdmittedArtifact {
     root: PathBuf,
     relative_path: PathBuf,
@@ -326,7 +325,6 @@ impl AdmittedArtifact {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdmittedArtifacts {
     #[cfg(target_os = "linux")]
     pub cloud_hypervisor: AdmittedArtifact,

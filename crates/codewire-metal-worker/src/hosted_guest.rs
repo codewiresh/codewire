@@ -290,10 +290,17 @@ enum HostedSupervisorCommand {
     },
 }
 
+/// Current `cw-metal-worker <-> __metal-hosted-supervisor` line-delimited JSON
+/// IPC protocol version.
+///
+/// Protocol v2 removes `#[serde(deny_unknown_fields)]` across all supervisor
+/// request/activate/reply structs and omits default optional fields on the wire
+/// so newer workers negotiate cleanly with older supervisors and older holders.
+pub const SUPERVISOR_IPC_PROTOCOL_VERSION: u32 = 2;
+
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HostedSupervisorActivate {
-    spec: MetalHostedVmSpec,
+pub(crate) struct HostedSupervisorActivate {
+    pub(crate) spec: MetalHostedVmSpec,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -305,6 +312,8 @@ pub(crate) enum HostedSupervisorReply {
         prebooted: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         api_socket: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol_version: Option<u32>,
     },
     WarmPullReady {
         pid: u32,
@@ -322,6 +331,8 @@ pub(crate) enum HostedSupervisorReply {
         vsock_socket: PathBuf,
         #[serde(default)]
         tokens_ack: codewire_vmm_guest_probe::hosted_control::TokensAck,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol_version: Option<u32>,
     },
     RuntimeRecord {
         line: String,
@@ -571,6 +582,7 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
         api_socket: vm.api_socket().to_path_buf(),
         vsock_socket: vm.vsock_socket().to_path_buf(),
         tokens_ack: vm.tokens_ack().clone(),
+        protocol_version: Some(SUPERVISOR_IPC_PROTOCOL_VERSION),
     })?;
     trim_supervisor_heap();
 
@@ -749,6 +761,7 @@ async fn finish_supervisor_standby_activation(
         pid: standby_vm.pid(),
         prebooted: standby_vm.is_prebooted(),
         api_socket: Some(standby_vm.api_socket().to_path_buf()),
+        protocol_version: Some(SUPERVISOR_IPC_PROTOCOL_VERSION),
     })?;
     trim_supervisor_heap();
 
@@ -2325,6 +2338,7 @@ pub struct HostedGuestVmmBackend {
     oci_preseed: OciPreseedState,
     nvme_evictor: Mutex<Option<Arc<NvmePressureEvictor>>>,
     holder: Option<Arc<crate::holder_client::HolderBridge>>,
+    runtime_cache_state: Option<Arc<crate::runtime_cache::HostedRuntimeCacheState>>,
     adopted_vms: Mutex<HashMap<String, AdoptedHostedVm>>,
     /// Per-`vm_id` async teardown completion handles registered by uncommitted
     /// `SupervisorChild::drop` so `ProvisioningGuard::drop` defers
@@ -2632,6 +2646,7 @@ impl HostedGuestVmmBackend {
             oci_preseed,
             nvme_evictor: Mutex::new(None),
             holder: None,
+            runtime_cache_state: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
             egress_interface: crate::net_egress::linux::discover_default_egress_interface(),
@@ -2648,6 +2663,62 @@ impl HostedGuestVmmBackend {
     /// Return the configured host/Pod outbound network interface, if any.
     pub fn egress_interface(&self) -> Option<&str> {
         self.egress_interface.as_deref()
+    }
+
+    /// Stage this backend's guest runtime artifacts (`runtime_root` + `cw`) and
+    /// worker/supervisor + VMM shim binaries into content-addressed
+    /// `<state_root>/runtime-cache/<sha256>/` directories, switching
+    /// `config.runtime_root` and `config.cw_binary` to the sealed shared paths
+    /// and pinning both digests against GC (#8109).
+    pub fn stage_into_runtime_cache(
+        &mut self,
+    ) -> Result<Arc<crate::runtime_cache::HostedRuntimeCacheState>, WorkerError> {
+        let exe = std::env::current_exe()
+            .map_err(|err| WorkerError::Vmm(format!("resolve current_exe: {err}")))?;
+        let (shim_path, is_standalone_shim) =
+            crate::hosted_guest_launcher::resolve_vmm_shim_binary(&exe);
+        let standalone_shim = is_standalone_shim.then_some(shim_path.as_path());
+        let state = Arc::new(crate::runtime_cache::HostedRuntimeCacheState::stage(
+            &self.state_root,
+            &self.config.runtime_root,
+            Some(&self.config.cw_binary),
+            &exe,
+            standalone_shim,
+        )?);
+        self.apply_runtime_cache_state(Arc::clone(&state));
+        Ok(state)
+    }
+
+    /// Attach a pre-staged [`crate::runtime_cache::HostedRuntimeCacheState`].
+    pub fn with_runtime_cache_state(
+        mut self,
+        state: Arc<crate::runtime_cache::HostedRuntimeCacheState>,
+    ) -> Self {
+        self.apply_runtime_cache_state(state);
+        self
+    }
+
+    fn apply_runtime_cache_state(
+        &mut self,
+        state: Arc<crate::runtime_cache::HostedRuntimeCacheState>,
+    ) {
+        self.config.runtime_root = state.staged().guest_runtime.dir.clone();
+        self.config.cw_binary = state.staged().guest_runtime.cw_binary.clone();
+        self.runtime_cache_state = Some(state);
+    }
+
+    /// Active guest runtime-cache digest (`runtime-cache/<sha256>/`), when staged.
+    pub fn runtime_artifact_sha256(&self) -> Option<&str> {
+        self.runtime_cache_state
+            .as_deref()
+            .map(crate::runtime_cache::HostedRuntimeCacheState::guest_runtime_sha256)
+    }
+
+    /// Active runtime-cache handle holding RAII refcount pins, when staged.
+    pub fn runtime_cache_state(
+        &self,
+    ) -> Option<&Arc<crate::runtime_cache::HostedRuntimeCacheState>> {
+        self.runtime_cache_state.as_ref()
     }
 
     /// Attach a [`HolderBridge`](crate::holder_client::HolderBridge) so hosted-guest
@@ -3161,7 +3232,7 @@ impl HostedGuestVmmBackend {
     /// directly in its own mount namespace against `cw-runtime.lock.json` and
     /// `artifacts.lock`.
     async fn config_for_workload_supervisor(&self) -> MetalHostedGuestConfig {
-        if self.holder.is_some() {
+        if self.holder.is_some() && self.runtime_cache_state.is_none() {
             // Warm `<state_root>/pvh-kernel` once via `config_for_supervisor`
             // so holder-spawned supervisors can read the shared PVH ELF64
             // cache (~115ms saved per cold boot & standby preboot), while
@@ -5027,6 +5098,7 @@ impl HostedGuestVmmBackend {
                 api_socket,
                 vsock_socket,
                 tokens_ack,
+                ..
             } => (pid, api_socket, vsock_socket, tokens_ack),
             HostedSupervisorReply::Error { message } => {
                 let child_stopped = child.wait().await.is_ok();
@@ -5753,6 +5825,7 @@ impl HostedGuestVmmBackend {
             ),
             nvme_evictor: Mutex::new(None),
             holder: None,
+            runtime_cache_state: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
             egress_interface: None,
@@ -5914,8 +5987,12 @@ impl HostedGuestVmmBackend {
                     // as `uid:gid 0700` after spawn; `spawn_vm_api_proxy` binds the holder-owned
                     // `<vsock_socket>_7785` listener via `BindVsockApi` once `vsock.sock` is reported.
                     vsock_api_socket_path: None,
-                    runtime_artifact_sha256: None,
+                    runtime_artifact_sha256: self.runtime_artifact_sha256().map(ToOwned::to_owned),
                     image_disk_build_id: Some(self.config.image_disk_build_id.clone()),
+                    staged_binaries: self
+                        .runtime_cache_state
+                        .as_deref()
+                        .map(|s| &s.staged().worker_binaries),
                 },
             )?;
             child.bind_aborted_launch_teardown(
@@ -5966,8 +6043,12 @@ impl HostedGuestVmmBackend {
                     working_dir,
                     cgroup_limits: Some(cgroup_limits),
                     vsock_api_socket_path: None,
-                    runtime_artifact_sha256: None,
+                    runtime_artifact_sha256: self.runtime_artifact_sha256().map(ToOwned::to_owned),
                     image_disk_build_id: Some(self.config.image_disk_build_id.clone()),
+                    staged_binaries: self
+                        .runtime_cache_state
+                        .as_deref()
+                        .map(|s| &s.staged().worker_binaries),
                 },
             );
         }
@@ -6383,6 +6464,7 @@ impl HostedGuestVmmBackend {
                 pid,
                 prebooted,
                 api_socket,
+                ..
             } => {
                 tracing::info!(
                     pid,
@@ -6669,6 +6751,7 @@ impl HostedGuestVmmBackend {
                 api_socket,
                 vsock_socket,
                 tokens_ack,
+                ..
             } => Ok((
                 standby.child,
                 standby.stdin,
@@ -7272,6 +7355,7 @@ impl HostedGuestVmmBackend {
                 api_socket,
                 vsock_socket,
                 tokens_ack,
+                ..
             } => (pid, api_socket, vsock_socket, tokens_ack),
             HostedSupervisorReply::Error { message } => {
                 let _ = child.wait().await;
@@ -8454,6 +8538,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                 api_socket,
                 vsock_socket,
                 tokens_ack,
+                ..
             } => (pid, api_socket, vsock_socket, tokens_ack),
             HostedSupervisorReply::Error { message } => {
                 if sync_stop_on_err && child.wait().await.is_err() {
@@ -10162,6 +10247,7 @@ mod tests {
             oci_preseed: OciPreseedState::new(OciPreseedConfig::from_lookup(|_| None)),
             nvme_evictor: Mutex::new(None),
             holder: None,
+            runtime_cache_state: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
             egress_interface: None,
@@ -10374,6 +10460,7 @@ mod tests {
             oci_preseed: OciPreseedState::new(OciPreseedConfig::from_lookup(|_| None)),
             nvme_evictor: Mutex::new(None),
             holder: None,
+            runtime_cache_state: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
             egress_interface: None,
@@ -11553,7 +11640,8 @@ mod tests {
             HostedSupervisorReply::Standby {
                 pid: 42,
                 prebooted: true,
-                api_socket: None
+                api_socket: None,
+                protocol_version: None,
             }
         ));
         let modern: HostedSupervisorReply = serde_json::from_str(
@@ -11565,7 +11653,8 @@ mod tests {
             HostedSupervisorReply::Standby {
                 pid: 43,
                 prebooted: true,
-                api_socket: Some(ref p)
+                api_socket: Some(ref p),
+                protocol_version: None,
             } if p == Path::new("/run/ch.sock")
         ));
     }
@@ -11723,6 +11812,7 @@ mod tests {
             oci_preseed: OciPreseedState::new(OciPreseedConfig::from_lookup(|_| None)),
             nvme_evictor: Mutex::new(None),
             holder: None,
+            runtime_cache_state: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
             egress_interface: None,
@@ -12410,6 +12500,7 @@ mod tests {
             oci_preseed: crate::hosted_guest_oci_preseed::OciPreseedState::new(preseed_config),
             nvme_evictor: Mutex::new(None),
             holder: None,
+            runtime_cache_state: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
             egress_interface: None,

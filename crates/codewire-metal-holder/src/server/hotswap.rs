@@ -21,7 +21,9 @@ use crate::init_protocol::{
     linux::{self as ip_linux, InheritedInitFds},
 };
 use crate::procfs;
-use crate::protocol::{FdDescriptor, HolderResponse, HotUpgradeRequest, HotUpgradeResponse};
+use crate::protocol::{
+    FdDescriptor, HolderResponse, HotUpgradeRequest, HotUpgradeResponse, binary_sha256_from_env,
+};
 
 use super::linux::{
     HeldVm, HolderConfig, HolderServer, PidfdRole, TOKEN_CLIENT_BASE, TOKEN_LISTENER,
@@ -103,6 +105,9 @@ impl HolderServer {
         let restored_fds = recv_restored_fdstore(&inherited.control_fd)?;
         let snapshot = ip_linux::read_state_snapshot(inherited.state_fd.as_fd())?;
 
+        let binary_sha256 = (!inherited.binary_sha256.is_empty())
+            .then(|| inherited.binary_sha256.clone())
+            .or_else(binary_sha256_from_env);
         let init_bridge = InitBridge {
             state_fd: inherited.state_fd,
             control_fd: inherited.control_fd,
@@ -114,6 +119,7 @@ impl HolderServer {
 
         let mut server = Self {
             config,
+            binary_sha256,
             effective_cgroup_root,
             listener,
             epoll_fd,

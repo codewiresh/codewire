@@ -50,7 +50,6 @@ const MAX_SEV_SNP_MEMORY_MIB: u32 = 65_536;
 /// Per-VM launch inputs passed by `cw-metal-worker` to boot one confidential
 /// AMD SEV-SNP hosted guest.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MetalHostedConfidentialSpec {
     /// Short per-VM engine root (kept short so `<engine_root>/vms/<uuid>/vsock.sock`
     /// stays well below Linux's 108-byte `sun_path` limit).

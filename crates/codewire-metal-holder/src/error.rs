@@ -50,3 +50,23 @@ pub enum HolderError {
     #[error("codewire-metal-holder runtime is only supported on Linux")]
     UnsupportedPlatform,
 }
+
+impl HolderError {
+    /// Returns `true` when the holder rejected an RPC as unsupported, covering
+    /// both v2 [`ErrorCode::UnsupportedOperation`] and legacy v1
+    /// [`ErrorCode::InvalidRequest`] responses caused by unknown `HolderRequest`
+    /// enum variants.
+    pub fn is_unsupported_operation(&self) -> bool {
+        match self {
+            Self::Remote {
+                code: crate::protocol::ErrorCode::UnsupportedOperation,
+                ..
+            } => true,
+            Self::Remote {
+                code: crate::protocol::ErrorCode::InvalidRequest,
+                message,
+            } => message.contains("unknown variant"),
+            _ => false,
+        }
+    }
+}

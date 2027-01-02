@@ -683,6 +683,7 @@ pub(crate) struct HolderSupervisorSpawnSpec<'a> {
     pub(crate) vsock_api_socket_path: Option<PathBuf>,
     pub(crate) runtime_artifact_sha256: Option<String>,
     pub(crate) image_disk_build_id: Option<String>,
+    pub(crate) staged_binaries: Option<&'a crate::runtime_cache::StagedWorkerBinaries>,
 }
 
 /// Build the environment variables passed to a holder-spawned
@@ -769,11 +770,28 @@ pub(crate) fn ensure_shared_uid_socket_base_dir(base_dir: &Path) -> Result<(), W
 pub(crate) fn spawn_holder_supervisor(
     spec: HolderSupervisorSpawnSpec<'_>,
 ) -> Result<SupervisorChild, WorkerError> {
-    use codewire_metal_holder::protocol::{ProcessSpec, SpawnVmRequest};
+    use codewire_metal_holder::protocol::{HolderCapability, ProcessSpec, SpawnVmRequest};
 
-    let exe = std::env::current_exe()
-        .map_err(|err| WorkerError::Vmm(format!("resolve current_exe: {err}")))?;
-    let (launcher_exe, is_standalone_shim) = resolve_vmm_shim_binary(&exe);
+    let use_staged = spec.staged_binaries.is_some()
+        && spec
+            .holder
+            .supports_capability(HolderCapability::RuntimeCacheExec);
+    let (exe, launcher_exe, is_standalone_shim) =
+        if use_staged && let Some(staged) = spec.staged_binaries {
+            match &staged.vmm_shim_binary {
+                Some(shim) => (staged.worker_binary.clone(), shim.clone(), true),
+                None => (
+                    staged.worker_binary.clone(),
+                    staged.worker_binary.clone(),
+                    false,
+                ),
+            }
+        } else {
+            let current = std::env::current_exe()
+                .map_err(|err| WorkerError::Vmm(format!("resolve current_exe: {err}")))?;
+            let (shim, standalone) = resolve_vmm_shim_binary(&current);
+            (current, shim, standalone)
+        };
     let launcher_args = if is_standalone_shim {
         Vec::new()
     } else {

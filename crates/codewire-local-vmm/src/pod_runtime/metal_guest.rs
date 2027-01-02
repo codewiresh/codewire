@@ -60,7 +60,6 @@ pub use sleep::{MetalRecordSink, compute_metal_runtime_digest, default_record_si
 /// Static node-level configuration for booting full Codewire hosted guests on
 /// a `cw-metal-worker` node.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MetalHostedGuestConfig {
     /// Root containing `artifacts/`, `artifacts.lock`, and `cw-runtime.lock.json`
     /// (typically `/opt/codewire/runtime`).
@@ -119,12 +118,12 @@ pub struct MetalHostedGuestConfig {
     /// `CODEWIRE_TAILNET_HOST_TERMINATED=true` so the guest daemon skips
     /// starting a competing in-guest tailnet peer. Always stripped for
     /// confidential SEV-SNP guests.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_tailnet_enabled: bool,
     /// When `true`, select the optional staged `wirevm` VMM binary from
     /// `artifacts.lock` instead of `cloud-hypervisor`. Fails closed when
     /// `wirevm` is not staged. Always `false` for confidential SEV-SNP guests.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub use_wirevm: bool,
 }
 
@@ -134,7 +133,6 @@ pub struct MetalHostedGuestConfig {
 /// re-hashing per VM launch while preserving full `PrivateRoot` + `FileIdentity`
 /// + `(ctime, mtime)` revalidation on every launch (#8109).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PreAdmittedMetalRuntime {
     pub artifacts: crate::artifact::AdmittedArtifacts,
     pub cw_runtime_root: PathBuf,
@@ -270,7 +268,6 @@ pub async fn pre_admit_metal_hosted_runtime_with_pvh_cache(
 /// Sealed custom OCI image disk mounted into a `metal-v2` VM instead of the
 /// node's baked default `systemd` workspace image (#8109).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MetalCustomOciImage {
     /// Normalized OCI image reference (e.g. `docker.io/library/ubuntu:24.04`).
     pub image_ref: String,
@@ -285,7 +282,6 @@ pub struct MetalCustomOciImage {
 /// Inputs for running an isolated Phase 1 arbitrary-OCI pull+unpack VM on a
 /// `cw-metal-worker` node (#8109).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MetalOciPullSpec {
     pub engine_root: PathBuf,
     pub image_reference: String,
@@ -296,7 +292,7 @@ pub struct MetalOciPullSpec {
     pub target_directory: PathBuf,
     /// When `true`, Phase-1 converts OCI layers into per-layer `.erofs` blobs
     /// inside KVM and streams cache-miss blobs to the host (`For #8109`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub erofs_enabled: bool,
     /// 64-hex EROFS layer keys already sealed in the host layer cache.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -310,7 +306,6 @@ pub struct MetalOciPullSpec {
 /// Inputs for pre-booting a zero-secret, single-use Phase 1 OCI pull VM parked
 /// with a pre-assigned sparse staging `image.raw` disk.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MetalWarmOciPullSpec {
     pub engine_root: PathBuf,
     pub vcpus: u32,
@@ -346,7 +341,6 @@ impl MetalWarmOciPullVm {
 /// Shape inputs for booting an unclaimed standby VM (zero tenant identity or
 /// tokens) prior to [`activate_metal_hosted_standby`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MetalHostedStandbySpec {
     /// Short per-VM engine root (kept short so `<engine_root>/vms/<uuid>/vsock.sock`
     /// stays well below Linux's 108-byte `sun_path` limit).
@@ -356,12 +350,12 @@ pub struct MetalHostedStandbySpec {
     pub disk_gib: u32,
     /// Optional sealed custom OCI image disk; when `None`, boots the baked
     /// `systemd` workspace image.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_image: Option<MetalCustomOciImage>,
     /// Optional fresh random claim UID used to pre-boot `systemd` + unbound
     /// zero-secret `cw-daemon` inside a warm standby or post-systemd golden
     /// snapshot before tenant claim (#8109).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standby_claim_uid: Option<String>,
     /// Optional local `dm-thin` raw block device path (`/dev/<vg>/<lv>`)
     /// attached directly with `direct=on,sparse=on`
@@ -371,7 +365,7 @@ pub struct MetalHostedStandbySpec {
     /// When `true`, enable opt-in nested KVM (`--cpus ...,nested=on` and
     /// `codewire.nested_kvm=1` on the guest kernel command line). Always
     /// `false` for default warm-pool standbys and golden snapshots.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nested_kvm: bool,
     /// Optional persistent volume disks attached as extra `virtio-blk` devices.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -380,7 +374,6 @@ pub struct MetalHostedStandbySpec {
 
 /// Per-VM launch inputs passed by `cw-metal-worker` to boot one hosted guest.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MetalHostedVmSpec {
     /// Short per-VM engine root (kept short so `<engine_root>/vms/<uuid>/vsock.sock`
     /// stays well below Linux's 108-byte `sun_path` limit).
@@ -394,11 +387,11 @@ pub struct MetalHostedVmSpec {
     pub egress_token: String,
     /// Optional sealed custom OCI image disk; when `None`, boots the baked
     /// `systemd` workspace image.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_image: Option<MetalCustomOciImage>,
     /// Optional hibernate restore generation requested by orchestration on
     /// `start_vm` after a hibernated stop.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_generation: Option<u64>,
     /// Optional control-plane signed inline workspace binding carried over
     /// `HostedMessage::Tokens` (#8109).
@@ -411,7 +404,7 @@ pub struct MetalHostedVmSpec {
     pub workspace_block_device: Option<PathBuf>,
     /// When `true`, enable opt-in nested KVM (`--cpus ...,nested=on` and
     /// `codewire.nested_kvm=1` on the guest kernel command line).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nested_kvm: bool,
     /// Optional persistent volume disks attached as extra `virtio-blk` devices.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1924,7 +1917,6 @@ const GOLDEN_KEY_DOMAIN: &[u8] = b"codewire-metal-golden-v3\0";
 /// `preboot_without_tokens = true`, zero secrets/tokens/keys on disk, and
 /// machine-id + CRNG reset on restore/activate) or pre-handover fallback.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct GoldenSnapshotManifest {
     pub schema_version: u32,
     pub key: String,
@@ -1954,7 +1946,7 @@ pub struct GoldenSnapshotManifest {
     /// logical volume (`cw-gld-<key16>`) rather than `disks/state.raw` inside
     /// the golden directory, and restore must supply an O(1) cloned
     /// `workspace_block_device`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dm_thin_backed: bool,
     /// Exact byte length of `vmm/state.json` verified at snapshot seal time
     /// so subsequent golden restores can skip re-hashing `state.json` (#8841).

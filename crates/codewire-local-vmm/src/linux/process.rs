@@ -42,7 +42,6 @@ impl ExecutableCacheKey {
 /// Verified SHA-256 digest of a read-only executable keyed by its immutable
 /// filesystem identity `(device, inode, size, ctime, mtime)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExecutableDigestStamp {
     pub device: u64,
     pub inode: u64,

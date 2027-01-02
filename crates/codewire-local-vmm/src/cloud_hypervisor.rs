@@ -107,7 +107,6 @@ const MAX_DISK_REFILL_TIME_MS: u64 = 10_000;
 
 /// Validated Cloud Hypervisor inline `--disk` token-bucket rate limiter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DiskRateLimiter {
     pub bw_bytes_per_sec: u64,
     pub bw_one_time_burst: u64,

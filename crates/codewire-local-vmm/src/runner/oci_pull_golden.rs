@@ -38,7 +38,6 @@ pub const GOLDEN_PULL_MANIFEST_FILE: &str = "manifest.json";
 
 /// Serializable metadata for a zero-secret Phase-1 OCI pull VM golden snapshot.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct GoldenPullVmManifest {
     pub schema_version: u32,
     pub key: String,

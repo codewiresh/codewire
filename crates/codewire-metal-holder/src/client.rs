@@ -12,10 +12,11 @@ pub mod linux {
         AdoptInventoryResponse, BindVsockApiRequest, BindVsockApiResponse,
         ClearVmEgressShapingRequest, ClearVmEgressShapingResponse, DEFAULT_TEARDOWN_GRACE_MS,
         HealthResponse, HolderRequest, HolderResponse, HotUpgradeRequest, HotUpgradeResponse,
-        MAX_TEARDOWN_GRACE_MS, MemoryTelemetryResponse, ReattachFdsRequest, ReattachFdsResponse,
-        SetVmEgressShapingRequest, SetVmEgressShapingResponse, SignalVmRequest, SignalVmResponse,
-        SpawnVmRequest, SpawnVmResponse, TeardownVmRequest, TeardownVmResponse,
-        UpdateCgroupRequest, UpdateCgroupResponse, VmSignal, VmStatusRequest, VmStatusResponse,
+        MAX_TEARDOWN_GRACE_MS, MemoryTelemetryResponse, NegotiatedHolderProtocol,
+        ReattachFdsRequest, ReattachFdsResponse, SetVmEgressShapingRequest,
+        SetVmEgressShapingResponse, SignalVmRequest, SignalVmResponse, SpawnVmRequest,
+        SpawnVmResponse, TeardownVmRequest, TeardownVmResponse, UpdateCgroupRequest,
+        UpdateCgroupResponse, VmSignal, VmStatusRequest, VmStatusResponse,
     };
     use crate::wire::linux as wire_linux;
 
@@ -41,6 +42,35 @@ pub mod linux {
                 HolderResponse::Pong(resp) => Ok(resp),
                 other => Err(unexpected_response("Pong", other)),
             }
+        }
+
+        /// Probe `Ping` and negotiate protocol version + capability set.
+        pub fn negotiate(
+            &mut self,
+        ) -> Result<(HealthResponse, NegotiatedHolderProtocol), HolderError> {
+            let health = self.ping()?;
+            let negotiated = NegotiatedHolderProtocol::negotiate(&health)?;
+            Ok((health, negotiated))
+        }
+
+        /// Send a raw JSON request frame over `holder.sock` and decode the reply.
+        pub fn call_raw_json(
+            &mut self,
+            bytes: &[u8],
+        ) -> Result<(HolderResponse, Vec<OwnedFd>), HolderError> {
+            wire_linux::send_frame_with_fds(self.stream.as_fd(), bytes, &[])?;
+            let Some((resp_bytes, fds)) = wire_linux::recv_frame_with_fds(self.stream.as_fd())?
+            else {
+                return Err(HolderError::Protocol(
+                    "holder closed connection without reply".to_owned(),
+                ));
+            };
+            let response: HolderResponse = serde_json::from_slice(&resp_bytes)
+                .map_err(|err| HolderError::Protocol(format!("invalid holder reply: {err}")))?;
+            if let HolderResponse::Error { code, message } = response {
+                return Err(HolderError::Remote { code, message });
+            }
+            Ok((response, fds))
         }
 
         /// RPC 2: `SpawnVm`.

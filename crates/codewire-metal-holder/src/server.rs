@@ -30,9 +30,10 @@ pub mod linux {
         AdoptInventoryResponse, AdoptedVmEntry, ClearVmEgressShapingRequest,
         ClearVmEgressShapingResponse, DEFAULT_TEARDOWN_GRACE_MS, ErrorCode, FdDescriptor,
         HealthResponse, HolderRequest, HolderResponse, MAX_TEARDOWN_GRACE_MS,
-        MemoryTelemetryResponse, PROTOCOL_VERSION, ProcessSpec, ReattachFdsResponse,
-        SetVmEgressShapingRequest, SetVmEgressShapingResponse, SignalVmResponse, SpawnVmRequest,
-        SpawnVmResponse, TeardownVmResponse, VmRole, VmSignal,
+        MIN_SUPPORTED_PROTOCOL_VERSION, MemoryTelemetryResponse, PROTOCOL_VERSION, ProcessSpec,
+        ReattachFdsResponse, SetVmEgressShapingRequest, SetVmEgressShapingResponse,
+        SignalVmResponse, SpawnVmRequest, SpawnVmResponse, TeardownVmResponse, VmRole, VmSignal,
+        advertised_capabilities_for_hotswap, binary_sha256_from_env, classify_request_decode_error,
     };
     use crate::tc_egress;
     use crate::wire::linux as wire_linux;
@@ -327,6 +328,7 @@ pub mod linux {
     /// across `cw-metal-worker` restarts.
     pub struct HolderServer {
         pub(super) config: HolderConfig,
+        pub(super) binary_sha256: Option<String>,
         pub(super) effective_cgroup_root: Option<PathBuf>,
         pub(super) listener: UnixListener,
         pub(super) epoll_fd: OwnedFd,
@@ -398,6 +400,7 @@ pub mod linux {
 
             Ok(Self {
                 config,
+                binary_sha256: binary_sha256_from_env(),
                 effective_cgroup_root,
                 listener,
                 epoll_fd,
@@ -426,6 +429,12 @@ pub mod linux {
         /// Path of the bound `holder.sock` listener.
         pub fn socket_path(&self) -> &Path {
             &self.config.socket_path
+        }
+
+        /// Override the binary SHA-256 advertised in `Pong` (`HealthResponse`).
+        pub fn with_binary_sha256(mut self, sha256: Option<String>) -> Self {
+            self.binary_sha256 = sha256;
+            self
         }
 
         /// Run the synchronous `epoll` event loop until shutdown is triggered.
@@ -636,10 +645,8 @@ pub mod linux {
             let request: HolderRequest = match serde_json::from_slice(payload) {
                 Ok(req) => req,
                 Err(err) => {
-                    let resp = HolderResponse::Error {
-                        code: ErrorCode::InvalidRequest,
-                        message: format!("invalid JSON request: {err}"),
-                    };
+                    let (code, message) = classify_request_decode_error(payload, &err);
+                    let resp = HolderResponse::Error { code, message };
                     self.send_client_reply(token, stream, &resp, Vec::new());
                     return;
                 }
@@ -648,6 +655,12 @@ pub mod linux {
                 HolderRequest::Ping => (
                     HolderResponse::Pong(HealthResponse {
                         protocol_version: PROTOCOL_VERSION,
+                        min_protocol_version: Some(MIN_SUPPORTED_PROTOCOL_VERSION),
+                        max_protocol_version: Some(PROTOCOL_VERSION),
+                        binary_sha256: self.binary_sha256.clone(),
+                        capabilities: advertised_capabilities_for_hotswap(
+                            self.init_bridge.is_some(),
+                        ),
                         holder_pid: std::process::id(),
                         uptime_secs: self.started_at.elapsed().as_secs(),
                         live_vms: self.vms.len(),

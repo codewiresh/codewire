@@ -177,7 +177,6 @@ impl CwRuntimeCatalogManifest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdmittedCwRuntimeDisk {
     pub generation: String,
     pub path: PathBuf,

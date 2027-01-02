@@ -1850,6 +1850,11 @@ async fn holder_adoption_succeeds_across_separate_pid_namespaces_and_fails_close
                     let resp = match req {
                         HolderRequest::Ping => HolderResponse::Pong(HealthResponse {
                             protocol_version: PROTOCOL_VERSION,
+                            min_protocol_version: Some(1),
+                            max_protocol_version: Some(PROTOCOL_VERSION),
+                            binary_sha256: None,
+                            capabilities: codewire_metal_holder::protocol::advertised_capabilities(
+                            ),
                             holder_pid: 1,
                             uptime_secs: 10,
                             live_vms: inv.vms.len(),
@@ -2344,6 +2349,11 @@ async fn split_pid_namespace_delegates_uid_quarantine_and_vmm_liveness_to_holder
                     let resp = match req {
                         HolderRequest::Ping => HolderResponse::Pong(HealthResponse {
                             protocol_version: PROTOCOL_VERSION,
+                            min_protocol_version: Some(1),
+                            max_protocol_version: Some(PROTOCOL_VERSION),
+                            binary_sha256: None,
+                            capabilities: codewire_metal_holder::protocol::advertised_capabilities(
+                            ),
                             holder_pid: 1,
                             uptime_secs: 5,
                             live_vms: inv.vms.len(),
