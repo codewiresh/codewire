@@ -321,3 +321,219 @@ async fn destroy_vm_async_quarantines_uid_on_cgroup_failure_without_leaking_capa
     assert_eq!(cap.used_vcpus, baseline_cap.used_vcpus);
     assert_eq!(cap.used_memory_mib, baseline_cap.used_memory_mib);
 }
+
+struct GateCgroupManager {
+    root: PathBuf,
+    block_first_destroy: AtomicBool,
+    destroy_entered: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    destroy_release: Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+}
+
+impl CgroupManager for GateCgroupManager {
+    fn create(&self, vm_id: &str, resources: VmResources) -> Result<CgroupHandle, WorkerError> {
+        Ok(CgroupHandle {
+            path: self.root.join(vm_id),
+            cpu_quota_us: u64::from(resources.vcpus) * DEFAULT_CPU_PERIOD_US,
+            cpu_period_us: DEFAULT_CPU_PERIOD_US,
+            memory_max_bytes: cgroup_memory_max_bytes(resources.memory_mib),
+            pids_max: DEFAULT_VMM_PIDS_MAX,
+        })
+    }
+
+    fn update(
+        &self,
+        handle: &CgroupHandle,
+        resources: VmResources,
+    ) -> Result<CgroupHandle, WorkerError> {
+        Ok(CgroupHandle {
+            path: handle.path.clone(),
+            cpu_quota_us: u64::from(resources.vcpus) * DEFAULT_CPU_PERIOD_US,
+            cpu_period_us: DEFAULT_CPU_PERIOD_US,
+            memory_max_bytes: cgroup_memory_max_bytes(resources.memory_mib),
+            pids_max: handle.pids_max,
+        })
+    }
+
+    fn attach_pid(&self, _handle: &CgroupHandle, _pid: u32) -> Result<(), WorkerError> {
+        Ok(())
+    }
+
+    fn destroy(&self, _handle: &CgroupHandle) -> Result<(), WorkerError> {
+        if self.block_first_destroy.swap(false, Ordering::AcqRel) {
+            if let Some(tx) = self.destroy_entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.destroy_release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn destroy_vm_async_does_not_double_detach_recreated_same_vm_id_volume_lock() {
+    use codewire_metal_worker::types::VmVolumeAttachment;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let cgroups = Arc::new(GateCgroupManager {
+        root: dir.path().join("cgroups"),
+        block_first_destroy: AtomicBool::new(true),
+        destroy_entered: Arc::new(std::sync::Mutex::new(Some(entered_tx))),
+        destroy_release: Arc::new(std::sync::Mutex::new(Some(release_rx))),
+    });
+    let netns = Arc::new(InMemoryNetnsManager::default());
+    let vmm = Arc::new(InProcessVmmBackend::new());
+    let manager = Arc::new(MetalVmManager::new(cfg, cgroups, netns, vmm).expect("init manager"));
+
+    let vol_attach = || VmVolumeAttachment {
+        volume_id: "vol-p1-single-detach".to_owned(),
+        size_gib: 1,
+        mount_path: "/mnt/data".to_owned(),
+        serial: "CWVOL0".to_owned(),
+        read_only: false,
+    };
+
+    // 1. Create `vm-recreate` with persistent volume attached.
+    let mut req1 = sample_req("vm-recreate", 30);
+    req1.volumes = vec![vol_attach()];
+    manager.create_vm(req1).await.expect("create initial vm");
+    assert_eq!(
+        manager
+            .get_volume("vol-p1-single-detach")
+            .unwrap()
+            .attached_vm_id
+            .as_deref(),
+        Some("vm-recreate")
+    );
+
+    // 2. destroy_vm_async detaches the volume synchronously before returning,
+    //    while async cgroup cleanup is parked in `teardown_queue`.
+    assert!(manager.destroy_vm_async("vm-recreate").await.unwrap());
+    assert_eq!(
+        manager
+            .get_volume("vol-p1-single-detach")
+            .unwrap()
+            .attached_vm_id,
+        None,
+        "volume must be detached synchronously before destroy_vm_async returns"
+    );
+
+    // Wait until the background teardown task is paused in cgroup.destroy().
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("async cgroup destroy must start")
+        .expect("entered_tx must fire");
+
+    // 3. Immediately recreate a NEW VM with the exact same vm_id and volume
+    //    while the previous VM's async teardown closure is still in flight.
+    let mut req2 = sample_req("vm-recreate", 31);
+    req2.volumes = vec![vol_attach()];
+    manager
+        .create_vm(req2)
+        .await
+        .expect("recreating same vm_id with volume must succeed");
+    assert_eq!(
+        manager
+            .get_volume("vol-p1-single-detach")
+            .unwrap()
+            .attached_vm_id
+            .as_deref(),
+        Some("vm-recreate")
+    );
+
+    // 4. Release the old VM's async teardown and drain teardown_queue.
+    release_tx.send(()).unwrap();
+    manager.drain_teardown_queue().await;
+
+    // 5. The newly recreated VM's single-writer VolumeStore lock MUST remain intact.
+    assert_eq!(
+        manager
+            .get_volume("vol-p1-single-detach")
+            .unwrap()
+            .attached_vm_id
+            .as_deref(),
+        Some("vm-recreate"),
+        "async teardown of previous VM must not double-detach newly recreated same-vm_id volume lock"
+    );
+    let mut conflict = sample_req("vm-conflict", 32);
+    conflict.volumes = vec![vol_attach()];
+    let err = manager
+        .create_vm(conflict)
+        .await
+        .expect_err("single-writer lock must still reject conflicting attach");
+    assert!(
+        matches!(err, WorkerError::Conflict(_)),
+        "expected Conflict, got: {err:?}"
+    );
+
+    manager.destroy_vm("vm-recreate").await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn destroy_vm_async_without_volumes_does_not_detach_recreated_same_vm_id_volume_lock() {
+    use codewire_metal_worker::types::VmVolumeAttachment;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let gate = Arc::new(Notify::new());
+    let started = Arc::new(AtomicBool::new(false));
+    let destroy_calls = Arc::new(AtomicUsize::new(0));
+    let vmm = Arc::new(SlowDestroyVmmBackend {
+        inner: InProcessVmmBackend::new(),
+        destroy_gate: Arc::clone(&gate),
+        destroy_started: Arc::clone(&started),
+        destroy_calls: Arc::clone(&destroy_calls),
+    });
+    let cgroups = Arc::new(ToggleFailCgroupManager {
+        root: dir.path().join("cgroups"),
+        fail_destroy: AtomicBool::new(false),
+    });
+    let netns = Arc::new(InMemoryNetnsManager::default());
+    let manager = Arc::new(MetalVmManager::new(cfg, cgroups, netns, vmm).expect("init manager"));
+
+    // 1. Create `vm-novol-recreate` with NO volumes, then start async destroy
+    //    (its VMM destroy stays paused on `gate`).
+    manager
+        .create_vm(sample_req("vm-novol-recreate", 35))
+        .await
+        .unwrap();
+    assert!(manager.destroy_vm_async("vm-novol-recreate").await.unwrap());
+    let wait_start = Instant::now();
+    while !started.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(started.load(Ordering::Acquire));
+
+    // 2. Recreate the SAME vm_id WITH a persistent volume while old async
+    //    destroy is still running.
+    let mut req2 = sample_req("vm-novol-recreate", 36);
+    req2.volumes = vec![VmVolumeAttachment {
+        volume_id: "vol-p1-novol-recreate".to_owned(),
+        size_gib: 1,
+        mount_path: "/mnt/data".to_owned(),
+        serial: "CWVOL0".to_owned(),
+        read_only: false,
+    }];
+    manager
+        .create_vm(req2)
+        .await
+        .expect("recreate same vm_id with volume");
+
+    // 3. Complete old VM's async VMM teardown; new VM's volume lock must survive.
+    gate.notify_waiters();
+    manager.drain_teardown_queue().await;
+
+    assert_eq!(
+        manager
+            .get_volume("vol-p1-novol-recreate")
+            .unwrap()
+            .attached_vm_id
+            .as_deref(),
+        Some("vm-novol-recreate"),
+        "async teardown of a volume-less VM must not strip a recreated same-vm_id VM's volume lock"
+    );
+}

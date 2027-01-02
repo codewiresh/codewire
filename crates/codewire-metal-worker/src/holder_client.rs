@@ -156,27 +156,7 @@ impl HolderBridge {
     pub fn connect(socket_path: PathBuf) -> Result<Self, WorkerError> {
         #[cfg(target_os = "linux")]
         {
-            let mut client = codewire_metal_holder::client::linux::HolderClient::connect(
-                &socket_path,
-            )
-            .map_err(|err| {
-                WorkerError::Vmm(format!(
-                    "connect cw-metal-holder at {}: {err}",
-                    socket_path.display()
-                ))
-            })?;
-            let (health, negotiated) = client.negotiate().map_err(|err| {
-                WorkerError::Vmm(format!(
-                    "negotiate cw-metal-holder at {}: {err}",
-                    socket_path.display()
-                ))
-            })?;
-            if !health.ready {
-                return Err(WorkerError::Vmm(format!(
-                    "cw-metal-holder at {} reported ready=false",
-                    socket_path.display()
-                )));
-            }
+            let (client, negotiated) = connect_and_negotiate_client(&socket_path, "connect")?;
             tracing::info!(
                 holder_socket = %socket_path.display(),
                 negotiated_protocol_version = negotiated.protocol_version,
@@ -749,14 +729,24 @@ impl HolderBridge {
         guard: &'a mut Option<codewire_metal_holder::client::linux::HolderClient>,
     ) -> Result<&'a mut codewire_metal_holder::client::linux::HolderClient, WorkerError> {
         if guard.is_none() {
-            let client =
-                codewire_metal_holder::client::linux::HolderClient::connect(&self.socket_path)
-                    .map_err(|err| {
-                        WorkerError::Vmm(format!(
-                            "reconnect cw-metal-holder at {}: {err}",
-                            self.socket_path.display()
-                        ))
-                    })?;
+            let (client, negotiated) =
+                connect_and_negotiate_client(&self.socket_path, "reconnect")?;
+            {
+                let mut negotiated_guard = self
+                    .negotiated
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *negotiated_guard = negotiated.clone();
+            }
+            tracing::info!(
+                holder_socket = %self.socket_path.display(),
+                negotiated_protocol_version = negotiated.protocol_version,
+                holder_protocol_version = negotiated.holder_protocol_version,
+                legacy_v1_holder = negotiated.legacy_v1_holder,
+                holder_binary_sha256 = negotiated.holder_binary_sha256.as_deref().unwrap_or("none"),
+                capabilities = ?negotiated.capabilities,
+                "re-negotiated cw-metal-holder protocol and capabilities on reconnect"
+            );
             *guard = Some(client);
         }
         guard
@@ -823,7 +813,14 @@ impl HolderBridge {
     ) -> Result<T, WorkerError> {
         let mut guard = self.client.lock().unwrap_or_else(PoisonError::into_inner);
         for attempt in 0..2 {
+            let reconnected = guard.is_none();
             let client = self.ensure_connected_locked(&mut guard)?;
+            if reconnected && !self.supports_capability(cap) {
+                return Err(WorkerError::Vmm(format!(
+                    "{}: unsupported by reconnected cw-metal-holder",
+                    cap.as_str()
+                )));
+            }
             match f(client) {
                 Ok(val) => return Ok(val),
                 Err(err) if attempt == 0 && is_transport_error(&err) => {
@@ -882,6 +879,39 @@ impl HolderBridge {
             "cw-metal-holder is only supported on Linux".to_owned(),
         ))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn connect_and_negotiate_client(
+    socket_path: &Path,
+    action: &str,
+) -> Result<
+    (
+        codewire_metal_holder::client::linux::HolderClient,
+        NegotiatedHolderProtocol,
+    ),
+    WorkerError,
+> {
+    let mut client = codewire_metal_holder::client::linux::HolderClient::connect(socket_path)
+        .map_err(|err| {
+            WorkerError::Vmm(format!(
+                "{action} cw-metal-holder at {}: {err}",
+                socket_path.display()
+            ))
+        })?;
+    let (health, negotiated) = client.negotiate().map_err(|err| {
+        WorkerError::Vmm(format!(
+            "negotiate cw-metal-holder at {} ({action}): {err}",
+            socket_path.display()
+        ))
+    })?;
+    if !health.ready {
+        return Err(WorkerError::Vmm(format!(
+            "cw-metal-holder at {} reported ready=false ({action})",
+            socket_path.display()
+        )));
+    }
+    Ok((client, negotiated))
 }
 
 #[cfg(target_os = "linux")]

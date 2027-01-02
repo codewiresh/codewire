@@ -190,6 +190,73 @@ impl HostedRuntimeCacheState {
     }
 }
 
+/// Outcome of fail-closed startup runtime-cache GC after holder adoption.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartupRuntimeCacheGcReport {
+    pub hosted: Option<RuntimeCacheGcReport>,
+    pub bare: Option<RuntimeCacheGcReport>,
+}
+
+/// Run startup runtime-cache LRU/refcount GC fail-closed: if EITHER the holder
+/// `AdoptInventory` query OR the local `ControlManifestStore` digest query
+/// fails, skip GC without evicting any bundles and return the error so the
+/// caller logs a warning and continues startup safely.
+pub fn run_startup_runtime_cache_gc(
+    holder_inventory: Result<codewire_metal_holder::protocol::AdoptInventoryResponse, WorkerError>,
+    control_manifests: &crate::control_manifest::ControlManifestStore,
+    hosted_cache: Option<&HostedRuntimeCacheState>,
+    bare_cache: Option<&RuntimeArtifactCache>,
+    max_unreferenced: usize,
+) -> Result<StartupRuntimeCacheGcReport, WorkerError> {
+    let inventory = holder_inventory?;
+    let mut referenced = control_manifests.referenced_runtime_artifact_digests()?;
+    for vm in inventory.vms {
+        if let Some(sha) = vm.runtime_artifact_sha256
+            && is_valid_sha256_hex(&sha)
+        {
+            referenced.insert(sha);
+        }
+    }
+    let mut report = StartupRuntimeCacheGcReport::default();
+    if let Some(cache_state) = hosted_cache {
+        match cache_state
+            .cache()
+            .gc_with_lru(&referenced, max_unreferenced)
+        {
+            Ok(gc) => {
+                tracing::info!(
+                    retained = gc.retained,
+                    removed = gc.removed,
+                    removed_staging = gc.removed_staging,
+                    max_unreferenced,
+                    "completed startup runtime-cache LRU/refcount GC"
+                );
+                report.hosted = Some(gc);
+            }
+            Err(err) => tracing::warn!(
+                error = %err,
+                "startup runtime-cache LRU/refcount GC failed"
+            ),
+        }
+    }
+    if let Some(cache) = bare_cache {
+        match cache.gc_with_lru(&referenced, max_unreferenced) {
+            Ok(gc) => {
+                tracing::info!(
+                    retained = gc.retained,
+                    removed = gc.removed,
+                    removed_staging = gc.removed_staging,
+                    max_unreferenced,
+                    "completed startup bare runtime-cache LRU/refcount GC"
+                );
+                report.bare = Some(gc);
+            }
+            Err(err) => tracing::warn!(error = %err, "startup bare runtime-cache GC failed"),
+        }
+    }
+    Ok(report)
+}
+
 /// Result of staging a bare VMM binary into `<state_root>/runtime-cache/<sha256>/`.
 #[derive(Debug)]
 pub struct StagedBareVmmForHolder {

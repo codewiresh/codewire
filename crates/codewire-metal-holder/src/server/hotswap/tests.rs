@@ -94,6 +94,7 @@ fn restore_snapshot_rejects_unsupported_version() {
             vsock_api_socket_path: Some(PathBuf::from("/tmp/x")),
             runtime_artifact_sha256: None,
             image_disk_build_id: None,
+            tearing_down: false,
         }],
     };
     let err = server
@@ -288,4 +289,191 @@ fn swap_committed_breaks_out_of_epoll_batch_with_zero_post_swap_rpcs() {
         .expect("client_a reply");
     let resp: HolderResponse = serde_json::from_slice(&resp_bytes).expect("decode client_a");
     assert!(matches!(resp, HolderResponse::HotUpgrade(r) if r.upgraded));
+}
+
+#[test]
+fn restore_snapshot_resumes_tearing_down_vm_and_coalesces_teardown_retry_without_not_found() {
+    use std::thread;
+    use std::time::Duration;
+
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+
+    use crate::client::linux::HolderClient;
+    use crate::init_protocol::{HolderToInit, InitToHolder, linux as ip_linux};
+    use crate::protocol::{ErrorCode, ProcessSpec, SpawnVmRequest};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock_path = tmp.path().join("holder.sock");
+    let vsock_path = tmp.path().join("vm-td.vsock_7785");
+    fs::write(&vsock_path, b"stale-vsock-marker").expect("write marker");
+
+    // Spawn a process that ignores SIGTERM so it stays alive across restore
+    // until teardown escalates to SIGKILL.
+    let mut victim = Command::new("/bin/sh")
+        .args(["-c", "trap '' TERM; while true; do sleep 0.05; done"])
+        .spawn()
+        .expect("spawn victim");
+    let victim_pid = victim.id();
+    let victim_ticks = read_proc_start_ticks(victim_pid).expect("read victim ticks");
+    // Give /bin/sh a moment to install the SIGTERM trap.
+    thread::sleep(Duration::from_millis(80));
+
+    let snapshot = HolderStateSnapshot {
+        version: STATE_SNAPSHOT_VERSION,
+        next_vm_seq: 5,
+        vms: vec![PersistedVmRecord {
+            vm_id: "vm-mid-teardown".to_owned(),
+            holder_vm_token: "hvm-tok-mid".to_owned(),
+            role: VmRole::Workload,
+            uid: None,
+            gid: None,
+            supervisor_pid: victim_pid,
+            supervisor_start_ticks: victim_ticks,
+            launcher_pid: None,
+            launcher_start_ticks: None,
+            cgroup_path: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: Some(vsock_path.clone()),
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+            tearing_down: true,
+        }],
+    };
+
+    let listener = ip_linux::bind_holder_listener(&sock_path).expect("bind listener");
+    let state_fd = ip_linux::create_sealed_state_snapshot_memfd(&snapshot).expect("state memfd");
+    let (init_ctrl, holder_ctrl) = socketpair(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .expect("socketpair");
+
+    let init_thread = thread::spawn(move || {
+        ip_linux::send_to_holder(init_ctrl.as_fd(), &InitToHolder::RestoreComplete, &[])
+            .expect("send RestoreComplete");
+        let mut snapshots = Vec::new();
+        while let Ok(Some((msg, fds))) = ip_linux::recv_from_holder(init_ctrl.as_fd()) {
+            if let HolderToInit::UpdateStateSnapshot = msg
+                && fds.len() == 1
+                && let Ok(Some(snap)) = ip_linux::validate_sealed_state_snapshot(fds[0].as_fd())
+            {
+                snapshots.push(snap);
+            }
+        }
+        snapshots
+    });
+
+    let mut server = HolderServer::bind_inherited(
+        HolderConfig {
+            socket_path: sock_path.clone(),
+            cgroup_root: None,
+            peer_auth: PeerAuthPolicy {
+                required_uid: None,
+                required_selinux_context: None,
+            },
+        },
+        ip_linux::InheritedInitFds {
+            listener_fd: OwnedFd::from(listener),
+            state_fd,
+            control_fd: holder_ctrl,
+            init_pid: std::process::id(),
+            binary_sha256: "0".repeat(64),
+        },
+        None,
+        None,
+    )
+    .expect("bind_inherited");
+    let shutdown = server.shutdown_handle().expect("shutdown handle");
+    let server_thread = thread::spawn(move || {
+        let _ = server.run();
+    });
+
+    let mut client = HolderClient::connect(&sock_path).expect("connect");
+
+    // 1. Tearing-down VM must NOT appear as live in AdoptInventory.
+    let inv = client.adopt_inventory().expect("adopt_inventory");
+    assert!(
+        inv.vms.is_empty(),
+        "tearing-down VM must not be offered for live adoption"
+    );
+
+    // 2. VmStatus must report alive=true while teardown is still in flight.
+    let status = client.vm_status("vm-mid-teardown").expect("vm_status");
+    assert!(
+        status.alive,
+        "VmStatus must report alive=true while restored teardown is still in flight"
+    );
+
+    // 3. Duplicate SpawnVm with the same vm_id must be rejected with AlreadyExists.
+    let dup_err = client
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-mid-teardown".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/true"),
+                args: Vec::new(),
+                env: Vec::new(),
+                working_dir: tmp.path().to_path_buf(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect_err("SpawnVm must fail with AlreadyExists while teardown is in flight");
+    assert!(matches!(
+        dup_err,
+        HolderError::Remote {
+            code: ErrorCode::AlreadyExists,
+            ..
+        }
+    ));
+
+    // 4. Retrying TeardownVm MUST NOT return NotFound; it must coalesce onto
+    //    the in-flight teardown, finish killing the victim, remove vsock_path,
+    //    and return Ok(TeardownVmResponse).
+    let td = client
+        .teardown_vm("vm-mid-teardown", Some(150))
+        .expect("retried TeardownVm must coalesce instead of returning premature NotFound");
+    assert_eq!(td.vm_id, "vm-mid-teardown");
+    let _ = victim.wait();
+    assert!(
+        !procfs::is_proc_alive_with_start_ticks(victim_pid, victim_ticks),
+        "victim process must be dead before TeardownVm reply returns"
+    );
+    assert!(
+        !vsock_path.exists(),
+        "vsock_api_socket_path must be cleaned up on teardown completion"
+    );
+
+    // 5. Only AFTER teardown finishes does a subsequent TeardownVm return NotFound.
+    let second_err = client
+        .teardown_vm("vm-mid-teardown", Some(0))
+        .expect_err("TeardownVm after completed teardown must return NotFound");
+    assert!(matches!(
+        second_err,
+        HolderError::Remote {
+            code: ErrorCode::NotFound,
+            ..
+        }
+    ));
+
+    drop(client);
+    shutdown.trigger().unwrap();
+    server_thread.join().unwrap();
+    let snapshots = init_thread.join().expect("join mock init");
+    assert!(
+        snapshots.last().is_some_and(|s| s.vms.is_empty()),
+        "final synced init state snapshot must clear vm-mid-teardown after completion"
+    );
 }

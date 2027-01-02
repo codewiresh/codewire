@@ -1111,46 +1111,25 @@ async fn run_worker() -> anyhow::Result<()> {
             orphan_holder_vms = report.orphan_holder_vms.len(),
             "completed cw-metal-holder startup adoption"
         );
-        let holder_live_digests: Vec<String> = holder
-            .adopt_inventory_async()
-            .await
-            .map(|inv| {
-                inv.vms
-                    .into_iter()
-                    .filter_map(|vm| vm.runtime_artifact_sha256)
-                    .collect()
-            })
-            .unwrap_or_default();
         let max_unreferenced = codewire_metal_worker::runtime_cache::max_unreferenced_from_env();
         #[cfg(feature = "hosted-guest")]
-        if let Some(cache_state) = hosted_runtime_cache_state.as_ref() {
-            match cache_state.gc_after_adoption(
-                manager.control_manifests(),
-                holder_live_digests.clone(),
-                max_unreferenced,
-            ) {
-                Ok(gc) => tracing::info!(
-                    retained = gc.retained,
-                    removed = gc.removed,
-                    removed_staging = gc.removed_staging,
-                    max_unreferenced,
-                    "completed startup runtime-cache LRU/refcount GC"
-                ),
-                Err(err) => tracing::warn!(
-                    error = %err,
-                    "startup runtime-cache LRU/refcount GC failed"
-                ),
-            }
-        }
-        if let Some((ref cache, ref _pin)) = bare_runtime_cache_pin {
-            let mut refs = manager
-                .control_manifests()
-                .referenced_runtime_artifact_digests()
-                .unwrap_or_default();
-            refs.extend(holder_live_digests);
-            if let Err(err) = cache.gc_with_lru(&refs, max_unreferenced) {
-                tracing::warn!(error = %err, "startup bare runtime-cache GC failed");
-            }
+        let hosted_cache_ref = hosted_runtime_cache_state.as_deref();
+        #[cfg(not(feature = "hosted-guest"))]
+        let hosted_cache_ref: Option<
+            &codewire_metal_worker::runtime_cache::HostedRuntimeCacheState,
+        > = None;
+        let bare_cache_ref = bare_runtime_cache_pin.as_ref().map(|(cache, _)| cache);
+        if let Err(err) = codewire_metal_worker::runtime_cache::run_startup_runtime_cache_gc(
+            holder.adopt_inventory_async().await,
+            manager.control_manifests(),
+            hosted_cache_ref,
+            bare_cache_ref,
+            max_unreferenced,
+        ) {
+            tracing::warn!(
+                error = %err,
+                "skipping startup runtime-cache GC because live inventory or manifest query failed (fail-closed)"
+            );
         }
     }
     let _retain_bare_runtime_cache_pin = bare_runtime_cache_pin;

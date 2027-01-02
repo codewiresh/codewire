@@ -1217,3 +1217,125 @@ fn main() {
     c2.teardown_vm("vm-p1-9-backoff", Some(1_000))
         .expect("cleanup vm-p1-9-backoff");
 }
+
+#[test]
+fn unplanned_pid2_crash_mid_teardown_keeps_vm_in_init_state_and_completes_on_retry() {
+    let harness = InitHarness::start(5_000, 10_000);
+    let mut client = harness.connect();
+    let pid_v1 = client.ping().expect("ping v1").holder_pid;
+    let vsock_sock = harness.work_dir.join("vm-crash-td.vsock_7785");
+
+    // Spawn a VM that ignores SIGTERM so it stays alive in `pending_teardowns`
+    // across an unplanned SIGKILL of PID 2.
+    let spawned = client
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-crash-mid-td".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    "trap '' TERM; while true; do sleep 0.05; done".to_owned(),
+                ],
+                env: vec![],
+                working_dir: harness.work_dir.clone(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: None,
+            direct_udp_port: None,
+            vsock_api_socket_path: Some(vsock_sock.clone()),
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn_vm");
+    assert!(vsock_sock.exists(), "holder must bind vsock_api socket");
+    // Give /bin/sh time to install its SIGTERM trap.
+    thread::sleep(Duration::from_millis(80));
+
+    // Start TeardownVm with a 5s grace window so the VM parks in pending_teardowns.
+    let sock_for_td = harness.sock_path.clone();
+    let td_handle = thread::spawn(move || {
+        let mut td_client = HolderClient::connect(&sock_for_td).expect("connect td client");
+        td_client.teardown_vm("vm-crash-mid-td", Some(5_000))
+    });
+
+    // Wait briefly so PID 2 receives TeardownVm, sends SIGTERM, parks the VM in
+    // pending_teardowns, and syncs `tearing_down: true` to PID 1's state_fd.
+    thread::sleep(Duration::from_millis(120));
+    assert!(
+        is_proc_alive_with_start_ticks(spawned.supervisor_pid, spawned.supervisor_start_ticks),
+        "SIGTERM-ignoring VM must still be alive before PID 2 crash"
+    );
+
+    // Simulate unplanned PID 2 crash mid-teardown via SIGKILL.
+    let raw_v1 = libc::pid_t::try_from(pid_v1).expect("pid_t");
+    // SAFETY: kill PID 2 child process under test to simulate crash mid-teardown.
+    unsafe {
+        libc::kill(raw_v1, libc::SIGKILL);
+    }
+
+    // Original teardown RPC must fail (broken pipe/EOF) when PID 2 dies.
+    let orig_res = td_handle.join().expect("join original teardown thread");
+    assert!(
+        orig_res.is_err(),
+        "original TeardownVm call must fail when PID 2 crashes mid-teardown"
+    );
+
+    // Wait for cw-holder-init (PID 1) to respawn a fresh PID 2.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut respawned_pid = None;
+    while Instant::now() < deadline {
+        if let Ok(mut c) = HolderClient::connect(&harness.sock_path)
+            && let Ok(h) = c.ping()
+            && h.holder_pid != pid_v1
+            && h.ready
+        {
+            respawned_pid = Some(h.holder_pid);
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        respawned_pid.is_some(),
+        "cw-holder-init must respawn PID 2 after unplanned crash"
+    );
+
+    // Retry TeardownVm against the respawned PID 2: because PID 1 retained
+    // `vm-crash-mid-td` with `tearing_down: true`, the retry MUST coalesce and
+    // wait for full process teardown (NOT return premature NotFound while the
+    // VM is still alive!).
+    let mut retry_client = harness.connect();
+    let retry_resp = retry_client
+        .teardown_vm("vm-crash-mid-td", Some(300))
+        .expect("retried TeardownVm after PID 2 crash must wait for teardown, not return NotFound");
+    assert_eq!(retry_resp.vm_id, "vm-crash-mid-td");
+    assert!(
+        !is_proc_alive_with_start_ticks(spawned.supervisor_pid, spawned.supervisor_start_ticks),
+        "respawned PID 2 must kill the tearing-down VM with zero orphans before replying"
+    );
+    assert!(
+        !vsock_sock.exists(),
+        "respawned PID 2 must remove vsock_api socket on teardown completion"
+    );
+
+    // Once teardown is genuinely finished, a follow-up TeardownVm returns NotFound
+    // and AdoptInventory reports zero VMs.
+    let inv = retry_client.adopt_inventory().expect("adopt_inventory");
+    assert!(inv.vms.is_empty());
+    let after_err = retry_client
+        .teardown_vm("vm-crash-mid-td", Some(0))
+        .expect_err("TeardownVm after completed crash-recovered teardown must return NotFound");
+    assert!(matches!(
+        after_err,
+        HolderError::Remote {
+            code: ErrorCode::NotFound,
+            ..
+        }
+    ));
+}

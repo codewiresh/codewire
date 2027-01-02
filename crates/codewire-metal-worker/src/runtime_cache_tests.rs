@@ -272,3 +272,215 @@ fn stage_worker_binaries_and_runtime_root_produce_separate_content_digests() {
         .unwrap();
     assert_eq!(restaged, staged_runtime);
 }
+
+#[test]
+fn startup_runtime_cache_gc_fails_closed_when_inventory_or_manifests_fail() {
+    use crate::control_manifest::{
+        CONTROL_MANIFEST_SCHEMA_VERSION, ControlManifestStore, VmControlManifest,
+    };
+    use crate::credentials::{PersistedCredentialHashes, SaltedTokenHash};
+    use crate::types::{LaunchMode, VmPhase, VmResources, VmmBackend};
+    use codewire_metal_holder::protocol::{AdoptInventoryResponse, AdoptedVmEntry, VmRole};
+    use time::OffsetDateTime;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state_root = tmp.path().join("state");
+    let bare_state_root = tmp.path().join("bare-state");
+
+    // Stage active hosted runtime-cache state (pinned) + an unpinned adopted
+    // bundle + an unreferenced old bundle.
+    let make_runtime = |name: &str, tag: &str| {
+        let dir = tmp.path().join(name);
+        fs::create_dir_all(dir.join("artifacts")).unwrap();
+        let cw = dir.join("cw");
+        fs::write(&cw, format!("#!/bin/sh\necho {tag}\n")).unwrap();
+        fs::set_permissions(&cw, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("artifacts/vmlinux"), format!("kernel-{tag}")).unwrap();
+        fs::write(dir.join("artifacts.lock"), "{}").unwrap();
+        dir
+    };
+    let worker_bin = tmp.path().join("cw-metal-worker");
+    fs::write(&worker_bin, b"#!/bin/sh\necho worker\n").unwrap();
+    fs::set_permissions(&worker_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let active_rt = make_runtime("rt-active", "active");
+    let adopted_rt = make_runtime("rt-adopted", "adopted");
+    let manifest_rt = make_runtime("rt-manifest", "manifest");
+    let stale_rt = make_runtime("rt-stale", "stale");
+
+    let hosted_state = HostedRuntimeCacheState::stage(
+        &state_root,
+        &active_rt,
+        Some(&active_rt.join("cw")),
+        &worker_bin,
+        None,
+    )
+    .unwrap();
+    let adopted_bundle = hosted_state
+        .cache()
+        .stage_runtime_root(&adopted_rt, Some(&adopted_rt.join("cw")))
+        .unwrap();
+    let manifest_bundle = hosted_state
+        .cache()
+        .stage_runtime_root(&manifest_rt, Some(&manifest_rt.join("cw")))
+        .unwrap();
+    let stale_bundle = hosted_state
+        .cache()
+        .stage_runtime_root(&stale_rt, Some(&stale_rt.join("cw")))
+        .unwrap();
+
+    let bare_cache = RuntimeArtifactCache::new(&bare_state_root);
+    let bare_adopted = bare_cache
+        .stage_runtime_root(&adopted_rt, Some(&adopted_rt.join("cw")))
+        .unwrap();
+    let bare_stale = bare_cache
+        .stage_runtime_root(&stale_rt, Some(&stale_rt.join("cw")))
+        .unwrap();
+
+    let manifests = ControlManifestStore::new(&state_root).unwrap();
+    manifests
+        .write_atomic(&VmControlManifest {
+            schema_version: CONTROL_MANIFEST_SCHEMA_VERSION,
+            vm_id: "vm-manifest-live".to_owned(),
+            environment_id: "env-1".to_owned(),
+            organization_id: "org-1".to_owned(),
+            claim_uid: "claim-1".to_owned(),
+            pod_uid: "pod-1".to_owned(),
+            incarnation_uid: None,
+            phase: VmPhase::Running,
+            launch_mode: LaunchMode::ColdBoot,
+            confidential: false,
+            nested_kvm: false,
+            vmm_backend: VmmBackend::CloudHypervisor,
+            migration_epoch: 1,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            holder_vm_id: None,
+            holder_vm_token: Some("hvm-tok-1".to_owned()),
+            supervisor_pid: Some(4242),
+            supervisor_start_ticks: Some(99),
+            launcher_pid: None,
+            launcher_start_ticks: None,
+            ch_pid: None,
+            ch_start_ticks: None,
+            uid_slot: 0,
+            uid: 200_000,
+            gid: 200_000,
+            vmm_uid: None,
+            vmm_gid: None,
+            cgroup_path: state_root.join("cg/vm-manifest-live"),
+            netns_path: None,
+            ch_api_socket: None,
+            vsock_socket: None,
+            disk_path: None,
+            dm_thin_lv: None,
+            attached_volumes: Vec::new(),
+            runtime_artifact_sha256: Some(manifest_bundle.sha256.clone()),
+            runtime_dir_name: None,
+            resources: VmResources {
+                vcpus: 1,
+                memory_mib: 1024,
+                disk_gib: 16,
+            },
+            baseline_cpu_quota_us: 100_000,
+            throttled_cpu_percent: None,
+            quarantined: false,
+            balloon_target_mib: 0,
+            direct_udp_port: None,
+            tenant_vni: 1,
+            virtual_ip: std::net::Ipv4Addr::new(10, 0, 0, 2),
+            credentials: PersistedCredentialHashes {
+                daemon_token: SaltedTokenHash::from_plaintext("daemon-tok"),
+                egress_token: SaltedTokenHash::from_plaintext("egress-tok"),
+                sandbox_api_token: None,
+            },
+        })
+        .unwrap();
+
+    // Case 1: Transient holder AdoptInventory error -> fail-closed skip GC!
+    // Neither hosted nor bare cache may evict unpinned live bundles.
+    let inv_err = run_startup_runtime_cache_gc(
+        Err(WorkerError::Vmm("transient holder EOF".to_owned())),
+        &manifests,
+        Some(&hosted_state),
+        Some(&bare_cache),
+        0,
+    )
+    .expect_err("holder AdoptInventory error must fail closed and skip GC");
+    assert!(inv_err.to_string().contains("transient holder EOF"));
+    assert!(
+        adopted_bundle.dir.is_dir(),
+        "adopted live bundle must NOT be evicted on holder inventory error"
+    );
+    assert!(
+        stale_bundle.dir.is_dir(),
+        "GC must be completely skipped on holder inventory error"
+    );
+    assert!(
+        bare_adopted.dir.is_dir() && bare_stale.dir.is_dir(),
+        "bare runtime-cache GC must be skipped on holder inventory error"
+    );
+
+    // Case 2: ControlManifestStore error (corrupt manifest file) -> fail-closed skip GC!
+    let bad_state_root = tmp.path().join("bad-manifests-state");
+    let bad_manifests = ControlManifestStore::new(&bad_state_root).unwrap();
+    fs::write(
+        bad_state_root.join("control/vms/corrupt.json"),
+        b"{not valid json",
+    )
+    .unwrap();
+    let manifest_err = run_startup_runtime_cache_gc(
+        Ok(AdoptInventoryResponse { vms: Vec::new() }),
+        &bad_manifests,
+        Some(&hosted_state),
+        Some(&bare_cache),
+        0,
+    )
+    .expect_err("manifest digest query error must fail closed and skip GC");
+    assert!(!manifest_err.to_string().is_empty());
+    assert!(
+        adopted_bundle.dir.is_dir() && manifest_bundle.dir.is_dir() && stale_bundle.dir.is_dir(),
+        "hosted runtime-cache GC must be skipped on manifest query error"
+    );
+    assert!(
+        bare_adopted.dir.is_dir() && bare_stale.dir.is_dir(),
+        "bare runtime-cache GC must be skipped on manifest query error"
+    );
+
+    // Case 3: Both queries succeed -> live adopted + manifest bundles survive
+    // while truly unreferenced stale bundle is evicted.
+    let ok_inv = AdoptInventoryResponse {
+        vms: vec![AdoptedVmEntry {
+            vm_id: "standby-live-1".to_owned(),
+            holder_vm_token: "hvm-tok-standby".to_owned(),
+            role: VmRole::Standby,
+            supervisor_pid: 1234,
+            supervisor_start_ticks: 56,
+            launcher_pid: None,
+            launcher_start_ticks: None,
+            ch_pid: None,
+            ch_start_ticks: None,
+            uid: Some(200_001),
+            cgroup_path: None,
+            direct_udp_port: None,
+            has_vsock_api_fd: false,
+            has_log_fds: false,
+            runtime_artifact_sha256: Some(adopted_bundle.sha256.clone()),
+            image_disk_build_id: None,
+        }],
+    };
+    let report = run_startup_runtime_cache_gc(
+        Ok(ok_inv),
+        &manifests,
+        Some(&hosted_state),
+        Some(&bare_cache),
+        0,
+    )
+    .expect("GC succeeds when both inventory and manifest queries succeed");
+    assert_eq!(report.hosted.as_ref().unwrap().removed, 1);
+    assert_eq!(report.bare.as_ref().unwrap().removed, 1);
+    assert!(adopted_bundle.dir.is_dir());
+    assert!(manifest_bundle.dir.is_dir());
+    assert!(!stale_bundle.dir.exists());
+    assert!(bare_adopted.dir.is_dir());
+    assert!(!bare_stale.dir.exists());
+}

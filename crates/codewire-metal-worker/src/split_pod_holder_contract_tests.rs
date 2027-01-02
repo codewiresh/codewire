@@ -3859,3 +3859,180 @@ async fn contract_n_explicit_post_launch_error_rolls_back_slot_and_volume_synchr
     assert_eq!(rec.vm_id, vm_id);
     manager.destroy_vm(vm_id).await.expect("cleanup vm");
 }
+
+#[tokio::test]
+async fn destroy_vm_async_confidential_retains_volume_lock_when_vmm_destroy_fails() {
+    struct FailDestroyVmm {
+        inner: InProcessVmmBackend,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::vmm::VmmBackend for FailDestroyVmm {
+        async fn launch(
+            &self,
+            spec: &crate::vmm::VmmLaunchSpec,
+        ) -> Result<crate::vmm::VmmHandle, crate::error::WorkerError> {
+            self.inner.launch(spec).await
+        }
+        async fn pause(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.pause(vm_id, handle).await
+        }
+        async fn resume(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.resume(vm_id, handle).await
+        }
+        async fn snapshot(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+            destination_dir: &Path,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.snapshot(vm_id, handle, destination_dir).await
+        }
+        async fn receive_migration(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+            url: &crate::ch_api::MigrationTransportUrl,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.receive_migration(vm_id, handle, url).await
+        }
+        async fn send_migration(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+            url: &crate::ch_api::MigrationTransportUrl,
+        ) -> Result<crate::vmm::MigrationTransferStats, crate::error::WorkerError> {
+            self.inner.send_migration(vm_id, handle, url).await
+        }
+        async fn stop(
+            &self,
+            vm_id: &str,
+            handle: &crate::vmm::VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            self.inner.stop(vm_id, handle).await
+        }
+        async fn destroy(
+            &self,
+            _vm_id: &str,
+            _handle: &crate::vmm::VmmHandle,
+        ) -> Result<(), crate::error::WorkerError> {
+            Err(crate::error::WorkerError::Vmm(
+                "simulated confidential VMM destroy failure".to_owned(),
+            ))
+        }
+        fn verify_pagemap(&self) -> Result<bool, crate::error::WorkerError> {
+            self.inner.verify_pagemap()
+        }
+        fn requires_existing_artifact_paths(&self) -> bool {
+            false
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kernel_path = dir.path().join("vmlinux");
+    let igvm_path = dir.path().join("stage0.igvm");
+    std::fs::write(&kernel_path, b"fake-kernel").expect("write kernel");
+    std::fs::write(&igvm_path, b"fake-igvm").expect("write igvm");
+
+    let manager = Arc::new(
+        MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-conf-p1".to_owned(),
+                state_root: dir.path().join("state"),
+                snapshot_root: dir.path().join("snapshots"),
+                kernel_path,
+                total_vcpus: 16,
+                total_memory_mib: 32_768,
+                max_vms: 4,
+                uid_base: 232_000,
+            },
+            Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::new(FailDestroyVmm {
+                inner: InProcessVmmBackend::new(),
+            }),
+        )
+        .expect("manager")
+        .with_sev_snp_capable(true)
+        .expect("sev-snp")
+        .with_igvm_path(igvm_path),
+    );
+
+    let vm_id = "vm-conf-fail-destroy";
+    let conf = crate::confidential::ConfidentialLaunchSpec::from_init_data(
+        "version = \"0.1.0\"\n".to_owned(),
+        None,
+    )
+    .expect("confidential spec");
+    let rec = manager
+        .create_vm(crate::types::CreateVmRequest {
+            vm_id: vm_id.to_owned(),
+            environment_id: "env-conf".to_owned(),
+            organization_id: "org-conf".to_owned(),
+            claim_uid: "55555555-5555-5555-5555-555555555555".to_owned(),
+            operation_generation: 1,
+            resources: VmResources {
+                vcpus: 1,
+                memory_mib: 1_024,
+                disk_gib: 32,
+            },
+            launch_mode: LaunchMode::ColdBoot,
+            daemon_token: "dtok-conf".to_owned(),
+            egress_token: "etok-conf".to_owned(),
+            sandbox_api_token: None,
+            image_digest: None,
+            image_ref: None,
+            virtual_ip: None,
+            tenant_vni: None,
+            migration_epoch: None,
+            inline_binding: None,
+            dedicated_cpu: false,
+            confidential: Some(conf),
+            nested_kvm: false,
+            volumes: Vec::new(),
+            vmm_backend: Default::default(),
+        })
+        .await
+        .expect("create confidential vm");
+
+    // Simulate a volume lock held under `vm_id` to prove the confidential
+    // destroy_vm_async branch honors `vmm_destroyed` and retains the lock when
+    // VMM teardown fails.
+    let vm_state_dir = dir.path().join("state").join("vms").join(vm_id);
+    manager
+        .volumes
+        .attach_for_vm(
+            vm_id,
+            &vm_state_dir,
+            0,
+            "vol-conf-fenced",
+            "org-conf",
+            1,
+            "CWVOL0",
+            "/mnt/data",
+            false,
+            rec.uid,
+            rec.uid,
+        )
+        .expect("attach volume lock");
+
+    assert!(manager.destroy_vm_async(vm_id).await.unwrap());
+    assert!(
+        manager.volumes.has_attached_volumes_for_vm(vm_id),
+        "confidential destroy_vm_async must retain VolumeStore lock when VMM destroy fails"
+    );
+    assert_eq!(
+        manager.quarantined_uid_count(),
+        1,
+        "confidential destroy_vm_async must quarantine UID slot when VMM destroy fails"
+    );
+    manager.volumes.detach_all_for_vm(vm_id);
+}

@@ -4579,7 +4579,7 @@ impl MetalVmManager {
         let Some(mut managed) = self.take_vm_for_destroy(vm_id)? else {
             return Ok(false);
         };
-        let is_confidential = managed.confidential.is_some();
+        let is_confidential = managed.record.confidential || managed.confidential.is_some();
         let has_attached_volumes = self.volumes.has_attached_volumes_for_vm(vm_id);
         self.disarm_vm_in_memory(vm_id, &mut managed);
         managed.credentials.wipe();
@@ -4609,8 +4609,13 @@ impl MetalVmManager {
             };
             if vmm_destroyed {
                 self.net_egress.detach_vm(vm_id);
+                self.volumes.detach_all_for_vm(vm_id);
+            } else {
+                tracing::error!(
+                    vm_id = %vm_id,
+                    "retaining VolumeStore lock after failed confidential VMM teardown during destroy_vm_async"
+                );
             }
-            self.volumes.detach_all_for_vm(vm_id);
             let cgroups = Arc::clone(&self.cgroups);
             let netns = Arc::clone(&self.netns);
             let dm_thin = self.dm_thin.clone();
@@ -4654,11 +4659,10 @@ impl MetalVmManager {
             return Ok(true);
         }
 
-        // When persistent volumes are attached, wait synchronously for VMM
-        // teardown + clean guest unmount and release the volume lock BEFORE
-        // returning so an immediate reattach on the next `POST /v1/vms` never
-        // races with a still-running Cloud Hypervisor holding the volume lock
-        // (#8109). Cgroup/netns/state-dir cleanup still runs asynchronously.
+        // Wait synchronously for VMM teardown + volume detach when volumes are
+        // attached so immediate reattach never races with a live VMM (#8109);
+        // fence volume/egress detach to run once so async cleanup never strips
+        // a newly recreated same-vm_id VM's locks.
         let mut vmm_destroyed = true;
         if has_attached_volumes {
             if let Some(handle) = vmm_handle.take()
@@ -4686,25 +4690,21 @@ impl MetalVmManager {
         let manager = Arc::clone(self);
         let vm_id_owned = vm_id.to_owned();
         self.teardown_queue.enqueue(async move {
-            if let Some(handle) = vmm_handle
-                && let Err(err) = manager.vmm.destroy(&vm_id_owned, &handle).await
-            {
-                tracing::error!(
-                    vm_id = %vm_id_owned,
-                    uid = uid_slot.uid,
-                    error = %err,
-                    "VMM teardown failed during async destroy_vm; quarantining UID slot"
-                );
-                vmm_destroyed = false;
-            }
-            if vmm_destroyed {
-                manager.net_egress.detach_vm(&vm_id_owned);
-                manager.volumes.detach_all_for_vm(&vm_id_owned);
-            } else {
-                tracing::error!(
-                    vm_id = %vm_id_owned,
-                    "retaining VolumeStore lock after failed async VMM teardown"
-                );
+            if !has_attached_volumes {
+                if let Some(handle) = vmm_handle
+                    && let Err(err) = manager.vmm.destroy(&vm_id_owned, &handle).await
+                {
+                    tracing::error!(
+                        vm_id = %vm_id_owned,
+                        uid = uid_slot.uid,
+                        error = %err,
+                        "VMM teardown failed during async destroy_vm; quarantining UID slot"
+                    );
+                    vmm_destroyed = false;
+                }
+                if vmm_destroyed {
+                    manager.net_egress.detach_vm(&vm_id_owned);
+                }
             }
             let cgroups = Arc::clone(&manager.cgroups);
             let netns = Arc::clone(&manager.netns);

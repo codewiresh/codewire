@@ -31,6 +31,7 @@ use super::linux::{
     TOKEN_PIDFD_BASE, TOKEN_SHUTDOWN, TOKEN_TEARDOWN_DONE, TeardownFinalizeJob, TeardownPool,
     TrackedProcess, error_to_response, open_pidfd, send_pidfd_signal,
 };
+use super::teardown::FinalizingTeardown;
 
 /// Active PID 1 (`cw-holder-init`) supervision handles owned by PID 2.
 pub(super) struct InitBridge {
@@ -135,6 +136,7 @@ impl HolderServer {
             clients: HashMap::new(),
             vms: HashMap::new(),
             pending_teardowns: HashMap::new(),
+            finalizing_teardowns: HashMap::new(),
             pidfd_index: HashMap::new(),
             init_bridge: Some(init_bridge),
             draining_for_hotswap: false,
@@ -182,7 +184,14 @@ impl HolderServer {
         self.next_vm_seq = self.next_vm_seq.max(snapshot.next_vm_seq);
         let mut pruned_any = false;
 
-        for rec in snapshot.vms {
+        for mut rec in snapshot.vms {
+            if rec.tearing_down {
+                let _ = restored_fds.remove(&rec.vm_id);
+                if self.resume_teardown_from_snapshot(rec) {
+                    pruned_any = true;
+                }
+                continue;
+            }
             let Some(sup_tracked) = self.adopt_pidfd(
                 &rec.vm_id,
                 rec.supervisor_pid,
@@ -198,17 +207,30 @@ impl HolderServer {
                     verify_and_kill_orphaned_launcher(lpid, lticks, rec.cgroup_path.as_deref());
                 }
                 if rec.cgroup_path.is_some() || rec.vsock_api_socket_path.is_some() {
+                    let vm_id = rec.vm_id.clone();
+                    let cgroup_path = rec.cgroup_path.clone();
+                    let vsock_api_socket_path = rec.vsock_api_socket_path.clone();
+                    rec.tearing_down = true;
+                    self.finalizing_teardowns.insert(
+                        vm_id.clone(),
+                        FinalizingTeardown {
+                            persisted: rec,
+                            waiters: Vec::new(),
+                        },
+                    );
                     self.teardown_pool.submit(TeardownFinalizeJob {
-                        vm_id: rec.vm_id.clone(),
-                        client: None,
+                        vm_id,
+                        clients: Vec::new(),
                         exited_cleanly: true,
                         supervisor_to_reap: None,
                         launcher_to_reap: None,
-                        cgroup_path: rec.cgroup_path,
-                        vsock_api_socket_path: rec.vsock_api_socket_path,
+                        adopted_pidfds_to_wait: Vec::new(),
+                        cgroup_path,
+                        vsock_api_socket_path,
                     });
+                } else {
+                    self.remove_init_vm_fds(&rec.vm_id);
                 }
-                self.remove_init_vm_fds(&rec.vm_id);
                 continue;
             };
 
@@ -264,7 +286,7 @@ impl HolderServer {
         Ok(())
     }
 
-    fn adopt_pidfd(
+    pub(super) fn adopt_pidfd(
         &mut self,
         vm_id: &str,
         pid: u32,
@@ -386,22 +408,17 @@ impl HolderServer {
         let mut vms: Vec<PersistedVmRecord> = self
             .vms
             .values()
-            .map(|vm| PersistedVmRecord {
-                vm_id: vm.vm_id.clone(),
-                holder_vm_token: vm.holder_vm_token.clone(),
-                role: vm.role,
-                uid: vm.uid,
-                gid: vm.gid,
-                supervisor_pid: vm.supervisor.pid,
-                supervisor_start_ticks: vm.supervisor.start_ticks,
-                launcher_pid: vm.launcher.as_ref().map(|l| l.pid),
-                launcher_start_ticks: vm.launcher.as_ref().map(|l| l.start_ticks),
-                cgroup_path: vm.cgroup_path.clone(),
-                direct_udp_port: vm.direct_udp_port,
-                vsock_api_socket_path: vm.vsock_api_socket_path.clone(),
-                runtime_artifact_sha256: vm.runtime_artifact_sha256.clone(),
-                image_disk_build_id: vm.image_disk_build_id.clone(),
-            })
+            .map(|vm| vm.to_persisted_record(false))
+            .chain(
+                self.pending_teardowns
+                    .values()
+                    .map(|pending| pending.persisted.clone()),
+            )
+            .chain(
+                self.finalizing_teardowns
+                    .values()
+                    .map(|fin| fin.persisted.clone()),
+            )
             .collect();
         vms.sort_by(|a, b| a.vm_id.cmp(&b.vm_id));
         HolderStateSnapshot {
@@ -435,10 +452,14 @@ impl HolderServer {
         // before checking whether teardowns are still active.
         self.handle_teardown_completions();
         self.poll_expired_teardowns();
-        if !self.pending_teardowns.is_empty() || self.teardown_pool.has_pending_work() {
+        if !self.pending_teardowns.is_empty()
+            || !self.finalizing_teardowns.is_empty()
+            || self.teardown_pool.has_pending_work()
+        {
             let resp = error_to_response(HolderError::UpgradeBusy(format!(
-                "cannot hot-swap while {} pending teardown(s) or background teardown finalizations are in flight; retry after teardowns finish",
-                self.pending_teardowns.len()
+                "cannot hot-swap while {} pending and {} finalizing teardown(s) are in flight; retry after teardowns finish",
+                self.pending_teardowns.len(),
+                self.finalizing_teardowns.len()
             )));
             self.send_client_reply(token, stream, &resp, Vec::new());
             return;

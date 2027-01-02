@@ -9,25 +9,28 @@ use std::path::PathBuf;
 use std::process::Child;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::cgroup;
 use crate::error::HolderError;
 
 const TEARDOWN_WORKER_THREADS: usize = 8;
+const ADOPTED_PIDFD_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct TeardownFinalizeJob {
     pub(super) vm_id: String,
-    pub(super) client: Option<(u64, UnixStream)>,
+    pub(super) clients: Vec<(u64, UnixStream)>,
     pub(super) exited_cleanly: bool,
     pub(super) supervisor_to_reap: Option<Child>,
     pub(super) launcher_to_reap: Option<Child>,
+    pub(super) adopted_pidfds_to_wait: Vec<OwnedFd>,
     pub(super) cgroup_path: Option<PathBuf>,
     pub(super) vsock_api_socket_path: Option<PathBuf>,
 }
 
 pub(super) struct TeardownCompleted {
     pub(super) vm_id: String,
-    pub(super) client: (u64, UnixStream),
+    pub(super) clients: Vec<(u64, UnixStream)>,
     pub(super) exited_cleanly: bool,
     pub(super) cgroup_killed: bool,
 }
@@ -162,6 +165,9 @@ fn run_teardown_finalize_job(
         // Reap SIGKILLed direct child off the epoll thread.
         let _ = launcher.wait();
     }
+    for pidfd in &job.adopted_pidfds_to_wait {
+        wait_pidfd_exit(pidfd.as_fd(), ADOPTED_PIDFD_WAIT_TIMEOUT);
+    }
     let cgroup_killed = match &job.cgroup_path {
         Some(cg_dir) => cgroup::kill_and_remove_cgroup(cg_dir).unwrap_or(false),
         None => false,
@@ -170,19 +176,41 @@ fn run_teardown_finalize_job(
         // Best-effort removal of holder-owned vsock_api socket on teardown.
         let _ = fs::remove_file(sock_path);
     }
-    if let Some(client) = job.client.take() {
-        completed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_back(TeardownCompleted {
-                vm_id: job.vm_id,
-                client,
-                exited_cleanly: job.exited_cleanly,
-                cgroup_killed,
-            });
-        // Best-effort eventfd wakeup; non-blocking eventfd only fails if
-        // saturated, in which case epoll is already readable.
-        let _ = write_eventfd_one(notify_fd);
+    completed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push_back(TeardownCompleted {
+            vm_id: job.vm_id,
+            clients: job.clients,
+            exited_cleanly: job.exited_cleanly,
+            cgroup_killed,
+        });
+    // Best-effort eventfd wakeup; non-blocking eventfd only fails if
+    // saturated, in which case epoll is already readable.
+    let _ = write_eventfd_one(notify_fd);
+}
+
+fn wait_pidfd_exit(pidfd: BorrowedFd<'_>, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout_ms = libc::c_int::try_from(remaining.as_millis().min(500)).unwrap_or(500);
+        let mut pfd = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid single-element stack `pollfd`.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+        if rc > 0 {
+            break;
+        }
+        if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if remaining.is_zero() {
+            break;
+        }
     }
 }
 

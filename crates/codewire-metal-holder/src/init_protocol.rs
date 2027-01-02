@@ -76,6 +76,11 @@ pub struct PersistedVmRecord {
     pub runtime_artifact_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_disk_build_id: Option<String>,
+    /// True once `TeardownVm` (or post-exit cgroup teardown) has started so an
+    /// unplanned PID 2 crash mid-teardown never orphans live VMs or lets a
+    /// worker retry observe premature `NotFound` before teardown finishes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tearing_down: bool,
 }
 
 /// Messages sent from PID 2 (`cw-metal-holder`) to PID 1 (`cw-holder-init`)

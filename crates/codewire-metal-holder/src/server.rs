@@ -3,6 +3,8 @@
 #[cfg(target_os = "linux")]
 mod hotswap;
 #[cfg(target_os = "linux")]
+mod teardown;
+#[cfg(target_os = "linux")]
 mod teardown_pool;
 
 #[cfg(target_os = "linux")]
@@ -18,7 +20,7 @@ pub mod linux {
     use std::time::{Duration, Instant};
 
     use rustix::event::epoll::{self, CreateFlags, Event, EventData, EventFlags};
-    use rustix::event::{EventfdFlags, Timespec, eventfd};
+    use rustix::event::{EventfdFlags, eventfd};
     use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 
     use crate::cgroup;
@@ -28,19 +30,19 @@ pub mod linux {
     use crate::procfs;
     use crate::protocol::{
         AdoptInventoryResponse, AdoptedVmEntry, ClearVmEgressShapingRequest,
-        ClearVmEgressShapingResponse, DEFAULT_TEARDOWN_GRACE_MS, ErrorCode, FdDescriptor,
-        HealthResponse, HolderRequest, HolderResponse, MAX_TEARDOWN_GRACE_MS,
-        MIN_SUPPORTED_PROTOCOL_VERSION, MemoryTelemetryResponse, PROTOCOL_VERSION, ProcessSpec,
-        ReattachFdsResponse, SetVmEgressShapingRequest, SetVmEgressShapingResponse,
-        SignalVmResponse, SpawnVmRequest, SpawnVmResponse, TeardownVmResponse, UpgradeVmmPhase,
-        UpgradeVmmRequest, UpgradeVmmResponse, VmRole, VmSignal,
-        advertised_capabilities_for_hotswap, binary_sha256_from_env, classify_request_decode_error,
+        ClearVmEgressShapingResponse, ErrorCode, FdDescriptor, HealthResponse, HolderRequest,
+        HolderResponse, MIN_SUPPORTED_PROTOCOL_VERSION, MemoryTelemetryResponse, PROTOCOL_VERSION,
+        ProcessSpec, ReattachFdsResponse, SetVmEgressShapingRequest, SetVmEgressShapingResponse,
+        SignalVmResponse, SpawnVmRequest, SpawnVmResponse, UpgradeVmmPhase, UpgradeVmmRequest,
+        UpgradeVmmResponse, VmRole, VmSignal, advertised_capabilities_for_hotswap,
+        binary_sha256_from_env, classify_request_decode_error,
     };
     use crate::tc_egress;
     use crate::vmm_upgrade::VmmUpgradeLeaseTracker;
     use crate::wire::linux as wire_linux;
 
     use super::hotswap::InitBridge;
+    use super::teardown::{FinalizingTeardown, PendingTeardown};
     pub(super) use super::teardown_pool::{TeardownFinalizeJob, TeardownPool};
 
     pub(super) const TOKEN_LISTENER: u64 = 1;
@@ -93,7 +95,7 @@ pub mod linux {
     }
 
     impl TrackedProcess {
-        fn try_check_exited(&mut self) -> bool {
+        pub(super) fn try_check_exited(&mut self) -> bool {
             if let Some(child) = &mut self.child {
                 matches!(child.try_wait(), Ok(Some(_)))
             } else {
@@ -101,7 +103,7 @@ pub mod linux {
             }
         }
 
-        fn take_reapable_child(&mut self) -> Option<Child> {
+        pub(super) fn take_reapable_child(&mut self) -> Option<Child> {
             let mut child = self.child.take()?;
             match child.try_wait() {
                 Ok(Some(_)) => None,
@@ -129,24 +131,12 @@ pub mod linux {
         pub(super) image_disk_build_id: Option<String>,
     }
 
-    pub(super) struct PendingTeardown {
-        vm_id: String,
-        client: Option<(u64, UnixStream)>,
-        supervisor: TrackedProcess,
-        launcher: Option<TrackedProcess>,
-        sup_exited: bool,
-        launch_exited: bool,
-        cgroup_path: Option<PathBuf>,
-        vsock_api_socket_path: Option<PathBuf>,
-        deadline: Instant,
-    }
-
     pub(super) enum PidfdRole {
         Supervisor,
         Launcher,
     }
 
-    fn drain_eventfd(fd: BorrowedFd<'_>) {
+    pub(super) fn drain_eventfd(fd: BorrowedFd<'_>) {
         let mut buf = [0_u8; 8];
         // SAFETY: `buf` is a valid 8-byte buffer for reading from a non-blocking `eventfd`.
         let _ = unsafe {
@@ -176,6 +166,7 @@ pub mod linux {
         pub(super) clients: HashMap<u64, UnixStream>,
         pub(super) vms: HashMap<String, HeldVm>,
         pub(super) pending_teardowns: HashMap<String, PendingTeardown>,
+        pub(super) finalizing_teardowns: HashMap<String, FinalizingTeardown>,
         pub(super) pidfd_index: HashMap<u64, (String, PidfdRole)>,
         pub(super) init_bridge: Option<InitBridge>,
         pub(super) draining_for_hotswap: bool,
@@ -249,6 +240,7 @@ pub mod linux {
                 clients: HashMap::new(),
                 vms: HashMap::new(),
                 pending_teardowns: HashMap::new(),
+                finalizing_teardowns: HashMap::new(),
                 pidfd_index: HashMap::new(),
                 init_bridge: None,
                 draining_for_hotswap: false,
@@ -404,7 +396,7 @@ pub mod linux {
             self.send_client_reply_inner(token, stream, response, outgoing_fds, false);
         }
 
-        fn send_parked_client_reply(
+        pub(super) fn send_parked_client_reply(
             &mut self,
             token: u64,
             stream: UnixStream,
@@ -452,35 +444,58 @@ pub mod linux {
             match role {
                 PidfdRole::Supervisor => {
                     if let Some(mut vm) = self.vms.remove(&vm_id) {
-                        self.sync_init_state();
-                        self.remove_init_vm_fds(&vm_id);
                         self.vmm_upgrades.on_vm_removed(&vm_id);
+                        let persisted = vm.to_persisted_record(true);
                         // Best-effort epoll delete and non-blocking child reap.
                         let _ = epoll::delete(self.epoll_fd.as_fd(), vm.supervisor.pidfd.as_fd());
                         let supervisor_to_reap = vm.supervisor.take_reapable_child();
+                        let mut adopted_pidfds_to_wait = Vec::new();
                         let launcher_to_reap = if let Some(mut launcher) = vm.launcher.take() {
                             self.pidfd_index.remove(&launcher.epoll_token);
                             let _ = epoll::delete(self.epoll_fd.as_fd(), launcher.pidfd.as_fd());
                             send_pidfd_signal(&launcher.pidfd, launcher.pid, libc::SIGKILL);
-                            launcher.take_reapable_child()
+                            let reapable = launcher.take_reapable_child();
+                            if reapable.is_none()
+                                && procfs::is_proc_alive_with_start_ticks(
+                                    launcher.pid,
+                                    launcher.start_ticks,
+                                )
+                            {
+                                adopted_pidfds_to_wait.push(launcher.pidfd);
+                            }
+                            reapable
                         } else {
                             None
                         };
                         if supervisor_to_reap.is_some()
                             || launcher_to_reap.is_some()
+                            || !adopted_pidfds_to_wait.is_empty()
                             || vm.cgroup_path.is_some()
                         {
+                            self.finalizing_teardowns.insert(
+                                vm.vm_id.clone(),
+                                FinalizingTeardown {
+                                    persisted,
+                                    waiters: Vec::new(),
+                                },
+                            );
+                            self.sync_init_state();
                             self.teardown_pool.submit(TeardownFinalizeJob {
                                 vm_id: vm.vm_id,
-                                client: None,
+                                clients: Vec::new(),
                                 exited_cleanly: true,
                                 supervisor_to_reap,
                                 launcher_to_reap,
+                                adopted_pidfds_to_wait,
                                 cgroup_path: vm.cgroup_path,
                                 vsock_api_socket_path: vm.vsock_api_socket_path,
                             });
-                        } else if let Some(sock_path) = &vm.vsock_api_socket_path {
-                            let _ = fs::remove_file(sock_path);
+                        } else {
+                            if let Some(sock_path) = &vm.vsock_api_socket_path {
+                                let _ = fs::remove_file(sock_path);
+                            }
+                            self.remove_init_vm_fds(&vm_id);
+                            self.sync_init_state();
                         }
                     }
                 }
@@ -617,7 +632,9 @@ pub mod linux {
 
         fn handle_spawn_vm(&mut self, req: SpawnVmRequest) -> Result<SpawnVmResponse, HolderError> {
             req.validate()?;
-            if self.vms.contains_key(&req.vm_id) || self.pending_teardowns.contains_key(&req.vm_id)
+            if self.vms.contains_key(&req.vm_id)
+                || self.pending_teardowns.contains_key(&req.vm_id)
+                || self.finalizing_teardowns.contains_key(&req.vm_id)
             {
                 return Err(HolderError::VmAlreadyExists(req.vm_id));
             }
@@ -844,10 +861,11 @@ pub mod linux {
             if cgroup_path.is_some() {
                 self.teardown_pool.submit(TeardownFinalizeJob {
                     vm_id: String::new(),
-                    client: None,
+                    clients: Vec::new(),
                     exited_cleanly: false,
                     supervisor_to_reap: None,
                     launcher_to_reap: None,
+                    adopted_pidfds_to_wait: Vec::new(),
                     cgroup_path,
                     vsock_api_socket_path: vsock_path,
                 });
@@ -863,10 +881,11 @@ pub mod linux {
             if let Some(child) = proc.take_reapable_child() {
                 self.teardown_pool.submit(TeardownFinalizeJob {
                     vm_id: String::new(),
-                    client: None,
+                    clients: Vec::new(),
                     exited_cleanly: false,
                     supervisor_to_reap: Some(child),
                     launcher_to_reap: None,
+                    adopted_pidfds_to_wait: Vec::new(),
                     cgroup_path: None,
                     vsock_api_socket_path: None,
                 });
@@ -931,6 +950,9 @@ pub mod linux {
 
         fn handle_vm_status(&self, vm_id: &str) -> crate::protocol::VmStatusResponse {
             let Some(vm) = self.vms.get(vm_id) else {
+                if let Some(teardown_status) = self.vm_status_for_teardown(vm_id) {
+                    return teardown_status;
+                }
                 return crate::protocol::VmStatusResponse {
                     vm_id: vm_id.to_owned(),
                     alive: false,
@@ -1152,252 +1174,6 @@ pub mod linux {
                 vm_id: vm.vm_id.clone(),
                 signaled_pids,
             })
-        }
-
-        fn handle_teardown_vm(
-            &mut self,
-            vm_id: &str,
-            grace_timeout_ms: Option<u64>,
-            client_token: u64,
-            stream: UnixStream,
-        ) {
-            let Some(mut vm) = self.vms.remove(vm_id) else {
-                let resp = error_to_response(HolderError::VmNotFound(vm_id.to_owned()));
-                self.send_client_reply(client_token, stream, &resp, Vec::new());
-                return;
-            };
-            self.sync_init_state();
-            self.remove_init_vm_fds(vm_id);
-            self.vmm_upgrades.on_vm_removed(vm_id);
-
-            // Deregister the client UDS fd while parked in PendingTeardown or
-            // TeardownFinalizeJob so a peer disconnect or timeout cannot busy-spin
-            // level-triggered epoll while waiting for teardown completion.
-            let _ = epoll::delete(self.epoll_fd.as_fd(), stream.as_fd());
-
-            // Phase 1: send SIGTERM ONLY to the supervisor without blocking
-            // the single-threaded epoll loop. Never signal the companion VMM
-            // netns launcher while the supervisor is still alive: killing the
-            // launcher delivers PR_SET_PDEATHSIG(SIGKILL) to Cloud Hypervisor
-            // mid-hibernate or mid-ACPI shutdown, aborting checkpoint capture
-            // and losing unflushed guest disk state.
-            send_pidfd_signal(&vm.supervisor.pidfd, vm.supervisor.pid, libc::SIGTERM);
-
-            let sup_exited = vm.supervisor.try_check_exited();
-            if sup_exited && let Some(launcher) = &vm.launcher {
-                send_pidfd_signal(&launcher.pidfd, launcher.pid, libc::SIGTERM);
-            }
-            let launch_exited = match &mut vm.launcher {
-                Some(launcher) => launcher.try_check_exited(),
-                None => true,
-            };
-            if sup_exited {
-                self.pidfd_index.remove(&vm.supervisor.epoll_token);
-                // Best-effort epoll delete for already-exited supervisor pidfd.
-                let _ = epoll::delete(self.epoll_fd.as_fd(), vm.supervisor.pidfd.as_fd());
-            }
-            if launch_exited && let Some(launcher) = &vm.launcher {
-                self.pidfd_index.remove(&launcher.epoll_token);
-                // Best-effort epoll delete for already-exited launcher pidfd.
-                let _ = epoll::delete(self.epoll_fd.as_fd(), launcher.pidfd.as_fd());
-            }
-
-            let clamped_ms = grace_timeout_ms
-                .unwrap_or(DEFAULT_TEARDOWN_GRACE_MS)
-                .min(MAX_TEARDOWN_GRACE_MS);
-            // If the supervisor has already exited, bound the remaining wait
-            // for the companion launcher to the short reap grace window.
-            let effective_ms = if sup_exited && !launch_exited {
-                clamped_ms.min(DEFAULT_TEARDOWN_GRACE_MS)
-            } else {
-                clamped_ms
-            };
-            let grace = Duration::from_millis(effective_ms);
-            let now = Instant::now();
-            let deadline = now.checked_add(grace).unwrap_or(now);
-            let pending = PendingTeardown {
-                vm_id: vm.vm_id,
-                client: Some((client_token, stream)),
-                supervisor: vm.supervisor,
-                launcher: vm.launcher,
-                sup_exited,
-                launch_exited,
-                cgroup_path: vm.cgroup_path,
-                vsock_api_socket_path: vm.vsock_api_socket_path,
-                deadline,
-            };
-
-            if (sup_exited && launch_exited) || grace.is_zero() {
-                self.finalize_pending_teardown(pending);
-            } else {
-                self.pending_teardowns
-                    .insert(pending.vm_id.clone(), pending);
-            }
-        }
-
-        fn next_teardown_timeout(&self) -> Option<Timespec> {
-            let earliest_teardown = self.pending_teardowns.values().map(|p| p.deadline).min();
-            let earliest_upgrade = self.vmm_upgrades.next_deadline();
-            let earliest = match (earliest_teardown, earliest_upgrade) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            }?;
-            let remaining = earliest.saturating_duration_since(Instant::now());
-            Some(Timespec {
-                tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
-                tv_nsec: i64::from(remaining.subsec_nanos()),
-            })
-        }
-
-        fn handle_pending_teardown_pidfd(&mut self, vm_id: &str, role: PidfdRole) {
-            let done = if let Some(pending) = self.pending_teardowns.get_mut(vm_id) {
-                match role {
-                    PidfdRole::Supervisor => {
-                        // Best-effort epoll delete and child reap on pidfd readability.
-                        let _ =
-                            epoll::delete(self.epoll_fd.as_fd(), pending.supervisor.pidfd.as_fd());
-                        let _ = pending.supervisor.try_check_exited();
-                        pending.sup_exited = true;
-                        // Now that the supervisor has exited (after completing
-                        // hibernate checkpoint or clean shutdown), signal the
-                        // companion launcher if still running and tighten the
-                        // remaining deadline to the short launcher reap window.
-                        if !pending.launch_exited
-                            && let Some(launcher) = &mut pending.launcher
-                        {
-                            send_pidfd_signal(&launcher.pidfd, launcher.pid, libc::SIGTERM);
-                            if launcher.try_check_exited() {
-                                self.pidfd_index.remove(&launcher.epoll_token);
-                                let _ =
-                                    epoll::delete(self.epoll_fd.as_fd(), launcher.pidfd.as_fd());
-                                pending.launch_exited = true;
-                            } else {
-                                let launcher_deadline = Instant::now()
-                                    + Duration::from_millis(DEFAULT_TEARDOWN_GRACE_MS);
-                                pending.deadline = pending.deadline.min(launcher_deadline);
-                            }
-                        }
-                    }
-                    PidfdRole::Launcher => {
-                        if let Some(launcher) = &mut pending.launcher {
-                            // Best-effort epoll delete and child reap on pidfd readability.
-                            let _ = epoll::delete(self.epoll_fd.as_fd(), launcher.pidfd.as_fd());
-                            let _ = launcher.try_check_exited();
-                        }
-                        pending.launch_exited = true;
-                    }
-                }
-                pending.sup_exited && pending.launch_exited
-            } else {
-                false
-            };
-            if done && let Some(pending) = self.pending_teardowns.remove(vm_id) {
-                self.finalize_pending_teardown(pending);
-            }
-        }
-
-        pub(super) fn poll_expired_teardowns(&mut self) {
-            if self.pending_teardowns.is_empty() {
-                return;
-            }
-            let now = Instant::now();
-            let expired_ids: Vec<String> = self
-                .pending_teardowns
-                .iter()
-                .filter(|(_, p)| now >= p.deadline)
-                .map(|(id, _)| id.clone())
-                .collect();
-            for vm_id in expired_ids {
-                if let Some(pending) = self.pending_teardowns.remove(&vm_id) {
-                    self.finalize_pending_teardown(pending);
-                }
-            }
-        }
-
-        pub(super) fn handle_teardown_completions(&mut self) {
-            drain_eventfd(self.teardown_done_fd.as_fd());
-            for done in self.teardown_pool.drain_completed() {
-                let (token, stream) = done.client;
-                let response = HolderResponse::TeardownVm(TeardownVmResponse {
-                    vm_id: done.vm_id,
-                    exited_cleanly: done.exited_cleanly,
-                    cgroup_killed: done.cgroup_killed,
-                });
-                self.send_parked_client_reply(token, stream, &response, Vec::new());
-            }
-        }
-
-        fn finalize_pending_teardown(&mut self, mut pending: PendingTeardown) {
-            if !pending.sup_exited && pending.supervisor.try_check_exited() {
-                pending.sup_exited = true;
-            }
-            if !pending.launch_exited
-                && let Some(launcher) = &mut pending.launcher
-                && launcher.try_check_exited()
-            {
-                pending.launch_exited = true;
-            }
-
-            let exited_cleanly = pending.sup_exited && pending.launch_exited;
-
-            self.pidfd_index.remove(&pending.supervisor.epoll_token);
-            // Best-effort epoll delete before escalating or dropping pidfd.
-            let _ = epoll::delete(self.epoll_fd.as_fd(), pending.supervisor.pidfd.as_fd());
-            let supervisor_to_reap = if !pending.sup_exited {
-                send_pidfd_signal(
-                    &pending.supervisor.pidfd,
-                    pending.supervisor.pid,
-                    libc::SIGKILL,
-                );
-                pending.supervisor.child.take()
-            } else {
-                None
-            };
-
-            let launcher_to_reap = if let Some(mut launcher) = pending.launcher.take() {
-                self.pidfd_index.remove(&launcher.epoll_token);
-                // Best-effort epoll delete before escalating or dropping pidfd.
-                let _ = epoll::delete(self.epoll_fd.as_fd(), launcher.pidfd.as_fd());
-                if !pending.launch_exited {
-                    send_pidfd_signal(&launcher.pidfd, launcher.pid, libc::SIGKILL);
-                    launcher.child.take()
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            if supervisor_to_reap.is_none()
-                && launcher_to_reap.is_none()
-                && pending.cgroup_path.is_none()
-            {
-                if let Some(sock_path) = &pending.vsock_api_socket_path {
-                    // Best-effort removal of holder-owned vsock_api socket on teardown.
-                    let _ = fs::remove_file(sock_path);
-                }
-                if let Some((token, stream)) = pending.client {
-                    let response = HolderResponse::TeardownVm(TeardownVmResponse {
-                        vm_id: pending.vm_id,
-                        exited_cleanly,
-                        cgroup_killed: false,
-                    });
-                    self.send_parked_client_reply(token, stream, &response, Vec::new());
-                }
-                return;
-            }
-
-            // Offload blocking child.wait() and cgroup drain/removal to the
-            // background teardown pool so a teardown storm never stalls epoll.
-            self.teardown_pool.submit(TeardownFinalizeJob {
-                vm_id: pending.vm_id,
-                client: pending.client,
-                exited_cleanly,
-                supervisor_to_reap,
-                launcher_to_reap,
-                cgroup_path: pending.cgroup_path,
-                vsock_api_socket_path: pending.vsock_api_socket_path,
-            });
         }
     }
 

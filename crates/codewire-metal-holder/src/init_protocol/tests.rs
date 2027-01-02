@@ -22,6 +22,7 @@ fn control_messages_and_state_snapshot_json_roundtrip() {
             vsock_api_socket_path: Some(PathBuf::from("/tmp/vsock.sock_7785")),
             runtime_artifact_sha256: Some("a".repeat(64)),
             image_disk_build_id: Some("build-1".to_owned()),
+            tearing_down: false,
         }],
     };
     let encoded = serde_json::to_vec(&snap).expect("encode snapshot");
@@ -78,6 +79,7 @@ fn state_memfd_atomic_sealed_snapshots_and_version_validation() {
                 vsock_api_socket_path: None,
                 runtime_artifact_sha256: None,
                 image_disk_build_id: None,
+                tearing_down: false,
             },
             PersistedVmRecord {
                 vm_id: "vm-b".to_owned(),
@@ -94,6 +96,7 @@ fn state_memfd_atomic_sealed_snapshots_and_version_validation() {
                 vsock_api_socket_path: None,
                 runtime_artifact_sha256: None,
                 image_disk_build_id: None,
+                tearing_down: false,
             },
         ],
     };

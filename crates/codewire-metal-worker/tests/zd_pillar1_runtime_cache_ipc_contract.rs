@@ -837,3 +837,179 @@ fn worker_supervisor_ipc_structs_forward_and_backward_compatible() {
     let _: GoldenSnapshotManifest = serde_json::from_value(golden_val)
         .expect("GoldenSnapshotManifest must accept unknown fields");
 }
+
+#[test]
+fn holder_bridge_renegotiates_protocol_capabilities_and_sha256_on_reconnect() {
+    use codewire_metal_holder::protocol::VmStatusResponse;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("hotswap-reneg.sock");
+    let sha_v1 = "1".repeat(64);
+    let sha_v2 = "2".repeat(64);
+
+    // Phase 1: v1 holder supports MemoryTelemetry only (NO VmStatus, NO VmEgressShaping).
+    let pong_v1 = serde_json::json!({
+        "op": "pong",
+        "payload": {
+            "protocol_version": PROTOCOL_VERSION,
+            "min_protocol_version": 1,
+            "max_protocol_version": PROTOCOL_VERSION,
+            "binary_sha256": sha_v1,
+            "capabilities": ["memory_telemetry"],
+            "holder_pid": 1001,
+            "uptime_secs": 10,
+            "live_vms": 0,
+            "ready": true
+        }
+    });
+    let (_stats_v1, stop_v1, handle_v1) = spawn_mock_holder(sock.clone(), pong_v1, false);
+
+    let bridge = HolderBridge::connect(sock.clone()).expect("connect to v1 holder");
+    assert_eq!(
+        bridge.holder_binary_sha256().as_deref(),
+        Some(sha_v1.as_str())
+    );
+    assert!(bridge.supports_capability(HolderCapability::MemoryTelemetry));
+    assert!(!bridge.supports_capability(HolderCapability::VmStatus));
+    assert!(!bridge.supports_capability(HolderCapability::VmEgressShaping));
+
+    // Tear down v1 holder and bind v2 holder on the same socket path with new
+    // binary_sha256, gained VmStatus + VmEgressShaping, and dropped MemoryTelemetry.
+    stop_v1.store(true, Ordering::Release);
+    handle_v1.join().unwrap();
+    let _ = fs::remove_file(&sock);
+
+    let stop_v2 = Arc::new(AtomicBool::new(false));
+    let v2_telemetry_calls = Arc::new(AtomicUsize::new(0));
+    let v2_listener = UnixListener::bind(&sock).expect("bind v2 mock holder");
+    v2_listener.set_nonblocking(true).unwrap();
+    let stop_v2_bg = Arc::clone(&stop_v2);
+    let v2_tel_bg = Arc::clone(&v2_telemetry_calls);
+    let sha_v2_bg = sha_v2.clone();
+    let handle_v2 = thread::spawn(move || {
+        let pong_v2 = serde_json::json!({
+            "op": "pong",
+            "payload": {
+                "protocol_version": PROTOCOL_VERSION,
+                "min_protocol_version": 1,
+                "max_protocol_version": PROTOCOL_VERSION,
+                "binary_sha256": sha_v2_bg,
+                "capabilities": ["vm_status", "vm_egress_shaping"],
+                "holder_pid": 2002,
+                "uptime_secs": 1,
+                "live_vms": 0,
+                "ready": true
+            }
+        });
+        while !stop_v2_bg.load(Ordering::Acquire) {
+            match v2_listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let pong = pong_v2.clone();
+                    let tel = Arc::clone(&v2_tel_bg);
+                    thread::spawn(move || {
+                        while let Ok(Some((payload, _))) = recv_frame_with_fds(stream.as_fd()) {
+                            let val: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                            let op = val.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                            let reply_bytes = match op {
+                                "ping" => serde_json::to_vec(&pong).unwrap(),
+                                "adopt_inventory" => {
+                                    serde_json::to_vec(&HolderResponse::AdoptInventory(
+                                        AdoptInventoryResponse { vms: Vec::new() },
+                                    ))
+                                    .unwrap()
+                                }
+                                "vm_status" => serde_json::to_vec(&HolderResponse::VmStatus(
+                                    VmStatusResponse {
+                                        vm_id: "vm-reneg".to_owned(),
+                                        alive: true,
+                                        supervisor_alive: true,
+                                        launcher_alive: None,
+                                        ch_pid: None,
+                                        ch_start_ticks: None,
+                                        uid: Some(200_000),
+                                    },
+                                ))
+                                .unwrap(),
+                                "get_memory_telemetry" => {
+                                    tel.fetch_add(1, Ordering::Relaxed);
+                                    unsupported_reply(op, false)
+                                }
+                                other => unsupported_reply(other, false),
+                            };
+                            if send_frame_with_fds(stream.as_fd(), &reply_bytes, &[]).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Drop the old client connection (simulating peer disconnect across hot-swap)
+    // and trigger reconnect via `get_memory_telemetry()`: reconnect MUST
+    // re-negotiate, update `self.negotiated` atomically, and refuse to send
+    // `get_memory_telemetry` to v2 because v2 dropped that capability.
+    bridge.close();
+    let err = bridge
+        .get_memory_telemetry()
+        .expect_err("dropped capability must fail closed after reconnect re-negotiation");
+    assert!(
+        err.to_string().contains("unsupported"),
+        "expected unsupported error, got: {err}"
+    );
+    assert_eq!(
+        v2_telemetry_calls.load(Ordering::Relaxed),
+        0,
+        "re-negotiated bridge must not send dropped capability RPC to v2"
+    );
+    assert_eq!(
+        bridge.holder_binary_sha256().as_deref(),
+        Some(sha_v2.as_str()),
+        "holder_binary_sha256 must update atomically on reconnect"
+    );
+    assert!(!bridge.supports_capability(HolderCapability::MemoryTelemetry));
+    assert!(bridge.supports_capability(HolderCapability::VmStatus));
+    assert!(bridge.supports_capability(HolderCapability::VmEgressShaping));
+
+    // Newly gained VmStatus capability works immediately after reconnect.
+    let status = bridge
+        .vm_status("vm-reneg")
+        .expect("VmStatus must succeed after reconnect re-negotiation");
+    assert!(status.alive);
+
+    // Phase 3: Downgrade/restart to legacy v1 holder without capabilities or
+    // binary_sha256 -> reconnect must update protocol_version=1 and clear sha256.
+    stop_v2.store(true, Ordering::Release);
+    handle_v2.join().unwrap();
+    let _ = fs::remove_file(&sock);
+
+    let legacy_pong = serde_json::json!({
+        "op": "pong",
+        "payload": {
+            "protocol_version": 1,
+            "holder_pid": 3003,
+            "uptime_secs": 2,
+            "live_vms": 0,
+            "ready": true
+        }
+    });
+    let (_stats_v3, stop_v3, handle_v3) = spawn_mock_holder(sock, legacy_pong, true);
+    bridge.close();
+    let _ = bridge
+        .adopt_inventory()
+        .expect("adopt_inventory triggers reconnect to legacy v1 holder");
+    let neg_v3 = bridge.negotiated_protocol();
+    assert_eq!(neg_v3.protocol_version, 1);
+    assert!(neg_v3.legacy_v1_holder);
+    assert_eq!(bridge.holder_binary_sha256(), None);
+    assert!(neg_v3.capabilities.is_empty());
+
+    stop_v3.store(true, Ordering::Release);
+    handle_v3.join().unwrap();
+}
