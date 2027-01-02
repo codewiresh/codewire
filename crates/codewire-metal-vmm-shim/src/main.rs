@@ -45,6 +45,8 @@ mod linux_shim {
         args: Vec<Vec<u8>>,
         working_dir: Vec<u8>,
         piped_stdio: bool,
+        #[serde(default)]
+        exec_fd: bool,
     }
 
     #[derive(serde::Serialize, serde::Deserialize)]
@@ -297,6 +299,24 @@ mod linux_shim {
         } else {
             None
         };
+        let program_fd = if request.exec_fd {
+            if fds.is_empty() {
+                // Best-effort error reply; client may have closed already.
+                let _ = write_spawn_reply(
+                    &child_server,
+                    &SpawnReply::Err {
+                        raw_os_error: Some(libc::EINVAL),
+                        message: "exec_fd VMM launch request missing executable descriptor"
+                            .to_owned(),
+                    },
+                );
+                trim_allocator_heap();
+                return ControlAction::Continue;
+            }
+            Some(fds.remove(0))
+        } else {
+            None
+        };
         drop(fds);
 
         register_spawned_child(
@@ -305,6 +325,7 @@ mod linux_shim {
             next_child_id,
             &request,
             stdio_fds,
+            program_fd,
             child_server,
         );
         trim_allocator_heap();
@@ -317,9 +338,10 @@ mod linux_shim {
         next_child_id: &mut u64,
         request: &SpawnRequest,
         stdio_fds: Option<(OwnedFd, OwnedFd)>,
+        program_fd: Option<OwnedFd>,
         child_server: StdUnixStream,
     ) {
-        let mut child = match spawn_vmm_in_current_netns(request, stdio_fds) {
+        let mut child = match spawn_vmm_in_current_netns(request, stdio_fds, program_fd) {
             Ok(child) => child,
             Err(err) => {
                 // Best-effort error reply; client may have closed already.
@@ -536,6 +558,7 @@ mod linux_shim {
     fn spawn_vmm_in_current_netns(
         request: &SpawnRequest,
         stdio_fds: Option<(OwnedFd, OwnedFd)>,
+        program_fd: Option<OwnedFd>,
     ) -> io::Result<std::process::Child> {
         let working_dir = PathBuf::from(OsString::from_vec(request.working_dir.clone()));
         validate_private_working_dir(&working_dir)?;
@@ -550,7 +573,29 @@ mod linux_shim {
         // SAFETY: `getpid` has no preconditions and cannot fail on Linux.
         let expected_parent_pid = unsafe { libc::getpid() };
 
-        let mut command = Command::new(OsStr::new(&program));
+        let exec_target = if let Some(ref exec_fd) = program_fd {
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `st` is valid writable memory and `exec_fd` is an open owned descriptor.
+            if unsafe { libc::fstat(exec_fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `fstat` succeeded and initialized `st`.
+            let st = unsafe { st.assume_init() };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || (st.st_mode & 0o111) == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing non-regular or non-executable program_fd",
+                ));
+            }
+            OsString::from(format!("/proc/self/fd/{}", exec_fd.as_raw_fd()))
+        } else {
+            program.clone()
+        };
+
+        let mut command = Command::new(OsStr::new(&exec_target));
+        if program_fd.is_some() {
+            command.arg0(&program);
+        }
         command
             .args(&args)
             .env_clear()
@@ -592,7 +637,10 @@ mod linux_shim {
                 Ok(())
             });
         }
-        command.spawn()
+        let child = command.spawn();
+        // Keep `program_fd` open until `spawn()` finishes execing `/proc/self/fd/<fd>`.
+        drop(program_fd);
+        child
     }
 
     fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {

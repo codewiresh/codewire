@@ -759,9 +759,11 @@ pub struct MigrationTransferStats {
 }
 
 /// Parameters for upgrading a running VM's VMM binary in place on the same
-/// node (`CH v1 -> CH v2`, #8109 Pillar 3).
+/// node (`CH v1 -> CH v2` over local `unix:`, or pluggable `wirevm` `memfd` +
+/// `virtio-vsock` FD-passing, #8109 Pillar 3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmmUpgradeSpec {
+    pub vmm_backend: crate::types::VmmBackend,
     pub target_vmm_binary: PathBuf,
     pub target_vmm_sha256: String,
     pub timeout: std::time::Duration,
@@ -994,6 +996,21 @@ pub trait VmmBackend: Send + Sync {
         Err(WorkerError::InvalidRequest(
             "in-place VMM upgrade is not supported by this backend".into(),
         ))
+    }
+    /// Whether this backend implements same-node in-place VMM upgrades for
+    /// `backend` (defaulting to `CloudHypervisor` so `wirevm` plugs in cleanly
+    /// behind the same control-plane seam without changing `MetalVmManager`).
+    fn supports_in_place_vmm_upgrade(&self, backend: crate::types::VmmBackend) -> bool {
+        backend == crate::types::VmmBackend::CloudHypervisor
+    }
+    /// Default target VMM binary path for `backend` used when an `upgrade-vmm`
+    /// request omits `target_vmm_binary`.
+    fn default_vmm_upgrade_binary_for(&self, backend: crate::types::VmmBackend) -> Option<PathBuf> {
+        if backend == crate::types::VmmBackend::CloudHypervisor {
+            self.default_vmm_upgrade_binary()
+        } else {
+            None
+        }
     }
     /// Default target `cloud-hypervisor` binary path used when an `upgrade-vmm`
     /// request omits `target_vmm_binary`.
@@ -1700,6 +1717,7 @@ pub struct InProcessVmmBackend {
     fail_resize: AtomicBool,
     fail_balloon: AtomicBool,
     fail_upgrade_vmm: AtomicBool,
+    wirevm_upgrade_supported: AtomicBool,
     upgrade_vmm_delay_ms: std::sync::atomic::AtomicU64,
     online_disk_resize: AtomicBool,
     sev_snp_capable: AtomicBool,
@@ -1729,6 +1747,7 @@ impl InProcessVmmBackend {
             fail_resize: AtomicBool::new(false),
             fail_balloon: AtomicBool::new(false),
             fail_upgrade_vmm: AtomicBool::new(false),
+            wirevm_upgrade_supported: AtomicBool::new(false),
             upgrade_vmm_delay_ms: std::sync::atomic::AtomicU64::new(0),
             online_disk_resize: AtomicBool::new(false),
             sev_snp_capable: AtomicBool::new(false),
@@ -1753,6 +1772,13 @@ impl InProcessVmmBackend {
     /// Inject a failure on [`VmmBackend::upgrade_vmm`] for rollback tests.
     pub fn set_fail_upgrade_vmm(&self, fail: bool) {
         self.fail_upgrade_vmm.store(fail, Ordering::Release);
+    }
+
+    /// Enable or disable pluggable in-place upgrade support for
+    /// [`crate::types::VmmBackend::Wirevm`] in contract tests.
+    pub fn set_wirevm_upgrade_supported(&self, supported: bool) {
+        self.wirevm_upgrade_supported
+            .store(supported, Ordering::Release);
     }
 
     /// Inject an artificial delay on [`VmmBackend::upgrade_vmm`] for
@@ -2180,6 +2206,15 @@ impl VmmBackend for InProcessVmmBackend {
             vmm_sha256: Some(spec.target_vmm_sha256.clone()),
             post_commit_error: None,
         })
+    }
+
+    fn supports_in_place_vmm_upgrade(&self, backend: crate::types::VmmBackend) -> bool {
+        match backend {
+            crate::types::VmmBackend::CloudHypervisor => true,
+            crate::types::VmmBackend::Wirevm => {
+                self.wirevm_upgrade_supported.load(Ordering::Acquire)
+            }
+        }
     }
 
     fn default_vmm_upgrade_binary(&self) -> Option<PathBuf> {

@@ -398,6 +398,15 @@ impl AdmittedArtifacts {
         Ok(selected)
     }
 
+    /// Returns `true` when [`Self::with_wirevm_selected`] selected the staged
+    /// `wirevm` binary as the active VMM executable.
+    #[cfg(target_os = "linux")]
+    pub fn is_wirevm_selected(&self) -> bool {
+        self.wirevm
+            .as_ref()
+            .is_some_and(|wirevm| wirevm.path() == self.cloud_hypervisor.path())
+    }
+
     /// The admitted data files, in the order of `ArtifactLock::data_files`.
     pub(crate) fn data_files(&self) -> Vec<&AdmittedArtifact> {
         let mut files = vec![&self.kernel, &self.initramfs];

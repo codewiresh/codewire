@@ -21,6 +21,11 @@ name = "vmm_in_place_upgrade_contract"
 path = "tests/vmm_in_place_upgrade_contract.rs"
 harness = false
 
+[[test]]
+name = "vmm_in_place_upgrade_kvm_contract"
+path = "tests/vmm_in_place_upgrade_kvm_contract.rs"
+harness = false
+
 [dependencies]
 prost = { workspace = true }
 thiserror = { workspace = true }

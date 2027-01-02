@@ -21,6 +21,15 @@
 //!    from CH v1's vsock muxer and a fresh `__native-network-worker` respawns
 //!    and reattaches onto CH v2's `vsock.sock:7775`.
 
+mod driver;
+#[cfg(test)]
+mod tests;
+
+pub use driver::{
+    CloudHypervisorUnixUpgradeDriver, InPlaceVmmUpgradeDriver, VmmUpgradeBackendKind,
+    WirevmMemfdUpgradeDriver, default_upgrade_driver,
+};
+
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::{AsFd as _, BorrowedFd};
@@ -71,9 +80,32 @@ pub fn upgrade_rx_socket_path(checkpoints_dir: &Path) -> PathBuf {
     checkpoints_dir.join(UPGRADE_RX_SOCKET_NAME)
 }
 
-/// Computes `<api_dir>/upgrade-api.sock`.
+/// Computes `<api_dir>/upgrade-api.sock` (default legacy name retained for
+/// callers inspecting the API directory).
 pub fn upgrade_api_socket_path(api_dir: &Path) -> PathBuf {
     api_dir.join(UPGRADE_API_SOCKET_NAME)
+}
+
+/// Computes the Cloud Hypervisor `v55.0` API socket lockfile path
+/// (`<api_socket>.lock`).
+pub fn api_socket_lock_path(api_socket: &Path) -> PathBuf {
+    let mut raw: OsString = api_socket.as_os_str().to_owned();
+    raw.push(".lock");
+    PathBuf::from(raw)
+}
+
+/// Allocates a unique short per-attempt temporary API socket path
+/// (`<api_dir>/u-<8-hex>.sock`) so consecutive upgrades (`v1 -> v2 -> v3`)
+/// never collide on Cloud Hypervisor's `<api_socket>.lock` `flock` or race
+/// with the departing VMM unlinking its original CLI socket path on exit.
+fn unique_upgrade_api_socket_path(api_dir: &Path) -> PathBuf {
+    let id = uuid::Uuid::new_v4();
+    let bytes = id.as_bytes();
+    let short_hex = format!(
+        "u-{:02x}{:02x}{:02x}{:02x}.sock",
+        bytes[0], bytes[1], bytes[2], bytes[3]
+    );
+    api_dir.join(short_hex)
 }
 
 /// Computes `<vsock_socket>.v1-bak` in the same directory as `vsock_socket` so
@@ -141,6 +173,11 @@ pub struct VmmUpgradeReport {
 pub enum VmmUpgradeError {
     #[error("VM is not running and cannot be upgraded in place")]
     VmNotRunning,
+    #[error("in-place VMM upgrade is not supported for backend {backend:?}: {detail}")]
+    UnsupportedBackend {
+        backend: VmmUpgradeBackendKind,
+        detail: String,
+    },
     #[error("invalid target VMM binary: {0}")]
     InvalidBinary(String),
     #[error("upgrade Unix socket path exceeds Linux sun_path limit: {0}")]
@@ -397,6 +434,48 @@ impl RunningVm {
             .store(suppressed, Ordering::Release);
     }
 
+    /// Returns the host VMM backend kind running this VM (`CloudHypervisor`
+    /// or `Wirevm`), used to select the pluggable [`InPlaceVmmUpgradeDriver`].
+    pub fn vmm_upgrade_backend(&self) -> VmmUpgradeBackendKind {
+        self.vmm_upgrade_backend
+    }
+
+    /// Upgrades this running VMM in place using the default built-in
+    /// [`InPlaceVmmUpgradeDriver`] for [`Self::vmm_upgrade_backend`].
+    ///
+    /// Cloud Hypervisor upgrades via sparse `MAP_PRIVATE` local `unix:`
+    /// migration under `checkpoints/upgrade-rx.sock`; `wirevm` plugs into the
+    /// same driver seam and fails closed with [`VmmUpgradeError::UnsupportedBackend`]
+    /// until its `memfd` + `virtio-vsock` FD-passing driver is wired in.
+    pub async fn upgrade_vmm_in_place(
+        &mut self,
+        options: VmmUpgradeOptions,
+    ) -> Result<VmmUpgradeReport, VmmUpgradeError> {
+        let driver = default_upgrade_driver(self.vmm_upgrade_backend);
+        self.upgrade_vmm_with_driver(driver, options).await
+    }
+
+    /// Upgrades this running VMM in place via an explicit pluggable
+    /// [`InPlaceVmmUpgradeDriver`], failing closed if `driver.backend_kind()`
+    /// does not match [`Self::vmm_upgrade_backend`].
+    pub async fn upgrade_vmm_with_driver(
+        &mut self,
+        driver: &dyn InPlaceVmmUpgradeDriver,
+        options: VmmUpgradeOptions,
+    ) -> Result<VmmUpgradeReport, VmmUpgradeError> {
+        if driver.backend_kind() != self.vmm_upgrade_backend {
+            return Err(VmmUpgradeError::UnsupportedBackend {
+                backend: self.vmm_upgrade_backend,
+                detail: format!(
+                    "driver targets {} but VM runs {}",
+                    driver.backend_kind().as_str(),
+                    self.vmm_upgrade_backend.as_str()
+                ),
+            });
+        }
+        driver.upgrade(self, options).await
+    }
+
     /// Upgrades this running Cloud Hypervisor VMM in place on the same host
     /// (`CH v1 -> CH v2`) via sparse `MAP_PRIVATE` local `unix:` live
     /// migration under `checkpoints/upgrade-rx.sock` (#8109 Pillar 3).
@@ -405,7 +484,7 @@ impl RunningVm {
     /// atomically restores `vsock.sock` from `vsock.sock.v1-bak`, resumes CH v1
     /// if paused, and repairs `__native-network-worker` if it disconnected so
     /// the VM continues running on CH v1 with zero state loss.
-    pub async fn upgrade_vmm_in_place(
+    pub(super) async fn upgrade_cloud_hypervisor_unix_in_place(
         &mut self,
         options: VmmUpgradeOptions,
     ) -> Result<VmmUpgradeReport, VmmUpgradeError> {
@@ -442,7 +521,9 @@ impl RunningVm {
         })?;
 
         let upgrade_rx_sock = upgrade_rx_socket_path(&self.paths.checkpoints_dir);
-        let v2_api_sock = upgrade_api_socket_path(&self.paths.api_dir);
+        let v2_api_sock = unique_upgrade_api_socket_path(&self.paths.api_dir);
+        let v2_api_lock = api_socket_lock_path(&v2_api_sock);
+        let v1_api_lock = api_socket_lock_path(&self.paths.api_socket);
         let vsock_path = self.paths.vsock_socket.clone();
         let vsock_backup = vsock_backup_path(&vsock_path);
         check_socket_path_len(&upgrade_rx_sock)?;
@@ -494,6 +575,7 @@ impl RunningVm {
         // Clean stale temporary upgrade sockets before spawning CH v2.
         let _ = fs::remove_file(&upgrade_rx_sock);
         let _ = fs::remove_file(&v2_api_sock);
+        let _ = fs::remove_file(&v2_api_lock);
         if vsock_backup.exists() {
             // Only safe to unlink a stale backup because we verified active
             // `vsock_path` exists above.
@@ -515,6 +597,7 @@ impl RunningVm {
             Ok(ready) => ready,
             Err(detail) => {
                 let _ = fs::remove_file(&v2_api_sock);
+                let _ = fs::remove_file(&v2_api_lock);
                 let _ = fs::remove_file(&upgrade_rx_sock);
                 return Err(VmmUpgradeError::SpawnV2Failed {
                     detail,
@@ -530,6 +613,7 @@ impl RunningVm {
         if let Err(err) = fs::rename(&vsock_path, &vsock_backup) {
             let _ = v2_startup.terminate_admitted().await;
             let _ = fs::remove_file(&v2_api_sock);
+            let _ = fs::remove_file(&v2_api_lock);
             let _ = fs::remove_file(&upgrade_rx_sock);
             return Err(VmmUpgradeError::Preparation(format!(
                 "atomic rename {} -> {} failed: {err}",
@@ -601,6 +685,7 @@ impl RunningVm {
                 // resurrecting stale CH v1.
                 let _ = v2_startup.terminate_admitted().await;
                 let _ = fs::remove_file(&v2_api_sock);
+                let _ = fs::remove_file(&v2_api_lock);
                 let _ = fs::remove_file(&upgrade_rx_sock);
                 let _ = fs::remove_file(&vsock_backup);
                 let _ = self.api.shutdown_vmm().await;
@@ -648,6 +733,19 @@ impl RunningVm {
                     self.paths.api_socket.display()
                 )
             })?;
+            // Move CH v2's held `<api_socket>.lock` onto `api.sock.lock` now
+            // that CH v1 is reaped, so no stale temporary lockfile remains and
+            // CH v2's live `flock` continues guarding `api.sock`.
+            if v2_api_lock.exists()
+                && let Err(err) = fs::rename(&v2_api_lock, &v1_api_lock)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!(
+                    "rename CH v2 API lockfile {} -> {} failed: {err}",
+                    v2_api_lock.display(),
+                    v1_api_lock.display()
+                ));
+            }
             let committed_api_identity = set_socket_private(&self.paths.api_socket)
                 .map_err(|err| format!("secure committed CH v2 API socket: {err}"))?;
             let committed_api = ChApiClient::new(&self.paths.api_socket)
@@ -674,6 +772,7 @@ impl RunningVm {
                     let _ = v2_api.shutdown_vmm().await;
                     reap_vmm_process(&mut v2_child, &v2_process).await;
                     let _ = fs::remove_file(&v2_api_sock);
+                    let _ = fs::remove_file(&v2_api_lock);
                     self.child = v2_child;
                     self.process = v2_process;
                     return Err(VmmUpgradeError::CommitFailed {
@@ -773,8 +872,11 @@ impl RunningVm {
         let process = match LiveProcess::capture_child(pid, command.program()) {
             Ok(process) => process,
             Err(err) => {
+                let status = startup.child_mut().try_wait().ok().flatten();
                 let _ = startup.terminate_unadmitted(pid).await;
-                return Err(format!("capture CH v2 process identity failed: {err}"));
+                return Err(format!(
+                    "capture CH v2 process identity failed (exit_status={status:?}): {err}"
+                ));
             }
         };
         startup.admit(process);
@@ -809,6 +911,7 @@ impl RunningVm {
         //    vsock.sock, and any disk descriptors.
         let _ = v2_startup.terminate_admitted().await;
         let _ = fs::remove_file(v2_api_sock);
+        let _ = fs::remove_file(api_socket_lock_path(v2_api_sock));
         let _ = fs::remove_file(upgrade_rx_sock);
 
         // 2. Atomically rename `vsock.sock.v1-bak` back onto `vsock.sock`,
@@ -1298,145 +1401,8 @@ pub async fn attach_live_vmm_for_upgrade_contract_test(
         hosted_egress: None,
         isolate_vmm_netns: false,
         vmm_netns_launcher: None,
+        vmm_upgrade_backend: VmmUpgradeBackendKind::CloudHypervisor,
         suppress_network_worker_exit: Arc::new(AtomicBool::new(false)),
         _lock: lock,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn upgrade_socket_paths_place_rx_in_checkpoints_and_backup_beside_vsock() {
-        let checkpoints = Path::new("/run/cw/vm-1/checkpoints");
-        let api_dir = Path::new("/run/cw/vm-1/api");
-        let vsock = Path::new("/run/cw/vm-1/vsock/vsock.sock");
-
-        assert_eq!(
-            upgrade_rx_socket_path(checkpoints),
-            PathBuf::from("/run/cw/vm-1/checkpoints/upgrade-rx.sock")
-        );
-        assert_eq!(
-            upgrade_api_socket_path(api_dir),
-            PathBuf::from("/run/cw/vm-1/api/upgrade-api.sock")
-        );
-        assert_eq!(
-            vsock_backup_path(vsock),
-            PathBuf::from("/run/cw/vm-1/vsock/vsock.sock.v1-bak")
-        );
-    }
-
-    #[test]
-    fn receive_migration_command_spec_passes_landlock_and_validates() {
-        let spec = CommandSpec::receive_migration(
-            PathBuf::from("/opt/codewire/runtime/artifacts/cloud-hypervisor"),
-            Path::new("/run/cw/vm-1/api/upgrade-api.sock"),
-        )
-        .expect("receive_migration CommandSpec should validate");
-        let args: Vec<String> = spec
-            .arguments()
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            args.iter().any(|a| a == "--landlock"),
-            "missing --landlock: {args:?}"
-        );
-        assert!(
-            args.windows(2)
-                .any(|w| w[0] == "--seccomp" && w[1] == "true"),
-            "missing --seccomp true: {args:?}"
-        );
-        assert!(
-            args.windows(2)
-                .any(|w| w[0] == "--api-socket" && w[1] == "path=/run/cw/vm-1/api/upgrade-api.sock"),
-            "missing --api-socket: {args:?}"
-        );
-    }
-
-    #[test]
-    fn suppression_guard_arms_and_clears_on_drop() {
-        let flag = Arc::new(AtomicBool::new(false));
-        assert!(!flag.load(Ordering::Acquire));
-        {
-            let _guard = NetworkWorkerExitSuppressionGuard::arm(&flag);
-            assert!(flag.load(Ordering::Acquire));
-        }
-        assert!(!flag.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn validate_target_vmm_binary_enforces_root_confinement_no_symlinks_and_sha256() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let dir = tempfile::tempdir().unwrap();
-        let allowed_root = dir.path().join("runtime-cache");
-        let bundle_dir = allowed_root.join("a".repeat(64));
-        fs::create_dir_all(&bundle_dir).unwrap();
-        fs::set_permissions(&allowed_root, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::set_permissions(&bundle_dir, fs::Permissions::from_mode(0o700)).unwrap();
-
-        let real_bin = bundle_dir.join("cloud-hypervisor");
-        let payload = b"cloud-hypervisor-v2-bytes";
-        fs::write(&real_bin, payload).unwrap();
-        fs::set_permissions(&real_bin, fs::Permissions::from_mode(0o500)).unwrap();
-        let expected_sha = format!("{:x}", Sha256::digest(payload));
-
-        let roots = vec![allowed_root.clone()];
-        let (validated, _fd, sha) = validate_target_vmm_binary(&real_bin, &expected_sha, &roots)
-            .expect("confined regular executable with matching SHA-256 must pass");
-        assert_eq!(validated, real_bin);
-        assert_eq!(sha, expected_sha);
-
-        // Leaf symlink must be rejected.
-        let link_bin = bundle_dir.join("cloud-hypervisor-link");
-        std::os::unix::fs::symlink(&real_bin, &link_bin).unwrap();
-        assert!(matches!(
-            validate_target_vmm_binary(&link_bin, &expected_sha, &roots),
-            Err(VmmUpgradeError::InvalidBinary(_))
-        ));
-
-        // Parent directory symlink inside allowed root must be rejected.
-        let outside_dir = dir.path().join("outside");
-        fs::create_dir_all(&outside_dir).unwrap();
-        fs::set_permissions(&outside_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        let outside_bin = outside_dir.join("cloud-hypervisor");
-        fs::write(&outside_bin, payload).unwrap();
-        fs::set_permissions(&outside_bin, fs::Permissions::from_mode(0o500)).unwrap();
-        let symlinked_bundle = allowed_root.join("b".repeat(64));
-        std::os::unix::fs::symlink(&outside_dir, &symlinked_bundle).unwrap();
-        assert!(matches!(
-            validate_target_vmm_binary(
-                &symlinked_bundle.join("cloud-hypervisor"),
-                &expected_sha,
-                &roots
-            ),
-            Err(VmmUpgradeError::InvalidBinary(_))
-        ));
-
-        // Binary outside allowed roots must be rejected.
-        assert!(matches!(
-            validate_target_vmm_binary(&outside_bin, &expected_sha, &roots),
-            Err(VmmUpgradeError::InvalidBinary(_))
-        ));
-
-        // Empty allowed_roots, empty/malformed/mismatched SHA-256 must fail closed.
-        assert!(matches!(
-            validate_target_vmm_binary(&real_bin, &expected_sha, &[]),
-            Err(VmmUpgradeError::InvalidBinary(_))
-        ));
-        assert!(matches!(
-            validate_target_vmm_binary(&real_bin, "", &roots),
-            Err(VmmUpgradeError::InvalidBinary(_))
-        ));
-        assert!(matches!(
-            validate_target_vmm_binary(&real_bin, &"0".repeat(64), &roots),
-            Err(VmmUpgradeError::InvalidBinary(_))
-        ));
-        assert!(matches!(
-            validate_target_vmm_binary(&real_bin, "not-a-sha256", &roots),
-            Err(VmmUpgradeError::InvalidBinary(_))
-        ));
-    }
 }

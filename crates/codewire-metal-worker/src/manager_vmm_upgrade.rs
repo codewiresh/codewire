@@ -61,6 +61,7 @@ impl Drop for UpgradingVmGuard<'_> {
 
 struct UpgradePrecheck {
     handle: VmmHandle,
+    vmm_backend: VmVmmBackend,
     resources: VmResources,
     cgroup: CgroupHandle,
     holder_vm_id: String,
@@ -408,21 +409,7 @@ impl MetalVmManager {
             ));
         }
 
-        let target_vmm_binary = match req.target_vmm_binary {
-            Some(path) => path,
-            None => self.vmm.default_vmm_upgrade_binary().ok_or_else(|| {
-                WorkerError::InvalidRequest(
-                    "target_vmm_binary is required when backend has no default Cloud Hypervisor path"
-                        .into(),
-                )
-            })?,
-        };
-        let allowed_roots = self.allowed_vmm_upgrade_roots();
-        validate_target_vmm_binary_confined(
-            &target_vmm_binary,
-            &target_vmm_sha256,
-            &allowed_roots,
-        )?;
+        let requested_target_vmm_binary = req.target_vmm_binary;
 
         // 1. Atomically reserve the per-VM `upgrading_vmm_ids` slot BEFORE
         //    prechecks while holding the shard lock (canonical lock order:
@@ -466,9 +453,12 @@ impl MetalVmManager {
                     "in-place VMM upgrade is forbidden for confidential SEV-SNP VMs".into(),
                 ));
             }
-            if vm.record.vmm_backend != VmVmmBackend::CloudHypervisor {
+            if !self
+                .vmm
+                .supports_in_place_vmm_upgrade(vm.record.vmm_backend)
+            {
                 return Err(WorkerError::InvalidRequest(format!(
-                    "in-place VMM upgrade currently requires Cloud Hypervisor (VM {vm_id} uses {:?})",
+                    "in-place VMM upgrade is not enabled for VMM backend {:?} on VM {vm_id}",
                     vm.record.vmm_backend
                 )));
             }
@@ -496,12 +486,32 @@ impl MetalVmManager {
                 vm_guard,
                 UpgradePrecheck {
                     handle,
+                    vmm_backend: vm.record.vmm_backend,
                     resources: vm.record.resources,
                     cgroup: vm.cgroup.clone(),
                     holder_vm_id: vm.effective_holder_vm_id().to_owned(),
                 },
             )
         };
+
+        let target_vmm_binary = match requested_target_vmm_binary {
+            Some(path) => path,
+            None => self
+                .vmm
+                .default_vmm_upgrade_binary_for(precheck.vmm_backend)
+                .ok_or_else(|| {
+                    WorkerError::InvalidRequest(format!(
+                        "target_vmm_binary is required when backend has no default binary path for {:?}",
+                        precheck.vmm_backend
+                    ))
+                })?,
+        };
+        let allowed_roots = self.allowed_vmm_upgrade_roots();
+        validate_target_vmm_binary_confined(
+            &target_vmm_binary,
+            &target_vmm_sha256,
+            &allowed_roots,
+        )?;
 
         // 2. Enforce bounded node-wide concurrency cap (fail-fast when busy).
         let _permit = Arc::clone(&self.vmm_upgrade_semaphore)
@@ -551,8 +561,9 @@ impl MetalVmManager {
             direct_cgroup_boosted = Some(boosted);
         }
 
-        // 4. Execute bounded CH v1 -> CH v2 in-place upgrade via VmmBackend.
+        // 4. Execute bounded in-place VMM upgrade via VmmBackend.
         let spec = VmmUpgradeSpec {
+            vmm_backend: precheck.vmm_backend,
             target_vmm_binary,
             target_vmm_sha256: target_vmm_sha256.clone(),
             timeout: Duration::from_millis(timeout_ms),
@@ -848,6 +859,7 @@ mod tests {
         );
 
         let spec = VmmUpgradeSpec {
+            vmm_backend: VmVmmBackend::CloudHypervisor,
             target_vmm_binary: dir.path().join("runtime/artifacts/cloud-hypervisor"),
             target_vmm_sha256: sha.clone(),
             timeout: Duration::from_secs(10),

@@ -605,7 +605,9 @@ async fn worker_upgrade_vmm_enforces_confinement_required_sha_and_rejects_invali
         post_upgrade_vmm(&router, stopped_id, &valid_upgrade_req(&bin, &sha, None)).await;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    // 2. Wirevm VM must be rejected with 400 BAD_REQUEST.
+    // 2. Wirevm VM fails closed with 400 BAD_REQUEST while wirevm upgrade
+    //    driver is unplugged, and upgrades cleanly through the exact same
+    //    MetalVmManager control path once a pluggable wirevm driver is wired.
     let wirevm_id = "vm-zdp3-wirevm";
     let mut wirevm_req = sample_create_vm(wirevm_id);
     wirevm_req.vmm_backend = VmmBackend::Wirevm;
@@ -613,6 +615,27 @@ async fn worker_upgrade_vmm_enforces_confinement_required_sha_and_rejects_invali
     let (status, _) =
         post_upgrade_vmm(&router, wirevm_id, &valid_upgrade_req(&bin, &sha, None)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (wirevm_bin, wirevm_sha) =
+        stage_confined_vmm_binary(&state_root, "wirevm-v2", b"wirevm-v2-bin");
+    _vmm.set_wirevm_upgrade_supported(true);
+    let (status, body) = post_upgrade_vmm(
+        &router,
+        wirevm_id,
+        &valid_upgrade_req(&wirevm_bin, &wirevm_sha, None),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "pluggable wirevm upgrade failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let wirevm_resp: UpgradeVmmResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(wirevm_resp.vm_id, wirevm_id);
+    assert_ne!(wirevm_resp.old_pid, wirevm_resp.new_pid);
+    assert_eq!(wirevm_resp.vmm_sha256.as_deref(), Some(wirevm_sha.as_str()));
+    _vmm.set_wirevm_upgrade_supported(false);
 
     // 3. Confinement & SHA-256 checks on a running VM.
     let running_id = "vm-zdp3-running";

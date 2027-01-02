@@ -169,6 +169,7 @@ impl ReceivingVm {
             hosted_egress: self.prepared.hosted_egress,
             isolate_vmm_netns: self.isolate_vmm_netns,
             vmm_netns_launcher: self.vmm_netns_launcher,
+            vmm_upgrade_backend: VmmUpgradeBackendKind::CloudHypervisor,
             suppress_network_worker_exit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             _lock: self.prepared.lock,
         })

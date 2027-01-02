@@ -122,9 +122,11 @@ pub use hosted::{FreezePauseTimings, HostedSendError, SnapshotCaptureOutcome, Su
 pub use live_migration::ReceivingVm;
 #[cfg(target_os = "linux")]
 pub use vmm_upgrade::{
-    UPGRADE_API_SOCKET_NAME, UPGRADE_RX_SOCKET_NAME, VSOCK_BACKUP_SUFFIX, VmmUpgradeError,
-    VmmUpgradeOptions, VmmUpgradeReport, attach_live_vmm_for_upgrade_contract_test,
-    upgrade_api_socket_path, upgrade_rx_socket_path, vsock_backup_path,
+    CloudHypervisorUnixUpgradeDriver, InPlaceVmmUpgradeDriver, UPGRADE_API_SOCKET_NAME,
+    UPGRADE_RX_SOCKET_NAME, VSOCK_BACKUP_SUFFIX, VmmUpgradeBackendKind, VmmUpgradeError,
+    VmmUpgradeOptions, VmmUpgradeReport, WirevmMemfdUpgradeDriver,
+    attach_live_vmm_for_upgrade_contract_test, default_upgrade_driver, upgrade_api_socket_path,
+    upgrade_rx_socket_path, vsock_backup_path,
 };
 #[cfg(target_os = "linux")]
 mod oci_pull;
@@ -1234,6 +1236,12 @@ impl CloudHypervisorRunner {
             isolate_vmm_netns: self.isolate_vmm_netns,
             #[cfg(target_os = "linux")]
             vmm_netns_launcher: self.vmm_netns_launcher.clone(),
+            #[cfg(target_os = "linux")]
+            vmm_upgrade_backend: if self.artifacts.is_wirevm_selected() {
+                VmmUpgradeBackendKind::Wirevm
+            } else {
+                VmmUpgradeBackendKind::CloudHypervisor
+            },
             suppress_network_worker_exit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             _lock: prepared.lock,
         })
@@ -1657,6 +1665,8 @@ pub struct RunningVm {
     isolate_vmm_netns: bool,
     #[cfg(target_os = "linux")]
     vmm_netns_launcher: Option<Arc<vmm_netns_launcher::VmmNetnsLauncherClient>>,
+    #[cfg(target_os = "linux")]
+    vmm_upgrade_backend: VmmUpgradeBackendKind,
     /// Suppresses `ExitClass::NetworkWorkerFailure` across an in-place CH
     /// v1 -> v2 VMM upgrade cutover while `__native-network-worker` respawns
     /// and reattaches onto CH v2's `vsock.sock:7775` (#8109 Pillar 3).
