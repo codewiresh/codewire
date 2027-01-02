@@ -56,6 +56,9 @@ pub struct CreatedEnvironment {
     /// Stable orchestration operation ID (`op_...`) when creation was
     /// dispatched through `public.orchestration_jobs` (#9012).
     pub operation_id: Option<String>,
+    /// Server-reported phase timings parsed from the `Server-Timing` HTTP
+    /// response header when supplied by the server.
+    pub server_timing: Option<crate::progress::CreateServerTiming>,
 }
 
 /// Outcome of `CreateAndExec`, carrying the created environment and initial
@@ -88,12 +91,13 @@ fn created_and_executed_from_response(
         .exec
         .into_option()
         .ok_or_else(|| anyhow::anyhow!("CreateAndExec returned no exec response"))?;
-    let created = created_environment_from_response(create, org_id, request)?;
+    let created = created_environment_from_response(create, None, org_id, request)?;
     Ok(CreatedAndExecutedEnvironment { created, exec })
 }
 
 fn created_environment_from_response(
     response: rpc::CreateEnvironmentResponse,
+    server_timing_header: Option<&str>,
     org_id: Option<&str>,
     request: &CreateEnvironmentRequest,
 ) -> anyhow::Result<CreatedEnvironment> {
@@ -108,10 +112,12 @@ fn created_environment_from_response(
         .withheld_credentials_checked
         .then_some(response.withheld_credentials);
     let operation_id = (!response.operation_id.trim().is_empty()).then_some(response.operation_id);
+    let server_timing = server_timing_header.and_then(crate::progress::parse_server_timing_header);
     Ok(CreatedEnvironment {
         environment,
         withheld_credentials,
         operation_id,
+        server_timing,
     })
 }
 
@@ -228,15 +234,17 @@ impl EnvironmentClient {
         org_id: &str,
         request: &CreateEnvironmentRequest,
     ) -> anyhow::Result<CreatedEnvironment> {
-        let response = match self
+        let (response, server_timing) = match self
             .inner
-            .create_environment(proto_create_environment_request(org_id, request))
+            .create_environment_with_server_timing(proto_create_environment_request(
+                org_id, request,
+            ))
             .await
         {
             Ok(response) => response,
             Err(error) => return Err(self.refusal(error, org_id).await),
         };
-        created_environment_from_response(response, Some(org_id), request)
+        created_environment_from_response(response, server_timing.as_deref(), Some(org_id), request)
     }
 
     /// Creates in the organization the server resolves from `selector`: an ID
@@ -249,7 +257,11 @@ impl EnvironmentClient {
     ) -> Result<CreatedEnvironment, ResolvingCreateError> {
         let mut message = proto_create_environment_request("", request);
         message.organization = Some(selector.to_owned());
-        let response = match self.inner.create_environment(message).await {
+        let (response, server_timing) = match self
+            .inner
+            .create_environment_with_server_timing(message)
+            .await
+        {
             Ok(response) => response,
             Err(error)
                 if matches!(
@@ -265,7 +277,7 @@ impl EnvironmentClient {
             }
             Err(error) => return Err(ResolvingCreateError::from_client(error, request)),
         };
-        created_environment_from_response(response, None, request)
+        created_environment_from_response(response, server_timing.as_deref(), None, request)
             .map_err(ResolvingCreateError::Other)
     }
 

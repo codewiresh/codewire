@@ -55,10 +55,11 @@ pub(super) async fn execute_create_environment_request(
     ctx: &RequestContext,
     request: proto::CreateEnvironmentRequest,
 ) -> Result<ExecutedCreate, connectrpc::ConnectError> {
+    let rpc_started = Instant::now();
     let span = tracing::Span::current();
     span.record("codewire.synthetic", is_synthetic(ctx));
     let caller = auth_caller(ctx)?;
-    let (user, org_id, mut body, credential) = match caller {
+    let (user, org_id, mut body, credential, org_resolve_ms) = match caller {
         codewire_server_core::connect::AuthenticatedCaller::User(user) => {
             let user = user.clone();
             span.record("user_id", user.user_id.as_str());
@@ -75,11 +76,13 @@ pub(super) async fn execute_create_environment_request(
             .map_err(|error| {
                 create_environment_rpc_error(&error, ctx, requested_org, Some(&user.user_id))
             })?;
+            let org_resolve_started = Instant::now();
             let org_id = create_organization(&state.pool, &user, &request)
                 .await
                 .map_err(|error| {
                     create_environment_rpc_error(&error, ctx, requested_org, Some(&user.user_id))
                 })?;
+            let org_resolve_ms = crate::api::create::timing::elapsed_ms(org_resolve_started);
             span.record("org_id", org_id.as_str());
             let mut body = create_body(request).map_err(|error| {
                 create_environment_rpc_error(&error, ctx, Some(&org_id), Some(&user.user_id))
@@ -87,7 +90,7 @@ pub(super) async fn execute_create_environment_request(
             body.confirmed_with = confirmed_with(credential);
             body.mesh_credential =
                 crate::api::create::mesh_admission::extract_presented_credential(ctx.headers());
-            (user, org_id, body, Some(credential))
+            (user, org_id, body, Some(credential), org_resolve_ms)
         }
         codewire_server_core::connect::AuthenticatedCaller::Sandbox(sandbox) => {
             let acting_user = sandbox_acting_user(sandbox);
@@ -125,6 +128,7 @@ pub(super) async fn execute_create_environment_request(
                     Some(&acting_user.user_id),
                 )
             })?;
+            let spawn_started = Instant::now();
             crate::api::spawn::prepare_sandbox_spawn_create(&state.pool, sandbox, &mut body)
                 .await
                 .map_err(|error| {
@@ -135,19 +139,28 @@ pub(super) async fn execute_create_environment_request(
                         Some(&acting_user.user_id),
                     )
                 })?;
-            (acting_user, sandbox.org_id.clone(), body, None)
+            let spawn_ms = crate::api::create::timing::elapsed_ms(spawn_started);
+            (acting_user, sandbox.org_id.clone(), body, None, spawn_ms)
         }
     };
     let (pending_audit, audit_done) =
         crate::connect::audit::pending_created_audit(credential).unzip();
     body.inline_created_audit = pending_audit;
-    let outcome = Box::pin(create_environment_with_withheld_core(
+    let mut outcome = Box::pin(create_environment_with_withheld_core(
         state, &user, &org_id, body,
     ))
     .await
     .map_err(|error| {
         create_environment_rpc_error(&error, ctx, Some(&org_id), Some(&user.user_id))
     })?;
+    outcome.timings.org_resolve_ms = outcome
+        .timings
+        .org_resolve_ms
+        .saturating_add(org_resolve_ms);
+    outcome.timings.total_ms = crate::api::create::timing::elapsed_ms(rpc_started);
+    outcome
+        .timings
+        .emit_log(&org_id, &user.user_id, &outcome.environment.id);
     crate::connect::audit::spawn_created_if_needed(
         state.pool.clone(),
         credential.cloned(),
@@ -516,6 +529,7 @@ async fn finish_create_and_exec(
         operation_id,
         inline_exec_target,
         deduplicated,
+        timings,
     } = outcome;
 
     // Always enforce descendant/caller authorization on the resolved
@@ -603,6 +617,7 @@ async fn finish_create_and_exec(
             operation_id,
             inline_exec_target: None,
             deduplicated,
+            timings,
         },
     )?;
 

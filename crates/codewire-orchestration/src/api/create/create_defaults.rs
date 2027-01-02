@@ -15,17 +15,21 @@ pub(super) async fn resolve_create_defaults(
     body: &mut CreateEnvironmentBody,
     isolation_tier: &str,
     standard_runtime: Option<&crate::sandbox::template::StandardRuntime>,
+    prefetched_preset: Option<Preset>,
 ) -> AppResult<Option<Preset>> {
     let disk_named = body.project_spec.resources.disk_gib.is_some();
     let preset: Option<Preset> = if body.preset_id.as_deref().is_some_and(|s| !s.is_empty()) {
         let preset_id = body.preset_id.clone().unwrap();
-        let preset = get_preset(pool, &preset_id).await.map_err(|_| {
-            coded(
-                StatusCode::BAD_REQUEST,
-                "preset_not_found",
-                "preset not found",
-            )
-        })?;
+        let preset = match prefetched_preset.filter(|p| p.id == preset_id) {
+            Some(preset) => preset,
+            None => get_preset(pool, &preset_id).await.map_err(|_| {
+                coded(
+                    StatusCode::BAD_REQUEST,
+                    "preset_not_found",
+                    "preset not found",
+                )
+            })?,
+        };
         validate_preset_scope(&preset, org_id)?;
         Some(preset)
     } else if body.project_spec.preset.is_empty()
@@ -43,7 +47,14 @@ pub(super) async fn resolve_create_defaults(
         body.project_spec.image = image;
         None
     } else if !body.project_spec.preset.is_empty() || !body.project_spec.image.is_empty() {
-        resolve_project_preset(pool, org_id, &body.project_spec).await?
+        if !body.project_spec.preset.is_empty()
+            && let Some(preset) = prefetched_preset
+        {
+            validate_preset_scope(&preset, org_id)?;
+            Some(preset)
+        } else {
+            resolve_project_preset(pool, org_id, &body.project_spec).await?
+        }
     } else if body.placement_host.is_some() && !body.project_spec.repositories.is_empty() {
         // An enrolled host always runs its own local VM runtime image, so a
         // `--repo` create on a host needs neither a preset nor an explicit

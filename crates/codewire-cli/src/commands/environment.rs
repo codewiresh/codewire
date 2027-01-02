@@ -743,6 +743,7 @@ async fn create_and_exec_fallback(
             environment,
             withheld_credentials: created.withheld_credentials,
             operation_id: created.operation_id,
+            server_timing: created.server_timing,
         },
         exec,
     })

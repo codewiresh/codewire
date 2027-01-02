@@ -153,6 +153,7 @@ pub(super) async fn handle_platform_env_create(
     let environment = created.environment;
     let create_withheld = created.withheld_credentials;
     let operation_id = created.operation_id;
+    let server_timing = created.server_timing;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(name) = environment
         .name
@@ -269,7 +270,18 @@ pub(super) async fn handle_platform_env_create(
             let withheld = if create_already_ready(&environment) {
                 // Inline warm create already proved SSH access, daemon
                 // readiness, and setup completion before returning; skip the
-                // redundant post-create StreamLogs WAN round trip (#6790).
+                // redundant post-create StreamLogs WAN round trip (#6790) and
+                // render the server-reported phase breakdown directly when
+                // available.
+                if let Some(timing) = server_timing {
+                    // Best-effort stderr progress output; never fail a completed create.
+                    let _ = progress::render_inline_create_timing(
+                        std::io::stderr(),
+                        &caps,
+                        timing,
+                        request_accepted_at.saturating_duration_since(began),
+                    );
+                }
                 lifecycle::withheld::resolve_withheld_credentials(
                     environment_client.codewire(),
                     environment.source_selection.as_ref(),
@@ -1079,5 +1091,70 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn create_environment_captures_server_timing_response_header() {
+        use buffa::Message as _;
+        use codewire_proto::codewire::v1 as proto;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let org_id = "org-timing-1".to_owned();
+        let env_id = "44444444-4444-4444-8444-444444444444".to_owned();
+        let server = MockServer::start().await;
+        let body = proto::CreateEnvironmentResponse {
+            environment: Some(proto::Environment {
+                id: env_id.clone(),
+                org_id: org_id.clone(),
+                name: "timed-vm".into(),
+                state: proto::EnvironmentState::Running.into(),
+                setup_complete: true,
+                isolation_tier: proto::IsolationTier::Standard.into(),
+                source_selection: Some(proto::EnvironmentSourceSelection::default()).into(),
+                ..Default::default()
+            })
+            .into(),
+            withheld_credentials_checked: true,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        Mock::given(method("POST"))
+            .and(path("/codewire.v1.EnvironmentService/CreateEnvironment"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/proto")
+                    .insert_header(
+                        "server-timing",
+                        "control-plane;dur=95, vm-create;dur=387, connect;dur=14, total;dur=496",
+                    )
+                    .set_body_bytes(body),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let platform = config::ResolvedPlatformConfig::static_token(
+            server.uri(),
+            "synthetic-timing-token",
+            true,
+            Some(org_id.clone()),
+        );
+        let shared = codewire_client(&platform).expect("shared client");
+        let env_client = EnvironmentClient::from_client(shared);
+        let created = env_client
+            .create_environment_with_withheld(&org_id, &CreateEnvironmentRequest::default())
+            .await
+            .expect("create_environment_with_withheld");
+        assert_eq!(created.environment.id, env_id);
+        assert_eq!(
+            created.server_timing,
+            Some(progress::CreateServerTiming {
+                control_plane_ms: Some(95),
+                vm_create_ms: Some(387),
+                connect_ms: Some(14),
+                total_ms: Some(496),
+            })
+        );
     }
 }

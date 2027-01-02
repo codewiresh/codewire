@@ -77,6 +77,7 @@ use crate::presentation::{EnvironmentDaemonStatus, EnvironmentLog};
 const DAEMON_STAGE_KEY: &str = "cli:daemon_ready";
 const DAEMON_WAIT_LABEL: &str = "Waiting for the workspace daemon";
 const DAEMON_READY_LABEL: &str = "Workspace daemon ready";
+const SCHEDULING_LABEL: &str = "Scheduling VM";
 const CREATE_CLAIM_LABEL: &str = "Creating VM";
 const ACCESS_READY_LABEL: &str = "Connecting to VM";
 const CONFIGURE_WORKSPACE_LABEL: &str = "Configuring workspace";
@@ -84,6 +85,11 @@ const FINALIZE_LABEL: &str = "Finalizing";
 /// Minimum unaccounted wall-clock gap before rendering a `Finalizing` row,
 /// avoiding noisy single-digit millisecond rows from formatting rounding.
 const FINALIZE_MIN_DURATION: Duration = Duration::from_millis(50);
+
+mod timing;
+pub(crate) use timing::{
+    CreateServerTiming, parse_server_timing_header, render_inline_create_timing,
+};
 
 pub(crate) struct PlatformLogFeed<'a> {
     pub(crate) client: &'a EnvironmentClient,
@@ -201,11 +207,14 @@ pub(crate) struct StartProgress<W: Write> {
     /// name carries on its clock instead of starting again at 0 s.
     last_hidden: Option<OpenStage>,
     /// Client-observed `CreateEnvironment` RPC duration when the environment
-    /// was not yet `running` on return, folded into `Creating VM`.
+    /// was not yet `running` on return, rendered separately as `Scheduling VM`
+    /// rather than folded into `Creating VM`.
     request_elapsed: Option<Duration>,
     /// Sum of top-level (`depth == 0`) completed stage durations rendered so
     /// far, used to report any remaining wall-clock overhead honestly.
     accounted: Duration,
+    /// Whether `Scheduling VM` has been rendered.
+    saw_scheduling: bool,
     /// Whether `Creating VM` (`create_claim`) has been rendered.
     saw_request_accepted: bool,
 }
@@ -238,13 +247,14 @@ impl<W: Write> StartProgress<W> {
             last_hidden: None,
             request_elapsed: None,
             accounted: Duration::ZERO,
+            saw_scheduling: false,
             saw_request_accepted: false,
         }
     }
 
-    /// Attaches the client-observed `CreateEnvironment` RPC wait so `Creating
-    /// VM` includes network, auth, and admission time before server stages
-    /// begin.
+    /// Attaches the client-observed `CreateEnvironment` RPC wait so network,
+    /// auth, and control-plane admission time is rendered as `Scheduling VM`
+    /// separately from `Creating VM`.
     pub(crate) fn with_request_elapsed(mut self, elapsed: Option<Duration>) -> Self {
         self.request_elapsed = elapsed;
         self
@@ -508,14 +518,15 @@ impl<W: Write> StartProgress<W> {
             return Ok(());
         }
         self.set_now(now);
-        if !self.saw_request_accepted
+        if !self.saw_scheduling
             && let Some(rpc_elapsed) = self.request_elapsed.take()
         {
             self.accounted = self.accounted.saturating_add(rpc_elapsed);
+            self.saw_scheduling = true;
             self.saw_request_accepted = true;
             let text = format_duration(rpc_elapsed, true);
             self.status
-                .record(0, Some(Status::Done), CREATE_CLAIM_LABEL, Some(&text))?;
+                .record(0, Some(Status::Done), SCHEDULING_LABEL, Some(&text))?;
         }
         let total = now.saturating_duration_since(self.began);
         let remaining = total.saturating_sub(self.accounted);
@@ -549,11 +560,21 @@ impl<W: Write> StartProgress<W> {
                 return Ok(());
             }
             self.saw_request_accepted = true;
-            match (measured, self.request_elapsed.take()) {
-                (Some((d, _)), Some(rpc_d)) => Some((d.saturating_add(rpc_d), true)),
-                (None, Some(rpc_d)) => Some((rpc_d, true)),
-                (other, None) => other,
+            let (scheduling, vm_create) = timing::split_create_claim_durations(
+                event.metadata.as_ref(),
+                measured,
+                self.request_elapsed.take(),
+            );
+            if let Some(sched_d) = scheduling
+                && !self.saw_scheduling
+            {
+                self.saw_scheduling = true;
+                self.accounted = self.accounted.saturating_add(sched_d);
+                let sched_text = format_duration(sched_d, true);
+                self.status
+                    .record(0, Some(Status::Done), SCHEDULING_LABEL, Some(&sched_text))?;
             }
+            vm_create
         } else {
             measured
         };
@@ -582,11 +603,18 @@ impl<W: Write> StartProgress<W> {
             return Ok(());
         };
         let stage = self.open.remove(pos);
-        let duration = if key == "create_claim"
+        if key == "create_claim"
             && let Some(rpc_d) = self.request_elapsed.take()
         {
-            rpc_d
-        } else if let (Some(started), Some(ended)) =
+            self.saw_scheduling = true;
+            self.saw_request_accepted = true;
+            self.accounted = self.accounted.saturating_add(rpc_d);
+            let text = format_duration(rpc_d, true);
+            return self
+                .status
+                .record(0, Some(Status::Done), SCHEDULING_LABEL, Some(&text));
+        }
+        let duration = if let (Some(started), Some(ended)) =
             (stage.started_at, parse_log_time(&closing_event.created_at))
         {
             Duration::try_from(ended - started)
@@ -621,14 +649,15 @@ impl<W: Write> StartProgress<W> {
         for key in pending_keys {
             self.close_unclosed_stage(&key, complete_event, self.accounted, received)?;
         }
-        if !self.saw_request_accepted
+        if !self.saw_scheduling
             && let Some(rpc_elapsed) = self.request_elapsed.take()
         {
             self.accounted = self.accounted.saturating_add(rpc_elapsed);
+            self.saw_scheduling = true;
             self.saw_request_accepted = true;
             let text = format_duration(rpc_elapsed, true);
             self.status
-                .record(0, Some(Status::Done), CREATE_CLAIM_LABEL, Some(&text))?;
+                .record(0, Some(Status::Done), SCHEDULING_LABEL, Some(&text))?;
         }
         Ok(())
     }

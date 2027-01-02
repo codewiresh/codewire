@@ -394,38 +394,44 @@ async fn resolve_sandbox_rate_policy_with_cache(
                   pd.max_creates_per_minute AS plan_creates_per_minute,
                   pd.max_creates_per_hour AS plan_creates_per_hour,
                   pd.max_starts_per_minute AS plan_starts_per_minute,
-                  (SELECT max_requests FROM rate_limit_overrides
-                    WHERE user_id = $2 AND name = 'sandbox_create')
-                      AS user_override_creates_per_minute,
-                  (SELECT max_requests FROM rate_limit_overrides
-                    WHERE user_id = $2 AND name = 'sandbox_create_hourly')
-                      AS user_override_creates_per_hour,
-                  (SELECT max_requests FROM rate_limit_overrides
-                    WHERE user_id = $2 AND name = 'sandbox_start')
-                      AS user_override_starts_per_minute,
-                  (SELECT max_requests FROM org_rate_limit_overrides
-                    WHERE org_id = $1 AND name = 'sandbox_create')
-                      AS org_override_creates_per_minute,
-                  (SELECT max_requests FROM org_rate_limit_overrides
-                    WHERE org_id = $1 AND name = 'sandbox_create_hourly')
-                      AS org_override_creates_per_hour,
-                  (SELECT max_requests FROM org_rate_limit_overrides
-                    WHERE org_id = $1 AND name = 'sandbox_start')
-                      AS org_override_starts_per_minute,
-                  (SELECT max_requests FROM rate_limit_settings
-                    WHERE name = 'sandbox_create')
-                      AS global_creates_per_minute,
-                  (SELECT max_requests FROM rate_limit_settings
-                    WHERE name = 'sandbox_create_hourly')
-                      AS global_creates_per_hour,
-                  (SELECT max_requests FROM rate_limit_settings
-                    WHERE name = 'sandbox_start')
-                      AS global_starts_per_minute
+                  uo.creates_per_minute AS user_override_creates_per_minute,
+                  uo.creates_per_hour AS user_override_creates_per_hour,
+                  uo.starts_per_minute AS user_override_starts_per_minute,
+                  oo.creates_per_minute AS org_override_creates_per_minute,
+                  oo.creates_per_hour AS org_override_creates_per_hour,
+                  oo.starts_per_minute AS org_override_starts_per_minute,
+                  go.creates_per_minute AS global_creates_per_minute,
+                  go.creates_per_hour AS global_creates_per_hour,
+                  go.starts_per_minute AS global_starts_per_minute
              FROM organizations o
              LEFT JOIN org_subscriptions os ON os.org_id = o.id
              LEFT JOIN billing_plan_definitions pd ON pd.plan_key = "#,
         effective_rate_limit_plan_join_sql!(),
-        "\n            WHERE o.id = $1 AND o.deletion_state = 'active'",
+        r#"
+             LEFT JOIN (
+                 SELECT MAX(max_requests) FILTER (WHERE name = 'sandbox_create') AS creates_per_minute,
+                        MAX(max_requests) FILTER (WHERE name = 'sandbox_create_hourly') AS creates_per_hour,
+                        MAX(max_requests) FILTER (WHERE name = 'sandbox_start') AS starts_per_minute
+                   FROM rate_limit_overrides
+                  WHERE user_id = $2
+                    AND name IN ('sandbox_create', 'sandbox_create_hourly', 'sandbox_start')
+             ) uo ON true
+             LEFT JOIN (
+                 SELECT MAX(max_requests) FILTER (WHERE name = 'sandbox_create') AS creates_per_minute,
+                        MAX(max_requests) FILTER (WHERE name = 'sandbox_create_hourly') AS creates_per_hour,
+                        MAX(max_requests) FILTER (WHERE name = 'sandbox_start') AS starts_per_minute
+                   FROM org_rate_limit_overrides
+                  WHERE org_id = $1
+                    AND name IN ('sandbox_create', 'sandbox_create_hourly', 'sandbox_start')
+             ) oo ON true
+             LEFT JOIN (
+                 SELECT MAX(max_requests) FILTER (WHERE name = 'sandbox_create') AS creates_per_minute,
+                        MAX(max_requests) FILTER (WHERE name = 'sandbox_create_hourly') AS creates_per_hour,
+                        MAX(max_requests) FILTER (WHERE name = 'sandbox_start') AS starts_per_minute
+                   FROM rate_limit_settings
+                  WHERE name IN ('sandbox_create', 'sandbox_create_hourly', 'sandbox_start')
+             ) go ON true
+            WHERE o.id = $1 AND o.deletion_state = 'active'"#,
     ))
     .bind(org_id)
     .bind(user_id)
@@ -661,33 +667,15 @@ pub(super) async fn load_create_org_admission_context_with_cache(
                   pd.max_creates_per_minute AS plan_creates_per_minute,
                   pd.max_creates_per_hour AS plan_creates_per_hour,
                   pd.max_starts_per_minute AS plan_starts_per_minute,
-                  (SELECT max_requests FROM rate_limit_overrides
-                    WHERE user_id = $2 AND name = 'sandbox_create')
-                      AS user_override_creates_per_minute,
-                  (SELECT max_requests FROM rate_limit_overrides
-                    WHERE user_id = $2 AND name = 'sandbox_create_hourly')
-                      AS user_override_creates_per_hour,
-                  (SELECT max_requests FROM rate_limit_overrides
-                    WHERE user_id = $2 AND name = 'sandbox_start')
-                      AS user_override_starts_per_minute,
-                  (SELECT max_requests FROM org_rate_limit_overrides
-                    WHERE org_id = $1 AND name = 'sandbox_create')
-                      AS org_override_creates_per_minute,
-                  (SELECT max_requests FROM org_rate_limit_overrides
-                    WHERE org_id = $1 AND name = 'sandbox_create_hourly')
-                      AS org_override_creates_per_hour,
-                  (SELECT max_requests FROM org_rate_limit_overrides
-                    WHERE org_id = $1 AND name = 'sandbox_start')
-                      AS org_override_starts_per_minute,
-                  (SELECT max_requests FROM rate_limit_settings
-                    WHERE name = 'sandbox_create')
-                      AS global_creates_per_minute,
-                  (SELECT max_requests FROM rate_limit_settings
-                    WHERE name = 'sandbox_create_hourly')
-                      AS global_creates_per_hour,
-                  (SELECT max_requests FROM rate_limit_settings
-                    WHERE name = 'sandbox_start')
-                      AS global_starts_per_minute
+                  uo.creates_per_minute AS user_override_creates_per_minute,
+                  uo.creates_per_hour AS user_override_creates_per_hour,
+                  uo.starts_per_minute AS user_override_starts_per_minute,
+                  oo.creates_per_minute AS org_override_creates_per_minute,
+                  oo.creates_per_hour AS org_override_creates_per_hour,
+                  oo.starts_per_minute AS org_override_starts_per_minute,
+                  go.creates_per_minute AS global_creates_per_minute,
+                  go.creates_per_hour AS global_creates_per_hour,
+                  go.starts_per_minute AS global_starts_per_minute
              FROM org_members m
              JOIN organizations o ON o.id = m.org_id
              LEFT JOIN environment_quotas q ON q.org_id = o.id
@@ -704,7 +692,31 @@ pub(super) async fn load_create_org_admission_context_with_cache(
              END
              LEFT JOIN billing_plan_definitions pd ON pd.plan_key = "#,
         effective_rate_limit_plan_join_sql!(),
-        "\n            WHERE m.org_id = $1 AND m.user_id = $2",
+        r#"
+             LEFT JOIN (
+                 SELECT MAX(max_requests) FILTER (WHERE name = 'sandbox_create') AS creates_per_minute,
+                        MAX(max_requests) FILTER (WHERE name = 'sandbox_create_hourly') AS creates_per_hour,
+                        MAX(max_requests) FILTER (WHERE name = 'sandbox_start') AS starts_per_minute
+                   FROM rate_limit_overrides
+                  WHERE user_id = $2
+                    AND name IN ('sandbox_create', 'sandbox_create_hourly', 'sandbox_start')
+             ) uo ON true
+             LEFT JOIN (
+                 SELECT MAX(max_requests) FILTER (WHERE name = 'sandbox_create') AS creates_per_minute,
+                        MAX(max_requests) FILTER (WHERE name = 'sandbox_create_hourly') AS creates_per_hour,
+                        MAX(max_requests) FILTER (WHERE name = 'sandbox_start') AS starts_per_minute
+                   FROM org_rate_limit_overrides
+                  WHERE org_id = $1
+                    AND name IN ('sandbox_create', 'sandbox_create_hourly', 'sandbox_start')
+             ) oo ON true
+             LEFT JOIN (
+                 SELECT MAX(max_requests) FILTER (WHERE name = 'sandbox_create') AS creates_per_minute,
+                        MAX(max_requests) FILTER (WHERE name = 'sandbox_create_hourly') AS creates_per_hour,
+                        MAX(max_requests) FILTER (WHERE name = 'sandbox_start') AS starts_per_minute
+                   FROM rate_limit_settings
+                  WHERE name IN ('sandbox_create', 'sandbox_create_hourly', 'sandbox_start')
+             ) go ON true
+            WHERE m.org_id = $1 AND m.user_id = $2"#,
     ))
     .bind(org_id)
     .bind(&user.user_id)

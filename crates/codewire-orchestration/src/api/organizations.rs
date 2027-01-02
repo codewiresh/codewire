@@ -20,6 +20,7 @@ mod address_proof;
 mod create;
 mod invitation_limits;
 mod nested_kvm_access;
+mod selector;
 
 pub use accept::AcceptInvitationResult;
 #[cfg(test)]
@@ -1334,7 +1335,8 @@ pub(crate) async fn resolve_create_organization(
     user: &AuthUser,
     selector: &str,
 ) -> AppResult<String> {
-    select_create_organization(&list_memberships(pool, user).await?, selector.trim())
+    let rows = selector::list_membership_selectors(pool, user).await?;
+    selector::select_org_id(&rows, selector.trim())
 }
 
 /// `CreateEnvironment`-only organization resolver fronted by a short-TTL
@@ -1386,35 +1388,16 @@ async fn resolve_create_organization_with_l1(
     Ok(org_id)
 }
 
+#[cfg(test)]
 fn select_create_organization(orgs: &[OrgWithRole], selector: &str) -> AppResult<String> {
-    let selector = selector.trim();
-    let refused = |code, detail| {
-        Err(crate::api::environments::coded(
-            axum::http::StatusCode::CONFLICT,
-            code,
-            detail,
-        ))
-    };
-    if !selector.is_empty() {
-        return match orgs
-            .iter()
-            .find(|org| org.id == selector || org.slug == selector)
-        {
-            Some(org) => Ok(org.id.clone()),
-            None => refused(
-                "organization_not_available",
-                "the organization is not available to the caller",
-            ),
-        };
-    }
-    match orgs {
-        [] => refused("no_organizations", "the caller has no organizations"),
-        [org] => Ok(org.id.clone()),
-        _ => refused(
-            "organization_not_selected",
-            "the caller has several organizations and selected none",
-        ),
-    }
+    let rows: Vec<selector::OrgSelectorRow> = orgs
+        .iter()
+        .map(|org| selector::OrgSelectorRow {
+            id: org.id.clone(),
+            slug: org.slug.clone(),
+        })
+        .collect();
+    selector::select_org_id(&rows, selector)
 }
 
 /// The caller's organizations with their role and assignments in each, read

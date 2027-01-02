@@ -107,6 +107,10 @@ pub struct MetalInlineCreateContext<'a> {
     pub org_mutation_lease: Option<&'a OrganizationMutationLeaseHandle>,
     pub created_audit: Option<InlineCreatedAudit>,
     pub accepted_at: Instant,
+    /// Control-plane admission/insert time elapsed before inline VM creation
+    /// started, included in `create_claim` log metadata so CLI and log viewers
+    /// can separate orchestration overhead from host VM creation.
+    pub pre_inline_control_plane_ms: u64,
 }
 
 /// Pure eligibility gate for the single-pass `metal-v2` inline create path.
@@ -399,6 +403,11 @@ pub async fn try_metal_v2_inline_create(
         .await?;
     }
     let claim_elapsed = claim_started.elapsed();
+    let claim_total_ms = u64::try_from(claim_elapsed.as_millis()).unwrap_or(u64::MAX);
+    let (scheduling_ms, vm_create_ms, overlay_ms) = match created.claim_timing {
+        Some(timing) => (timing.scheduling_ms, timing.vm_create_ms, timing.overlay_ms),
+        None => (0, claim_total_ms, 0),
+    };
     let claim_since_accepted = Some(inline.accepted_at.elapsed());
     let claimed_node_name = created.node_name.clone().filter(|n| !n.trim().is_empty());
     let inline_daemon_readiness = inline_daemon_readiness_from_claim(&created);
@@ -413,8 +422,9 @@ pub async fn try_metal_v2_inline_create(
         StartStage::CreateClaim,
         StartPath::Cold,
         profile,
-        claim_elapsed,
+        Duration::from_millis(vm_create_ms),
     );
+    let post_claim_bind_started = Instant::now();
 
     let precommit_matched = match precommitted_credentialed_binding.as_ref() {
         Some((expected_vm_id, pre_claim_uid))
@@ -582,6 +592,8 @@ pub async fn try_metal_v2_inline_create(
         None
     };
 
+    let workspace_bind_ms =
+        u64::try_from(post_claim_bind_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     // Overlap member IP observation / readiness proof with the `cw-daemon`
     // readiness read over the metal daemon tunnel.
     let gateway_started = Instant::now();
@@ -650,9 +662,19 @@ pub async fn try_metal_v2_inline_create(
         );
     }
 
+    let pre_vm_control_plane_ms = inline
+        .pre_inline_control_plane_ms
+        .saturating_add(scheduling_ms)
+        .saturating_add(overlay_ms)
+        .saturating_add(workspace_bind_ms);
     let create_claim_meta = with_since_accepted(
         Some(serde_json::json!({
-            "duration_ms": duration_ms(claim_elapsed),
+            "duration_ms": vm_create_ms,
+            "vm_create_ms": vm_create_ms,
+            "scheduling_ms": scheduling_ms,
+            "overlay_ms": overlay_ms,
+            "control_plane_ms": pre_vm_control_plane_ms,
+            "claim_total_ms": claim_total_ms,
             "namespace": RUNTIME_PROFILE_METAL_V2,
         })),
         claim_since_accepted,
@@ -698,6 +720,7 @@ pub async fn try_metal_v2_inline_create(
     // TX3: Atomically store `pod_ip`/`pod_name`, transition `creating -> running`,
     // fold no-op setup completion, mark inline claim done, release org mutation
     // lease, record the `Created` audit event, and return `DirectCreateApiSnapshot`.
+    let tx3_started = Instant::now();
     let committed = commit_metal_inline_tx3_with_interception_fallback(
         &ctx.pool,
         authority,
@@ -731,6 +754,8 @@ pub async fn try_metal_v2_inline_create(
         },
     )
     .await?;
+    let post_create_db_ms = u64::try_from(tx3_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let connect_ms = u64::try_from(gateway_elapsed.as_millis()).unwrap_or(u64::MAX);
 
     if committed.org_mutation_lease_released
         && let Some(lease_handle) = inline.org_mutation_lease
@@ -743,7 +768,16 @@ pub async fn try_metal_v2_inline_create(
         done.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    let handover = committed.handover;
+    let handover = committed
+        .handover
+        .with_inline_timing(super::InlineCreateTiming {
+            scheduling_ms,
+            vm_create_ms,
+            overlay_ms,
+            workspace_bind_ms,
+            connect_ms,
+            post_create_db_ms,
+        });
     if handover.setup_completed() {
         if let Some(since) = accepted {
             record_create_milestone(
@@ -756,6 +790,12 @@ pub async fn try_metal_v2_inline_create(
         }
         tracing::info!(
             environment_id = env_id,
+            scheduling_ms,
+            vm_create_ms,
+            overlay_ms,
+            workspace_bind_ms,
+            connect_ms,
+            post_create_db_ms,
             "environment.setup completed inline in single-pass metal-v2 create"
         );
     }
@@ -1648,6 +1688,7 @@ mod tests {
             defaults_generation: Some(2),
             daemon_ready: true,
             node_name: None,
+            claim_timing: None,
         };
 
         // Matching inline_bound + daemon_ready + defaults_generation folds readiness.

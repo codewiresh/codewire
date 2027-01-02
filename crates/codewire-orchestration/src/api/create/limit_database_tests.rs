@@ -1124,9 +1124,17 @@ async fn db_sandbox_spawn_refuses_preset_repositories_while_allowing_image_prese
         };
         anyhow::ensure!(
             refusal(
-                resolve_create_defaults(pool, &user, "spawn-preset-org", &mut repo_preset_body, "standard", None)
-                    .await
-                    .map(|_| ())
+                resolve_create_defaults(
+                    pool,
+                    &user,
+                    "spawn-preset-org",
+                    &mut repo_preset_body,
+                    "standard",
+                    None,
+                    None,
+                )
+                .await
+                .map(|_| ())
             )
             .is_some_and(|(code, _)| code == "sandbox_permission_denied")
         );
@@ -1136,7 +1144,16 @@ async fn db_sandbox_spawn_refuses_preset_repositories_while_allowing_image_prese
             spawn: spawned,
             ..Default::default()
         };
-        resolve_create_defaults(pool, &user, "spawn-preset-org", &mut clean_preset_body, "standard", None).await?;
+        resolve_create_defaults(
+            pool,
+            &user,
+            "spawn-preset-org",
+            &mut clean_preset_body,
+            "standard",
+            None,
+            None,
+        )
+        .await?;
         anyhow::ensure!(clean_preset_body.project_spec.repositories.is_empty());
         Ok(())
     }

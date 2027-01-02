@@ -33,7 +33,9 @@ pub(crate) mod environment_name;
 pub mod mesh_admission;
 mod metal_v2;
 mod rate_limits;
+pub(crate) mod timing;
 pub(crate) mod wirevm;
+#[cfg(test)]
 use rate_limits::load_create_org_admission_context;
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use rate_limits::{take_create_limits, take_start_limit};
@@ -798,12 +800,16 @@ async fn admit_runtime_create(
     org_id: &str,
     body: &mut CreateEnvironmentBody,
     isolation_tier: &str,
+    prefetched_snapshot_profile: Option<Option<String>>,
 ) -> AppResult<RecordedRuntime> {
-    let source_snapshot_runtime_profile = match body.source_snapshot_id.as_deref() {
-        Some(snapshot_id) => {
-            source_snapshot_runtime_profile(&state.pool, org_id, snapshot_id).await?
-        }
-        None => None,
+    let source_snapshot_runtime_profile = match prefetched_snapshot_profile {
+        Some(profile) => profile,
+        None => match body.source_snapshot_id.as_deref() {
+            Some(snapshot_id) => {
+                source_snapshot_runtime_profile(&state.pool, org_id, snapshot_id).await?
+            }
+            None => None,
+        },
     };
     if metal_v2::resolve_metal_v2_selection(&metal_v2::MetalV2Selection {
         runtime: state.runtime.as_deref(),
@@ -1162,6 +1168,8 @@ pub(crate) struct CreateEnvironmentOutcome {
     /// True when `request_id` matched an existing environment rather than
     /// inserting a brand-new row in this call.
     pub(crate) deduplicated: bool,
+    /// Structured millisecond breakdown of this create call.
+    pub(crate) timings: timing::CreatePhaseTimings,
 }
 
 enum InsertEnvironmentAttempt {
@@ -2612,38 +2620,30 @@ pub(crate) async fn create_environment_with_withheld_core(
     org_id: &str,
     input: CreateEnvironmentBody,
 ) -> AppResult<CreateEnvironmentOutcome> {
+    let total_started = std::time::Instant::now();
+    let mut timings = timing::CreatePhaseTimings::default();
     let pool = &state.pool;
     let mut body = input;
 
-    let org_admission = load_create_org_admission_context(pool, user, org_id).await?;
+    let admission_started = std::time::Instant::now();
+    let prefetched = Box::pin(timing::prefetch_create_inputs(pool, user, org_id, &body)).await?;
+    let org_admission = prefetched.org_admission;
+    let prefetched_preset = prefetched.preset;
     // A retry finds the first create's environment before anything else,
     // so it spends no rate limit and repeats no check.
-    if let Some(request_id) = body.request_id.as_deref() {
-        if !super::host_placement::valid_request_id(request_id) {
-            return Err(coded(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_id",
-                "request_id must be 16 to 64 letters, digits, '-' or '_'",
-            ));
-        }
-        if let Some(environment) = created_by_request_for_caller(
-            pool,
-            user,
-            org_id,
-            request_id,
-            body.spawn.parent_environment_id.as_deref(),
-        )
-        .await?
-        {
-            return Ok(CreateEnvironmentOutcome {
-                environment,
-                withheld_credentials: Vec::new(),
-                withheld_credentials_checked: false,
-                operation_id: None,
-                inline_exec_target: None,
-                deduplicated: true,
-            });
-        }
+    if let Some(environment) = prefetched.existing_request {
+        timings.admission_ms = timing::elapsed_ms(admission_started);
+        timings.total_ms = timing::elapsed_ms(total_started);
+        timings.inline_outcome = "deduplicated";
+        return Ok(CreateEnvironmentOutcome {
+            environment,
+            withheld_credentials: Vec::new(),
+            withheld_credentials_checked: false,
+            operation_id: None,
+            inline_exec_target: None,
+            deduplicated: true,
+            timings,
+        });
     }
     if body.placement_host.as_deref().is_some_and(str::is_empty) {
         return Err(coded(
@@ -2724,6 +2724,7 @@ pub(crate) async fn create_environment_with_withheld_core(
     }
     apply_project_spec_defaults(&mut body)?;
     let had_image = !body.project_spec.image.is_empty();
+    let mut prefetched_snapshot_profile: Option<Option<String>> = None;
     let mut runtime = if had_image {
         Box::pin(admit_runtime_create(
             state,
@@ -2731,10 +2732,11 @@ pub(crate) async fn create_environment_with_withheld_core(
             org_id,
             &mut body,
             isolation_tier,
+            None,
         ))
         .await?
     } else {
-        let source_snapshot_runtime_profile = match body.source_snapshot_id.as_deref() {
+        let snap_profile = match body.source_snapshot_id.as_deref() {
             Some(snapshot_id) => {
                 source_snapshot_runtime_profile(&state.pool, org_id, snapshot_id).await?
             }
@@ -2746,13 +2748,14 @@ pub(crate) async fn create_environment_with_withheld_core(
             isolation_tier,
             placed_on_host: body.placement_host.is_some(),
             has_source_snapshot: body.source_snapshot_id.is_some(),
-            source_snapshot_runtime_profile: source_snapshot_runtime_profile.as_deref(),
+            source_snapshot_runtime_profile: snap_profile.as_deref(),
             requested_runtime_profile: body.runtime_profile.as_deref(),
         })? {
             crate::sandbox::template::RUNTIME_PROFILE_METAL_V2
         } else {
             crate::sandbox::standard_move::create_profile(&state.sandbox_cfg, isolation_tier, "")
         };
+        prefetched_snapshot_profile = Some(snap_profile);
         let storage_layout = if profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD
             && body.source_snapshot_id.is_none()
             && body.placement_host.is_none()
@@ -2767,7 +2770,9 @@ pub(crate) async fn create_environment_with_withheld_core(
             storage_layout,
         }
     };
+    timings.admission_ms = timing::elapsed_ms(admission_started);
 
+    let rate_limit_started = std::time::Instant::now();
     rate_limits::take_create_limits_with_defaults(
         pool,
         &user.user_id,
@@ -2775,6 +2780,7 @@ pub(crate) async fn create_environment_with_withheld_core(
         org_admission.rate_limits,
     )
     .await?;
+    timings.rate_limit_ms = timing::elapsed_ms(rate_limit_started);
 
     ensure_current_platform_runtime_support(&body)?;
     super::volumes::validate_create_environment_volumes(
@@ -2826,6 +2832,7 @@ pub(crate) async fn create_environment_with_withheld_core(
                 let (state, user, org_id) = (&owned_state, &owned_user, owned_org_id.as_str());
                 let pool = &state.pool;
                 let result: AppResult<CreateEnvironmentOutcome> = async {
+                    let defaults_started = std::time::Instant::now();
                     let preset = resolve_create_defaults(
                         pool,
                         user,
@@ -2833,6 +2840,7 @@ pub(crate) async fn create_environment_with_withheld_core(
                         &mut body,
                         isolation_tier,
                         state.sandbox_cfg.standard_runtime.as_ref(),
+                        prefetched_preset,
                     )
                     .await?;
                     if !had_image {
@@ -2844,6 +2852,7 @@ pub(crate) async fn create_environment_with_withheld_core(
                                 org_id,
                                 &mut body,
                                 isolation_tier,
+                                prefetched_snapshot_profile.take(),
                             )
                             .await?;
                         }
@@ -2981,6 +2990,8 @@ pub(crate) async fn create_environment_with_withheld_core(
                         None
                     };
 
+                    timings.defaults_ms = timing::elapsed_ms(defaults_started);
+                    let insert_started = std::time::Instant::now();
                     let (env, prefetch, withheld_credentials) = insert_environment_with_inline_row(
                         pool,
                         InsertEnvironmentParams {
@@ -3009,9 +3020,11 @@ pub(crate) async fn create_environment_with_withheld_core(
                         Some(org_mutation_lease.as_ref()),
                     )
                     .await?;
+                    timings.insert_tx_ms = timing::elapsed_ms(insert_started);
                     tracing::Span::current().record("environment_id", env.id.as_str());
 
                     let mut inline_needs_setup = false;
+                    let mut inline_outcome_label = "not_candidate";
                     if is_local_cell {
                         let is_snapshot_restore = body.source_snapshot_id.is_some();
                         let prefetch = if is_snapshot_restore {
@@ -3031,11 +3044,15 @@ pub(crate) async fn create_environment_with_withheld_core(
                         } else {
                             body.inline_created_audit.take()
                         };
+                        let hints = inline_warm::InlineCreateHints {
+                            has_volumes: !body.volumes.is_empty(),
+                            pre_inline_control_plane_ms: timings.pre_inline_control_plane_ms(),
+                        };
                         let inline = inline_warm::try_inline_warm_create(
                             state,
                             &env,
                             &inline_runtime_profile,
-                            !body.volumes.is_empty(),
+                            hints,
                             prefetch,
                             Some(org_mutation_lease.as_ref()),
                             pending_audit,
@@ -3045,7 +3062,13 @@ pub(crate) async fn create_environment_with_withheld_core(
                             inline_warm::InlineWarmOutcome::Completed {
                                 environment: updated,
                                 exec_target,
+                                timing: inline_timing,
                             } => {
+                                if let Some(inline_timing) = inline_timing {
+                                    timings.apply_inline_timing(inline_timing);
+                                }
+                                timings.inline_outcome = "completed";
+                                timings.total_ms = timing::elapsed_ms(total_started);
                                 return Ok(CreateEnvironmentOutcome {
                                     environment: updated.map(|updated| *updated).unwrap_or(env),
                                     withheld_credentials,
@@ -3053,62 +3076,40 @@ pub(crate) async fn create_environment_with_withheld_core(
                                     operation_id: None,
                                     inline_exec_target: exec_target,
                                     deduplicated: false,
+                                    timings,
                                 });
                             }
-                            inline_warm::InlineWarmOutcome::NeedsSetup => {
+                            inline_warm::InlineWarmOutcome::NeedsSetup {
+                                timing: inline_timing,
+                            } => {
+                                if let Some(inline_timing) = inline_timing {
+                                    timings.apply_inline_timing(inline_timing);
+                                }
                                 inline_needs_setup = true;
+                                inline_outcome_label = "needs_setup";
                             }
-                            inline_warm::InlineWarmOutcome::NotCandidate
-                            | inline_warm::InlineWarmOutcome::FallbackToTemporal => {}
+                            inline_warm::InlineWarmOutcome::NotCandidate => {
+                                inline_outcome_label = "not_candidate";
+                            }
+                            inline_warm::InlineWarmOutcome::FallbackToTemporal => {
+                                inline_outcome_label = "fallback";
+                            }
                         }
                     }
-                    let local_boot_job_kind = select_local_create_job_kind(
+                    let dispatch_started = std::time::Instant::now();
+                    let operation_id = timing::dispatch_create_lifecycle(
+                        state,
+                        &env,
                         is_local_cell,
                         inline_needs_setup,
-                        &env.isolation_tier,
-                        crate::worker::jobs::temporal_disabled(),
-                        crate::worker::jobs::cold_oci_pull_jobs_enabled(),
-                        crate::worker::jobs::sev_snp_boot_jobs_enabled(),
-                    );
-                    let operation_id = if let Some(kind) = local_boot_job_kind {
-                        let req = crate::worker::jobs::EnqueueJobRequest::new(kind, &env.id)
-                            .with_environment_id(&env.id);
-                        match crate::worker::jobs::store::enqueue_job_returning_id(
-                            &state.pool,
-                            &req,
-                        )
-                        .await
-                        {
-                            Ok(op_id) => Some(op_id),
-                            Err(_) => {
-                                dispatch_ambiguous.store(true, Ordering::Release);
-                                return Err(coded(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "internal_error",
-                                    "failed to start environment lifecycle",
-                                ));
-                            }
-                        }
-                    } else {
-                        match super::environments::trigger_environment_for_cell_returning_id(
-                            state,
-                            &env.id,
-                            &env.cell_id,
-                            "create",
-                        )
-                        .await
-                        {
-                            Ok(op_id) => op_id,
-                            Err(_) => {
-                                dispatch_ambiguous.store(true, Ordering::Release);
-                                return Err(coded(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "internal_error",
-                                    "failed to start environment lifecycle",
-                                ));
-                            }
-                        }
-                    };
+                        &dispatch_ambiguous,
+                    )
+                    .await?;
+                    timings.post_create_db_ms = timings
+                        .post_create_db_ms
+                        .saturating_add(timing::elapsed_ms(dispatch_started));
+                    timings.inline_outcome = inline_outcome_label;
+                    timings.total_ms = timing::elapsed_ms(total_started);
 
                     Ok(CreateEnvironmentOutcome {
                         environment: env,
@@ -3117,6 +3118,7 @@ pub(crate) async fn create_environment_with_withheld_core(
                         operation_id,
                         inline_exec_target: None,
                         deduplicated: false,
+                        timings,
                     })
                 }
                 .await;
@@ -4128,9 +4130,10 @@ credentials: {profile: user/work}
             ..Default::default()
         };
 
-        let resolved = resolve_create_defaults(&pool, &user, &org_id, &mut body, "standard", None)
-            .await
-            .unwrap();
+        let resolved =
+            resolve_create_defaults(&pool, &user, &org_id, &mut body, "standard", None, None)
+                .await
+                .unwrap();
         assert!(resolved.is_none());
 
         let quota = get_org_quota(&pool, &org_id).await.unwrap();
@@ -4333,6 +4336,7 @@ credentials: {profile: user/work}
             &org_id,
             &mut create_with_auto_id,
             "standard",
+            None,
             None,
         )
         .await

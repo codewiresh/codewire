@@ -22,10 +22,13 @@ use super::config::MetalDriverConfig;
 use super::endpoints::{EndpointRegistry, EndpointSnapshot, WorkerEndpointState};
 
 /// Short TTL for cached `GET /v1/capacity` snapshots across worker nodes.
-pub(super) const DEFAULT_CAPACITY_CACHE_TTL: Duration = Duration::from_millis(1_500);
+/// Sized comfortably above the 1s `/v1/capacity/watch` heartbeat so normal
+/// jitter never forces synchronous `/v1/capacity` polls on the create hot path,
+/// while push-on-change frames and local reservations keep state current.
+pub(super) const DEFAULT_CAPACITY_CACHE_TTL: Duration = Duration::from_millis(3_500);
 /// Per-node cap on `/v1/capacity` probe latency so an unreachable node cannot
 /// stall scheduling for the full `request_timeout`.
-const CAPACITY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const CAPACITY_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 /// Brief cooldown applied to a node that just returned `503` or failed with a
 /// transport error during `create_vm` or `/v1/capacity` probing.
 const UNHEALTHY_NODE_COOLDOWN: Duration = Duration::from_secs(2);
@@ -942,6 +945,8 @@ pub(super) enum CreateVmAttemptOutcome {
         node_name: String,
         record: Box<VmRecord>,
         inline_binding_skipped_for_capability: bool,
+        scheduling_ms: u64,
+        vm_create_ms: u64,
     },
     Conflict,
 }
@@ -954,6 +959,7 @@ impl MetalDriver {
         &self,
         req: &CreateVmRequest,
     ) -> anyhow::Result<CreateVmAttemptOutcome> {
+        let scheduling_started = Instant::now();
         let cursor = self.pick_tie_break_cursor();
         let require_sev_snp = req.confidential.is_some();
         let candidates = self
@@ -1022,6 +1028,9 @@ impl MetalDriver {
                 (Cow::Borrowed(req), false)
             };
 
+            let scheduling_ms =
+                u64::try_from(scheduling_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let vm_create_started = Instant::now();
             let url = format!("{}/v1/vms", ep.base_url.trim_end_matches('/'));
             let create_timeout = super::confidential::create_vm_http_timeout(
                 self.config.request_timeout,
@@ -1104,12 +1113,16 @@ impl MetalDriver {
                     return Err(err);
                 }
             };
+            let vm_create_ms =
+                u64::try_from(vm_create_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
             self.scheduler.commit_reservation(receipt);
             return Ok(CreateVmAttemptOutcome::Created {
                 node_name: node_name.clone(),
                 record: Box::new(record),
                 inline_binding_skipped_for_capability,
+                scheduling_ms,
+                vm_create_ms,
             });
         }
 

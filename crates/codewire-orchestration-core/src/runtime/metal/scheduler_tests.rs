@@ -2507,3 +2507,36 @@ async fn scheduler_routes_shared_vms_past_physical_vcpus_and_clamps_reserved_and
         "single VM must never exceed physical total_vcpus"
     );
 }
+
+#[tokio::test]
+async fn claim_with_details_populates_structured_claim_phase_timing() {
+    let mut node = spawn_configurable_worker("metal-timed-a", "tok", 32, 65_536, 32).await;
+    let driver = build_single_node_driver("metal-timed-a", node.base_url.clone());
+
+    let placement = Placement::new(RUNTIME_PROFILE_METAL_V2);
+    let opts = claim_opts("env-timed-1", 4, 8_192, None);
+    let created = driver
+        .claim_with_details(&placement, &opts)
+        .await
+        .expect("claim_with_details succeeds");
+    assert!(created.freshly_created);
+    let timing = created
+        .claim_timing
+        .expect("metal claim_with_details must populate claim_timing");
+    assert!(
+        timing.scheduling_ms < 5_000,
+        "unexpected scheduling_ms: {}",
+        timing.scheduling_ms
+    );
+    assert!(
+        timing.vm_create_ms < 5_000,
+        "unexpected vm_create_ms: {}",
+        timing.vm_create_ms
+    );
+    assert!(
+        timing.overlay_ms < 5_000,
+        "unexpected overlay_ms: {}",
+        timing.overlay_ms
+    );
+    node.shutdown();
+}

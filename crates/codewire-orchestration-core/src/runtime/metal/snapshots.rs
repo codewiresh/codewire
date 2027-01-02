@@ -362,6 +362,7 @@ impl MetalDriver {
         req: &CreateVmRequest,
         sync_live_restore: bool,
     ) -> anyhow::Result<CreateVmAttemptOutcome> {
+        let scheduling_started = std::time::Instant::now();
         let ep = self
             .endpoints
             .get(node_name)
@@ -392,6 +393,9 @@ impl MetalDriver {
         } else {
             (std::borrow::Cow::Borrowed(req), false)
         };
+        let scheduling_ms =
+            u64::try_from(scheduling_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let vm_create_started = std::time::Instant::now();
         let url = if sync_live_restore {
             format!(
                 "{}/v1/vms?sync_live_restore=true",
@@ -441,11 +445,15 @@ impl MetalDriver {
                 return Err(err).with_context(|| format!("decode {url}"));
             }
         };
+        let vm_create_ms =
+            u64::try_from(vm_create_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.scheduler.release_reservation(receipt);
         Ok(CreateVmAttemptOutcome::Created {
             node_name: node_name.to_owned(),
             record: Box::new(record),
             inline_binding_skipped_for_capability,
+            scheduling_ms,
+            vm_create_ms,
         })
     }
 

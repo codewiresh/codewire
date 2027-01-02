@@ -250,6 +250,7 @@ impl RuntimeClaims for KubernetesDriver {
             defaults_generation: None,
             daemon_ready: false,
             node_name: None,
+            claim_timing: None,
         })
     }
 }

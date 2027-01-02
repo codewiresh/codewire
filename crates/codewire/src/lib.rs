@@ -805,12 +805,30 @@ impl CodewireClient {
         &self,
         request: CreateEnvironmentRequest,
     ) -> Result<CreateEnvironmentResponse, ClientError> {
-        self.inner
+        self.create_environment_with_server_timing(request)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    /// Calls `CreateEnvironment` and also returns the raw W3C `Server-Timing`
+    /// response header when supplied by the server so clients can display
+    /// honest control-plane vs VM-creation phase timings.
+    pub async fn create_environment_with_server_timing(
+        &self,
+        request: CreateEnvironmentRequest,
+    ) -> Result<(CreateEnvironmentResponse, Option<String>), ClientError> {
+        let response = self
+            .inner
             .environments
             .create_environment_with_options(request, self.auth_options().await?)
             .await
-            .map(|response| response.into_owned())
-            .map_err(ClientError::from)
+            .map_err(ClientError::from)?;
+        let server_timing = response
+            .headers()
+            .get("server-timing")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        Ok((response.into_owned(), server_timing))
     }
 
     pub async fn create_and_exec(

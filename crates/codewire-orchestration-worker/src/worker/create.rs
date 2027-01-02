@@ -1641,6 +1641,7 @@ async fn run_environment_create(
                 }
                 let mut claim_revision = None;
                 let mut claim_freshly_created = false;
+                let mut claim_timing: Option<crate::runtime::ClaimTiming> = None;
                 let claim_result = async {
                     let (mut guard, current) = authority
                         .begin_external_mutation_with_env(CREATE_MUTATION_STATES)
@@ -1651,6 +1652,7 @@ async fn run_environment_create(
                         runtime.claim_with_details(&placement, &claim_opts),
                     )
                     .await?;
+                    claim_timing = created.claim_timing;
                     if !claim_opts.volumes.is_empty()
                         && let Some(node_name) = created.node_name.as_deref()
                     {
@@ -1771,18 +1773,38 @@ async fn run_environment_create(
                     return Err(e);
                 }
                 let claim_elapsed = started.elapsed();
-                emit_create_log(
-                    authority,
-                    "create_claim",
-                    "completed",
-                    "",
-                    Some(claim_start_meta(
-                        claim_elapsed,
-                        StartPath::Cold,
-                        cold_reason,
-                    )),
-                )
-                .await?;
+                let mut claim_meta = claim_start_meta(claim_elapsed, StartPath::Cold, cold_reason);
+                if let (Some(timing), Some(obj)) = (claim_timing, claim_meta.as_object_mut()) {
+                    let claim_total_ms =
+                        u64::try_from(claim_elapsed.as_millis()).unwrap_or(u64::MAX);
+                    let extra_control_ms = claim_total_ms.saturating_sub(timing.vm_create_ms);
+                    obj.insert(
+                        "duration_ms".to_owned(),
+                        serde_json::json!(timing.vm_create_ms),
+                    );
+                    obj.insert(
+                        "vm_create_ms".to_owned(),
+                        serde_json::json!(timing.vm_create_ms),
+                    );
+                    obj.insert(
+                        "scheduling_ms".to_owned(),
+                        serde_json::json!(timing.scheduling_ms),
+                    );
+                    obj.insert(
+                        "overlay_ms".to_owned(),
+                        serde_json::json!(timing.overlay_ms),
+                    );
+                    obj.insert(
+                        "control_plane_ms".to_owned(),
+                        serde_json::json!(extra_control_ms),
+                    );
+                    obj.insert(
+                        "claim_total_ms".to_owned(),
+                        serde_json::json!(claim_total_ms),
+                    );
+                }
+                emit_create_log(authority, "create_claim", "completed", "", Some(claim_meta))
+                    .await?;
                 observe_create_stage(
                     StartStage::CreateClaim,
                     StartPath::Cold,
@@ -2075,6 +2097,7 @@ async fn run_environment_create(
                     inline_claim_marked_done: false,
                     api_snapshot: None,
                     pod_marks: deferred_pod_marks,
+                    inline_timing: None,
                 }));
             }
         }
@@ -2203,6 +2226,19 @@ pub struct DirectCreateApiSnapshot {
     pub egress_enforcement: crate::network_policies::RawEgressEnforcement,
 }
 
+/// Structured millisecond phase breakdown captured by an inline create pass
+/// (`try_metal_v2_inline_create` or warm-pool inline create) so the API layer
+/// can emit end-to-end observability spans and `Server-Timing` headers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InlineCreateTiming {
+    pub scheduling_ms: u64,
+    pub vm_create_ms: u64,
+    pub overlay_ms: u64,
+    pub workspace_bind_ms: u64,
+    pub connect_ms: u64,
+    pub post_create_db_ms: u64,
+}
+
 /// What a create that handed over at `publish_setup` tells a setup in the
 /// same activity (#3684): the runtime it reconciled for that last ready
 /// action, and the Pod its `access_ready` fully proved, if any.
@@ -2231,6 +2267,8 @@ pub struct CreateHandover {
     api_snapshot: Option<DirectCreateApiSnapshot>,
     /// A warm member's start marks, not yet written.
     pod_marks: Option<DeferredPodMarks>,
+    /// Optional structured millisecond breakdown from inline creation.
+    inline_timing: Option<InlineCreateTiming>,
 }
 
 impl CreateHandover {
@@ -2310,6 +2348,15 @@ impl CreateHandover {
     /// `inline-create-done:*` atomically inside create's final transaction.
     pub fn inline_claim_marked_done(&self) -> bool {
         self.inline_claim_marked_done
+    }
+
+    pub fn inline_timing(&self) -> Option<InlineCreateTiming> {
+        self.inline_timing
+    }
+
+    pub(super) fn with_inline_timing(mut self, timing: InlineCreateTiming) -> Self {
+        self.inline_timing = Some(timing);
+        self
     }
 
     /// Committed TX3 API-facing fields when TX3 finalized the environment
@@ -4060,6 +4107,7 @@ mod tests {
             inline_claim_marked_done: false,
             api_snapshot: None,
             pod_marks: None,
+            inline_timing: None,
         };
         assert!(handover(Some(BOUND_POD)).proved_its_runtime());
         assert!(!handover(Some("another-pod")).proved_its_runtime());
@@ -4086,6 +4134,7 @@ mod tests {
             inline_claim_marked_done: false,
             api_snapshot: None,
             pod_marks: None,
+            inline_timing: None,
         };
         let live = Some((BOUND_POD, 7));
         assert!(handover(Some(BOUND_POD), Some(7)).daemon_wrote_defaults(live));

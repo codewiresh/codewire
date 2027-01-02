@@ -130,6 +130,17 @@ pub struct ClaimRef {
     pub uid: String,
 }
 
+/// Millisecond phase breakdown captured by a runtime driver during
+/// `claim_with_details` so orchestration and the CLI can distinguish
+/// control-plane scheduling and overlay bookkeeping from actual VM boot/claim
+/// work on the host worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClaimTiming {
+    pub scheduling_ms: u64,
+    pub vm_create_ms: u64,
+    pub overlay_ms: u64,
+}
+
 /// Result of creating or reusing a claim with optional watch-start metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimCreated {
@@ -156,6 +167,9 @@ pub struct ClaimCreated {
     pub daemon_ready: bool,
     /// Optional worker node hostname that provisioned this VM (`metal-v2`).
     pub node_name: Option<String>,
+    /// Optional driver-level phase breakdown (`scheduling_ms`, `vm_create_ms`,
+    /// `overlay_ms`).
+    pub claim_timing: Option<ClaimTiming>,
 }
 
 /// Live address of a just-bound Pod passed from `bind_before_ready` to
@@ -340,6 +354,7 @@ pub trait RuntimeClaims: Send + Sync {
             defaults_generation: None,
             daemon_ready: false,
             node_name: None,
+            claim_timing: None,
         })
     }
 }

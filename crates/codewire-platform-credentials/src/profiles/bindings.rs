@@ -59,37 +59,122 @@ fn assemble_locked_profile(
     })
 }
 
-async fn lock_credentials_in_order_strict(
-    tx: &mut Transaction<'_, Postgres>,
-    owner: &Owner,
-    ids: &[&CredentialId],
-) -> Result<Vec<(CredentialId, CredentialMetadata)>, Error> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (user_id, organization_id) = owner_columns(owner);
-    let rows: Vec<OrderedCredentialRow> = sqlx::query_as(LOCK_CREDENTIALS_IN_ORDER)
-        .bind(ids.iter().map(|id| id.as_str()).collect::<Vec<_>>())
-        .bind(user_id)
-        .bind(organization_id)
-        .fetch_all(&mut **tx)
-        .await
-        .map_err(database_error)?;
-    let mut rows = rows.into_iter();
-    let mut locked = Vec::with_capacity(ids.len());
-    for (index, id) in ids.iter().enumerate() {
-        let Some(row) = rows.next() else {
-            return Err(Error::DatabaseUnavailable);
-        };
-        if usize::try_from(row.ordinal).ok() != Some(index + 1) {
-            return Err(Error::DatabaseUnavailable);
-        }
-        if row.credential.exists_for_other_owner {
-            return Err(Error::NotFound);
-        }
-        locked.push(((*id).clone(), row.credential.metadata(owner, id)?));
-    }
-    Ok(locked)
+/// Single-statement CTE that resolves the personal owner's active GitHub OAuth
+/// connection (when `$4` is true) and SHARE-locks every requested profile
+/// credential plus that connection in deterministic ascending byte order.
+/// Fails closed if more than one active GitHub connection exists or any
+/// requested credential belongs to another owner.
+const LOCK_PROFILE_CREDENTIALS_WITH_GITHUB: &str = r#"WITH RECURSIVE
+gh AS MATERIALIZED (
+    SELECT id
+      FROM platform_credentials
+     WHERE $4::boolean
+       AND user_id = $2
+       AND organization_id IS NULL
+       AND provider = 'github'
+       AND authentication_kind = 'oauth'
+       AND status = 'active'
+       AND (expires_at_unix IS NULL OR expires_at_unix > extract(epoch FROM clock_timestamp()))
+     ORDER BY id
+     LIMIT 2
+),
+gh_meta AS MATERIALIZED (
+    SELECT COUNT(*)::int AS gh_count,
+           MIN(id) AS gh_id
+      FROM gh
+),
+target_ids AS MATERIALIZED (
+    SELECT CASE
+               WHEN (SELECT gh_count FROM gh_meta) > 1 THEN ARRAY[]::text[]
+               ELSE ARRAY(
+                   SELECT id
+                     FROM (
+                         SELECT DISTINCT id
+                           FROM (
+                               SELECT unnest($1::text[]) AS id
+                               UNION ALL
+                               SELECT gh_id AS id
+                                 FROM gh_meta
+                                WHERE gh_count = 1 AND gh_id IS NOT NULL
+                           ) combined
+                     ) dedup
+                    ORDER BY id COLLATE "C"
+               )
+           END AS ids
+),
+locked AS (
+    SELECT 1 AS ordinal,
+           t.ids[1] AS credential_id,
+           l.provider, l.authentication_kind, l.display_name, l.account_hint,
+           l.status, l.expires_at_unix, l.revocation_generation
+      FROM target_ids AS t
+      LEFT JOIN LATERAL (
+          SELECT f.*
+            FROM public.codewire_platform_lock_credential(t.ids[1], $2::text, $3::text) AS f
+           LIMIT 1
+      ) AS l ON true
+     WHERE cardinality(t.ids) >= 1
+    UNION ALL
+    SELECT previous.ordinal + 1,
+           t.ids[previous.ordinal + 1] AS credential_id,
+           l.provider, l.authentication_kind, l.display_name, l.account_hint,
+           l.status, l.expires_at_unix, l.revocation_generation
+      FROM locked AS previous
+      CROSS JOIN target_ids AS t
+      LEFT JOIN LATERAL (
+          SELECT f.*
+            FROM public.codewire_platform_lock_credential(
+                t.ids[previous.ordinal + 1], $2::text, $3::text
+            ) AS f
+           LIMIT 1
+      ) AS l ON true
+     WHERE previous.ordinal < cardinality(t.ids)
+)
+SELECT m.gh_count,
+       m.gh_id,
+       locked.ordinal,
+       locked.credential_id,
+       locked.provider,
+       locked.authentication_kind,
+       locked.display_name,
+       locked.account_hint,
+       locked.status,
+       locked.expires_at_unix,
+       locked.revocation_generation,
+       k.found AS public_key_found,
+       k.ssh_public_key,
+       k.ssh_fingerprint,
+       k.registry_binding,
+       k.bound_binding,
+       CASE
+           WHEN locked.credential_id IS NOT NULL AND locked.provider IS NULL THEN EXISTS (
+               SELECT 1 FROM public.platform_credentials AS any_owner
+                WHERE any_owner.id = locked.credential_id
+           )
+           ELSE false
+       END AS exists_for_other_owner
+  FROM gh_meta AS m
+  LEFT JOIN locked ON true
+  LEFT JOIN LATERAL (
+      SELECT true AS found,
+             c.ssh_public_key,
+             c.ssh_fingerprint,
+             c.registry_binding::text AS registry_binding,
+             c.bound_binding::text AS bound_binding
+        FROM public.platform_credentials AS c
+       WHERE c.id = locked.credential_id
+         AND (c.user_id = $2::text OR c.organization_id = $3::text)
+  ) AS k ON true
+ ORDER BY locked.ordinal NULLS FIRST"#;
+
+#[derive(sqlx::FromRow)]
+struct LockedProfileCredentialRow {
+    gh_count: i32,
+    gh_id: Option<String>,
+    ordinal: Option<i32>,
+    credential_id: Option<String>,
+    #[sqlx(flatten)]
+    credential: LockedCredentialRow,
 }
 
 async fn lock_profile_credentials_strict(
@@ -109,23 +194,55 @@ async fn lock_profile_credentials_strict(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let mut credentials: BTreeMap<_, _> =
-        lock_credentials_in_order_strict(tx, &profile.owner, &ids)
-            .await?
-            .into_iter()
-            .collect();
-    let mut github_connection_id = None;
-    if profile.includes_github()
-        && let Some(id) = crate::store::active_github_connection(&mut **tx, &profile.owner)
+    let include_github = profile.includes_github() && matches!(profile.owner, Owner::User(_));
+    if ids.is_empty() && !include_github {
+        return Ok((BTreeMap::new(), None));
+    }
+    let (user_id, organization_id) = owner_columns(&profile.owner);
+    let rows: Vec<LockedProfileCredentialRow> =
+        sqlx::query_as(LOCK_PROFILE_CREDENTIALS_WITH_GITHUB)
+            .bind(ids.iter().map(|id| id.as_str()).collect::<Vec<_>>())
+            .bind(user_id)
+            .bind(organization_id)
+            .bind(include_github)
+            .fetch_all(&mut **tx)
             .await
-            .map_err(credential_error)?
-    {
-        if !credentials.contains_key(&id) {
-            let mut locked = lock_credentials_in_order_strict(tx, &profile.owner, &[&id]).await?;
-            let (locked_id, metadata) = locked.pop().ok_or(Error::NotFound)?;
-            credentials.insert(locked_id, metadata);
+            .map_err(database_error)?;
+    let Some(first) = rows.first() else {
+        return Err(Error::DatabaseUnavailable);
+    };
+    if first.gh_count > 1 {
+        return Err(Error::CorruptRecord);
+    }
+    let github_connection_id = match (include_github, first.gh_count, first.gh_id.as_deref()) {
+        (true, 1, Some(id)) => Some(CredentialId::parse(id).map_err(|_| Error::CorruptRecord)?),
+        (true, 0, None) | (false, _, _) => None,
+        _ => return Err(Error::CorruptRecord),
+    };
+    let mut expected_ids: BTreeSet<CredentialId> = ids.into_iter().cloned().collect();
+    if let Some(ref gh_id) = github_connection_id {
+        expected_ids.insert(gh_id.clone());
+    }
+    if expected_ids.is_empty() {
+        return Ok((BTreeMap::new(), None));
+    }
+    let expected: Vec<CredentialId> = expected_ids.into_iter().collect();
+    if rows.len() != expected.len() {
+        return Err(Error::DatabaseUnavailable);
+    }
+    let mut credentials = BTreeMap::new();
+    for (index, (row, expected_id)) in rows.into_iter().zip(expected).enumerate() {
+        if row.ordinal.and_then(|o| usize::try_from(o).ok()) != Some(index + 1) {
+            return Err(Error::DatabaseUnavailable);
         }
-        github_connection_id = Some(id);
+        if row.credential_id.as_deref() != Some(expected_id.as_str()) {
+            return Err(Error::DatabaseUnavailable);
+        }
+        if row.credential.exists_for_other_owner {
+            return Err(Error::NotFound);
+        }
+        let metadata = row.credential.metadata(&profile.owner, &expected_id)?;
+        credentials.insert(expected_id, metadata);
     }
     Ok((credentials, github_connection_id))
 }

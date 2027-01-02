@@ -43,7 +43,7 @@ use crate::worker::create::metal_inline_snapshot::{
     MetalInlineSnapshotRestoreContext, try_metal_v2_inline_snapshot_restore,
 };
 use crate::worker::create::{
-    CreateHandover, DirectCreateApiSnapshot, environment_rendering_intent,
+    CreateHandover, DirectCreateApiSnapshot, InlineCreateTiming, environment_rendering_intent,
     load_environment_template_config_for_runtime, pool_route,
     resolve_environment_template_config_in_memory,
 };
@@ -78,16 +78,25 @@ pub(crate) enum InlineWarmOutcome {
     Completed {
         environment: Option<Box<Environment>>,
         exec_target: Option<Box<crate::api::proxy::SandboxTarget>>,
+        timing: Option<InlineCreateTiming>,
     },
     /// Not a warm-pool candidate or no cached warm member available; caller
     /// triggers Temporal as usual.
     NotCandidate,
     /// Create finished inline, but the environment has setup work that
     /// Temporal's durable setup activity must run.
-    NeedsSetup,
+    NeedsSetup { timing: Option<InlineCreateTiming> },
     /// Inline attempt missed warm pool, timed out, or errored; caller triggers
     /// Temporal so it completes or recovers durably.
     FallbackToTemporal,
+}
+
+/// Compact hints passed from `create_environment_with_withheld_core` into
+/// `try_inline_warm_create` without widening the argument list.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct InlineCreateHints {
+    pub(crate) has_volumes: bool,
+    pub(crate) pre_inline_control_plane_ms: u64,
 }
 
 /// Prepared plain direct-warm context whose sandbox namespace placement has
@@ -550,7 +559,7 @@ pub(crate) async fn try_inline_warm_create(
     state: &ApiState,
     env: &Environment,
     runtime_profile: &str,
-    has_volumes: bool,
+    hints: InlineCreateHints,
     prefetch: Option<Box<InlineWarmPrefetch>>,
     org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
     pending_audit: Option<PendingCreatedAudit>,
@@ -562,7 +571,7 @@ pub(crate) async fn try_inline_warm_create(
         return try_inline_metal_create_boxed(
             wctx,
             env,
-            has_volumes,
+            hints,
             prefetch,
             org_mutation_lease,
             pending_audit,
@@ -582,7 +591,7 @@ pub(crate) async fn try_inline_warm_create(
 fn try_inline_metal_create_boxed<'a>(
     wctx: &'a WorkerContext,
     env: &'a Environment,
-    has_volumes: bool,
+    hints: InlineCreateHints,
     prefetch: Option<Box<InlineWarmPrefetch>>,
     org_mutation_lease: Option<&'a OrganizationMutationLeaseHandle>,
     pending_audit: Option<PendingCreatedAudit>,
@@ -590,7 +599,7 @@ fn try_inline_metal_create_boxed<'a>(
     Box::pin(try_inline_metal_create_inner(
         wctx,
         env,
-        has_volumes,
+        hints,
         prefetch,
         org_mutation_lease,
         pending_audit,
@@ -622,7 +631,7 @@ fn start_metal_inline_snapshot_restore<'a>(
 async fn try_inline_metal_create_inner(
     wctx: &WorkerContext,
     env: &Environment,
-    has_volumes: bool,
+    hints: InlineCreateHints,
     prefetch: Option<Box<InlineWarmPrefetch>>,
     org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
     pending_audit: Option<PendingCreatedAudit>,
@@ -727,11 +736,12 @@ async fn try_inline_metal_create_inner(
             prefetched_row,
             prefetched_template_config,
             prefetched_creator_git_identity,
-            has_volumes,
+            has_volumes: hints.has_volumes,
             precommitted_binding,
             org_mutation_lease,
             created_audit,
             accepted_at,
+            pre_inline_control_plane_ms: hints.pre_inline_control_plane_ms,
         };
         tokio::time::timeout(
             METAL_INLINE_CREATE_TIMEOUT,
@@ -971,6 +981,7 @@ async fn finalize_inline_create_outcome(
     let mut inline_claim_done_in_tx3 = false;
     let mut tx3_api_snapshot: Option<DirectCreateApiSnapshot> = None;
     let mut inline_exec_target: Option<Box<crate::api::proxy::SandboxTarget>> = None;
+    let mut inline_timing: Option<InlineCreateTiming> = None;
     let build_exec_target = |handover: &CreateHandover| {
         if env.isolation_tier == crate::sandbox::template::RUNTIME_PROFILE_CONFIDENTIAL {
             return None;
@@ -997,16 +1008,22 @@ async fn finalize_inline_create_outcome(
             inline_claim_done_in_tx3 = handover.inline_claim_marked_done();
             tx3_api_snapshot = handover.api_snapshot().cloned();
             inline_exec_target = build_exec_target(&handover);
+            inline_timing = handover.inline_timing();
             InlineWarmOutcome::Completed {
                 environment: None,
                 exec_target: None,
+                timing: inline_timing,
             }
         }
         Ok(Ok(Some(handover))) if handover.needs_durable_setup() => {
             inline_claim_done_in_tx3 = handover.inline_claim_marked_done();
-            InlineWarmOutcome::NeedsSetup
+            inline_timing = handover.inline_timing();
+            InlineWarmOutcome::NeedsSetup {
+                timing: inline_timing,
+            }
         }
         Ok(Ok(Some(handover))) => {
+            inline_timing = handover.inline_timing();
             let setup_payload = JobPayload {
                 action: "environment.setup".to_owned(),
                 ..create_payload
@@ -1022,12 +1039,16 @@ async fn finalize_inline_create_outcome(
                     InlineWarmOutcome::Completed {
                         environment: None,
                         exec_target: None,
+                        timing: inline_timing,
                     }
                 }
-                Ok(Ok(SetupAfterCreate::Deferred)) => InlineWarmOutcome::NeedsSetup,
+                Ok(Ok(SetupAfterCreate::Deferred)) => InlineWarmOutcome::NeedsSetup {
+                    timing: inline_timing,
+                },
                 Ok(Err(error)) if is_authority_lost(&error) => InlineWarmOutcome::Completed {
                     environment: None,
                     exec_target: None,
+                    timing: inline_timing,
                 },
                 Ok(Err(error)) => {
                     tracing::warn!(env = %env.id, error = %format!("{error:#}"), "inline warm setup failed; falling back to Temporal");
@@ -1043,6 +1064,7 @@ async fn finalize_inline_create_outcome(
         Ok(Err(error)) if is_authority_lost(&error) => InlineWarmOutcome::Completed {
             environment: None,
             exec_target: None,
+            timing: None,
         },
         Ok(Err(error)) => {
             tracing::debug!(env = %env.id, error = %format!("{error:#}"), "inline warm create fell back to Temporal");
@@ -1064,12 +1086,14 @@ async fn finalize_inline_create_outcome(
                 return InlineWarmOutcome::Completed {
                     environment: Some(Box::new(updated)),
                     exec_target: inline_exec_target,
+                    timing: inline_timing,
                 };
             }
             return match crate::api::create::load_api_environment(&wctx.pool, &env.id).await {
                 Ok(updated) => InlineWarmOutcome::Completed {
                     environment: updated.map(Box::new),
                     exec_target: inline_exec_target,
+                    timing: inline_timing,
                 },
                 Err(error) => {
                     tracing::warn!(
@@ -1080,6 +1104,7 @@ async fn finalize_inline_create_outcome(
                     InlineWarmOutcome::Completed {
                         environment: None,
                         exec_target: inline_exec_target,
+                        timing: inline_timing,
                     }
                 }
             };
@@ -1089,6 +1114,7 @@ async fn finalize_inline_create_outcome(
                 return InlineWarmOutcome::Completed {
                     environment: updated.map(Box::new),
                     exec_target: inline_exec_target,
+                    timing: inline_timing,
                 };
             }
             Err(error) => {
@@ -1107,6 +1133,7 @@ async fn finalize_inline_create_outcome(
                 return InlineWarmOutcome::Completed {
                     environment: None,
                     exec_target: inline_exec_target,
+                    timing: inline_timing,
                 };
             }
         }

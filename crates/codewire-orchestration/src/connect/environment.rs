@@ -204,6 +204,7 @@ impl proto::EnvironmentService for EnvironmentConnectService {
             request.to_owned_message(),
         )
         .await?;
+        let server_timing = executed.outcome.timings.server_timing_header();
         let response = create_and_exec::build_create_environment_response(
             &self.state,
             &ctx,
@@ -211,7 +212,14 @@ impl proto::EnvironmentService for EnvironmentConnectService {
             &executed.user.user_id,
             executed.outcome,
         )?;
-        connectrpc::Response::ok(response)
+        let mut rpc_response = connectrpc::Response::new(response);
+        if let Ok(value) = axum::http::HeaderValue::from_str(&server_timing) {
+            rpc_response.headers.append(
+                axum::http::header::HeaderName::from_static("server-timing"),
+                value,
+            );
+        }
+        Ok(rpc_response)
     }
 
     async fn create_and_exec(

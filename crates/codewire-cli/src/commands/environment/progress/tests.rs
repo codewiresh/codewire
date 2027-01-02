@@ -2646,11 +2646,12 @@ fn unclosed_create_claim_is_not_dropped_and_finalizing_accounts_for_wall_clock()
     view.finalize_wall_clock(t_done).unwrap();
     view.finish().unwrap();
 
-    // 435ms + 569ms + 359ms + 375ms = 1,738ms total wall-clock time.
+    // 435ms RPC wait is shown honestly as Scheduling VM (not Creating VM),
+    // followed by 569ms + 359ms + 375ms = 1,738ms total wall-clock time.
     assert_eq!(
         permanent_lines(&output(view)),
         vec![
-            "  ✓ Creating VM  435ms",
+            "  ✓ Scheduling VM  435ms",
             "  ✓ Connecting to VM  569ms",
             "  ✓ Configuring workspace  359ms",
             "  ✓ Finalizing  375ms",
@@ -2659,7 +2660,7 @@ fn unclosed_create_claim_is_not_dropped_and_finalizing_accounts_for_wall_clock()
 }
 
 #[test]
-fn request_elapsed_is_folded_into_completed_create_claim_and_omits_tiny_finalizing() {
+fn request_elapsed_is_shown_as_scheduling_separately_from_create_claim() {
     let began = Instant::now();
     let mut view = plain_view(began);
     view.progress = view
@@ -2700,13 +2701,155 @@ fn request_elapsed_is_folded_into_completed_create_claim_and_omits_tiny_finalizi
     let rendered = output(view);
     // Piped plain output has no ANSI escape sequences.
     assert!(!rendered.contains('\x1b'));
-    // 120ms RPC + 80ms server claim = 200ms Creating VM; 20ms remaining is
-    // below FINALIZE_MIN_DURATION (50ms), so no noisy Finalizing row is added.
+    // 120ms RPC is reported as Scheduling VM, 80ms server claim as Creating VM;
+    // 20ms remaining is below FINALIZE_MIN_DURATION (50ms), so no noisy Finalizing row is added.
     assert_eq!(
         rendered,
-        "  ✓ Creating VM  200ms\n\
+        "  ✓ Scheduling VM  120ms\n\
+         \x20 ✓ Creating VM  80ms\n\
          \x20 ✓ Connecting to VM  500ms\n"
     );
+}
+
+#[test]
+fn create_claim_metadata_separates_control_plane_from_vm_create_without_rpc_wait() {
+    let began = Instant::now();
+    let mut view = plain_view(began);
+
+    let t_claim = began + Duration::from_millis(530);
+    let t_ready = began + Duration::from_millis(560);
+    let t_done = began + Duration::from_millis(580);
+
+    view.apply(
+        &row(
+            "1",
+            "create_claim",
+            "completed",
+            "",
+            "2026-09-29T10:00:00.530Z",
+            Some(json!({
+                "duration_ms": 387,
+                "vm_create_ms": 387,
+                "scheduling_ms": 15,
+                "control_plane_ms": 143,
+                "claim_total_ms": 402
+            })),
+        ),
+        t_claim,
+    )
+    .unwrap();
+    view.apply(
+        &row(
+            "2",
+            "access_ready",
+            "completed",
+            "",
+            "2026-09-29T10:00:00.560Z",
+            Some(json!({ "duration_ms": 30 })),
+        ),
+        t_ready,
+    )
+    .unwrap();
+    view.apply(&complete_row("3"), t_done).unwrap();
+    view.finalize_wall_clock(t_done).unwrap();
+
+    let rendered = output(view);
+    assert!(!rendered.contains('\x1b'));
+    assert_eq!(
+        rendered,
+        "  ✓ Scheduling VM  143ms\n\
+         \x20 ✓ Creating VM  387ms\n\
+         \x20 ✓ Connecting to VM  30ms\n"
+    );
+}
+
+#[test]
+fn server_timing_header_parses_and_renders_inline_create_phases_across_modes() {
+    let parsed = parse_server_timing_header(
+        "control-plane;dur=112, vm-create;dur=387.4, connect;dur=14, total;dur=513",
+    )
+    .expect("parsed server timing");
+    assert_eq!(
+        parsed,
+        CreateServerTiming {
+            control_plane_ms: Some(112),
+            vm_create_ms: Some(387),
+            connect_ms: Some(14),
+            total_ms: Some(513),
+        }
+    );
+    assert_eq!(parse_server_timing_header("unrelated;dur=42"), None);
+    assert_eq!(parse_server_timing_header("vm-create;dur=-5"), None);
+    assert_eq!(
+        parse_server_timing_header("VM-CREATE;DUR=\"387.6\""),
+        Some(CreateServerTiming {
+            control_plane_ms: None,
+            vm_create_ms: Some(388),
+            connect_ms: None,
+            total_ms: None,
+        })
+    );
+
+    // Piped plain text: includes client network overhead (580 - 513 = 67ms) in
+    // Scheduling VM (112 + 67 = 179ms) while keeping Creating VM at true 387ms.
+    let plain_out = CapturedOutput::default();
+    render_inline_create_timing(
+        plain_out.clone(),
+        &caps(TerminalFacts::default(), &[]),
+        parsed,
+        Duration::from_millis(580),
+    )
+    .unwrap();
+    let plain_text = plain_out.text();
+    assert!(!plain_text.contains('\x1b'));
+    assert_eq!(
+        plain_text,
+        "  ✓ Scheduling VM  179ms\n\
+         \x20 ✓ Creating VM  387ms\n\
+         \x20 ✓ Connecting to VM  14ms\n"
+    );
+
+    // TERM=dumb uses ASCII glyphs with zero ANSI escapes.
+    let dumb_out = CapturedOutput::default();
+    render_inline_create_timing(
+        dumb_out.clone(),
+        &caps(TerminalFacts::default(), &[("TERM", "dumb")]),
+        CreateServerTiming {
+            control_plane_ms: Some(90),
+            vm_create_ms: Some(387),
+            connect_ms: Some(0),
+            total_ms: Some(477),
+        },
+        Duration::from_millis(477),
+    )
+    .unwrap();
+    let dumb_text = dumb_out.text();
+    assert!(!dumb_text.contains('\x1b'));
+    assert_eq!(
+        dumb_text,
+        "  + Scheduling VM  90ms\n\
+         \x20 + Creating VM  387ms\n"
+    );
+
+    // Machine/JSON mode writes nothing.
+    let json_out = CapturedOutput::default();
+    let json_caps = Capabilities::detect(
+        OutputMode::Machine,
+        &TerminalFacts {
+            stdout_tty: true,
+            stderr_tty: true,
+            ..Default::default()
+        },
+        &MapEnv::default(),
+    );
+    render_inline_create_timing(
+        json_out.clone(),
+        &json_caps,
+        parsed,
+        Duration::from_millis(580),
+    )
+    .unwrap();
+    assert!(json_out.text().is_empty());
 }
 
 #[test]
@@ -2794,7 +2937,7 @@ fn out_of_order_create_claim_completed_after_access_ready_never_prints_below() {
     assert_eq!(
         out.text(),
         "  ◐ Creating VM\n\
-         \x20 ✓ Creating VM  120ms\n\
+         \x20 ✓ Scheduling VM  120ms\n\
          \x20 ✓ Connecting to VM  280ms\n"
     );
 }

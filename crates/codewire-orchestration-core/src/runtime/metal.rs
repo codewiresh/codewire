@@ -987,6 +987,7 @@ impl RuntimeClaims for MetalDriver {
                 defaults_generation: existing.defaults_generation,
                 daemon_ready: existing.daemon_ready,
                 node_name: Some(existing.node_name),
+                claim_timing: None,
             });
         }
 
@@ -1206,37 +1207,47 @@ impl RuntimeClaims for MetalDriver {
                 None => self.create_vm_with_failover(&req).await?,
             }
         };
-        let (node_name, record, inline_binding_skipped_for_capability) = match attempt {
-            scheduler::CreateVmAttemptOutcome::Created {
-                node_name,
-                record,
-                inline_binding_skipped_for_capability,
-            } => (node_name, *record, inline_binding_skipped_for_capability),
-            scheduler::CreateVmAttemptOutcome::Conflict => {
-                if let Some((_, existing)) = self.find_vm(&vm_id).await? {
-                    return Ok(ClaimCreated {
-                        claim: ClaimRef {
-                            placement: placement.clone(),
-                            environment_id: claim.environment_id.clone(),
-                            organization_id: claim.org_id.clone(),
-                            operation_generation: existing.operation_generation,
-                            name: existing.vm_id,
-                            uid: existing.claim_uid,
-                        },
-                        resource_version: None,
-                        freshly_created: false,
-                        member_ip: (!existing.virtual_ip.is_unspecified())
-                            .then(|| existing.virtual_ip.to_string()),
-                        inline_bound: existing.inline_bound,
-                        host_public_key_openssh: existing.host_public_key_openssh,
-                        defaults_generation: existing.defaults_generation,
-                        daemon_ready: existing.daemon_ready,
-                        node_name: Some(existing.node_name),
-                    });
+        let (node_name, record, inline_binding_skipped_for_capability, scheduling_ms, vm_create_ms) =
+            match attempt {
+                scheduler::CreateVmAttemptOutcome::Created {
+                    node_name,
+                    record,
+                    inline_binding_skipped_for_capability,
+                    scheduling_ms,
+                    vm_create_ms,
+                } => (
+                    node_name,
+                    *record,
+                    inline_binding_skipped_for_capability,
+                    scheduling_ms,
+                    vm_create_ms,
+                ),
+                scheduler::CreateVmAttemptOutcome::Conflict => {
+                    if let Some((_, existing)) = self.find_vm(&vm_id).await? {
+                        return Ok(ClaimCreated {
+                            claim: ClaimRef {
+                                placement: placement.clone(),
+                                environment_id: claim.environment_id.clone(),
+                                organization_id: claim.org_id.clone(),
+                                operation_generation: existing.operation_generation,
+                                name: existing.vm_id,
+                                uid: existing.claim_uid,
+                            },
+                            resource_version: None,
+                            freshly_created: false,
+                            member_ip: (!existing.virtual_ip.is_unspecified())
+                                .then(|| existing.virtual_ip.to_string()),
+                            inline_bound: existing.inline_bound,
+                            host_public_key_openssh: existing.host_public_key_openssh,
+                            defaults_generation: existing.defaults_generation,
+                            daemon_ready: existing.daemon_ready,
+                            node_name: Some(existing.node_name),
+                            claim_timing: None,
+                        });
+                    }
+                    bail!("metal VM {vm_id} returned 409 Conflict but was not found on any worker");
                 }
-                bail!("metal VM {vm_id} returned 409 Conflict but was not found on any worker");
-            }
-        };
+            };
 
         if req.inline_binding.is_some() && !record.inline_bound {
             let reason = if inline_binding_skipped_for_capability {
@@ -1256,6 +1267,7 @@ impl RuntimeClaims for MetalDriver {
             );
         }
 
+        let overlay_started = std::time::Instant::now();
         self.vm_credentials
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1280,6 +1292,23 @@ impl RuntimeClaims for MetalDriver {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&record.vm_id);
+        let overlay_ms = u64::try_from(overlay_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let claim_timing = super::ClaimTiming {
+            scheduling_ms,
+            vm_create_ms,
+            overlay_ms,
+        };
+        tracing::debug!(
+            environment_id = %record.environment_id,
+            vm_id = %record.vm_id,
+            node_name = %record.node_name,
+            scheduling_ms,
+            vm_create_ms,
+            overlay_ms,
+            inline_bound = record.inline_bound,
+            daemon_ready = record.daemon_ready,
+            "metal claim_with_details completed"
+        );
         Ok(ClaimCreated {
             claim: ClaimRef {
                 placement: placement.clone(),
@@ -1297,6 +1326,7 @@ impl RuntimeClaims for MetalDriver {
             defaults_generation: record.defaults_generation,
             daemon_ready: record.daemon_ready,
             node_name: Some(record.node_name),
+            claim_timing: Some(claim_timing),
         })
     }
 }
