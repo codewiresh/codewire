@@ -381,9 +381,12 @@ pub(super) async fn attachment_environment_targets(
     if globals.placement != Some(EnvironmentPlacement::Local) {
         match resolve_platform(globals, paths, env) {
             Ok(platform) => {
-                let orgs = organization_client(&platform)?.list_orgs().await?;
+                let shared_client = codewire_client(&platform)?;
+                let orgs = OrganizationClient::from_client(&platform, shared_client.clone())
+                    .list_orgs()
+                    .await?;
                 let org_id = current_org_id(&platform, &orgs)?;
-                let environments = codewire_client(&platform)?
+                let environments = shared_client
                     .list_environments(codewire_client::ListEnvironmentsRequest {
                         org_id,
                         ..Default::default()

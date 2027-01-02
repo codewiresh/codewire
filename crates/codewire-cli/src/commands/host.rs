@@ -329,11 +329,15 @@ pub(crate) async fn resolve_host_reference(
     if placement.is_none() {
         let paths = ResolvePaths::from_env(&OsEnv)?;
         if let Ok(platform) = resolve_platform(globals, &paths, &OsEnv) {
-            let orgs = organization_client(&platform)?.list_orgs().await.context(
-                "check host/platform name ambiguity; use --local or exact host ID while offline",
-            )?;
+            let shared_client = codewire_client(&platform)?;
+            let orgs = OrganizationClient::from_client(&platform, shared_client.clone())
+                .list_orgs()
+                .await
+                .context(
+                    "check host/platform name ambiguity; use --local or exact host ID while offline",
+                )?;
             let org_id = current_org_id(&platform, &orgs)?;
-            let environments = EnvironmentClient::new(&platform)?
+            let environments = EnvironmentClient::from_client(shared_client)
                 .list_environments(&org_id, false)
                 .await?;
             if find_environment_match(&environments, requested)?.is_some() {

@@ -46,11 +46,15 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
     let mut stdin_touched = false;
     if let Some(direct) = try_direct_cloud_exec_target(globals, args.environment.as_deref()).await?
     {
+        let mut direct_client: Option<codewire_client::CodewireClient> = None;
         if direct::enabled(&args) {
             direct_stream_attempted = true;
-            let client = codewire_client(&direct.platform)?;
+            let client = match direct_client.as_ref() {
+                Some(client) => client,
+                None => direct_client.insert(codewire_client(&direct.platform)?),
+            };
             match direct::try_stream_exec(
-                &client,
+                client,
                 &direct.org_id,
                 &direct.environment_id,
                 &args,
@@ -68,9 +72,12 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
             let mut try_tailnet_fast_path = true;
             if direct::enabled_run(&direct.platform.server_url) {
                 direct_stream_attempted = true;
-                let client = codewire_client(&direct.platform)?;
+                let client = match direct_client.as_ref() {
+                    Some(client) => client,
+                    None => direct_client.insert(codewire_client(&direct.platform)?),
+                };
                 match direct::try_run_exec(
-                    &client,
+                    client,
                     &direct.org_id,
                     &direct.environment_id,
                     &args,
@@ -115,10 +122,13 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
                 }
                 if stdin_touched || !mux_attempted() {
                     direct_inproc_attempted = true;
-                    let client = codewire_client(&direct.platform)?;
+                    let client = match direct_client.as_ref() {
+                        Some(client) => client,
+                        None => direct_client.insert(codewire_client(&direct.platform)?),
+                    };
                     let connect_fut = async {
                         codewire_client::tailnet_session::EnvironmentTailnet::connect_exec(
-                            &client,
+                            client,
                             &direct.org_id,
                             &direct.environment_id,
                         )
@@ -129,12 +139,8 @@ pub(crate) async fn handle_exec_command(globals: &Globals, args: ExecArgs) -> an
                         match args.workdir {
                             Some(_) => String::new(),
                             None => {
-                                declared_working_dir(
-                                    &client,
-                                    &direct.org_id,
-                                    &direct.environment_id,
-                                )
-                                .await
+                                declared_working_dir(client, &direct.org_id, &direct.environment_id)
+                                    .await
                             }
                         }
                     };

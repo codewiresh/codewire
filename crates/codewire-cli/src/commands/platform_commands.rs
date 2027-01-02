@@ -862,8 +862,8 @@ pub(crate) async fn handle_doctor_tailnet_command(
     let paths = ResolvePaths::from_env(&env)?;
     let platform = resolve_platform(globals, &paths, &env)?;
     let client = codewire_client(&platform)?;
-    let environment_client = EnvironmentClient::new(&platform)?;
-    let orgs = organization_client(&platform)?
+    let environment_client = EnvironmentClient::from_client(client.clone());
+    let orgs = OrganizationClient::from_client(&platform, client.clone())
         .list_orgs()
         .await
         .context("list orgs")?;

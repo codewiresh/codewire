@@ -332,17 +332,18 @@ async fn lookup_cloud(
     ) {
         return Ok(Lookup::Unavailable(mismatch));
     }
+    let shared_client = codewire_client(&platform)?;
     let organization_id = match selected.organization_id.as_deref().and_then(trimmed_str) {
         Some(organization_id) => organization_id.to_owned(),
         None => {
-            let orgs = organization_client(&platform)?
+            let orgs = OrganizationClient::from_client(&platform, shared_client.clone())
                 .list_orgs()
                 .await
                 .context("list orgs")?;
             current_org_id(&platform, &orgs)?
         }
     };
-    let environments = EnvironmentClient::new(&platform)?
+    let environments = EnvironmentClient::from_client(shared_client)
         .list_environments(&organization_id, false)
         .await
         .context("list environments")?;

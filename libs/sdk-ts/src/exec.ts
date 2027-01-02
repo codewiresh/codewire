@@ -17,6 +17,9 @@ export const UNARY_EXEC_MAX_TIMEOUT_SECONDS = 60;
  */
 export const SERVER_TIMEOUT_BUFFER_MS = 5_000;
 
+/** Default server-side Exec timeout (600s) when the caller omits timeout. */
+export const DEFAULT_EXEC_TIMEOUT_MS = 600_000;
+
 const textDecoder = new TextDecoder();
 
 export function shouldStreamExec(timeoutSeconds: number | undefined): boolean {
@@ -145,7 +148,7 @@ export async function execEnvironment(
     const callOptions =
       request.timeout !== undefined && request.timeout > 0
         ? { timeoutMs: Math.ceil(request.timeout * 1000) + SERVER_TIMEOUT_BUFFER_MS }
-        : undefined;
+        : { timeoutMs: DEFAULT_EXEC_TIMEOUT_MS + SERVER_TIMEOUT_BUFFER_MS };
     return fromProtoExecResult(
       await client.exec(
         toProtoExecRequest(orgId, environmentId, request),

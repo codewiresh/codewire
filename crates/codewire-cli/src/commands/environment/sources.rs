@@ -223,7 +223,7 @@ fn replacement_sources(
 /// Resolves the requested names to canonical references, and returns those
 /// names for display.
 async fn resolve_platform_sources(
-    platform: &config::ResolvedPlatformConfig,
+    _platform: &config::ResolvedPlatformConfig,
     client: &EnvironmentClient,
     org_id: &str,
     selection: &mut EnvironmentSourceSelection,
@@ -238,7 +238,7 @@ async fn resolve_platform_sources(
     };
     spec.ensure_platform_compatible()?;
     if resolve_project && !selection.secrets.project.is_empty() {
-        let secret_client = SecretClient::new(platform)?;
+        let secret_client = SecretClient::from_client(client.codewire().clone());
         let project =
             load_secret_project_by_name(&secret_client, org_id, &selection.secrets.project).await?;
         anyhow::ensure!(

@@ -259,9 +259,12 @@ pub(super) async fn secret_project_choices(
     }
     let paths = ResolvePaths::from_env(&OsEnv)?;
     let platform = resolve_platform(globals, &paths, &OsEnv)?;
-    let orgs = organization_client(&platform)?.list_orgs().await?;
+    let shared_client = codewire_client(&platform)?;
+    let orgs = OrganizationClient::from_client(&platform, shared_client.clone())
+        .list_orgs()
+        .await?;
     let org = resolve_org_id(&platform, &orgs, globals.org.as_deref())?;
-    let client = SecretClient::new(&platform)?;
+    let client = SecretClient::from_client(shared_client);
     Ok(client
         .list_secret_projects(&org)
         .await?

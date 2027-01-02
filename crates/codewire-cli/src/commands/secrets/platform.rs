@@ -10,8 +10,9 @@ pub(crate) async fn handle_platform_secrets_command(
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
     let platform = resolve_platform(globals, &paths, &env)?;
-    let client = SecretClient::new(&platform)?;
-    let organizations = organization_client(&platform)?;
+    let shared_client = codewire_client(&platform)?;
+    let client = SecretClient::from_client(shared_client.clone());
+    let organizations = OrganizationClient::from_client(&platform, shared_client);
 
     match command {
         SecretOperation::User(command) => {

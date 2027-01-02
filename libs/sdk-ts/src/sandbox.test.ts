@@ -1049,6 +1049,11 @@ export async function runSandboxTests(): Promise<void> {
     assert.deepEqual(execCalls[execCalls.length - 1].command, ["uname", "-a"]);
     assert.equal(execCalls[execCalls.length - 1].workingDir, "/tmp");
     assert.equal(execCalls[execCalls.length - 1].user, "root");
+    assert.equal(execCalls[execCalls.length - 1].connectTimeoutMs, "17000");
+
+    // Fallback with omitted commandTimeout still uses 600s + 5s transport budget.
+    await cw.sandboxes.createAndExec(["uname"], { image: "alpine" });
+    assert.equal(execCalls[execCalls.length - 1].connectTimeoutMs, "605000");
 
     // Confidential refusal (FailedPrecondition) fails closed without falling back.
     createAndExecMode = "ok";

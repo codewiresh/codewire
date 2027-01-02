@@ -904,6 +904,11 @@ class SandboxTestCase(unittest.TestCase):
         self.assertEqual(list(last_exec.command), ["uname", "-a"])
         self.assertEqual(last_exec.working_dir, "/tmp")
         self.assertEqual(last_exec.user, "root")
+        self.assertEqual(self.harness.exec_timeout_headers[-1], "17000")
+
+        # Fallback with omitted command_timeout still uses 600s + 5s transport budget.
+        self.cw.sandboxes.create_and_exec(["uname"], image="alpine")
+        self.assertEqual(self.harness.exec_timeout_headers[-1], "605000")
 
         # Confidential refusal fails closed without falling back.
         self.harness.create_and_exec_mode = "ok"

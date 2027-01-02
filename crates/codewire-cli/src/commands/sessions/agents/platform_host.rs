@@ -1268,9 +1268,12 @@ pub(crate) async fn handle_metadata(
     };
     let paths = ResolvePaths::from_env(&OsEnv)?;
     let selected = resolve_platform(globals, &paths, &OsEnv)?;
-    let organizations = organization_client(&selected)?.list_orgs().await?;
+    let client = codewire_client(&selected)?;
+    let organizations = OrganizationClient::from_client(&selected, client.clone())
+        .list_orgs()
+        .await?;
     let org = current_org_id(&selected, &organizations)?;
-    let environment_client = EnvironmentClient::new(&selected)?;
+    let environment_client = EnvironmentClient::from_client(client.clone());
     let env = if let Ok(id) = uuid::Uuid::parse_str(reference) {
         anyhow::ensure!(
             !id.is_nil() && id.to_string() == *reference,
@@ -1280,7 +1283,6 @@ pub(crate) async fn handle_metadata(
     } else {
         resolve_environment_id(&environment_client, &org, reference).await?
     };
-    let client = codewire_client(&selected)?;
     match command {
         EnvAgentCommand::Info(args) => {
             let response = client

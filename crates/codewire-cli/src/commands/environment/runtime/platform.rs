@@ -114,13 +114,13 @@ pub(super) async fn handle(globals: &Globals, command: EnvRuntimeCommand) -> any
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
     let platform = resolve_platform(globals, &paths, &env)?;
-    let orgs = organization_client(&platform)?
+    let client = codewire_client(&platform)?;
+    let orgs = OrganizationClient::from_client(&platform, client.clone())
         .list_orgs()
         .await
         .context("list orgs")?;
     let org_id = current_org_id(&platform, &orgs)?;
-    let client = codewire_client(&platform)?;
-    let environment_client = EnvironmentClient::new(&platform)?;
+    let environment_client = EnvironmentClient::from_client(client.clone());
     let reference = match &command {
         EnvRuntimeCommand::Info(a) => &a.environment,
         EnvRuntimeCommand::Update(a) => &a.environment,

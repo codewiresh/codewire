@@ -1457,17 +1457,18 @@ func TestSandboxWaitBoundsStalledRPCAndGuardsCursor(t *testing.T) {
 
 func TestSandboxCreateAndExecAndHTTP2Reuse(t *testing.T) {
 	var (
-		mu             sync.Mutex
-		mode           = "ok"
-		caeCalls         int
-		lastCAEReq       *codewirev1.CreateAndExecRequest
-		lastCAETimeoutMs string
-		createCalls    int
-		lastCreateReq  *codewirev1.CreateEnvironmentRequest
-		execCalls      int
-		lastExecReq    *codewirev1.ExecRequest
-		seenProtos     []int
-		seenRemoteAddr []string
+		mu                sync.Mutex
+		mode              = "ok"
+		caeCalls          int
+		lastCAEReq        *codewirev1.CreateAndExecRequest
+		lastCAETimeoutMs  string
+		createCalls       int
+		lastCreateReq     *codewirev1.CreateEnvironmentRequest
+		execCalls         int
+		lastExecReq       *codewirev1.ExecRequest
+		lastExecTimeoutMs string
+		seenProtos        []int
+		seenRemoteAddr    []string
 	)
 
 	mux := http.NewServeMux()
@@ -1522,6 +1523,7 @@ func TestSandboxCreateAndExecAndHTTP2Reuse(t *testing.T) {
 			mu.Lock()
 			execCalls++
 			lastExecReq = req.Msg
+			lastExecTimeoutMs = req.Header().Get("Connect-Timeout-Ms")
 			mu.Unlock()
 			return connect.NewResponse(&codewirev1.ExecResponse{
 				ExitCode: 0,
@@ -1661,6 +1663,15 @@ func TestSandboxCreateAndExecAndHTTP2Reuse(t *testing.T) {
 	if createCalls != 1 || execCalls != 1 || lastCreateReq.GetName() != "fallback-sb" || lastExecReq.GetUser() != "root" {
 		t.Fatalf("unexpected fallback RPC counts/args: create=%d exec=%d", createCalls, execCalls)
 	}
+	assertTimeoutMsInRange("fallback 12s cmd", lastExecTimeoutMs, 14_000, 17_000)
+
+	// Fallback with omitted command timeout budgets 600s + 5s (not truncated by WithTimeout(30s)).
+	if _, _, err := client.Sandboxes.CreateAndExecArgs(ctx, codewire.SandboxCreateOptions{
+		Image: "alpine",
+	}, []string{"uname"}, nil); err != nil {
+		t.Fatalf("CreateAndExec fallback default timeout: %v", err)
+	}
+	assertTimeoutMsInRange("fallback default cmd", lastExecTimeoutMs, 600_000, 605_000)
 
 	// Confidential refusal (FailedPrecondition) fails closed without falling back.
 	mu.Lock()

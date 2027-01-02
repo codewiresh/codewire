@@ -7,8 +7,10 @@ transport-flip work items supply generated request and response conversion.
 
 from __future__ import annotations
 
+import atexit
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+import threading
 from typing import Any, TypeVar
 
 from connectrpc.client import ConnectClientSync
@@ -21,6 +23,49 @@ _UNSET = object()
 
 _DEFAULT_POOL_IDLE_TIMEOUT_SECONDS = 60.0
 _DEFAULT_TCP_KEEPALIVE_INTERVAL_SECONDS = 30.0
+
+_SHARED_TRANSPORTS_LOCK = threading.Lock()
+_SHARED_TRANSPORTS: dict[bool, pyqwest.SyncHTTPTransport] = {}
+_SHARED_CLIENTS: dict[bool, pyqwest.SyncClient] = {}
+
+
+def _shared_http_client(https: bool) -> pyqwest.SyncClient:
+    """Return a process-wide persistent pyqwest SyncClient (HTTP/2 for HTTPS).
+
+    Sharing the connection pool across Codewire/Sandbox instances eliminates
+    fresh TCP+TLS handshakes on short-lived helper calls (such as repeated
+    ``Sandbox.create_and_exec`` calls) without caching any credentials; every
+    RPC still supplies its own Authorization header per call.
+    """
+    with _SHARED_TRANSPORTS_LOCK:
+        client = _SHARED_CLIENTS.get(https)
+        if client is not None:
+            return client
+        http_version = pyqwest.HTTPVersion.HTTP2 if https else None
+        transport = pyqwest.SyncHTTPTransport(
+            http_version=http_version,
+            pool_idle_timeout=_DEFAULT_POOL_IDLE_TIMEOUT_SECONDS,
+            tcp_keepalive_interval=_DEFAULT_TCP_KEEPALIVE_INTERVAL_SECONDS,
+        )
+        client = pyqwest.SyncClient(transport)
+        _SHARED_TRANSPORTS[https] = transport
+        _SHARED_CLIENTS[https] = client
+        return client
+
+
+def _close_shared_transports() -> None:
+    with _SHARED_TRANSPORTS_LOCK:
+        transports = list(_SHARED_TRANSPORTS.values())
+        _SHARED_TRANSPORTS.clear()
+        _SHARED_CLIENTS.clear()
+    for transport in transports:
+        try:
+            transport.close()
+        except Exception:
+            pass
+
+
+atexit.register(_close_shared_transports)
 
 
 class _HttpxResponse:
@@ -126,23 +171,16 @@ class ConnectTransport:
             self._http_client: Any = _HttpxClient(http_client)
         else:
             # Share one persistent HTTP/2 connection pool across every generated
-            # Connect client created from this transport. HTTPS endpoints force
-            # HTTP/2 over TLS ALPN; cleartext http:// keeps auto-negotiation so
-            # local HTTP/1.1 servers keep working.
-            http_version = (
-                pyqwest.HTTPVersion.HTTP2
-                if self._address.lower().startswith("https://")
-                else None
+            # Connect client and across Codewire/Sandbox instances in this
+            # process. HTTPS endpoints force HTTP/2 over TLS ALPN; cleartext
+            # http:// keeps auto-negotiation so local HTTP/1.1 servers keep
+            # working.
+            self._http_client = _shared_http_client(
+                self._address.lower().startswith("https://")
             )
-            self._owned_transport = pyqwest.SyncHTTPTransport(
-                http_version=http_version,
-                pool_idle_timeout=_DEFAULT_POOL_IDLE_TIMEOUT_SECONDS,
-                tcp_keepalive_interval=_DEFAULT_TCP_KEEPALIVE_INTERVAL_SECONDS,
-            )
-            self._http_client = pyqwest.SyncClient(self._owned_transport)
 
     def close(self) -> None:
-        """Close the SDK-owned HTTP/2 connection pool without touching a caller-owned client."""
+        """Close any per-transport pool without closing shared or caller-owned clients."""
         if self._owned_transport is not None:
             transport = self._owned_transport
             self._owned_transport = None

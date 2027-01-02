@@ -236,8 +236,8 @@ pub(crate) async fn handle_whoami_command(
         return Ok(());
     }
     let platform = resolve_platform(globals, &paths, &env)?;
-    let user =
-        current_platform_user(&codewire_client(&platform)?, &platform.oauth_client()?).await?;
+    let shared_client = codewire_client(&platform)?;
+    let user = current_platform_user(&shared_client, &platform.oauth_client()?).await?;
     let api_key_prefix = api_key_display_prefix(&platform.session_token);
     let resolved_org = if api_key_prefix.is_some()
         && platform
@@ -246,14 +246,11 @@ pub(crate) async fn handle_whoami_command(
             .and_then(trimmed_str)
             .is_none()
     {
-        match organization_client(&platform) {
-            Ok(org_client) => org_client
-                .list_orgs()
-                .await
-                .ok()
-                .and_then(|orgs| single_org_display(&orgs)),
-            Err(_) => None,
-        }
+        OrganizationClient::from_client(&platform, shared_client)
+            .list_orgs()
+            .await
+            .ok()
+            .and_then(|orgs| single_org_display(&orgs))
     } else {
         None
     };
@@ -348,7 +345,8 @@ pub(crate) async fn resolve_platform_context(
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
     let platform = resolve_platform(globals, &paths, &env)?;
-    let organization_client = organization_client(&platform)?;
+    let shared_client = codewire_client(&platform)?;
+    let organization_client = OrganizationClient::from_client(&platform, shared_client.clone());
     let org_id = if let Some(socket) = platform.sandbox_api_socket.as_deref() {
         match platform
             .default_org
@@ -370,7 +368,7 @@ pub(crate) async fn resolve_platform_context(
     Ok((
         org_id,
         organization_client,
-        EnvironmentClient::new(&platform)?,
+        EnvironmentClient::from_client(shared_client),
     ))
 }
 
@@ -415,8 +413,9 @@ async fn resolve_ssh_host_for_client(
         let env = OsEnv;
         let paths = ResolvePaths::from_env(&env)?;
         let platform = resolve_platform(globals, &paths, &env)?;
-        let environment_client = EnvironmentClient::new(&platform)?;
-        let orgs = organization_client(&platform)?
+        let shared_client = codewire_client(&platform)?;
+        let environment_client = EnvironmentClient::from_client(shared_client.clone());
+        let orgs = OrganizationClient::from_client(&platform, shared_client)
             .list_orgs()
             .await
             .context("list orgs")?;
@@ -536,8 +535,8 @@ pub(crate) async fn handle_shell_stdio(
     let paths = ResolvePaths::from_env(&env)?;
     let platform = resolve_platform(globals, &paths, &env)?;
     let client = codewire_client(&platform)?;
-    let environment_client = EnvironmentClient::new(&platform)?;
-    let orgs = organization_client(&platform)?
+    let environment_client = EnvironmentClient::from_client(client.clone());
+    let orgs = OrganizationClient::from_client(&platform, client.clone())
         .list_orgs()
         .await
         .context("list organizations")?;
@@ -670,17 +669,20 @@ pub(crate) async fn explain_not_running(
         let env = OsEnv;
         let paths = ResolvePaths::from_env(&env)?;
         let platform = resolve_platform(globals, &paths, &env)?;
-        let orgs = organization_client(&platform)?.list_orgs().await?;
+        let client = codewire_client(&platform)?;
+        let orgs = OrganizationClient::from_client(&platform, client.clone())
+            .list_orgs()
+            .await?;
         let org_id = resolve_org_id(&platform, &orgs, globals.org.as_deref())?;
         let alias = environment.and_then(SshAlias::parse);
         let environment_id = resolve_alias_or_selected(
-            &EnvironmentClient::new(&platform)?,
+            &EnvironmentClient::from_client(client.clone()),
             &org_id,
             &paths.mesh_data_dir,
             alias,
         )
         .await?;
-        anyhow::Ok((codewire_client(&platform)?, org_id, environment_id))
+        anyhow::Ok((client, org_id, environment_id))
     }
     .await;
     match found {

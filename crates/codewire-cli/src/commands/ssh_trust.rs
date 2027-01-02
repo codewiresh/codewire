@@ -75,8 +75,9 @@ async fn cloud_known_hosts_line(
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
     let platform = resolve_platform(globals, &paths, &env)?;
-    let environment_client = EnvironmentClient::new(&platform)?;
-    let orgs = organization_client(&platform)?
+    let shared_client = codewire_client(&platform)?;
+    let environment_client = EnvironmentClient::from_client(shared_client.clone());
+    let orgs = OrganizationClient::from_client(&platform, shared_client)
         .list_orgs()
         .await
         .context("list organizations")?;

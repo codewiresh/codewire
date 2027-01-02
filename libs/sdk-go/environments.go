@@ -141,6 +141,15 @@ func (s *EnvironmentService) createAndExecClient() codewirev1connect.Environment
 	return codewirev1connect.NewEnvironmentServiceClient(&httpCopy, s.client.baseURL, connect.WithInterceptors(s.client.auth))
 }
 
+func (s *EnvironmentService) createAndExecFallbackExecClient() codewirev1connect.ExecServiceClient {
+	if s.client.httpClient == nil || s.client.httpClient.Timeout == 0 {
+		return s.client.exec
+	}
+	httpCopy := *s.client.httpClient
+	httpCopy.Timeout = 0
+	return codewirev1connect.NewExecServiceClient(&httpCopy, s.client.baseURL, connect.WithInterceptors(s.client.auth))
+}
+
 func (s *EnvironmentService) createAndExec(ctx context.Context, body CreateEnvironmentBody, command CreateAndExecCommand, waitTimeout time.Duration) (*CreateAndExecResult, error) {
 	if len(command.Command) == 0 || command.Command[0] == "" {
 		return nil, errors.New("codewire: initial command must be a non-empty string slice")
@@ -248,13 +257,28 @@ func (s *EnvironmentService) createAndExecFallback(
 		u := command.User
 		execBody.User = &u
 	}
-	execRes, err := s.Exec(ctx, env.Id, execBody)
+	execReq, err := execEnvironmentRequest(orgID, env.Id, execBody)
 	if err != nil {
 		return nil, err
 	}
+	effectiveCmd := command.Timeout
+	if effectiveCmd <= 0 {
+		effectiveCmd = defaultExecTimeout
+	}
+	execBudget := effectiveCmd + serverTimeoutBuffer
+	execCtx := ctx
+	var execCancel context.CancelFunc
+	if deadline, hasDeadline := ctx.Deadline(); !hasDeadline || time.Until(deadline) > execBudget {
+		execCtx, execCancel = context.WithTimeout(ctx, execBudget)
+		defer execCancel()
+	}
+	execResp, err := s.createAndExecFallbackExecClient().Exec(execCtx, connect.NewRequest(execReq))
+	if err != nil {
+		return nil, connectSDKError(err)
+	}
 	return &CreateAndExecResult{
 		Environment: env,
-		Exec:        *execRes,
+		Exec:        fromProtoExecResult(execResp.Msg),
 	}, nil
 }
 

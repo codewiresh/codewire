@@ -12,6 +12,10 @@ from codewire.v1.port_connect import PortServiceClientSync
 from codewire.v1.port_pb2 import ListPortsRequest
 
 
+_DEFAULT_EXEC_TIMEOUT_SECONDS = 600
+_SERVER_TIMEOUT_BUFFER_MS = 5_000
+
+
 def exec_environment(
     context: ConnectContext,
     environment_id: str,
@@ -36,8 +40,12 @@ def exec_environment(
         duration = Duration()
         duration.FromSeconds(timeout)
         request.timeout.CopyFrom(duration)
+    effective_timeout = (
+        timeout if timeout is not None else _DEFAULT_EXEC_TIMEOUT_SECONDS
+    )
+    timeout_ms = effective_timeout * 1000 + _SERVER_TIMEOUT_BUFFER_MS
     client = context.transport.client(ExecServiceClientSync)
-    response = context.unary(client.exec, request)
+    response = context.unary(client.exec, request, timeout_ms=timeout_ms)
     return {
         "exit_code": response.exit_code,
         "stdout": bytes(response.stdout).decode("utf-8", errors="replace"),

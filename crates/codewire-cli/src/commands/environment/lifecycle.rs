@@ -89,7 +89,7 @@ pub(crate) fn cloud_summary(
 /// platform. Best effort and bounded; an unnamed source shows its canonical
 /// reference.
 pub(crate) async fn resolve_source_names(
-    platform: &config::ResolvedPlatformConfig,
+    _platform: &config::ResolvedPlatformConfig,
     client: &EnvironmentClient,
     org_id: &str,
     environment: &Environment,
@@ -104,7 +104,7 @@ pub(crate) async fn resolve_source_names(
     let project_and_env = async {
         exact_reference_id(&selection.secrets.project)?;
         bounded(async {
-            let secrets = SecretClient::new(platform)?;
+            let secrets = SecretClient::from_client(client.codewire().clone());
             let project =
                 load_secret_project_by_name(&secrets, org_id, &selection.secrets.project).await?;
             if project.org_id != org_id {

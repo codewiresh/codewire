@@ -225,7 +225,7 @@ pub(super) async fn handle_platform_env_create(
             }
             println!("{}", serde_json::to_string_pretty(&value)?);
             lifecycle::withheld::print_withheld(&withheld, &caps);
-            if let Some(exec) = initial_exec
+            if let Some(exec) = initial_exec.as_ref()
                 && exec.exit_code != 0
             {
                 std::process::exit(exec.exit_code);
@@ -233,7 +233,7 @@ pub(super) async fn handle_platform_env_create(
         }
         OutputFormat::Text if initial_exec.is_some() => {
             use std::io::Write as _;
-            let exec = initial_exec.expect("checked above");
+            let exec = initial_exec.as_ref().expect("checked above");
             let mut stdout = std::io::stdout().lock();
             stdout.write_all(&exec.stdout)?;
             stdout.flush()?;
@@ -335,7 +335,9 @@ pub(super) async fn handle_platform_env_create(
             }
         }
     }
-    super::idle_stop::note_after_create(&environment, args.output);
+    if initial_exec.is_none() {
+        super::idle_stop::note_after_create(&environment, args.output);
+    }
     Ok(Some(environment))
 }
 
@@ -795,9 +797,20 @@ mod tests {
             stderr: Vec::new(),
             ..Default::default()
         };
+        let seen_fallback_exec_timeouts =
+            Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let seen_fallback_exec_timeouts_clone = Arc::clone(&seen_fallback_exec_timeouts);
         Mock::given(method("POST"))
             .and(path("/codewire.v1.ExecService/Exec"))
-            .respond_with(unary(&exec_resp))
+            .respond_with(move |req: &wiremock::Request| {
+                let hdr = req
+                    .headers
+                    .get("connect-timeout-ms")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                seen_fallback_exec_timeouts_clone.lock().unwrap().push(hdr);
+                unary(&exec_resp)
+            })
             .expect(1)
             .mount(&fallback_server)
             .await;
@@ -812,11 +825,19 @@ mod tests {
         let fb_env_client = EnvironmentClient::from_client(fb_shared.clone());
         let fb_org_client = OrganizationClient::from_client(&fb_platform, fb_shared);
         let fb_org = CreateOrganization::new(&fb_platform, &fb_org_client, Some(org_id.as_str()));
-        let fb_outcome =
-            create_and_exec_in_organization(&fb_env_client, &fb_org, &req, cmd.clone())
-                .await
-                .expect("UNIMPLEMENTED fallback");
+        let fb_cmd = codewire_client::CreateAndExecCommand {
+            command: vec!["/bin/sh".into(), "-c".into(), "echo cli-cae-ok".into()],
+            timeout: Some(codewire_client::ProtoDuration::from_secs(12)).into(),
+            ..Default::default()
+        };
+        let fb_outcome = create_and_exec_in_organization(&fb_env_client, &fb_org, &req, fb_cmd)
+            .await
+            .expect("UNIMPLEMENTED fallback");
         assert_eq!(fb_outcome.exec.stdout, b"cli-fallback-ok\n");
+        assert_eq!(
+            *seen_fallback_exec_timeouts.lock().unwrap(),
+            vec![Some("12000".to_owned())]
+        );
 
         // 3. Confidential refusal fails closed without falling back.
         let conf_server = MockServer::start().await;
@@ -859,5 +880,204 @@ mod tests {
             "unexpected error: {conf_err:#}"
         );
         assert_eq!(create_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn shared_cli_clients_reuse_single_persistent_http2_connection() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use codewire_proto::codewire::v1 as proto;
+        use connectrpc::{RequestContext, handler_fn};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use hyper_util::service::TowerToHyperService;
+        use tokio::net::TcpListener;
+
+        let org_id = "11111111-1111-4111-8111-111111111111".to_owned();
+        let env_id = "22222222-2222-4222-8222-222222222222".to_owned();
+        let org_for_list = org_id.clone();
+        let org_for_cae = org_id.clone();
+        let env_for_cae = env_id.clone();
+        let org_for_get = org_id.clone();
+        let env_for_get = env_id.clone();
+
+        let connect_router = connectrpc::Router::new()
+            .route(
+                "codewire.v1.OrganizationService",
+                "ListOrganizations",
+                handler_fn(
+                    move |_ctx: RequestContext, _req: proto::ListOrganizationsRequest| {
+                        let org = org_for_list.clone();
+                        async move {
+                            connectrpc::Response::ok(proto::ListOrganizationsResponse {
+                                organizations: vec![proto::OrganizationMembership {
+                                    organization: Some(proto::Organization {
+                                        id: org,
+                                        name: "Acme".into(),
+                                        slug: "acme".into(),
+                                        ..Default::default()
+                                    })
+                                    .into(),
+                                    role: proto::OrgRole::Owner.into(),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            })
+                        }
+                    },
+                ),
+            )
+            .route(
+                "codewire.v1.EnvironmentService",
+                "CreateAndExec",
+                handler_fn(
+                    move |_ctx: RequestContext, _req: proto::CreateAndExecRequest| {
+                        let org = org_for_cae.clone();
+                        let env = env_for_cae.clone();
+                        async move {
+                            connectrpc::Response::ok(proto::CreateAndExecResponse {
+                                create: Some(proto::CreateEnvironmentResponse {
+                                    environment: Some(proto::Environment {
+                                        id: env,
+                                        org_id: org,
+                                        name: "h2-reuse".into(),
+                                        state: proto::EnvironmentState::Running.into(),
+                                        setup_complete: true,
+                                        source_selection: Some(
+                                            proto::EnvironmentSourceSelection::default(),
+                                        )
+                                        .into(),
+                                        ..Default::default()
+                                    })
+                                    .into(),
+                                    withheld_credentials_checked: true,
+                                    ..Default::default()
+                                })
+                                .into(),
+                                exec: Some(proto::ExecResponse {
+                                    exit_code: 0,
+                                    stdout: b"h2-ok\n".to_vec(),
+                                    ..Default::default()
+                                })
+                                .into(),
+                                ..Default::default()
+                            })
+                        }
+                    },
+                ),
+            )
+            .route(
+                "codewire.v1.EnvironmentService",
+                "GetEnvironment",
+                handler_fn(
+                    move |_ctx: RequestContext, _req: proto::GetEnvironmentRequest| {
+                        let org = org_for_get.clone();
+                        let env = env_for_get.clone();
+                        async move {
+                            connectrpc::Response::ok(proto::GetEnvironmentResponse {
+                                environment: Some(proto::Environment {
+                                    id: env,
+                                    org_id: org,
+                                    name: "h2-reuse".into(),
+                                    state: proto::EnvironmentState::Running.into(),
+                                    ..Default::default()
+                                })
+                                .into(),
+                                ..Default::default()
+                            })
+                        }
+                    },
+                ),
+            )
+            .route(
+                "codewire.v1.SecretService",
+                "ListSecretProjects",
+                handler_fn(
+                    |_ctx: RequestContext, _req: proto::ListSecretProjectsRequest| async move {
+                        connectrpc::Response::ok(proto::ListSecretProjectsResponse::default())
+                    },
+                ),
+            );
+        let connect_service = connectrpc::ConnectRpcService::new(connect_router);
+        let app = Router::new()
+            .route_service(
+                "/codewire.v1.OrganizationService/ListOrganizations",
+                connect_service.clone(),
+            )
+            .route_service(
+                "/codewire.v1.EnvironmentService/CreateAndExec",
+                connect_service.clone(),
+            )
+            .route_service(
+                "/codewire.v1.EnvironmentService/GetEnvironment",
+                connect_service.clone(),
+            )
+            .route_service(
+                "/codewire.v1.SecretService/ListSecretProjects",
+                connect_service,
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_server.fetch_add(1, Ordering::SeqCst);
+                let svc = TowerToHyperService::new(app.clone());
+                tokio::spawn(async move {
+                    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let platform = config::ResolvedPlatformConfig::static_token(
+            format!("http://{addr}"),
+            "synthetic-h2-token",
+            true,
+            Some(org_id.clone()),
+        );
+        let shared = codewire_client(&platform).expect("shared client");
+        let org_client = OrganizationClient::from_client(&platform, shared.clone());
+        let env_client = EnvironmentClient::from_client(shared.clone());
+        let secret_client = SecretClient::from_client(shared);
+
+        let orgs = org_client.list_orgs().await.expect("list orgs");
+        assert_eq!(orgs.len(), 1);
+        let cae = env_client
+            .create_and_exec_with_withheld(
+                &org_id,
+                &CreateEnvironmentRequest::default(),
+                codewire_client::CreateAndExecCommand {
+                    command: vec!["/bin/sh".into(), "-c".into(), "echo h2-ok".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create_and_exec");
+        assert_eq!(cae.exec.stdout, b"h2-ok\n");
+        let projects = secret_client
+            .list_secret_projects(&org_id)
+            .await
+            .expect("list secret projects");
+        assert!(projects.is_empty());
+        let fetched = env_client
+            .get_environment(&org_id, &env_id)
+            .await
+            .expect("get environment");
+        assert_eq!(fetched.id, env_id);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "all four RPCs across OrganizationClient, EnvironmentClient, and SecretClient must multiplex on one HTTP/2 TCP connection"
+        );
+
+        server.abort();
     }
 }

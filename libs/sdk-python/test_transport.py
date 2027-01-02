@@ -139,6 +139,20 @@ class TransportTestCase(unittest.TestCase):
         self.assertIsInstance(client.http_client, pyqwest.SyncClient)
         self.assertIs(client.http_client, second.http_client)
 
+    def test_separate_transports_share_persistent_http2_pool(self) -> None:
+        other = ConnectTransport(
+            "https://codewire.example/", "cw_other", timeout=10
+        )
+        try:
+            first_client = self.transport.client(GeneratedClientDouble)
+            other_client = other.client(GeneratedClientDouble)
+            self.assertIs(first_client.http_client, other_client.http_client)
+        finally:
+            other.close()
+        # Closing another transport must not invalidate this transport's shared pool.
+        after_close = self.transport.client(GeneratedClientDouble)
+        self.assertIs(after_close.http_client, first_client.http_client)
+
     def test_close_does_not_close_caller_owned_http_client(self) -> None:
         closed = False
 

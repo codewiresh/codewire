@@ -1,6 +1,6 @@
 import { Code, ConnectError } from "@connectrpc/connect";
 import { Environment } from "./environment.js";
-import { execEnvironment, SERVER_TIMEOUT_BUFFER_MS } from "./exec.js";
+import { DEFAULT_EXEC_TIMEOUT_MS, execEnvironment, SERVER_TIMEOUT_BUFFER_MS } from "./exec.js";
 import { Files } from "./files.js";
 import { EnvironmentResizeDisruptionPolicy } from "@codewire/proto-ts/gen/codewire/v1/environment_pb";
 import {
@@ -81,7 +81,6 @@ function parseProfileSelector(raw: string): ProfileSelector {
 }
 
 const DEFAULT_WAIT_TIMEOUT_MS = 300_000;
-const DEFAULT_EXEC_TIMEOUT_MS = 600_000;
 
 export interface CreateAndExecResult {
   environment: Environment;

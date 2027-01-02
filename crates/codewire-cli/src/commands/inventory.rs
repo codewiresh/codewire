@@ -467,6 +467,7 @@ pub(crate) async fn cloud_listing(
     platform: &config::ResolvedPlatformConfig,
     options: &InventoryOptions,
 ) -> anyhow::Result<CloudListing> {
+    let shared_client = codewire_client(platform)?;
     let organization_id = if let Some(socket) = platform.sandbox_api_socket.as_deref() {
         let self_ctx = crate::sandbox_api_client::fetch_sandbox_self_context(socket).await?;
         if !self_ctx
@@ -488,13 +489,13 @@ pub(crate) async fn cloud_listing(
     } else if platform.session_token.trim().starts_with("cwsb_") {
         return Err(SandboxLsRefusal(SANDBOX_LS_REFUSAL).into());
     } else {
-        let orgs = organization_client(platform)?
+        let orgs = OrganizationClient::from_client(platform, shared_client.clone())
             .list_orgs()
             .await
             .context("list orgs")?;
         current_org_id(platform, &orgs)?
     };
-    let environment_client = EnvironmentClient::new(platform)?;
+    let environment_client = EnvironmentClient::from_client(shared_client);
     let environments = environment_client
         .list_filtered(
             &organization_id,

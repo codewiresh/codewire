@@ -92,6 +92,10 @@ impl SecretClient {
         })
     }
 
+    pub fn from_client(inner: CodewireClient) -> Self {
+        Self { inner }
+    }
+
     pub async fn list_org_secrets(&self, org_id: &str) -> anyhow::Result<Vec<SecretMetadata>> {
         let mut secrets = Vec::new();
         let mut page_token = String::new();
