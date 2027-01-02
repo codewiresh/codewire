@@ -363,6 +363,34 @@ pub(crate) struct EnvCreateArgs {
         help = "With --snapshot, mount the snapshot source's direct host folders again, shared live with it"
     )]
     pub(crate) share_mounts: bool,
+    #[arg(
+        long = "exec",
+        value_name = "COMMAND",
+        conflicts_with_all = ["no_wait", "on", "checkpoint"],
+        help = "Run an initial non-interactive command in the new standard cloud sandbox in one round trip (via /bin/sh -c)"
+    )]
+    pub(crate) exec: Option<String>,
+    #[arg(
+        long = "exec-timeout",
+        value_name = "DURATION",
+        requires = "exec",
+        help = "Timeout for --exec (for example 30s or 5m; at most 1h)"
+    )]
+    pub(crate) exec_timeout: Option<String>,
+    #[arg(
+        long = "exec-workdir",
+        value_name = "DIR",
+        requires = "exec",
+        help = "Working directory for --exec"
+    )]
+    pub(crate) exec_workdir: Option<String>,
+    #[arg(
+        long = "exec-user",
+        value_name = "USER",
+        requires = "exec",
+        help = "OS user for --exec (for example root)"
+    )]
+    pub(crate) exec_user: Option<String>,
 }
 
 #[derive(Debug, Args)]

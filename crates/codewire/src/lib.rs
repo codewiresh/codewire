@@ -106,15 +106,16 @@ pub use codewire_proto::codewire::v1::{
     AttachSessionInput, AttachSessionOpen, AttachSessionRequest, AttachSessionResize,
     AttachSessionResponse, AttachSessionResponseView, AttachSessionStatus,
     CancelEnvironmentDeletionRequest, CancelEnvironmentDeletionResponse, CopyFileCompleted,
-    CopyFilePhase, CopyFileProgress, CopyFileRequest, CopyFileResponse, CreateApiKeyRequest,
-    CreateApiKeyResponse, CreateEnvironmentRequest, CreateEnvironmentResponse,
-    CreateInvitationRequest, CreateInvitationResponse, CreateOrganizationRequest,
-    CreateOrganizationResponse, CreatePortRequest, CreatePortResponse, CreatePresetRequest,
-    CreatePresetResponse, DeleteApiKeyRequest, DeleteApiKeyResponse, DeleteEnvironmentRequest,
-    DeleteEnvironmentResponse, DeleteOrganizationRequest, DeleteOrganizationResponse,
-    DeletePortRequest, DeletePortResponse, DeletePresetRequest, DeletePresetResponse, DesiredState,
-    DownloadFileRequest, DownloadFileResponse, Environment, EnvironmentDaemonDiagnostic,
-    EnvironmentDaemonState, EnvironmentDaemonStatus, EnvironmentLog, EnvironmentPlacement,
+    CopyFilePhase, CopyFileProgress, CopyFileRequest, CopyFileResponse, CreateAndExecCommand,
+    CreateAndExecRequest, CreateAndExecResponse, CreateApiKeyRequest, CreateApiKeyResponse,
+    CreateEnvironmentRequest, CreateEnvironmentResponse, CreateInvitationRequest,
+    CreateInvitationResponse, CreateOrganizationRequest, CreateOrganizationResponse,
+    CreatePortRequest, CreatePortResponse, CreatePresetRequest, CreatePresetResponse,
+    DeleteApiKeyRequest, DeleteApiKeyResponse, DeleteEnvironmentRequest, DeleteEnvironmentResponse,
+    DeleteOrganizationRequest, DeleteOrganizationResponse, DeletePortRequest, DeletePortResponse,
+    DeletePresetRequest, DeletePresetResponse, DesiredState, DownloadFileRequest,
+    DownloadFileResponse, Environment, EnvironmentDaemonDiagnostic, EnvironmentDaemonState,
+    EnvironmentDaemonStatus, EnvironmentLog, EnvironmentPlacement,
     EnvironmentResizeDisruptionPolicy, EnvironmentResizeExecutionMode, EnvironmentResizeFailure,
     EnvironmentResizeOperation, EnvironmentResizeOperationState, EnvironmentResizePlan,
     EnvironmentResources, EnvironmentServiceClient as GeneratedEnvironmentServiceClient,
@@ -272,10 +273,10 @@ pub use feedback::{
 pub use sandbox::{
     CommandExitError, CommandHandle, CommandInput, CommandResult, CommandRunOptions,
     CommandWaitOptions, FileRemoveOptions, PortUrlOptions, Sandbox, SandboxCommands,
-    SandboxCreateOptions, SandboxError, SandboxFiles, SandboxListOptions, SandboxPorts,
-    SandboxResources, SandboxSession, SandboxSessionState, SandboxSnapshot,
-    SandboxSnapshotLiveCheckpoint, SandboxSnapshotState, SandboxTerminal, Sandboxes,
-    SessionOutputChunk, SessionOutputOptions, SessionOutputPage, SessionOutputStream,
+    SandboxCreateAndExecResult, SandboxCreateOptions, SandboxError, SandboxFiles,
+    SandboxListOptions, SandboxPorts, SandboxResources, SandboxSession, SandboxSessionState,
+    SandboxSnapshot, SandboxSnapshotLiveCheckpoint, SandboxSnapshotState, SandboxTerminal,
+    Sandboxes, SessionOutputChunk, SessionOutputOptions, SessionOutputPage, SessionOutputStream,
     TerminalOpenOptions, TerminalSession,
 };
 pub use sdk::{
@@ -805,6 +806,39 @@ impl CodewireClient {
         self.inner
             .environments
             .create_environment_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn create_and_exec(
+        &self,
+        request: CreateAndExecRequest,
+    ) -> Result<CreateAndExecResponse, ClientError> {
+        self.create_and_exec_with_timeout(request, None).await
+    }
+
+    pub async fn create_and_exec_with_timeout(
+        &self,
+        request: CreateAndExecRequest,
+        timeout: Option<Duration>,
+    ) -> Result<CreateAndExecResponse, ClientError> {
+        let mut options = self.auth_options().await?;
+        let effective_timeout = timeout.or_else(|| {
+            request
+                .initial_command
+                .as_option()
+                .and_then(|cmd| cmd.timeout.as_option())
+                .and_then(|dur| Duration::try_from(dur.clone()).ok())
+                .filter(|dur| !dur.is_zero())
+                .map(|dur| dur.saturating_add(Duration::from_secs(5)))
+        });
+        if let Some(effective_timeout) = effective_timeout {
+            options = options.with_timeout(effective_timeout);
+        }
+        self.inner
+            .environments
+            .create_and_exec_with_options(request, options)
             .await
             .map(|response| response.into_owned())
             .map_err(ClientError::from)

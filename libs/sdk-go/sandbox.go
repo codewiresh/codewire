@@ -144,6 +144,18 @@ func CreateSandbox(ctx context.Context, opts SandboxCreateOptions, clientOpts ..
 	return New("", clientOpts...).Sandboxes.Create(ctx, opts)
 }
 
+// CreateAndExecSandbox creates a new standard [Sandbox] and immediately runs
+// a shell command in one RPC round trip.
+func CreateAndExecSandbox(ctx context.Context, opts SandboxCreateOptions, cmd string, cmdOpts *CommandRunOptions, clientOpts ...Option) (*Sandbox, *CommandResult, error) {
+	return New("", clientOpts...).Sandboxes.CreateAndExec(ctx, opts, cmd, cmdOpts)
+}
+
+// CreateAndExecSandboxArgs creates a new standard [Sandbox] and immediately
+// runs an argv vector in one RPC round trip.
+func CreateAndExecSandboxArgs(ctx context.Context, opts SandboxCreateOptions, args []string, cmdOpts *CommandRunOptions, clientOpts ...Option) (*Sandbox, *CommandResult, error) {
+	return New("", clientOpts...).Sandboxes.CreateAndExecArgs(ctx, opts, args, cmdOpts)
+}
+
 // GetSandbox fetches an existing [Sandbox] by ID using environment/option
 // credentials.
 func GetSandbox(ctx context.Context, id string, clientOpts ...Option) (*Sandbox, error) {
@@ -156,15 +168,13 @@ func ListSandboxes(ctx context.Context, opts *SandboxListOptions, clientOpts ...
 	return New("", clientOpts...).Sandboxes.List(ctx, opts)
 }
 
-// Create provisions a new [Sandbox] and (unless opts.Wait is explicitly false)
-// waits until it reaches state "running".
-func (s *SandboxService) Create(ctx context.Context, opts SandboxCreateOptions) (*Sandbox, error) {
+func buildSandboxCreateBody(opts SandboxCreateOptions) (CreateEnvironmentBody, error) {
 	if opts.Preset != "" && opts.PresetID != "" {
-		return nil, errors.New("codewire: set either Preset or PresetID, not both")
+		return CreateEnvironmentBody{}, errors.New("codewire: set either Preset or PresetID, not both")
 	}
 	resources, err := resolveSandboxResources(opts.Resources)
 	if err != nil {
-		return nil, err
+		return CreateEnvironmentBody{}, err
 	}
 	workingDir := opts.WorkingDirectory
 	if workingDir == "" {
@@ -195,7 +205,7 @@ func (s *SandboxService) Create(ctx context.Context, opts SandboxCreateOptions) 
 	}
 	if opts.Timeout != nil {
 		if *opts.Timeout <= 0 {
-			return nil, errors.New("codewire: timeout must be a positive integer")
+			return CreateEnvironmentBody{}, errors.New("codewire: timeout must be a positive integer")
 		}
 		ttl := *opts.Timeout
 		body.TtlSeconds = &ttl
@@ -220,6 +230,16 @@ func (s *SandboxService) Create(ctx context.Context, opts SandboxCreateOptions) 
 		network := opts.Network
 		body.Network = &network
 	}
+	return body, nil
+}
+
+// Create provisions a new [Sandbox] and (unless opts.Wait is explicitly false)
+// waits until it reaches state "running".
+func (s *SandboxService) Create(ctx context.Context, opts SandboxCreateOptions) (*Sandbox, error) {
+	body, err := buildSandboxCreateBody(opts)
+	if err != nil {
+		return nil, err
+	}
 
 	env, err := s.client.Environments.Create(ctx, body, CreateOptions{Wait: false})
 	if err != nil {
@@ -242,6 +262,84 @@ func (s *SandboxService) Create(ctx context.Context, opts SandboxCreateOptions) 
 		}
 	}
 	return sb, nil
+}
+
+// CreateAndExec provisions a standard cloud [Sandbox] and runs shell command
+// cmd via `/bin/sh -c` in one RPC round trip, falling back to Create + Exec
+// only when targeting an older server that returns UNIMPLEMENTED.
+func (s *SandboxService) CreateAndExec(ctx context.Context, opts SandboxCreateOptions, cmd string, cmdOpts *CommandRunOptions) (*Sandbox, *CommandResult, error) {
+	if strings.TrimSpace(cmd) == "" {
+		return nil, nil, errors.New("codewire: command must be a non-empty string")
+	}
+	return s.CreateAndExecArgs(ctx, opts, []string{"/bin/sh", "-c", cmd}, cmdOpts)
+}
+
+// CreateAndExecArgs provisions a standard cloud [Sandbox] and runs argv vector
+// args in one RPC round trip, falling back to Create + Exec only when targeting
+// an older server that returns UNIMPLEMENTED.
+func (s *SandboxService) CreateAndExecArgs(ctx context.Context, opts SandboxCreateOptions, args []string, cmdOpts *CommandRunOptions) (*Sandbox, *CommandResult, error) {
+	if len(args) == 0 || args[0] == "" {
+		return nil, nil, errors.New("codewire: command must be a non-empty string slice")
+	}
+	body, err := buildSandboxCreateBody(opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	command := CreateAndExecCommand{
+		Command: append([]string(nil), args...),
+	}
+	var runOpts CommandRunOptions
+	if cmdOpts != nil {
+		runOpts = *cmdOpts
+		if runOpts.Stdin != nil {
+			return nil, nil, errors.New("codewire: stdin is not supported for CreateAndExec")
+		}
+		if runOpts.Name != "" || runOpts.ParentSessionID != "" || runOpts.EndAfterDetachedSeconds != 0 {
+			return nil, nil, errors.New("codewire: Name, ParentSessionID, and EndAfterDetachedSeconds are only supported for background sessions")
+		}
+		if runOpts.Timeout < 0 {
+			return nil, nil, errors.New("codewire: timeout must be non-negative")
+		}
+		command.WorkingDir = runOpts.Cwd
+		command.Env = copyStringMap(runOpts.Env)
+		command.Timeout = runOpts.Timeout
+		command.User = runOpts.User
+	}
+
+	callCtx := ctx
+	var cancel context.CancelFunc
+	if opts.WaitTimeout > 0 {
+		if deadline, hasDeadline := ctx.Deadline(); !hasDeadline || time.Until(deadline) > opts.WaitTimeout {
+			callCtx, cancel = context.WithTimeout(ctx, opts.WaitTimeout)
+			defer cancel()
+		}
+	}
+
+	res, err := s.client.Environments.CreateAndExec(callCtx, body, command)
+	if err != nil {
+		return nil, nil, err
+	}
+	sb := newSandbox(res.Environment, s.client)
+	cmdResult := &CommandResult{
+		ExitCode: int(res.Exec.ExitCode),
+		Stdout:   res.Exec.Stdout,
+		Stderr:   res.Exec.Stderr,
+	}
+	if runOpts.OnStdout != nil && cmdResult.Stdout != "" {
+		runOpts.OnStdout(cmdResult.Stdout)
+	}
+	if runOpts.OnStderr != nil && cmdResult.Stderr != "" {
+		runOpts.OnStderr(cmdResult.Stderr)
+	}
+	if runOpts.Check && cmdResult.ExitCode != 0 {
+		return sb, cmdResult, &CommandExitError{
+			ExitCode: cmdResult.ExitCode,
+			Stdout:   cmdResult.Stdout,
+			Stderr:   cmdResult.Stderr,
+			Command:  append([]string(nil), args...),
+		}
+	}
+	return sb, cmdResult, nil
 }
 
 // Get fetches an existing [Sandbox] by ID.

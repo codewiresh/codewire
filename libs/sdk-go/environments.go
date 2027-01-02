@@ -57,37 +57,35 @@ func parseProfileSelector(raw string) (*codewirev1.GetAccessProfileRequest, erro
 	}, nil
 }
 
-// Create provisions a new environment. If opts.Wait is set the call blocks
-// until the environment reaches "running".
-func (s *EnvironmentService) Create(ctx context.Context, body CreateEnvironmentBody, opts ...CreateOptions) (*Environment, error) {
+func (s *EnvironmentService) prepareCreateRequest(ctx context.Context, body CreateEnvironmentBody) (string, *codewirev1.CreateEnvironmentRequest, error) {
 	if s.client.settingsErr != nil {
-		return nil, s.client.settingsErr
+		return "", nil, s.client.settingsErr
 	}
 	orgID, err := s.client.resolveOrgID()
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	if body.Profile != "" {
 		if body.ProjectSpec.Credentials != nil || body.ExpectedProfileRevision != nil {
-			return nil, errors.New("codewire: do not set ProjectSpec.Credentials or ExpectedProfileRevision when passing Profile")
+			return "", nil, errors.New("codewire: do not set ProjectSpec.Credentials or ExpectedProfileRevision when passing Profile")
 		}
 		if s.client.credential == "api key" {
-			return nil, errors.New("codewire: an API key cannot bind a personal credential profile; use a user token (CODEWIRE_JWT_TOKEN from `cw auth token`)")
+			return "", nil, errors.New("codewire: an API key cannot bind a personal credential profile; use a user token (CODEWIRE_JWT_TOKEN from `cw auth token`)")
 		}
 		if !body.ConfirmPersonalCredentials {
-			return nil, errors.New("codewire: ConfirmPersonalCredentials must be true to bind a personal credential profile")
+			return "", nil, errors.New("codewire: ConfirmPersonalCredentials must be true to bind a personal credential profile")
 		}
 		selectorReq, err := parseProfileSelector(body.Profile)
 		if err != nil {
-			return nil, err
+			return "", nil, err
 		}
 		profileResp, err := s.client.accessProfiles.GetAccessProfile(ctx, connect.NewRequest(selectorReq))
 		if err != nil {
-			return nil, connectSDKError(err)
+			return "", nil, connectSDKError(err)
 		}
 		resolved, err := fromProtoAccessProfile(profileResp.Msg.GetAccessProfile())
 		if err != nil {
-			return nil, err
+			return "", nil, err
 		}
 		body.ProjectSpec.Credentials = &ProjectCredentialBinding{Profile: "platform:id:" + resolved.ID}
 		rev := resolved.Revision
@@ -96,6 +94,16 @@ func (s *EnvironmentService) Create(ctx context.Context, body CreateEnvironmentB
 		body.Profile = ""
 	}
 	req, err := createEnvironmentRequest(orgID, body)
+	if err != nil {
+		return "", nil, err
+	}
+	return orgID, req, nil
+}
+
+// Create provisions a new environment. If opts.Wait is set the call blocks
+// until the environment reaches "running".
+func (s *EnvironmentService) Create(ctx context.Context, body CreateEnvironmentBody, opts ...CreateOptions) (*Environment, error) {
+	orgID, req, err := s.prepareCreateRequest(ctx, body)
 	if err != nil {
 		return nil, err
 	}
@@ -114,6 +122,115 @@ func (s *EnvironmentService) Create(ctx context.Context, body CreateEnvironmentB
 		}
 	}
 	return env, nil
+}
+
+// CreateAndExec provisions a standard cloud environment and runs an initial
+// non-interactive command in one RPC round trip. Falls back to Create(Wait=true)
+// followed by Exec only when an older server returns UNIMPLEMENTED.
+func (s *EnvironmentService) CreateAndExec(ctx context.Context, body CreateEnvironmentBody, command CreateAndExecCommand) (*CreateAndExecResult, error) {
+	if len(command.Command) == 0 || command.Command[0] == "" {
+		return nil, errors.New("codewire: initial command must be a non-empty string slice")
+	}
+	if command.Timeout < 0 {
+		return nil, errors.New("codewire: timeout must be non-negative")
+	}
+	orgID, createReq, err := s.prepareCreateRequest(ctx, body)
+	if err != nil {
+		return nil, err
+	}
+	initialCmd := &codewirev1.CreateAndExecCommand{
+		Command:    append([]string(nil), command.Command...),
+		WorkingDir: command.WorkingDir,
+		Env:        copyStringMap(command.Env),
+		User:       command.User,
+	}
+	callCtx := ctx
+	var cancel context.CancelFunc
+	if command.Timeout > 0 {
+		dur := durationpb.New(command.Timeout)
+		if err := dur.CheckValid(); err != nil {
+			return nil, fmt.Errorf("codewire: timeout is outside the API duration range: %w", err)
+		}
+		initialCmd.Timeout = dur
+		buffered := command.Timeout + serverTimeoutBuffer
+		if deadline, hasDeadline := ctx.Deadline(); !hasDeadline || time.Until(deadline) > buffered {
+			callCtx, cancel = context.WithTimeout(ctx, buffered)
+			defer cancel()
+		}
+	}
+
+	response, err := s.client.environments.CreateAndExec(callCtx, connect.NewRequest(&codewirev1.CreateAndExecRequest{
+		Create:         createReq,
+		InitialCommand: initialCmd,
+	}))
+	if err != nil {
+		if connect.CodeOf(err) == connect.CodeUnimplemented {
+			return s.createAndExecFallback(ctx, orgID, createReq, command)
+		}
+		return nil, connectSDKError(err)
+	}
+	if response.Msg.GetCreate() == nil || response.Msg.GetCreate().GetEnvironment() == nil {
+		return nil, errors.New("codewire: create_and_exec response omitted environment")
+	}
+	if response.Msg.GetExec() == nil {
+		return nil, errors.New("codewire: create_and_exec response omitted exec result")
+	}
+	data, err := fromProtoEnvironment(response.Msg.GetCreate().GetEnvironment())
+	if err != nil {
+		return nil, err
+	}
+	return &CreateAndExecResult{
+		Environment: s.wrap(orgID, data, defaultEnvironmentPollInterval),
+		Exec:        fromProtoExecResult(response.Msg.GetExec()),
+	}, nil
+}
+
+func (s *EnvironmentService) createAndExecFallback(
+	ctx context.Context,
+	orgID string,
+	createReq *codewirev1.CreateEnvironmentRequest,
+	command CreateAndExecCommand,
+) (*CreateAndExecResult, error) {
+	createResp, err := s.client.environments.CreateEnvironment(ctx, connect.NewRequest(createReq))
+	if err != nil {
+		return nil, connectSDKError(err)
+	}
+	data, err := fromProtoEnvironment(createResp.Msg.GetEnvironment())
+	if err != nil {
+		return nil, err
+	}
+	env := s.wrap(orgID, data, defaultEnvironmentPollInterval)
+	if env.State != "running" {
+		if err := env.WaitReady(ctx); err != nil {
+			return nil, err
+		}
+	}
+	cmdCopy := append([]string(nil), command.Command...)
+	execBody := ExecBody{Command: &cmdCopy}
+	if command.WorkingDir != "" {
+		wd := command.WorkingDir
+		execBody.WorkingDir = &wd
+	}
+	if len(command.Env) > 0 {
+		envCopy := copyStringMap(command.Env)
+		execBody.Env = &envCopy
+	}
+	if command.Timeout > 0 {
+		secs := int64((command.Timeout + time.Second - 1) / time.Second)
+		execBody.Timeout = &secs
+	}
+	if command.User != "" {
+		u := command.User
+		execBody.User = &u
+	}
+	execRes, err := s.Exec(ctx, env.Id, execBody)
+	if err != nil {
+		return nil, err
+	}
+	return &CreateAndExecResult{
+		Environment: env,
+		Exec:        *execRes,
+	}, nil
 }
 
 // List returns environments for the configured organization, optionally
@@ -575,7 +692,7 @@ func (s *EnvironmentService) wrap(orgID string, data EnvironmentData, pollInterv
 func execEnvironmentRequest(orgID, envID string, body ExecBody) (*codewirev1.ExecRequest, error) {
 	req := &codewirev1.ExecRequest{
 		OrgId: orgID, EnvironmentId: envID, WorkingDir: valueOrEmpty(body.WorkingDir),
-		Env: copyStringMapPointer(body.Env),
+		Env: copyStringMapPointer(body.Env), User: valueOrEmpty(body.User),
 	}
 	if body.Command != nil {
 		req.Command = append([]string(nil), (*body.Command)...)

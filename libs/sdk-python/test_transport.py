@@ -122,15 +122,38 @@ class TransportTestCase(unittest.TestCase):
             "https://codewire.example/", "cw_test", timeout=12.5
         )
 
+    def tearDown(self) -> None:
+        self.transport.close()
+
     def test_generated_transport_is_not_part_of_the_public_sdk_surface(self) -> None:
         self.assertNotIn("ConnectTransport", codewire.__all__)
 
     def test_constructs_synchronous_generated_client_with_deadline(self) -> None:
+        import pyqwest
+
         client = self.transport.client(GeneratedClientDouble)
+        second = self.transport.client(GeneratedClientDouble)
 
         self.assertEqual(client.address, "https://codewire.example")
         self.assertEqual(client.timeout_ms, 12_500)
-        self.assertIsNone(client.http_client)
+        self.assertIsInstance(client.http_client, pyqwest.SyncClient)
+        self.assertIs(client.http_client, second.http_client)
+
+    def test_close_does_not_close_caller_owned_http_client(self) -> None:
+        closed = False
+
+        class CallerClient:
+            def close(self) -> None:
+                nonlocal closed
+                closed = True
+
+        custom = ConnectTransport(
+            "https://codewire.example/",
+            "cw_test",
+            http_client=CallerClient(),
+        )
+        custom.close()
+        self.assertFalse(closed)
 
     def test_forwards_explicit_send_compression_override(self) -> None:
         captured: dict[str, object] = {}

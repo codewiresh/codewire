@@ -58,6 +58,40 @@ pub struct CreatedEnvironment {
     pub operation_id: Option<String>,
 }
 
+/// Outcome of `CreateAndExec`, carrying the created environment and initial
+/// non-interactive command result.
+#[derive(Debug)]
+pub struct CreatedAndExecutedEnvironment {
+    pub created: CreatedEnvironment,
+    pub exec: rpc::ExecResponse,
+}
+
+/// Failure modes for `EnvironmentService.CreateAndExec`. Only `Unimplemented`
+/// permits falling back to separate `CreateEnvironment` + `Exec` calls.
+#[derive(Debug)]
+pub enum CreateAndExecError {
+    Unimplemented,
+    Resolving(ResolvingCreateError),
+    Other(anyhow::Error),
+}
+
+fn created_and_executed_from_response(
+    response: rpc::CreateAndExecResponse,
+    org_id: Option<&str>,
+    request: &CreateEnvironmentRequest,
+) -> anyhow::Result<CreatedAndExecutedEnvironment> {
+    let create = response
+        .create
+        .into_option()
+        .ok_or_else(|| anyhow::anyhow!("CreateAndExec returned no create response"))?;
+    let exec = response
+        .exec
+        .into_option()
+        .ok_or_else(|| anyhow::anyhow!("CreateAndExec returned no exec response"))?;
+    let created = created_environment_from_response(create, org_id, request)?;
+    Ok(CreatedAndExecutedEnvironment { created, exec })
+}
+
 fn created_environment_from_response(
     response: rpc::CreateEnvironmentResponse,
     org_id: Option<&str>,
@@ -233,6 +267,77 @@ impl EnvironmentClient {
         };
         created_environment_from_response(response, None, request)
             .map_err(ResolvingCreateError::Other)
+    }
+
+    pub async fn create_and_exec_with_withheld(
+        &self,
+        org_id: &str,
+        request: &CreateEnvironmentRequest,
+        initial_command: rpc::CreateAndExecCommand,
+    ) -> Result<CreatedAndExecutedEnvironment, CreateAndExecError> {
+        let create = proto_create_environment_request(org_id, request);
+        let response = match self
+            .inner
+            .create_and_exec(rpc::CreateAndExecRequest {
+                create: Some(create).into(),
+                initial_command: Some(initial_command).into(),
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(response) => response,
+            Err(error) if error.code() == ErrorCode::Unimplemented => {
+                return Err(CreateAndExecError::Unimplemented);
+            }
+            Err(error) => {
+                return Err(CreateAndExecError::Other(self.refusal(error, org_id).await));
+            }
+        };
+        created_and_executed_from_response(response, Some(org_id), request)
+            .map_err(CreateAndExecError::Other)
+    }
+
+    pub async fn create_and_exec_resolving_org_with_withheld(
+        &self,
+        selector: &str,
+        request: &CreateEnvironmentRequest,
+        initial_command: rpc::CreateAndExecCommand,
+    ) -> Result<CreatedAndExecutedEnvironment, CreateAndExecError> {
+        let mut create = proto_create_environment_request("", request);
+        create.organization = Some(selector.to_owned());
+        let response = match self
+            .inner
+            .create_and_exec(rpc::CreateAndExecRequest {
+                create: Some(create).into(),
+                initial_command: Some(initial_command).into(),
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(response) => response,
+            Err(error) if error.code() == ErrorCode::Unimplemented => {
+                return Err(CreateAndExecError::Unimplemented);
+            }
+            Err(error)
+                if matches!(
+                    error.reason(),
+                    Some(
+                        credit_refusal::REASON | activation_refusal::REASON | plan_refusal::REASON
+                    )
+                ) =>
+            {
+                return Err(CreateAndExecError::Other(
+                    self.refusal(error, selector).await,
+                ));
+            }
+            Err(error) => {
+                return Err(CreateAndExecError::Resolving(
+                    ResolvingCreateError::from_client(error, request),
+                ));
+            }
+        };
+        created_and_executed_from_response(response, None, request)
+            .map_err(CreateAndExecError::Other)
     }
 
     /// One complete selection CAS. Never refetch or retry a conflict: the

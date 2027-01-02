@@ -30,16 +30,22 @@ pub(crate) async fn withheld_credentials(
 
 /// Uses server-evaluated `withheld_credentials` from `CreateEnvironmentResponse`
 /// when available (`Some`), avoiding extra `GetAccessProfile` + `ListCredentials`
-/// round trips. Falls back to [`withheld_credentials`] on older servers (`None`).
+/// round trips. Falls back to [`withheld_lines_with_client`] on older servers
+/// (`None`), reusing the caller's persistent HTTP/2 `CodewireClient`.
 pub(crate) async fn resolve_withheld_credentials(
-    platform: &ResolvedPlatformConfig,
+    client: &rpc::CodewireClient,
     selection: Option<&EnvironmentSourceSelection>,
     from_create_response: Option<&[rpc::WithheldCredential]>,
 ) -> Vec<String> {
     if let Some(entries) = from_create_response {
         return withheld_credentials_from_response(entries);
     }
-    withheld_credentials(platform, selection).await
+    let Some(selection) = selection else {
+        return Vec::new();
+    };
+    bounded(withheld_lines_with_client(client, selection))
+        .await
+        .unwrap_or_default()
 }
 
 /// Formats server-returned withheld credentials with the exact same wording
@@ -80,6 +86,14 @@ async fn withheld_lines(
     platform: &ResolvedPlatformConfig,
     selection: &EnvironmentSourceSelection,
 ) -> anyhow::Result<Vec<String>> {
+    let client = crate::environment_client::connect_client(platform)?;
+    withheld_lines_with_client(&client, selection).await
+}
+
+async fn withheld_lines_with_client(
+    client: &rpc::CodewireClient,
+    selection: &EnvironmentSourceSelection,
+) -> anyhow::Result<Vec<String>> {
     let (Some(binding), Some(revision)) = (&selection.credentials, selection.profile_revision)
     else {
         return Ok(Vec::new());
@@ -88,7 +102,6 @@ async fn withheld_lines(
     else {
         return Ok(Vec::new());
     };
-    let client = crate::environment_client::connect_client(platform)?;
     let (profile_res, credentials) = tokio::try_join!(
         async {
             client
@@ -102,7 +115,7 @@ async fn withheld_lines(
                 .await
                 .map_err(anyhow::Error::from)
         },
-        crate::commands::platform_credentials::list_all(&client),
+        crate::commands::platform_credentials::list_all(client),
     )?;
     let profile = profile_res
         .access_profile

@@ -32,8 +32,11 @@ pub(super) async fn handle_platform_env_create(
     .await?;
     // A network a cloud create can never use is refused before any request.
     refuse_requested_cloud_mesh(args.network.as_deref(), args.no_network)?;
-    let environment_client = &EnvironmentClient::new(platform)?;
-    let organization_client = &organization_client(platform)?;
+    // Validate --exec options before opening connections or creating anything.
+    let initial_command = build_initial_exec_command(&args)?;
+    let shared_client = codewire_client(platform)?;
+    let environment_client = &EnvironmentClient::from_client(shared_client.clone());
+    let organization_client = &OrganizationClient::from_client(platform, shared_client);
     let org = CreateOrganization::new(platform, organization_client, globals.org.as_deref());
     if guided_flow {
         let located = globals.with_org(Some(org.for_setup(globals).await?.to_owned()));
@@ -128,12 +131,24 @@ pub(super) async fn handle_platform_env_create(
         }
     }
     let began = Instant::now();
-    let created = Box::pin(create_in_organization_with_withheld(
-        environment_client,
-        &org,
-        &request,
-    ))
-    .await?;
+    let (created, initial_exec) = if let Some(initial_command) = initial_command {
+        let outcome = Box::pin(create_and_exec_in_organization(
+            environment_client,
+            &org,
+            &request,
+            initial_command,
+        ))
+        .await?;
+        (outcome.created, Some(outcome.exec))
+    } else {
+        let created = Box::pin(create_in_organization_with_withheld(
+            environment_client,
+            &org,
+            &request,
+        ))
+        .await?;
+        (created, None)
+    };
     let request_accepted_at = Instant::now();
     let environment = created.environment;
     let create_withheld = created.withheld_credentials;
@@ -185,7 +200,7 @@ pub(super) async fn handle_platform_env_create(
         OutputFormat::Json => {
             // The credentials its agents can't use are part of the result (#5594).
             let withheld = lifecycle::withheld::resolve_withheld_credentials(
-                platform,
+                environment_client.codewire(),
                 environment.source_selection.as_ref(),
                 create_withheld.as_deref(),
             )
@@ -198,8 +213,36 @@ pub(super) async fn handle_platform_env_create(
                     serde_json::Value::String(op_id.to_owned()),
                 );
             }
+            if let (Some(exec), Some(obj)) = (initial_exec.as_ref(), value.as_object_mut()) {
+                obj.insert(
+                    "exec".to_owned(),
+                    serde_json::json!({
+                        "exit_code": exec.exit_code,
+                        "stdout": String::from_utf8_lossy(&exec.stdout),
+                        "stderr": String::from_utf8_lossy(&exec.stderr),
+                    }),
+                );
+            }
             println!("{}", serde_json::to_string_pretty(&value)?);
             lifecycle::withheld::print_withheld(&withheld, &caps);
+            if let Some(exec) = initial_exec
+                && exec.exit_code != 0
+            {
+                std::process::exit(exec.exit_code);
+            }
+        }
+        OutputFormat::Text if initial_exec.is_some() => {
+            use std::io::Write as _;
+            let exec = initial_exec.expect("checked above");
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(&exec.stdout)?;
+            stdout.flush()?;
+            let mut stderr = std::io::stderr().lock();
+            stderr.write_all(&exec.stderr)?;
+            stderr.flush()?;
+            if exec.exit_code != 0 {
+                std::process::exit(exec.exit_code);
+            }
         }
         OutputFormat::Text if args.follow && !args.no_wait => {
             let caps = super::super::lifecycle_output::capabilities(args.output);
@@ -228,7 +271,7 @@ pub(super) async fn handle_platform_env_create(
                 // readiness, and setup completion before returning; skip the
                 // redundant post-create StreamLogs WAN round trip (#6790).
                 lifecycle::withheld::resolve_withheld_credentials(
-                    platform,
+                    environment_client.codewire(),
                     environment.source_selection.as_ref(),
                     create_withheld.as_deref(),
                 )
@@ -255,7 +298,7 @@ pub(super) async fn handle_platform_env_create(
                                 platform.sandbox_api_socket.is_some(),
                             ),
                             lifecycle::withheld::resolve_withheld_credentials(
-                                platform,
+                                environment_client.codewire(),
                                 environment.source_selection.as_ref(),
                                 create_withheld.as_deref(),
                             ),
@@ -275,7 +318,7 @@ pub(super) async fn handle_platform_env_create(
         }
         OutputFormat::Text => {
             let withheld = lifecycle::withheld::resolve_withheld_credentials(
-                platform,
+                environment_client.codewire(),
                 environment.source_selection.as_ref(),
                 create_withheld.as_deref(),
             )
@@ -294,6 +337,53 @@ pub(super) async fn handle_platform_env_create(
     }
     super::idle_stop::note_after_create(&environment, args.output);
     Ok(Some(environment))
+}
+
+const MAX_INITIAL_EXEC_TIMEOUT_SECONDS: i64 = 3_600;
+
+fn build_initial_exec_command(
+    args: &EnvCreateArgs,
+) -> anyhow::Result<Option<codewire_client::CreateAndExecCommand>> {
+    let Some(raw_cmd) = args.exec.as_deref() else {
+        return Ok(None);
+    };
+    if raw_cmd.trim().is_empty() {
+        anyhow::bail!("--exec command must not be empty");
+    }
+    let timeout = match args.exec_timeout.as_deref().and_then(trimmed_str) {
+        Some(raw) => {
+            let seconds =
+                parse_go_duration_seconds(raw).context("invalid --exec-timeout duration")?;
+            let seconds = i64::from(seconds);
+            if seconds <= 0 || seconds > MAX_INITIAL_EXEC_TIMEOUT_SECONDS {
+                anyhow::bail!("--exec-timeout must be between 1s and 1h");
+            }
+            Some(codewire_client::ProtoDuration::from_secs(seconds))
+        }
+        None => None,
+    };
+    let user = args
+        .exec_user
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    if !user.is_empty() && user != "root" {
+        anyhow::bail!("--exec-user must be empty or \"root\"");
+    }
+    let working_dir = args
+        .exec_workdir
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    Ok(Some(codewire_client::CreateAndExecCommand {
+        command: vec!["/bin/sh".into(), "-c".into(), raw_cmd.to_owned()],
+        working_dir,
+        timeout: timeout.into(),
+        user,
+        ..Default::default()
+    }))
 }
 
 /// Whether `CreateEnvironment` already returned a platform-hosted Sandbox that
@@ -535,5 +625,216 @@ mod tests {
         assert!(daemon_calls.load(Ordering::SeqCst) >= 1);
 
         server.abort();
+    }
+
+    #[test]
+    fn build_initial_exec_command_validates_flags_and_bounds() {
+        use clap::Parser as _;
+        let parse = |extra: &[&str]| -> EnvCreateArgs {
+            let mut argv = vec!["cw", "create"];
+            argv.extend_from_slice(extra);
+            match crate::Cli::try_parse_from(argv).expect("parse").command {
+                crate::commands::Command::Create(args) => *args,
+                other => panic!("unexpected command: {other:?}"),
+            }
+        };
+
+        assert!(build_initial_exec_command(&parse(&[])).unwrap().is_none());
+
+        let cmd = build_initial_exec_command(&parse(&[
+            "--exec",
+            "echo ok",
+            "--exec-timeout",
+            "45s",
+            "--exec-workdir",
+            "/workspace/app",
+            "--exec-user",
+            "root",
+        ]))
+        .unwrap()
+        .expect("initial command");
+        assert_eq!(cmd.command, vec!["/bin/sh", "-c", "echo ok"]);
+        assert_eq!(cmd.working_dir, "/workspace/app");
+        assert_eq!(cmd.user, "root");
+        assert_eq!(cmd.timeout.into_option().unwrap().seconds, 45);
+
+        assert!(build_initial_exec_command(&parse(&["--exec", "   "])).is_err());
+        assert!(
+            build_initial_exec_command(&parse(&["--exec", "id", "--exec-timeout", "2h"])).is_err()
+        );
+        assert!(
+            build_initial_exec_command(&parse(&["--exec", "id", "--exec-user", "nobody"])).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn create_and_exec_in_organization_fast_path_fallback_and_confidential_refusal() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use codewire_proto::codewire::v1 as proto;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let org_id = "11111111-1111-4111-8111-111111111111".to_owned();
+        let env_id = "22222222-2222-4222-8222-222222222222".to_owned();
+        let make_env = |id: &str, org: &str| proto::Environment {
+            id: id.to_owned(),
+            org_id: org.to_owned(),
+            name: "cae-cli".to_owned(),
+            state: proto::EnvironmentState::Running.into(),
+            setup_complete: true,
+            source_selection: Some(proto::EnvironmentSourceSelection::default()).into(),
+            ..Default::default()
+        };
+        fn unary(msg: &impl buffa::Message) -> ResponseTemplate {
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/proto")
+                .set_body_bytes(msg.encode_to_vec())
+        }
+        let connect_err = |err: connectrpc::ConnectError| {
+            ResponseTemplate::new(err.http_status().as_u16())
+                .insert_header("content-type", "application/json")
+                .set_body_bytes(err.to_json())
+        };
+
+        // 1. Happy single-RTT CreateAndExec path.
+        let server = MockServer::start().await;
+        let cae_resp = proto::CreateAndExecResponse {
+            create: Some(proto::CreateEnvironmentResponse {
+                environment: Some(make_env(&env_id, &org_id)).into(),
+                withheld_credentials_checked: true,
+                ..Default::default()
+            })
+            .into(),
+            exec: Some(proto::ExecResponse {
+                exit_code: 0,
+                stdout: b"cli-cae-ok\n".to_vec(),
+                stderr: Vec::new(),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        Mock::given(method("POST"))
+            .and(path("/codewire.v1.EnvironmentService/CreateAndExec"))
+            .respond_with(unary(&cae_resp))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let platform = config::ResolvedPlatformConfig::static_token(
+            server.uri(),
+            "synthetic-cae-token",
+            true,
+            Some(org_id.clone()),
+        );
+        let shared = codewire_client(&platform).expect("shared client");
+        let env_client = EnvironmentClient::from_client(shared.clone());
+        let org_client = OrganizationClient::from_client(&platform, shared);
+        let org = CreateOrganization::new(&platform, &org_client, Some(org_id.as_str()));
+        let req = CreateEnvironmentRequest::default();
+        let cmd = codewire_client::CreateAndExecCommand {
+            command: vec!["/bin/sh".into(), "-c".into(), "echo cli-cae-ok".into()],
+            ..Default::default()
+        };
+        let outcome = create_and_exec_in_organization(&env_client, &org, &req, cmd.clone())
+            .await
+            .expect("single-RTT CreateAndExec");
+        assert_eq!(outcome.created.environment.id, env_id);
+        assert_eq!(outcome.exec.exit_code, 0);
+        assert_eq!(outcome.exec.stdout, b"cli-cae-ok\n");
+
+        // 2. Older server UNIMPLEMENTED falls back cleanly to CreateEnvironment + Exec.
+        let fallback_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/codewire.v1.EnvironmentService/CreateAndExec"))
+            .respond_with(connect_err(connectrpc::ConnectError::unimplemented(
+                "CreateAndExec is not implemented",
+            )))
+            .expect(1)
+            .mount(&fallback_server)
+            .await;
+        let create_resp = proto::CreateEnvironmentResponse {
+            environment: Some(make_env(&env_id, &org_id)).into(),
+            withheld_credentials_checked: true,
+            ..Default::default()
+        };
+        Mock::given(method("POST"))
+            .and(path("/codewire.v1.EnvironmentService/CreateEnvironment"))
+            .respond_with(unary(&create_resp))
+            .expect(1)
+            .mount(&fallback_server)
+            .await;
+        let exec_resp = proto::ExecResponse {
+            exit_code: 0,
+            stdout: b"cli-fallback-ok\n".to_vec(),
+            stderr: Vec::new(),
+            ..Default::default()
+        };
+        Mock::given(method("POST"))
+            .and(path("/codewire.v1.ExecService/Exec"))
+            .respond_with(unary(&exec_resp))
+            .expect(1)
+            .mount(&fallback_server)
+            .await;
+
+        let fb_platform = config::ResolvedPlatformConfig::static_token(
+            fallback_server.uri(),
+            "synthetic-cae-token",
+            true,
+            Some(org_id.clone()),
+        );
+        let fb_shared = codewire_client(&fb_platform).expect("shared client");
+        let fb_env_client = EnvironmentClient::from_client(fb_shared.clone());
+        let fb_org_client = OrganizationClient::from_client(&fb_platform, fb_shared);
+        let fb_org = CreateOrganization::new(&fb_platform, &fb_org_client, Some(org_id.as_str()));
+        let fb_outcome =
+            create_and_exec_in_organization(&fb_env_client, &fb_org, &req, cmd.clone())
+                .await
+                .expect("UNIMPLEMENTED fallback");
+        assert_eq!(fb_outcome.exec.stdout, b"cli-fallback-ok\n");
+
+        // 3. Confidential refusal fails closed without falling back.
+        let conf_server = MockServer::start().await;
+        let create_hits = Arc::new(AtomicUsize::new(0));
+        let create_hits_clone = Arc::clone(&create_hits);
+        Mock::given(method("POST"))
+            .and(path("/codewire.v1.EnvironmentService/CreateAndExec"))
+            .respond_with(connect_err(connectrpc::ConnectError::failed_precondition(
+                "control-plane exec is disabled for confidential sandboxes",
+            )))
+            .expect(1)
+            .mount(&conf_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/codewire.v1.EnvironmentService/CreateEnvironment"))
+            .respond_with(move |_req: &wiremock::Request| {
+                create_hits_clone.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(500)
+            })
+            .expect(0)
+            .mount(&conf_server)
+            .await;
+
+        let conf_platform = config::ResolvedPlatformConfig::static_token(
+            conf_server.uri(),
+            "synthetic-cae-token",
+            true,
+            Some(org_id.clone()),
+        );
+        let conf_shared = codewire_client(&conf_platform).expect("shared client");
+        let conf_env_client = EnvironmentClient::from_client(conf_shared.clone());
+        let conf_org_client = OrganizationClient::from_client(&conf_platform, conf_shared);
+        let conf_org =
+            CreateOrganization::new(&conf_platform, &conf_org_client, Some(org_id.as_str()));
+        let conf_err = create_and_exec_in_organization(&conf_env_client, &conf_org, &req, cmd)
+            .await
+            .expect_err("confidential refusal must fail closed");
+        assert!(
+            format!("{conf_err:#}").contains("confidential"),
+            "unexpected error: {conf_err:#}"
+        );
+        assert_eq!(create_hits.load(Ordering::SeqCst), 0);
     }
 }

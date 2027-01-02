@@ -396,6 +396,17 @@ export interface ExecRequest {
   working_dir?: string;
 }
 
+/** Non-interactive command executed immediately after CreateAndExec provisions a standard Sandbox. */
+export interface CreateAndExecCommand {
+  command: string[];
+  working_dir?: string;
+  env?: { [key: string]: string };
+  /** Command timeout in seconds (must be positive and at most 3600). */
+  timeout?: number;
+  /** Optional OS user to run the command as (e.g. `"root"`). Empty defaults to workspace user. */
+  user?: string;
+}
+
 export interface ExecResult {
   exit_code: number;
   stderr: string;

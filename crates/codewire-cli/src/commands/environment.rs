@@ -604,6 +604,150 @@ pub(crate) async fn create_in_organization_with_withheld(
     }
 }
 
+/// Creates a `standard` cloud environment and immediately runs an initial
+/// non-interactive command in one RPC round trip. Falls back to
+/// `create_in_organization_with_withheld` + wait-ready + `ExecService.Exec`
+/// ONLY when an older server returns `UNIMPLEMENTED`.
+pub(crate) async fn create_and_exec_in_organization(
+    client: &EnvironmentClient,
+    org: &CreateOrganization<'_>,
+    request: &CreateEnvironmentRequest,
+    initial_command: codewire_client::CreateAndExecCommand,
+) -> anyhow::Result<crate::environment_client::CreatedAndExecutedEnvironment> {
+    use crate::environment_client::CreateAndExecError;
+
+    let attempt = if let Some(org_id) = org.id.get() {
+        client
+            .create_and_exec_with_withheld(org_id, request, initial_command.clone())
+            .await
+    } else {
+        let selector = org.requested.or_else(|| configured_org(org.platform));
+        match client
+            .create_and_exec_resolving_org_with_withheld(
+                selector.unwrap_or_default(),
+                request,
+                initial_command.clone(),
+            )
+            .await
+        {
+            Ok(outcome) => return Ok(outcome),
+            Err(CreateAndExecError::Unimplemented) => Err(CreateAndExecError::Unimplemented),
+            Err(CreateAndExecError::Resolving(ResolvingCreateError::OlderServer)) => {
+                let org_id = org.id().await?;
+                client
+                    .create_and_exec_with_withheld(org_id, request, initial_command.clone())
+                    .await
+            }
+            Err(CreateAndExecError::Resolving(
+                ResolvingCreateError::OlderServerUnresolvedProfile,
+            )) => {
+                let resolved = resolve_profile_for_older_server(client, request).await?;
+                return Box::pin(create_and_exec_in_organization(
+                    client,
+                    org,
+                    &resolved,
+                    initial_command,
+                ))
+                .await;
+            }
+            Err(CreateAndExecError::Resolving(ResolvingCreateError::NoOrganizations)) => {
+                return Err(no_organizations_found());
+            }
+            Err(CreateAndExecError::Resolving(ResolvingCreateError::NoOrganizationSelected)) => {
+                return Err(no_org_selected());
+            }
+            Err(CreateAndExecError::Resolving(ResolvingCreateError::OrganizationNotAvailable)) => {
+                return Err(match org.requested {
+                    Some(requested) => organization_not_found(requested),
+                    None => configured_org_unavailable(selector.unwrap_or_default()),
+                });
+            }
+            Err(CreateAndExecError::Resolving(ResolvingCreateError::Other(error)))
+            | Err(CreateAndExecError::Other(error)) => {
+                return Err(server_errors::create_failed(error));
+            }
+        }
+    };
+
+    match attempt {
+        Ok(outcome) => Ok(outcome),
+        Err(CreateAndExecError::Unimplemented) => {
+            create_and_exec_fallback(client, org, request, initial_command).await
+        }
+        Err(CreateAndExecError::Resolving(ResolvingCreateError::Other(error)))
+        | Err(CreateAndExecError::Other(error)) => Err(server_errors::create_failed(error)),
+        Err(CreateAndExecError::Resolving(other)) => Err(server_errors::create_failed(
+            anyhow::anyhow!("create_and_exec failed: {other:?}"),
+        )),
+    }
+}
+
+async fn create_and_exec_fallback(
+    client: &EnvironmentClient,
+    org: &CreateOrganization<'_>,
+    request: &CreateEnvironmentRequest,
+    initial_command: codewire_client::CreateAndExecCommand,
+) -> anyhow::Result<crate::environment_client::CreatedAndExecutedEnvironment> {
+    let created = Box::pin(create_in_organization_with_withheld(client, org, request)).await?;
+    let mut environment = created.environment.clone();
+    if environment.state != "running" {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+        loop {
+            let (current, poll_interval) = client
+                .get_environment_with_poll_interval(&environment.org_id, &environment.id)
+                .await
+                .context("poll environment readiness for --exec fallback")?;
+            if current.state == "running" {
+                environment = current;
+                break;
+            }
+            if matches!(
+                current.state.as_str(),
+                "error" | "build_failed" | "stopped" | "stopping" | "destroying" | "destroyed"
+            ) {
+                anyhow::bail!(
+                    "environment {} entered {} before running initial command",
+                    current.id,
+                    current.state
+                );
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                anyhow::bail!(
+                    "timed out waiting for environment {} to become ready for --exec",
+                    current.id
+                );
+            }
+            let sleep_for = poll_interval
+                .unwrap_or(Duration::from_secs(1))
+                .min(deadline - now);
+            tokio::time::sleep(sleep_for).await;
+        }
+    }
+    let exec = client
+        .codewire()
+        .exec(codewire_client::ExecRequest {
+            org_id: environment.org_id.clone(),
+            environment_id: environment.id.clone(),
+            command: initial_command.command,
+            working_dir: initial_command.working_dir,
+            env: initial_command.env,
+            timeout: initial_command.timeout,
+            user: initial_command.user,
+            ..Default::default()
+        })
+        .await
+        .map_err(crate::environment_client::display_client_error)?;
+    Ok(crate::environment_client::CreatedAndExecutedEnvironment {
+        created: crate::environment_client::CreatedEnvironment {
+            environment,
+            withheld_credentials: created.withheld_credentials,
+            operation_id: created.operation_id,
+        },
+        exec,
+    })
+}
+
 async fn resolve_profile_for_older_server(
     client: &EnvironmentClient,
     request: &CreateEnvironmentRequest,
@@ -649,8 +793,9 @@ async fn handle_platform_env_command_with_created(
         return Box::pin(handle_platform_env_create(globals, &paths, args)).await;
     }
     let platform = resolve_platform(globals, &paths, &env)?;
-    let environment_client = EnvironmentClient::new(&platform)?;
-    let organization_client = organization_client(&platform)?;
+    let shared_client = codewire_client(&platform)?;
+    let environment_client = EnvironmentClient::from_client(shared_client.clone());
+    let organization_client = OrganizationClient::from_client(&platform, shared_client);
     let org_id = if let Some(socket) = platform.sandbox_api_socket.as_deref() {
         match platform
             .default_org
@@ -1387,6 +1532,9 @@ async fn handle_unified_environment_create(
     }
     match placement {
         Some(EnvironmentPlacement::Local) => {
+            if args.exec.is_some() {
+                anyhow::bail!("--exec is only supported for cloud sandboxes");
+            }
             let output = args.output;
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {

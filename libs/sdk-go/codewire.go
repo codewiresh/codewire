@@ -97,12 +97,46 @@ func WithBaseURL(u string) Option { return WithAPIURL(u) }
 // Deprecated: use WithOrganizationID.
 func WithOrgID(orgID string) Option { return WithOrganizationID(orgID) }
 
-// WithHTTPClient sets a custom HTTP client.
-func WithHTTPClient(hc *http.Client) Option { return func(c *Client) { c.httpClient = hc } }
+// defaultHTTPTransport is shared across Client instances created without
+// WithHTTPClient so concurrent and sequential RPCs multiplex over persistent
+// HTTP/2 connections instead of opening fresh TCP/TLS handshakes or capping
+// idle connections per host at net/http's default of 2.
+var defaultHTTPTransport = newDefaultHTTPTransport()
 
-// WithTimeout sets the HTTP client timeout.
+func newDefaultHTTPTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.ForceAttemptHTTP2 = true
+	t.MaxIdleConns = 128
+	t.MaxIdleConnsPerHost = 64
+	t.IdleConnTimeout = 90 * time.Second
+	return t
+}
+
+// WithHTTPClient sets a custom HTTP client.
+func WithHTTPClient(hc *http.Client) Option {
+	return func(c *Client) {
+		if hc != nil {
+			c.httpClient = hc
+		}
+	}
+}
+
+// WithTimeout sets the HTTP client timeout while preserving the shared
+// persistent HTTP/2 transport (or a previously configured custom transport).
 func WithTimeout(d time.Duration) Option {
-	return func(c *Client) { c.httpClient = &http.Client{Timeout: d} }
+	return func(c *Client) {
+		base := c.httpClient
+		if base == nil {
+			c.httpClient = &http.Client{Transport: defaultHTTPTransport, Timeout: d}
+			return
+		}
+		cloned := *base
+		cloned.Timeout = d
+		if cloned.Transport == nil {
+			cloned.Transport = defaultHTTPTransport
+		}
+		c.httpClient = &cloned
+	}
 }
 
 // New creates a Codewire SDK client. Its settings come from New's arguments,
@@ -123,7 +157,10 @@ func WithTimeout(d time.Duration) Option {
 // with a user token and no organization, ErrUserTokenWithoutOrganization.
 // Either comes before any request is sent.
 func New(apiKey string, opts ...Option) *Client {
-	c := &Client{httpClient: http.DefaultClient, pending: &codeSettings{apiKey: apiKey}}
+	c := &Client{
+		httpClient: &http.Client{Transport: defaultHTTPTransport},
+		pending:    &codeSettings{apiKey: apiKey},
+	}
 	for _, o := range opts {
 		o(c)
 	}
@@ -176,6 +213,14 @@ func New(apiKey string, opts ...Option) *Client {
 	c.Audit = &AuditService{c}
 	c.Credentials = &CredentialService{c}
 	return c
+}
+
+// CloseIdleConnections closes any idle pooled connections on the client's
+// underlying HTTP transport.
+func (c *Client) CloseIdleConnections() {
+	if c != nil && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
 }
 
 func (c *Client) resolveOrgID() (string, error) {

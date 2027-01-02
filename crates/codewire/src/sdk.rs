@@ -306,6 +306,82 @@ impl Codewire {
         Ok(self.handle(environment, None))
     }
 
+    pub(crate) async fn prepare_create_request(
+        &self,
+        mut request: CreateEnvironmentRequest,
+        profile_name: Option<String>,
+        confirm_personal_credentials: bool,
+    ) -> Result<CreateEnvironmentRequest, ClientError> {
+        self.resolve_org_id(&mut request.org_id)?;
+        if let Some(profile_name) = profile_name {
+            if request
+                .project_spec
+                .as_option()
+                .and_then(|spec| spec.credentials.as_option())
+                .is_some()
+                || request.expected_profile_revision.is_some()
+            {
+                return Err(ClientError::new(
+                    ErrorCode::InvalidArgument,
+                    "do not set project_spec.credentials or expected_profile_revision when passing a profile",
+                ));
+            }
+            let (canonical_profile, revision) = profile::resolve_profile_binding(
+                &self.client,
+                self.credential,
+                profile_name.as_str(),
+                confirm_personal_credentials,
+            )
+            .await?;
+            let spec = request.project_spec.get_or_insert_default();
+            spec.credentials = Some(ProjectCredentialBinding {
+                profile: canonical_profile,
+                ..Default::default()
+            })
+            .into();
+            request.expected_profile_revision = Some(revision);
+            request.confirm_personal_credentials = true;
+        }
+        Ok(request)
+    }
+
+    pub async fn create_and_exec(
+        &self,
+        mut create: CreateEnvironmentRequest,
+        initial_command: crate::CreateAndExecCommand,
+        timeout: Option<Duration>,
+    ) -> Result<(EnvironmentHandle, crate::ExecResponse), ClientError> {
+        self.resolve_org_id(&mut create.org_id)?;
+        let response = self
+            .client
+            .create_and_exec_with_timeout(
+                crate::CreateAndExecRequest {
+                    create: Some(create).into(),
+                    initial_command: Some(initial_command).into(),
+                    ..Default::default()
+                },
+                timeout,
+            )
+            .await?;
+        let environment = response
+            .create
+            .into_option()
+            .and_then(|created| created.environment.into_option())
+            .ok_or_else(|| {
+                ClientError::new(
+                    ErrorCode::Internal,
+                    "create_and_exec response omitted environment",
+                )
+            })?;
+        let exec = response.exec.into_option().ok_or_else(|| {
+            ClientError::new(
+                ErrorCode::Internal,
+                "create_and_exec response omitted exec result",
+            )
+        })?;
+        Ok((self.handle(environment, None), exec))
+    }
+
     /// A handle to an existing environment, read from the server.
     pub async fn environment(
         &self,

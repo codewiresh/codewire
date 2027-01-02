@@ -1,5 +1,6 @@
+import { Code, ConnectError } from "@connectrpc/connect";
 import { Environment } from "./environment.js";
-import { execEnvironment } from "./exec.js";
+import { execEnvironment, SERVER_TIMEOUT_BUFFER_MS } from "./exec.js";
 import { Files } from "./files.js";
 import { EnvironmentResizeDisruptionPolicy } from "@codewire/proto-ts/gen/codewire/v1/environment_pb";
 import {
@@ -7,11 +8,13 @@ import {
   environmentSourceSelectionAcknowledges,
   fromProtoEnvironment,
   fromProtoEnvironmentSourcesUpdate,
+  fromProtoExecResult,
   fromProtoStartupScriptUpdate,
   fromProtoEnvironmentResizeOperation,
   fromProtoEnvironmentResizePlan,
   fromProtoEnvironmentPort,
   pollIntervalMs,
+  toProtoCreateAndExecRequest,
   toProtoCreateEnvironmentRequest,
   toProtoCreatePortRequest,
   toProtoListEnvironmentsRequest,
@@ -20,6 +23,7 @@ import {
 import type { CodewireClients } from "./transport.js";
 import { mapConnectError } from "./types.js";
 import type {
+  CreateAndExecCommand,
   CreateEnvironmentRequest,
   CreatePortRequest,
   EnvironmentPort,
@@ -74,6 +78,11 @@ function parseProfileSelector(raw: string): ProfileSelector {
     throw new Error("codewire: organization credential profile resolution is not supported yet");
   }
   return { case: "name", value: name };
+}
+
+export interface CreateAndExecResult {
+  environment: Environment;
+  exec: ExecResult;
 }
 
 export class Environments {
@@ -157,6 +166,70 @@ export class Environments {
       }
       return environment;
     } catch (error) {
+      throw mapConnectError(error);
+    }
+  }
+
+  /**
+   * Create a `standard` cloud environment and immediately run a non-interactive
+   * initial command in one RPC round trip. Falls back to `create({ wait: true })`
+   * followed by `exec()` only when targeting an older server that returns
+   * `UNIMPLEMENTED`.
+   */
+  async createAndExec(
+    body: CreateEnvironmentRequest,
+    command: CreateAndExecCommand,
+    opts?: { waitTimeout?: number },
+  ): Promise<CreateAndExecResult> {
+    const orgId = resolveOrgId(this.orgId);
+    const resolvedBody = await this.resolveProfileCreateBody(body);
+    const request = toProtoCreateAndExecRequest(orgId, resolvedBody, command);
+    const callOptions =
+      command.timeout !== undefined
+        ? { timeoutMs: Math.ceil(command.timeout * 1000) + SERVER_TIMEOUT_BUFFER_MS }
+        : undefined;
+    try {
+      const response = await this.clients.environments.createAndExec(
+        request,
+        callOptions,
+      );
+      const protoEnv = response.create?.environment;
+      if (!protoEnv) {
+        throw new Error("createAndExec response omitted environment");
+      }
+      if (!response.exec) {
+        throw new Error("createAndExec response omitted exec result");
+      }
+      const data = fromProtoEnvironment(protoEnv);
+      const expectedSources = createEnvironmentSourceSelection(resolvedBody);
+      if (
+        data.org_id !== orgId ||
+        data.source_selection === undefined ||
+        !environmentSourceSelectionAcknowledges(data.source_selection, expectedSources)
+      ) {
+        throw new Error(
+          "environment creation returned a different organization or source selection",
+        );
+      }
+      return {
+        environment: this.wrap(data),
+        exec: fromProtoExecResult(response.exec),
+      };
+    } catch (error) {
+      if (error instanceof ConnectError && error.code === Code.Unimplemented) {
+        const environment = await this.create(resolvedBody, {
+          wait: true,
+          waitTimeout: opts?.waitTimeout,
+        });
+        const exec = await this.exec(environment.id, {
+          command: command.command,
+          working_dir: command.working_dir,
+          env: command.env,
+          timeout: command.timeout,
+          user: command.user,
+        });
+        return { environment, exec };
+      }
       throw mapConnectError(error);
     }
   }

@@ -9,22 +9,24 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::*;
 use crate::{
-    ClientConfig, CreateEnvironmentResponse, CreatePortResponse, CreateSnapshotResponse,
-    DeleteEnvironmentResponse, DeletePortResponse, DownloadFileResponse, Environment,
-    EnvironmentSession, EnvironmentSessionOutputChunk, EnvironmentSessionOutputStream,
-    EnvironmentSessionState, EnvironmentState, ExecRequest, ExecResponse,
-    ExtendEnvironmentTtlResponse, FileEntry, GetEnvironmentRequest, GetEnvironmentResponse,
-    GetSessionResponse, LaunchSessionRequest, LaunchSessionResponse, ListEnvironmentsResponse,
-    ListFilesResponse, ListPortsResponse, ListSessionsResponse, MkdirRequest, MkdirResponse, Port,
-    PortAccess, ProtoDuration, ReadSessionOutputRequest, ReadSessionOutputResponse, RemoveRequest,
-    RemoveResponse, SendSessionInputRequest, SendSessionInputResponse, Snapshot,
-    SnapshotLiveCheckpoint, SnapshotState, StartEnvironmentResponse, StatFileRequest,
-    StatFileResponse, StaticTokenProvider, StopEnvironmentResponse, StopSessionResponse,
-    StreamExecRequest, StreamExecResponse, UpdateEnvironmentLabelsResponse, UploadFileResponse,
-    WriteFilesRequest, WriteFilesResponse, download_file_response, stream_exec_response,
+    ClientConfig, CreateAndExecRequest, CreateAndExecResponse, CreateEnvironmentResponse,
+    CreatePortResponse, CreateSnapshotResponse, DeleteEnvironmentResponse, DeletePortResponse,
+    DownloadFileResponse, Environment, EnvironmentSession, EnvironmentSessionOutputChunk,
+    EnvironmentSessionOutputStream, EnvironmentSessionState, EnvironmentState, ExecRequest,
+    ExecResponse, ExtendEnvironmentTtlResponse, FileEntry, GetEnvironmentRequest,
+    GetEnvironmentResponse, GetSessionResponse, LaunchSessionRequest, LaunchSessionResponse,
+    ListEnvironmentsResponse, ListFilesResponse, ListPortsResponse, ListSessionsResponse,
+    MkdirRequest, MkdirResponse, Port, PortAccess, ProtoDuration, ReadSessionOutputRequest,
+    ReadSessionOutputResponse, RemoveRequest, RemoveResponse, SendSessionInputRequest,
+    SendSessionInputResponse, Snapshot, SnapshotLiveCheckpoint, SnapshotState,
+    StartEnvironmentResponse, StatFileRequest, StatFileResponse, StaticTokenProvider,
+    StopEnvironmentResponse, StopSessionResponse, StreamExecRequest, StreamExecResponse,
+    UpdateEnvironmentLabelsResponse, UploadFileResponse, WriteFilesRequest, WriteFilesResponse,
+    download_file_response, stream_exec_response,
 };
 
 const CREATE_ENV_PATH: &str = "/codewire.v1.EnvironmentService/CreateEnvironment";
+const CREATE_AND_EXEC_PATH: &str = "/codewire.v1.EnvironmentService/CreateAndExec";
 const GET_ENV_PATH: &str = "/codewire.v1.EnvironmentService/GetEnvironment";
 const LIST_ENV_PATH: &str = "/codewire.v1.EnvironmentService/ListEnvironments";
 const START_ENV_PATH: &str = "/codewire.v1.EnvironmentService/StartEnvironment";
@@ -1413,4 +1415,160 @@ async fn sandbox_create_skips_get_environment_when_already_running() {
         .expect("create already-running sandbox");
     assert_eq!(sb.id(), "sb_instant");
     assert_eq!(sb.state(), Some(EnvironmentState::Running));
+}
+
+#[tokio::test]
+async fn sandbox_create_and_exec_fast_path_fallback_and_confidential_refusal() {
+    // 1. Happy single-RTT CreateAndExec path.
+    let server = MockServer::start().await;
+    let seen_req = Arc::new(Mutex::new(None::<CreateAndExecRequest>));
+    let seen_req_clone = Arc::clone(&seen_req);
+    Mock::given(method("POST"))
+        .and(path(CREATE_AND_EXEC_PATH))
+        .respond_with(move |req: &Request| {
+            let decoded = CreateAndExecRequest::decode_from_slice(&req.body)
+                .expect("decode CreateAndExecRequest");
+            *seen_req_clone.lock().unwrap() = Some(decoded);
+            unary(&CreateAndExecResponse {
+                create: Some(CreateEnvironmentResponse {
+                    environment: Some(env_msg("sb_cae_1", EnvironmentState::Running, &[])).into(),
+                    ..Default::default()
+                })
+                .into(),
+                exec: Some(ExecResponse {
+                    exit_code: 0,
+                    stdout: b"cae-ok\n".to_vec(),
+                    stderr: Vec::new(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let cw = test_codewire(&server);
+    let streamed = Arc::new(Mutex::new(String::new()));
+    let streamed_clone = Arc::clone(&streamed);
+    let outcome = cw
+        .sandboxes()
+        .create_and_exec(
+            "echo cae-ok",
+            SandboxCreateOptions::new().image("python:3.12-slim"),
+            CommandRunOptions::new()
+                .cwd("/workspace/app")
+                .env("GREETING", "hi")
+                .timeout(Duration::from_secs(20))
+                .user("root")
+                .on_stdout(move |chunk| streamed_clone.lock().unwrap().push_str(chunk)),
+        )
+        .await
+        .expect("create_and_exec happy path");
+    assert_eq!(outcome.sandbox.id(), "sb_cae_1");
+    assert_eq!(outcome.result.exit_code, 0);
+    assert_eq!(outcome.result.stdout, "cae-ok\n");
+    assert_eq!(*streamed.lock().unwrap(), "cae-ok\n");
+
+    let req = seen_req.lock().unwrap().clone().expect("seen request");
+    let cmd = req.initial_command.into_option().expect("initial_command");
+    assert_eq!(cmd.command, vec!["/bin/sh", "-c", "echo cae-ok"]);
+    assert_eq!(cmd.working_dir, "/workspace/app");
+    assert_eq!(cmd.env.get("GREETING").map(String::as_str), Some("hi"));
+    assert_eq!(cmd.user, "root");
+    assert_eq!(
+        Duration::try_from(cmd.timeout.into_option().unwrap()).unwrap(),
+        Duration::from_secs(20)
+    );
+
+    // 2. Older server UNIMPLEMENTED cleanly falls back to CreateEnvironment + Exec.
+    let fallback_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(CREATE_AND_EXEC_PATH))
+        .respond_with(connect_error(ConnectError::unimplemented(
+            "CreateAndExec is not implemented",
+        )))
+        .expect(1)
+        .mount(&fallback_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(CREATE_ENV_PATH))
+        .respond_with(unary(&CreateEnvironmentResponse {
+            environment: Some(env_msg("sb_fallback", EnvironmentState::Running, &[])).into(),
+            ..Default::default()
+        }))
+        .expect(1)
+        .mount(&fallback_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(EXEC_PATH))
+        .respond_with(unary(&ExecResponse {
+            exit_code: 0,
+            stdout: b"fallback-ok".to_vec(),
+            stderr: Vec::new(),
+            ..Default::default()
+        }))
+        .expect(1)
+        .mount(&fallback_server)
+        .await;
+
+    let fallback_cw = test_codewire(&fallback_server);
+    let fallback = fallback_cw
+        .sandboxes()
+        .create_and_exec(
+            ["uname", "-a"],
+            SandboxCreateOptions::new().image("alpine"),
+            CommandRunOptions::new().user("root"),
+        )
+        .await
+        .expect("create_and_exec fallback");
+    assert_eq!(fallback.sandbox.id(), "sb_fallback");
+    assert_eq!(fallback.result.stdout, "fallback-ok");
+
+    // 3. Confidential refusal (FailedPrecondition) fails closed without falling back.
+    let conf_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(CREATE_AND_EXEC_PATH))
+        .respond_with(connect_error(ConnectError::failed_precondition(
+            "control-plane exec is disabled for confidential sandboxes",
+        )))
+        .expect(1)
+        .mount(&conf_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(CREATE_ENV_PATH))
+        .respond_with(unary(&CreateEnvironmentResponse::default()))
+        .expect(0)
+        .mount(&conf_server)
+        .await;
+
+    let conf_cw = test_codewire(&conf_server);
+    let err = conf_cw
+        .sandboxes()
+        .create_and_exec(
+            "echo no",
+            SandboxCreateOptions {
+                isolation_tier: Some(IsolationTier::Confidential),
+                ..SandboxCreateOptions::new()
+            },
+            CommandRunOptions::new(),
+        )
+        .await
+        .err()
+        .expect("confidential refusal must fail");
+    assert_eq!(err.code(), Some(ErrorCode::FailedPrecondition));
+
+    // 4. Stdin and empty command fail before transport.
+    let stdin_err = conf_cw
+        .sandboxes()
+        .create_and_exec(
+            "cat",
+            SandboxCreateOptions::new(),
+            CommandRunOptions::new().stdin(b"hello".to_vec()),
+        )
+        .await
+        .err()
+        .expect("stdin rejected");
+    assert_eq!(stdin_err.code(), Some(ErrorCode::InvalidArgument));
 }

@@ -122,6 +122,14 @@ _LABEL_DESCRIPTOR_FIELDS = {
     "UpdateEnvironmentLabelsResponse": {1: "labels"},
 }
 
+_CREATE_AND_EXEC_DESCRIPTOR_FIELDS = {
+    "CreateAndExecCommand": {
+        1: "command", 2: "working_dir", 3: "env", 4: "timeout", 5: "user",
+    },
+    "CreateAndExecRequest": {1: "create", 2: "initial_command"},
+    "CreateAndExecResponse": {1: "create", 2: "exec"},
+}
+
 _PRESET_DESCRIPTOR_FIELDS = {
     1: "id", 2: "org_id", 3: "name", 4: "slug", 5: "language",
     6: "official", 7: "description", 8: "build_status", 9: "build_error",
@@ -282,7 +290,9 @@ def assert_environment_converter_coverage() -> None:
     from codewire.v1 import environment_pb2
 
     for message_name, expected in {
-        **_SOURCE_DESCRIPTOR_FIELDS, **_LABEL_DESCRIPTOR_FIELDS
+        **_SOURCE_DESCRIPTOR_FIELDS,
+        **_LABEL_DESCRIPTOR_FIELDS,
+        **_CREATE_AND_EXEC_DESCRIPTOR_FIELDS,
     }.items():
         _assert_descriptor_coverage(
             message_name, getattr(environment_pb2, message_name).DESCRIPTOR, expected

@@ -51,6 +51,10 @@ class _SandboxServiceHarness:
 
     def __init__(self) -> None:
         self.create_request: env_pb.CreateEnvironmentRequest | None = None
+        self.create_and_exec_calls = 0
+        self.create_and_exec_request: env_pb.CreateAndExecRequest | None = None
+        self.create_and_exec_timeout_header: str | None = None
+        self.create_and_exec_mode = "ok"
         self.list_request: env_pb.ListEnvironmentsRequest | None = None
         self.extend_ttl_seconds = 0
         self.snapshot_name = ""
@@ -122,6 +126,39 @@ class _SandboxServiceHarness:
                 state=state,
                 labels=dict(request.labels),
             )
+        )
+
+    def create_and_exec(self, request, ctx):
+        self.create_and_exec_calls += 1
+        self.create_and_exec_request = request
+        self.create_and_exec_timeout_header = ctx.request_headers.get(
+            "connect-timeout-ms"
+        )
+        if self.create_and_exec_mode == "unimplemented":
+            raise ConnectError(Code.UNIMPLEMENTED, "CreateAndExec is not implemented")
+        if (
+            self.create_and_exec_mode == "confidential"
+            or request.create.isolation_tier == env_pb.ISOLATION_TIER_CONFIDENTIAL
+        ):
+            raise ConnectError(
+                Code.FAILED_PRECONDITION,
+                "control-plane exec is disabled for confidential sandboxes",
+            )
+        exit_code = 7 if self.create_and_exec_mode == "nonzero" else 0
+        return env_pb.CreateAndExecResponse(
+            create=env_pb.CreateEnvironmentResponse(
+                environment=self._env(
+                    "sb_cae_1",
+                    name=request.create.name or "cae-sandbox",
+                    state=env_pb.ENVIRONMENT_STATE_RUNNING,
+                    labels=dict(request.create.labels),
+                )
+            ),
+            exec=exec_pb.ExecResponse(
+                exit_code=exit_code,
+                stdout=b"cae-stdout",
+                stderr=b"cae-stderr" if exit_code else b"",
+            ),
         )
 
     def get_environment(self, request, ctx):
@@ -795,6 +832,94 @@ class SandboxTestCase(unittest.TestCase):
         ):
             with self.assertRaises(ValueError, msg=f"expected failure for {invalid!r}"):
                 Sandbox.create(client=self.cw, secrets=invalid, wait=False)
+
+    def test_create_and_exec_fast_path_fallback_and_confidential_refusal(self) -> None:
+        self.harness.create_and_exec_mode = "ok"
+        cae = Sandbox.create_and_exec(
+            "echo hi",
+            client=self.cw,
+            image="python:3.12-slim",
+            name="one-shot",
+            cwd="/workspace/app",
+            command_env={"GREETING": "hi"},
+            command_timeout=25,
+            user="root",
+            labels={"mode": "cae"},
+        )
+        self.assertEqual(self.harness.create_and_exec_calls, 1)
+        self.assertEqual(cae.sandbox.id, "sb_cae_1")
+        self.assertEqual(cae.sandbox.state, "running")
+        self.assertEqual(cae.result.exit_code, 0)
+        self.assertEqual(cae.result.stdout, "cae-stdout")
+        req = self.harness.create_and_exec_request
+        self.assertIsNotNone(req)
+        assert req is not None
+        self.assertEqual(list(req.initial_command.command), ["/bin/sh", "-c", "echo hi"])
+        self.assertEqual(req.initial_command.working_dir, "/workspace/app")
+        self.assertEqual(dict(req.initial_command.env), {"GREETING": "hi"})
+        self.assertEqual(req.initial_command.timeout.seconds, 25)
+        self.assertEqual(req.initial_command.user, "root")
+        self.assertEqual(self.harness.create_and_exec_timeout_header, "30000")
+
+        # Non-zero exit with check=True raises CommandExitError.
+        self.harness.create_and_exec_mode = "nonzero"
+        with self.assertRaises(CommandExitError) as raised:
+            self.cw.sandboxes.create_and_exec(["false"], image="alpine", check=True)
+        self.assertEqual(raised.exception.exit_code, 7)
+        self.assertEqual(raised.exception.stderr, "cae-stderr")
+
+        # UNIMPLEMENTED cleanly falls back to create(wait=True) + exec.
+        self.harness.create_and_exec_mode = "unimplemented"
+        self.harness.create_request = None
+        exec_count_before = len(self.harness.exec_calls)
+        fallback = self.cw.sandboxes.create_and_exec(
+            ["uname", "-a"],
+            name="fallback-sb",
+            image="alpine",
+            cwd="/tmp",
+            command_env={"FALLBACK": "1"},
+            command_timeout=12,
+            user="root",
+        )
+        self.assertEqual(fallback.sandbox.id, "sb_1")
+        self.assertEqual(fallback.sandbox.state, "running")
+        self.assertIsNotNone(self.harness.create_request)
+        assert self.harness.create_request is not None
+        self.assertEqual(self.harness.create_request.name, "fallback-sb")
+        self.assertEqual(len(self.harness.exec_calls), exec_count_before + 1)
+        last_exec = self.harness.exec_calls[-1]
+        self.assertEqual(list(last_exec.command), ["uname", "-a"])
+        self.assertEqual(last_exec.working_dir, "/tmp")
+        self.assertEqual(last_exec.user, "root")
+
+        # Confidential refusal fails closed without falling back.
+        self.harness.create_and_exec_mode = "ok"
+        self.harness.create_request = None
+        exec_count_conf = len(self.harness.exec_calls)
+        with self.assertRaises(CodewireError) as conf_err:
+            self.cw.sandboxes.create_and_exec(
+                "echo no", isolation_tier="confidential"
+            )
+        self.assertEqual(conf_err.exception.status, 400)
+        self.assertIn("confidential", conf_err.exception.detail)
+        self.assertIsNone(self.harness.create_request)
+        self.assertEqual(len(self.harness.exec_calls), exec_count_conf)
+
+        # Low-level Environments.create_and_exec happy path + validation.
+        env_obj, exec_res = self.cw.environments.create_and_exec(
+            project_spec={"schema_version": 1, "working_directory": "/workspace"},
+            command=["id"],
+            user="root",
+            timeout=10,
+        )
+        self.assertEqual(env_obj.id, "sb_cae_1")
+        self.assertEqual(exec_res["exit_code"], 0)
+        self.assertEqual(exec_res["stdout"], "cae-stdout")
+
+        with self.assertRaises(ValueError):
+            self.cw.sandboxes.create_and_exec("")
+        with self.assertRaises(ValueError):
+            self.cw.sandboxes.create_and_exec("echo ok", command_timeout=0)
 
 
 if __name__ == "__main__":

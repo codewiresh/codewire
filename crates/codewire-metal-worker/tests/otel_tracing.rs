@@ -22,6 +22,11 @@ const SYNTHETIC_BEARER: &str = "metal-worker-secret-bearer-token-999";
 const SYNTHETIC_DAEMON_TOKEN: &str = "cwmv2.daemon.vm-otel-1.supersecretdaemon";
 const SYNTHETIC_EGRESS_TOKEN: &str = "cwmv2.egress.vm-otel-1.supersecretegress";
 
+// Serialize tests in this binary because `init_with_traces_for_service` and
+// `TracingGuard::shutdown` mutate the process-wide `EXPORT_ACTIVE` flag read
+// concurrently by `SpanCapture`-backed HTTP traceparent tests.
+static OTEL_GLOBAL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn test_state() -> (ServerState, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let cfg = WorkerConfig {
@@ -52,6 +57,7 @@ fn test_state() -> (ServerState, tempfile::TempDir) {
 
 #[tokio::test]
 async fn http_server_continues_traceparent_into_lifecycle_spans_and_leaks_no_secrets() {
+    let _otel_lock = OTEL_GLOBAL_LOCK.lock().await;
     let capture = SpanCapture::install("codewire-metal-worker").await;
     let (state, _dir) = test_state();
     let app = build_router(state);
@@ -191,6 +197,7 @@ async fn http_server_continues_traceparent_into_lifecycle_spans_and_leaks_no_sec
 
 #[tokio::test]
 async fn init_without_otlp_endpoint_is_graceful_noop() {
+    let _otel_lock = OTEL_GLOBAL_LOCK.lock().await;
     let guard = codewire_server_core::obs::init_with_traces_for_service(
         "codewire-metal-worker",
         None,
@@ -203,6 +210,7 @@ async fn init_without_otlp_endpoint_is_graceful_noop() {
 
 #[tokio::test]
 async fn init_with_otlp_endpoint_builds_and_shuts_down_cleanly() {
+    let _otel_lock = OTEL_GLOBAL_LOCK.lock().await;
     // Runs on a multi-thread runtime (or current-thread with spawn_blocking
     // shutdown) against an unreachable local endpoint: OTLP exporter builds
     // lazily without blocking startup, and shutdown flushes cleanly.

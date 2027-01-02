@@ -257,6 +257,14 @@ class CommandResult:
 
 
 @dataclass(frozen=True)
+class SandboxCreateAndExecResult:
+    """Combined result of ``Sandbox.create_and_exec`` / ``client.sandboxes.create_and_exec``."""
+
+    sandbox: Sandbox
+    result: CommandResult
+
+
+@dataclass(frozen=True)
 class SandboxSnapshotLiveCheckpoint:
     """Verified Cloud Hypervisor live VM checkpoint metadata on a snapshot."""
 
@@ -1200,6 +1208,82 @@ class Sandbox:
         )
 
     @classmethod
+    def create_and_exec(
+        cls,
+        command: str | Sequence[str],
+        *,
+        cwd: str | None = None,
+        command_env: Mapping[str, str] | None = None,
+        command_timeout: float | None = None,
+        user: str | None = None,
+        check: bool = False,
+        image: str | None = None,
+        preset: str | None = None,
+        preset_id: str | None = None,
+        name: str | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout: int | None = None,
+        resources: Mapping[str, Any] | None = None,
+        labels: Mapping[str, str] | None = None,
+        network_policy: str | None = None,
+        snapshot: str | None = None,
+        working_directory: str = "/workspace",
+        profile: str | None = None,
+        confirm_personal_credentials: bool = False,
+        secrets: str | Mapping[str, Any] | None = None,
+        confirm_personal_secrets: bool = False,
+        isolation_tier: str | None = None,
+        visibility: str | None = None,
+        network: str | None = None,
+        wait_timeout: float = 300,
+        client: Any | None = None,
+        api_key: str | None = None,
+        jwt_token: str | None = None,
+        organization_id: str | None = None,
+        api_url: str | None = None,
+        request_timeout: float = 30,
+        http_client: Any | None = None,
+    ) -> SandboxCreateAndExecResult:
+        """Create a new standard Sandbox and immediately run an initial command in one RPC."""
+        sandboxes, owns = _resolve_sandboxes(
+            client=client,
+            api_key=api_key,
+            jwt_token=jwt_token,
+            organization_id=organization_id,
+            api_url=api_url,
+            request_timeout=request_timeout,
+            http_client=http_client,
+        )
+        return sandboxes.create_and_exec(
+            command,
+            cwd=cwd,
+            command_env=command_env,
+            command_timeout=command_timeout,
+            user=user,
+            check=check,
+            image=image,
+            preset=preset,
+            preset_id=preset_id,
+            name=name,
+            env=env,
+            timeout=timeout,
+            resources=resources,
+            labels=labels,
+            network_policy=network_policy,
+            snapshot=snapshot,
+            working_directory=working_directory,
+            profile=profile,
+            confirm_personal_credentials=confirm_personal_credentials,
+            secrets=secrets,
+            confirm_personal_secrets=confirm_personal_secrets,
+            isolation_tier=isolation_tier,
+            visibility=visibility,
+            network=network,
+            wait_timeout=wait_timeout,
+            _owns_transport=owns,
+        )
+
+    @classmethod
     def get(
         cls,
         sandbox_id: str,
@@ -1389,6 +1473,7 @@ class Sandbox:
             close = getattr(client, "close", None)
             if callable(close):
                 close()
+        self._context.transport.close()
 
     def __enter__(self) -> Sandbox:
         return self
@@ -1406,6 +1491,64 @@ class Sandboxes:
     def __init__(self, context: ConnectContext, environments: Environments) -> None:
         self._context = context
         self._environments = environments
+
+    def _build_create_kwargs(
+        self,
+        *,
+        image: str | None = None,
+        preset: str | None = None,
+        preset_id: str | None = None,
+        name: str | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout: int | None = None,
+        resources: Mapping[str, Any] | None = None,
+        labels: Mapping[str, str] | None = None,
+        network_policy: str | None = None,
+        snapshot: str | None = None,
+        working_directory: str = "/workspace",
+        profile: str | None = None,
+        confirm_personal_credentials: bool = False,
+        secrets: str | Mapping[str, Any] | None = None,
+        confirm_personal_secrets: bool = False,
+        isolation_tier: str | None = None,
+        visibility: str | None = None,
+        network: str | None = None,
+    ) -> dict[str, Any]:
+        if preset is not None and preset_id is not None:
+            raise ValueError("codewire: set either preset or preset_id, not both")
+        project_spec: dict[str, Any] = {
+            "schema_version": 1,
+            "working_directory": working_directory,
+        }
+        if image is not None:
+            project_spec["image"] = image
+        if preset is not None:
+            project_spec["preset"] = preset
+        if env is not None:
+            project_spec["environment"] = dict(env)
+        resolved_resources = _resolve_project_resources(resources)
+        if resolved_resources is not None:
+            project_spec["resources"] = resolved_resources
+        resolved_secrets = _resolve_project_secrets(secrets)
+        if resolved_secrets is not None:
+            project_spec["secrets"] = resolved_secrets
+
+        ttl_seconds = _validate_positive_int(timeout, "timeout") if timeout is not None else None
+        return {
+            "project_spec": project_spec,
+            "preset_id": preset_id,
+            "name": name,
+            "ttl_seconds": ttl_seconds,
+            "isolation_tier": isolation_tier,
+            "visibility": visibility,
+            "profile": profile,
+            "confirm_personal_credentials": confirm_personal_credentials,
+            "confirm_personal_secrets": confirm_personal_secrets,
+            "network": network,
+            "source_snapshot_id": snapshot,
+            "network_policy": network_policy,
+            "labels": dict(labels) if labels is not None else None,
+        }
 
     def create(
         self,
@@ -1432,44 +1575,110 @@ class Sandboxes:
         wait_timeout: float = 300,
         _owns_transport: bool = False,
     ) -> Sandbox:
-        if preset is not None and preset_id is not None:
-            raise ValueError("codewire: set either preset or preset_id, not both")
-        project_spec: dict[str, Any] = {
-            "schema_version": 1,
-            "working_directory": working_directory,
-        }
-        if image is not None:
-            project_spec["image"] = image
-        if preset is not None:
-            project_spec["preset"] = preset
-        if env is not None:
-            project_spec["environment"] = dict(env)
-        resolved_resources = _resolve_project_resources(resources)
-        if resolved_resources is not None:
-            project_spec["resources"] = resolved_resources
-        resolved_secrets = _resolve_project_secrets(secrets)
-        if resolved_secrets is not None:
-            project_spec["secrets"] = resolved_secrets
-
-        ttl_seconds = _validate_positive_int(timeout, "timeout") if timeout is not None else None
-        environment = self._environments.create(
-            project_spec=project_spec,
+        create_kwargs = self._build_create_kwargs(
+            image=image,
+            preset=preset,
             preset_id=preset_id,
             name=name,
-            ttl_seconds=ttl_seconds,
-            isolation_tier=isolation_tier,
-            visibility=visibility,
+            env=env,
+            timeout=timeout,
+            resources=resources,
+            labels=labels,
+            network_policy=network_policy,
+            snapshot=snapshot,
+            working_directory=working_directory,
             profile=profile,
             confirm_personal_credentials=confirm_personal_credentials,
+            secrets=secrets,
             confirm_personal_secrets=confirm_personal_secrets,
+            isolation_tier=isolation_tier,
+            visibility=visibility,
             network=network,
-            source_snapshot_id=snapshot,
-            network_policy=network_policy,
-            labels=dict(labels) if labels is not None else None,
+        )
+        environment = self._environments.create(
+            **create_kwargs,
             wait=wait,
             wait_timeout=wait_timeout,
         )
         return Sandbox(environment, self._context, owns_transport=_owns_transport)
+
+    def create_and_exec(
+        self,
+        command: str | Sequence[str],
+        *,
+        cwd: str | None = None,
+        command_env: Mapping[str, str] | None = None,
+        command_timeout: float | None = None,
+        user: str | None = None,
+        check: bool = False,
+        image: str | None = None,
+        preset: str | None = None,
+        preset_id: str | None = None,
+        name: str | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout: int | None = None,
+        resources: Mapping[str, Any] | None = None,
+        labels: Mapping[str, str] | None = None,
+        network_policy: str | None = None,
+        snapshot: str | None = None,
+        working_directory: str = "/workspace",
+        profile: str | None = None,
+        confirm_personal_credentials: bool = False,
+        secrets: str | Mapping[str, Any] | None = None,
+        confirm_personal_secrets: bool = False,
+        isolation_tier: str | None = None,
+        visibility: str | None = None,
+        network: str | None = None,
+        wait_timeout: float = 300,
+        _owns_transport: bool = False,
+    ) -> SandboxCreateAndExecResult:
+        """Create a standard Sandbox and run an initial command in one RPC."""
+        argv = _normalize_command(command)
+        if command_timeout is not None and (
+            isinstance(command_timeout, bool)
+            or not isinstance(command_timeout, (int, float))
+            or not math.isfinite(command_timeout)
+            or command_timeout <= 0
+        ):
+            raise ValueError("codewire: command_timeout must be a positive number of seconds")
+        create_kwargs = self._build_create_kwargs(
+            image=image,
+            preset=preset,
+            preset_id=preset_id,
+            name=name,
+            env=env,
+            timeout=timeout,
+            resources=resources,
+            labels=labels,
+            network_policy=network_policy,
+            snapshot=snapshot,
+            working_directory=working_directory,
+            profile=profile,
+            confirm_personal_credentials=confirm_personal_credentials,
+            secrets=secrets,
+            confirm_personal_secrets=confirm_personal_secrets,
+            isolation_tier=isolation_tier,
+            visibility=visibility,
+            network=network,
+        )
+        environment, exec_data = self._environments.create_and_exec(
+            **create_kwargs,
+            command=argv,
+            working_dir=cwd,
+            env=command_env,
+            timeout=command_timeout,
+            user=user,
+            wait_timeout=wait_timeout,
+        )
+        sandbox = Sandbox(environment, self._context, owns_transport=_owns_transport)
+        result = CommandResult(
+            exit_code=exec_data["exit_code"],
+            stdout=exec_data["stdout"],
+            stderr=exec_data["stderr"],
+        )
+        if check:
+            result.check(command)
+        return SandboxCreateAndExecResult(sandbox=sandbox, result=result)
 
     def get(self, sandbox_id: str, *, _owns_transport: bool = False) -> Sandbox:
         environment = self._environments.get(sandbox_id)

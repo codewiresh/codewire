@@ -153,6 +153,26 @@ export interface SandboxCreateOptions extends SandboxClientOptions {
   waitTimeout?: number;
 }
 
+/** Options for `Sandbox.createAndExec` and `client.sandboxes.createAndExec`. */
+export interface SandboxCreateAndExecOptions extends Omit<SandboxCreateOptions, "wait"> {
+  /** Working directory for the initial command (defaults to the Sandbox working directory). */
+  cwd?: string;
+  /** Extra environment variables for the initial command. */
+  commandEnv?: Record<string, string>;
+  /** Initial command timeout in seconds (must be positive and at most 3600). */
+  commandTimeout?: number;
+  /** Optional OS user to run the initial command as (e.g. `"root"`). */
+  user?: string;
+  /** Throw `CommandExitError` when the initial command exits with a non-zero status. */
+  check?: boolean;
+}
+
+/** Combined result of `Sandbox.createAndExec` / `client.sandboxes.createAndExec`. */
+export interface SandboxCreateAndExecResult {
+  readonly sandbox: Sandbox;
+  readonly result: CommandResult;
+}
+
 /** Filters for `Sandbox.list`. */
 export interface SandboxListOptions extends SandboxClientOptions {
   labels?: Record<string, string>;
@@ -1107,6 +1127,18 @@ export class Sandbox {
     return resolveSandboxes(opts).create(opts);
   }
 
+  /**
+   * Create a new `standard` Sandbox and immediately execute an initial
+   * non-interactive command in one RPC round trip (falling back to create +
+   * exec on older servers that return `UNIMPLEMENTED`).
+   */
+  static async createAndExec(
+    command: string | readonly string[],
+    opts: SandboxCreateAndExecOptions = {},
+  ): Promise<SandboxCreateAndExecResult> {
+    return resolveSandboxes(opts).createAndExec(command, opts);
+  }
+
   /** Fetch an existing Sandbox by ID. */
   static async get(id: string, opts: SandboxClientOptions = {}): Promise<Sandbox> {
     return resolveSandboxes(opts).get(id);
@@ -1224,7 +1256,9 @@ export class Sandboxes {
     private readonly ownsClients = false,
   ) {}
 
-  async create(opts: Omit<SandboxCreateOptions, keyof SandboxClientOptions> = {}): Promise<Sandbox> {
+  private buildCreateRequest(
+    opts: Omit<SandboxCreateOptions, keyof SandboxClientOptions>,
+  ): CreateEnvironmentRequest {
     if (opts.preset !== undefined && opts.presetId !== undefined) {
       throw new Error("codewire: set either preset or presetId, not both");
     }
@@ -1268,12 +1302,54 @@ export class Sandboxes {
         read_only: v.readOnly ?? false,
       }));
     }
+    return request;
+  }
 
+  async create(opts: Omit<SandboxCreateOptions, keyof SandboxClientOptions> = {}): Promise<Sandbox> {
+    const request = this.buildCreateRequest(opts);
     const environment = await this.environments.create(request, {
       wait: opts.wait ?? true,
       waitTimeout: opts.waitTimeout,
     });
     return new Sandbox(environment, this.clients, environment.org_id || this.orgId, this.ownsClients);
+  }
+
+  async createAndExec(
+    command: string | readonly string[],
+    opts: Omit<SandboxCreateAndExecOptions, keyof SandboxClientOptions> = {},
+  ): Promise<SandboxCreateAndExecResult> {
+    const argv = normalizeCommand(command);
+    if (
+      opts.commandTimeout !== undefined &&
+      (!Number.isFinite(opts.commandTimeout) || opts.commandTimeout <= 0)
+    ) {
+      throw new Error("codewire: commandTimeout must be a positive number of seconds");
+    }
+    const request = this.buildCreateRequest(opts);
+    const { environment, exec } = await this.environments.createAndExec(
+      request,
+      {
+        command: argv,
+        working_dir: opts.cwd,
+        env: opts.commandEnv,
+        timeout: opts.commandTimeout,
+        user: opts.user,
+      },
+      { waitTimeout: opts.waitTimeout },
+    );
+    const sandbox = new Sandbox(
+      environment,
+      this.clients,
+      environment.org_id || this.orgId,
+      this.ownsClients,
+    );
+    const result: CommandResult = {
+      exitCode: exec.exit_code,
+      stdout: exec.stdout,
+      stderr: exec.stderr,
+    };
+    checkCommandResult(result, command, opts.check);
+    return { sandbox, result };
   }
 
   async get(id: string): Promise<Sandbox> {

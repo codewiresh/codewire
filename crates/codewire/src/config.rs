@@ -155,7 +155,12 @@ impl ClientConfig {
         let builder = reqwest::Client::builder()
             .http2_initial_stream_window_size(Some(HTTP2_INITIAL_STREAM_WINDOW_BYTES))
             .http2_initial_connection_window_size(Some(HTTP2_INITIAL_CONNECTION_WINDOW_BYTES))
-            .http2_max_frame_size(Some(HTTP2_MAX_FRAME_SIZE_BYTES));
+            .http2_max_frame_size(Some(HTTP2_MAX_FRAME_SIZE_BYTES))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Duration::from_secs(15))
+            .http2_keep_alive_while_idle(true)
+            .pool_idle_timeout(Some(Duration::from_secs(90)))
+            .tcp_nodelay(true);
         let Some(trust) = &self.deployment_trust else {
             return Ok(builder);
         };

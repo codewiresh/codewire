@@ -124,6 +124,8 @@ export type {
   SandboxClientOptions,
   SandboxResources,
   SandboxCreateOptions,
+  SandboxCreateAndExecOptions,
+  SandboxCreateAndExecResult,
   SandboxListOptions,
   CommandResult,
   CommandRunOptions,
@@ -158,6 +160,7 @@ export type {
   PortUrlOptions,
 } from "./sandbox.js";
 export { Environment } from "./environment.js";
+export type { CreateAndExecResult } from "./environments.js";
 export { Files } from "./files.js";
 export { Organizations } from "./organizations.js";
 export type { OrganizationSummary } from "./organizations.js";
@@ -333,6 +336,7 @@ export type {
   APIKeyData,
   CreateAPIKeyRequest,
   CreateAPIKeyResponse,
+  CreateAndExecCommand,
   ExecRequest,
   ExecResult,
   FileEntry,

@@ -27,8 +27,9 @@ import (
 
 type sandboxEnvHandler struct {
 	codewirev1connect.UnimplementedEnvironmentServiceHandler
-	create       func(context.Context, *connect.Request[codewirev1.CreateEnvironmentRequest]) (*connect.Response[codewirev1.CreateEnvironmentResponse], error)
-	get          func(context.Context, *connect.Request[codewirev1.GetEnvironmentRequest]) (*connect.Response[codewirev1.GetEnvironmentResponse], error)
+	create        func(context.Context, *connect.Request[codewirev1.CreateEnvironmentRequest]) (*connect.Response[codewirev1.CreateEnvironmentResponse], error)
+	createAndExec func(context.Context, *connect.Request[codewirev1.CreateAndExecRequest]) (*connect.Response[codewirev1.CreateAndExecResponse], error)
+	get           func(context.Context, *connect.Request[codewirev1.GetEnvironmentRequest]) (*connect.Response[codewirev1.GetEnvironmentResponse], error)
 	list         func(context.Context, *connect.Request[codewirev1.ListEnvironmentsRequest]) (*connect.Response[codewirev1.ListEnvironmentsResponse], error)
 	start        func(context.Context, *connect.Request[codewirev1.StartEnvironmentRequest]) (*connect.Response[codewirev1.StartEnvironmentResponse], error)
 	stop         func(context.Context, *connect.Request[codewirev1.StopEnvironmentRequest]) (*connect.Response[codewirev1.StopEnvironmentResponse], error)
@@ -42,6 +43,12 @@ func (h sandboxEnvHandler) CreateEnvironment(ctx context.Context, req *connect.R
 		return h.create(ctx, req)
 	}
 	return h.UnimplementedEnvironmentServiceHandler.CreateEnvironment(ctx, req)
+}
+func (h sandboxEnvHandler) CreateAndExec(ctx context.Context, req *connect.Request[codewirev1.CreateAndExecRequest]) (*connect.Response[codewirev1.CreateAndExecResponse], error) {
+	if h.createAndExec != nil {
+		return h.createAndExec(ctx, req)
+	}
+	return h.UnimplementedEnvironmentServiceHandler.CreateAndExec(ctx, req)
 }
 func (h sandboxEnvHandler) GetEnvironment(ctx context.Context, req *connect.Request[codewirev1.GetEnvironmentRequest]) (*connect.Response[codewirev1.GetEnvironmentResponse], error) {
 	if h.get != nil {
@@ -1444,5 +1451,209 @@ func TestSandboxWaitBoundsStalledRPCAndGuardsCursor(t *testing.T) {
 		if off != 5 {
 			t.Fatalf("cursor rewound at poll %d: %v", i+1, gotOffsets)
 		}
+	}
+}
+
+func TestSandboxCreateAndExecAndHTTP2Reuse(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		mode           = "ok"
+		caeCalls       int
+		lastCAEReq     *codewirev1.CreateAndExecRequest
+		createCalls    int
+		lastCreateReq  *codewirev1.CreateEnvironmentRequest
+		execCalls      int
+		lastExecReq    *codewirev1.ExecRequest
+		seenProtos     []int
+		seenRemoteAddr []string
+	)
+
+	mux := http.NewServeMux()
+	mux.Handle(codewirev1connect.NewEnvironmentServiceHandler(sandboxEnvHandler{
+		create: func(_ context.Context, req *connect.Request[codewirev1.CreateEnvironmentRequest]) (*connect.Response[codewirev1.CreateEnvironmentResponse], error) {
+			mu.Lock()
+			createCalls++
+			lastCreateReq = req.Msg
+			mu.Unlock()
+			return connect.NewResponse(&codewirev1.CreateEnvironmentResponse{
+				Environment: protoEnv("sb_fallback", codewirev1.EnvironmentState_ENVIRONMENT_STATE_RUNNING, req.Msg.GetLabels()),
+			}), nil
+		},
+		createAndExec: func(_ context.Context, req *connect.Request[codewirev1.CreateAndExecRequest]) (*connect.Response[codewirev1.CreateAndExecResponse], error) {
+			mu.Lock()
+			caeCalls++
+			lastCAEReq = req.Msg
+			curMode := mode
+			mu.Unlock()
+			if curMode == "unimplemented" {
+				return nil, connect.NewError(connect.CodeUnimplemented, errors.New("CreateAndExec is not implemented"))
+			}
+			if curMode == "confidential" || req.Msg.GetCreate().GetIsolationTier() == codewirev1.IsolationTier_ISOLATION_TIER_CONFIDENTIAL {
+				return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("control-plane exec is disabled for confidential sandboxes"))
+			}
+			exitCode := int32(0)
+			var stderr []byte
+			if curMode == "nonzero" {
+				exitCode = 7
+				stderr = []byte("cae-stderr")
+			}
+			return connect.NewResponse(&codewirev1.CreateAndExecResponse{
+				Create: &codewirev1.CreateEnvironmentResponse{
+					Environment: protoEnv("sb_cae_1", codewirev1.EnvironmentState_ENVIRONMENT_STATE_RUNNING, req.Msg.GetCreate().GetLabels()),
+				},
+				Exec: &codewirev1.ExecResponse{
+					ExitCode: exitCode,
+					Stdout:   []byte("cae-stdout"),
+					Stderr:   stderr,
+				},
+			}), nil
+		},
+		get: func(_ context.Context, req *connect.Request[codewirev1.GetEnvironmentRequest]) (*connect.Response[codewirev1.GetEnvironmentResponse], error) {
+			return connect.NewResponse(&codewirev1.GetEnvironmentResponse{
+				Environment: protoEnv(req.Msg.GetEnvironmentId(), codewirev1.EnvironmentState_ENVIRONMENT_STATE_RUNNING, nil),
+			}), nil
+		},
+	}))
+	mux.Handle(codewirev1connect.NewExecServiceHandler(sandboxExecHandler{
+		exec: func(_ context.Context, req *connect.Request[codewirev1.ExecRequest]) (*connect.Response[codewirev1.ExecResponse], error) {
+			mu.Lock()
+			execCalls++
+			lastExecReq = req.Msg
+			mu.Unlock()
+			return connect.NewResponse(&codewirev1.ExecResponse{
+				ExitCode: 0,
+				Stdout:   []byte("fallback-stdout"),
+			}), nil
+		},
+	}))
+
+	// TLS HTTP/2 server proves persistent HTTP/2 connection reuse across RPCs.
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenProtos = append(seenProtos, r.ProtoMajor)
+		seenRemoteAddr = append(seenRemoteAddr, r.RemoteAddr)
+		mu.Unlock()
+		mux.ServeHTTP(w, r)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	client := codewire.New(
+		"cw_test",
+		codewire.WithAPIURL(server.URL),
+		codewire.WithOrganizationID("org_1"),
+		codewire.WithHTTPClient(server.Client()),
+		codewire.WithTimeout(30*time.Second),
+	)
+	defer client.CloseIdleConnections()
+
+	ctx := context.Background()
+	var streamedStdout string
+	sb, res, err := client.Sandboxes.CreateAndExec(ctx, codewire.SandboxCreateOptions{
+		Image:  "python:3.12-slim",
+		Name:   "one-shot",
+		Labels: map[string]string{"mode": "cae"},
+	}, "echo hi", &codewire.CommandRunOptions{
+		Cwd:      "/workspace/app",
+		Env:      map[string]string{"GREETING": "hi"},
+		Timeout:  25 * time.Second,
+		User:     "root",
+		OnStdout: func(chunk string) { streamedStdout += chunk },
+	})
+	if err != nil {
+		t.Fatalf("CreateAndExec: %v", err)
+	}
+	if sb.ID() != "sb_cae_1" || sb.State() != "running" {
+		t.Fatalf("unexpected sandbox: id=%q state=%q", sb.ID(), sb.State())
+	}
+	if res.ExitCode != 0 || res.Stdout != "cae-stdout" || streamedStdout != "cae-stdout" {
+		t.Fatalf("unexpected exec result: %+v streamed=%q", res, streamedStdout)
+	}
+	if lastCAEReq == nil || !reflect.DeepEqual(lastCAEReq.GetInitialCommand().GetCommand(), []string{"/bin/sh", "-c", "echo hi"}) {
+		t.Fatalf("unexpected initial command: %+v", lastCAEReq)
+	}
+	if lastCAEReq.GetInitialCommand().GetWorkingDir() != "/workspace/app" ||
+		lastCAEReq.GetInitialCommand().GetUser() != "root" ||
+		lastCAEReq.GetInitialCommand().GetTimeout().AsDuration() != 25*time.Second {
+		t.Fatalf("unexpected command metadata: %+v", lastCAEReq.GetInitialCommand())
+	}
+
+	// Follow-up Get reuses the exact same HTTP/2 TCP connection.
+	if _, err := client.Sandboxes.Get(ctx, sb.ID()); err != nil {
+		t.Fatalf("Get after CreateAndExec: %v", err)
+	}
+	mu.Lock()
+	if len(seenProtos) < 2 || seenProtos[0] != 2 || seenProtos[1] != 2 {
+		mu.Unlock()
+		t.Fatalf("expected HTTP/2 on both RPCs, got protos=%v", seenProtos)
+	}
+	if seenRemoteAddr[0] != seenRemoteAddr[1] {
+		mu.Unlock()
+		t.Fatalf("expected persistent HTTP/2 connection reuse, got addrs=%v", seenRemoteAddr)
+	}
+	mu.Unlock()
+
+	// Non-zero exit with Check returns *CommandExitError.
+	mu.Lock()
+	mode = "nonzero"
+	mu.Unlock()
+	_, _, err = client.Sandboxes.CreateAndExecArgs(ctx, codewire.SandboxCreateOptions{Image: "alpine"}, []string{"false"}, &codewire.CommandRunOptions{Check: true})
+	var exitErr *codewire.CommandExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode != 7 || exitErr.Stderr != "cae-stderr" {
+		t.Fatalf("expected CommandExitError(7), got %T (%v)", err, err)
+	}
+
+	// Older server UNIMPLEMENTED falls back cleanly to CreateEnvironment + Exec.
+	mu.Lock()
+	mode = "unimplemented"
+	createCalls = 0
+	execCalls = 0
+	mu.Unlock()
+	fbSb, fbRes, err := client.Sandboxes.CreateAndExecArgs(ctx, codewire.SandboxCreateOptions{
+		Name:  "fallback-sb",
+		Image: "alpine",
+	}, []string{"uname", "-a"}, &codewire.CommandRunOptions{
+		Cwd:     "/tmp",
+		Env:     map[string]string{"FALLBACK": "1"},
+		Timeout: 12 * time.Second,
+		User:    "root",
+	})
+	if err != nil {
+		t.Fatalf("CreateAndExec fallback: %v", err)
+	}
+	if fbSb.ID() != "sb_fallback" || fbRes.Stdout != "fallback-stdout" {
+		t.Fatalf("unexpected fallback result: id=%q res=%+v", fbSb.ID(), fbRes)
+	}
+	if createCalls != 1 || execCalls != 1 || lastCreateReq.GetName() != "fallback-sb" || lastExecReq.GetUser() != "root" {
+		t.Fatalf("unexpected fallback RPC counts/args: create=%d exec=%d", createCalls, execCalls)
+	}
+
+	// Confidential refusal (FailedPrecondition) fails closed without falling back.
+	mu.Lock()
+	mode = "ok"
+	createCalls = 0
+	execCalls = 0
+	mu.Unlock()
+	_, _, err = client.Sandboxes.CreateAndExec(ctx, codewire.SandboxCreateOptions{
+		IsolationTier: "confidential",
+	}, "echo no", nil)
+	var sdkErr *codewire.Error
+	if !errors.As(err, &sdkErr) || sdkErr.StatusCode != 400 || !strings.Contains(sdkErr.Detail, "confidential") {
+		t.Fatalf("expected confidential refusal error, got %T (%v)", err, err)
+	}
+	if createCalls != 0 || execCalls != 0 {
+		t.Fatalf("confidential refusal must not fall back: create=%d exec=%d", createCalls, execCalls)
+	}
+
+	// Validation errors fail before RPC.
+	if _, _, err := client.Sandboxes.CreateAndExec(ctx, codewire.SandboxCreateOptions{}, "   ", nil); err == nil {
+		t.Fatalf("expected error on blank command")
+	}
+	if _, _, err := client.Sandboxes.CreateAndExecArgs(ctx, codewire.SandboxCreateOptions{}, []string{"echo"}, &codewire.CommandRunOptions{Stdin: []byte("x")}); err == nil {
+		t.Fatalf("expected error when Stdin is set")
+	}
+	if caeCalls == 0 {
+		t.Fatalf("expected CreateAndExec calls to be exercised")
 	}
 }

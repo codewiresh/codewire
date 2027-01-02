@@ -110,6 +110,7 @@ class Codewire:
         self.audit.close()
         self.browsers.close()
         self.credentials.close()
+        self._connect.close()
 
     def __enter__(self) -> Codewire:
         return self

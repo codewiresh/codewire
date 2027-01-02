@@ -138,7 +138,7 @@ function boundedResponseFetch(fetcher: typeof globalThis.fetch, maximum: number,
 // cleanly across sessions without tripping NGHTTP2_REFUSED_STREAM.
 const SHARED_H2_MAX_STREAMS_PER_SESSION = 64;
 const SHARED_H2_MAX_SESSIONS_PER_ORIGIN = 16;
-const SHARED_H2_IDLE_TIMEOUT_MS = 15_000;
+const SHARED_H2_IDLE_TIMEOUT_MS = 60_000;
 const SHARED_H2_PING_INTERVAL_MS = 30_000;
 const HTTP2_RST_REFUSED_STREAM = 7;
 

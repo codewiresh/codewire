@@ -18,15 +18,23 @@ pub use error::{CommandExitError, SandboxError};
 pub use files::{FileRemoveOptions, SandboxFiles};
 
 use crate::{
-    ClientError, Codewire, CodewireClient, CodewireOptions, CreateEnvironmentRequest,
-    CreatePortRequest, CreateSnapshotRequest, Environment, EnvironmentHandle, EnvironmentState,
-    EnvironmentVisibility, ExtendEnvironmentTtlRequest, IsolationTier, ListEnvironmentsRequest,
-    ListPortsRequest, Port, PortAccess, ProjectResources, ProjectSpec, Snapshot, SnapshotState,
-    Timestamp, UpdateEnvironmentLabelsRequest,
+    ClientError, Codewire, CodewireClient, CodewireOptions, CreateAndExecCommand,
+    CreateEnvironmentRequest, CreatePortRequest, CreateSnapshotRequest, Environment,
+    EnvironmentHandle, EnvironmentState, EnvironmentVisibility, ErrorCode,
+    ExtendEnvironmentTtlRequest, IsolationTier, ListEnvironmentsRequest, ListPortsRequest, Port,
+    PortAccess, ProjectResources, ProjectSpec, ProtoDuration, Snapshot, SnapshotState, Timestamp,
+    UpdateEnvironmentLabelsRequest,
 };
 
 const DEFAULT_WORKING_DIR: &str = "/workspace";
 const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+const SERVER_TIMEOUT_BUFFER: Duration = Duration::from_secs(5);
+
+/// Combined outcome of [`Sandbox::create_and_exec`] / [`Sandboxes::create_and_exec`].
+pub struct SandboxCreateAndExecResult {
+    pub sandbox: Sandbox,
+    pub result: CommandResult,
+}
 
 /// Compute and disk sizing for a new [`Sandbox`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -510,6 +518,21 @@ impl Sandbox {
         codewire.sandboxes().create(opts).await
     }
 
+    /// Create a new standard Sandbox and run an initial non-interactive command
+    /// in one RPC round trip, falling back to create + exec on older servers
+    /// that return `UNIMPLEMENTED`.
+    pub async fn create_and_exec(
+        command: impl Into<CommandInput>,
+        mut opts: SandboxCreateOptions,
+        cmd_opts: CommandRunOptions,
+    ) -> Result<SandboxCreateAndExecResult, SandboxError> {
+        let codewire = resolve_codewire(opts.client_options.take())?;
+        codewire
+            .sandboxes()
+            .create_and_exec(command, opts, cmd_opts)
+            .await
+    }
+
     /// Fetch an existing Sandbox by ID using environment credentials.
     pub async fn get(id: impl Into<String>) -> Result<Self, SandboxError> {
         let codewire = Codewire::from_env()?;
@@ -732,7 +755,9 @@ impl Sandboxes {
         Self { codewire }
     }
 
-    pub async fn create(&self, opts: SandboxCreateOptions) -> Result<Sandbox, SandboxError> {
+    fn build_create_request(
+        opts: &SandboxCreateOptions,
+    ) -> Result<CreateEnvironmentRequest, SandboxError> {
         if opts.preset.is_some() && opts.preset_id.is_some() {
             return Err(SandboxError::invalid_argument(
                 "set either preset or preset_id, not both",
@@ -761,16 +786,21 @@ impl Sandboxes {
             schema_version: 1,
             working_directory: opts
                 .working_directory
+                .clone()
                 .unwrap_or_else(|| DEFAULT_WORKING_DIR.to_owned()),
-            image: opts.image.unwrap_or_default(),
-            preset: opts.preset.unwrap_or_default(),
-            environment: opts.env.into_iter().collect(),
+            image: opts.image.clone().unwrap_or_default(),
+            preset: opts.preset.clone().unwrap_or_default(),
+            environment: opts
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             resources: resources.into(),
             ..Default::default()
         };
-        let request = CreateEnvironmentRequest {
-            preset_id: opts.preset_id,
-            name: opts.name,
+        Ok(CreateEnvironmentRequest {
+            preset_id: opts.preset_id.clone(),
+            name: opts.name.clone(),
             ttl_seconds,
             isolation_tier: opts
                 .isolation_tier
@@ -781,13 +811,20 @@ impl Sandboxes {
                 .unwrap_or(EnvironmentVisibility::Unspecified)
                 .into(),
             project_spec: Some(project_spec).into(),
-            network: opts.network.unwrap_or_default(),
-            source_snapshot_id: opts.snapshot.unwrap_or_default(),
-            network_policy: opts.network_policy.unwrap_or_default(),
-            labels: opts.labels.into_iter().collect(),
+            network: opts.network.clone().unwrap_or_default(),
+            source_snapshot_id: opts.snapshot.clone().unwrap_or_default(),
+            network_policy: opts.network_policy.clone().unwrap_or_default(),
+            labels: opts
+                .labels
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             ..Default::default()
-        };
+        })
+    }
 
+    pub async fn create(&self, opts: SandboxCreateOptions) -> Result<Sandbox, SandboxError> {
+        let request = Self::build_create_request(&opts)?;
         let handle = if let Some(profile) = opts.profile {
             self.codewire
                 .create_environment_with_profile(
@@ -809,6 +846,103 @@ impl Sandboxes {
             sandbox.wait_ready(wait_timeout).await?;
         }
         Ok(sandbox)
+    }
+
+    /// Create a standard cloud Sandbox and execute an initial non-interactive
+    /// command in one RPC round trip. Falls back to `create` + `commands.run`
+    /// only when an older server returns `UNIMPLEMENTED`.
+    pub async fn create_and_exec(
+        &self,
+        command: impl Into<CommandInput>,
+        opts: SandboxCreateOptions,
+        mut cmd_opts: CommandRunOptions,
+    ) -> Result<SandboxCreateAndExecResult, SandboxError> {
+        let argv = command.into().normalize()?;
+        if cmd_opts.stdin.is_some() {
+            return Err(SandboxError::invalid_argument(
+                "stdin is not supported for create_and_exec",
+            ));
+        }
+        let timeout_proto = if let Some(timeout) = cmd_opts.timeout {
+            if timeout.is_zero() {
+                return Err(SandboxError::invalid_argument(
+                    "command timeout must be positive",
+                ));
+            }
+            Some(ProtoDuration::from(timeout))
+        } else {
+            None
+        };
+        let create_req = Self::build_create_request(&opts)?;
+        let prepared_create = self
+            .codewire
+            .prepare_create_request(
+                create_req,
+                opts.profile.clone(),
+                opts.confirm_personal_credentials,
+            )
+            .await?;
+        let initial_command = CreateAndExecCommand {
+            command: argv.clone(),
+            working_dir: cmd_opts.cwd.clone().unwrap_or_default(),
+            env: cmd_opts
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            timeout: timeout_proto.into(),
+            user: cmd_opts.user.clone().unwrap_or_default(),
+            ..Default::default()
+        };
+        let rpc_timeout = cmd_opts
+            .timeout
+            .map(|t| t.saturating_add(SERVER_TIMEOUT_BUFFER));
+
+        match self
+            .codewire
+            .create_and_exec(prepared_create.clone(), initial_command, rpc_timeout)
+            .await
+        {
+            Ok((handle, exec)) => {
+                let sandbox = Sandbox::from_handle(handle, self.codewire.clone());
+                let result = CommandResult {
+                    exit_code: exec.exit_code,
+                    stdout: String::from_utf8_lossy(&exec.stdout).into_owned(),
+                    stderr: String::from_utf8_lossy(&exec.stderr).into_owned(),
+                };
+                if let Some(cb) = cmd_opts.on_stdout.as_mut()
+                    && !result.stdout.is_empty()
+                {
+                    cb(&result.stdout);
+                }
+                if let Some(cb) = cmd_opts.on_stderr.as_mut()
+                    && !result.stderr.is_empty()
+                {
+                    cb(&result.stderr);
+                }
+                let result = if cmd_opts.check {
+                    result.check(argv)?
+                } else {
+                    result
+                };
+                Ok(SandboxCreateAndExecResult { sandbox, result })
+            }
+            Err(error) if error.code() == ErrorCode::Unimplemented => {
+                let handle = self.codewire.create_environment(prepared_create).await?;
+                let mut sandbox = Sandbox::from_handle(handle, self.codewire.clone());
+                if sandbox.environment().state.as_known() != Some(EnvironmentState::Running) {
+                    let wait_timeout = if opts.wait_timeout.is_zero() {
+                        DEFAULT_WAIT_TIMEOUT
+                    } else {
+                        opts.wait_timeout
+                    };
+                    sandbox.wait_ready(wait_timeout).await?;
+                }
+                let result = sandbox.commands().run(argv, cmd_opts).await?;
+                Ok(SandboxCreateAndExecResult { sandbox, result })
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub async fn get(&self, id: impl Into<String>) -> Result<Sandbox, SandboxError> {

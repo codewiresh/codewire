@@ -12,11 +12,15 @@ from contextlib import contextmanager
 from typing import Any, TypeVar
 
 from connectrpc.client import ConnectClientSync
+import pyqwest
 
 
 ClientT = TypeVar("ClientT", bound=ConnectClientSync)
 ResponseT = TypeVar("ResponseT")
 _UNSET = object()
+
+_DEFAULT_POOL_IDLE_TIMEOUT_SECONDS = 60.0
+_DEFAULT_TCP_KEEPALIVE_INTERVAL_SECONDS = 30.0
 
 
 class _HttpxResponse:
@@ -117,9 +121,32 @@ class ConnectTransport:
             {"Authorization": f"Bearer {api_key}"} if api_key else {}
         )
         self._timeout_ms = int(timeout * 1000)
-        self._http_client = (
-            _HttpxClient(http_client) if http_client is not None else None
-        )
+        self._owned_transport: pyqwest.SyncHTTPTransport | None = None
+        if http_client is not None:
+            self._http_client: Any = _HttpxClient(http_client)
+        else:
+            # Share one persistent HTTP/2 connection pool across every generated
+            # Connect client created from this transport. HTTPS endpoints force
+            # HTTP/2 over TLS ALPN; cleartext http:// keeps auto-negotiation so
+            # local HTTP/1.1 servers keep working.
+            http_version = (
+                pyqwest.HTTPVersion.HTTP2
+                if self._address.lower().startswith("https://")
+                else None
+            )
+            self._owned_transport = pyqwest.SyncHTTPTransport(
+                http_version=http_version,
+                pool_idle_timeout=_DEFAULT_POOL_IDLE_TIMEOUT_SECONDS,
+                tcp_keepalive_interval=_DEFAULT_TCP_KEEPALIVE_INTERVAL_SECONDS,
+            )
+            self._http_client = pyqwest.SyncClient(self._owned_transport)
+
+    def close(self) -> None:
+        """Close the SDK-owned HTTP/2 connection pool without touching a caller-owned client."""
+        if self._owned_transport is not None:
+            transport = self._owned_transport
+            self._owned_transport = None
+            transport.close()
 
     def client(
         self,

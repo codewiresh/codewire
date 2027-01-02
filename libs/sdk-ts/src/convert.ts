@@ -94,6 +94,7 @@ import {
 import type {
   APIKeyData,
   CreateAPIKeyResponse,
+  CreateAndExecCommand,
   CreateEnvironmentRequest,
   CreatePortRequest,
   CreatePresetRequest,
@@ -1304,6 +1305,44 @@ export function toProtoExecRequest(orgId: string, environmentId: string, body: E
     env: body.env ? { ...body.env } : {},
     timeout,
     user: body.user ?? "",
+  };
+}
+
+export function toProtoCreateAndExecCommand(command: CreateAndExecCommand) {
+  if (!Array.isArray(command.command) || command.command.length === 0) {
+    throw new Error("codewire: initial command must be a non-empty string array");
+  }
+  if (typeof command.command[0] !== "string" || command.command[0] === "") {
+    throw new Error("codewire: initial command executable must be a non-empty string");
+  }
+  let timeout: { seconds: bigint; nanos: number } | undefined;
+  if (command.timeout !== undefined) {
+    if (!Number.isFinite(command.timeout) || command.timeout <= 0) {
+      throw new Error("codewire: timeout must be a positive number of seconds");
+    }
+    const wholeSeconds = Math.trunc(command.timeout);
+    timeout = {
+      seconds: BigInt(wholeSeconds),
+      nanos: Math.round((command.timeout - wholeSeconds) * 1e9),
+    };
+  }
+  return {
+    command: [...command.command],
+    workingDir: command.working_dir ?? "",
+    env: command.env ? { ...command.env } : {},
+    timeout,
+    user: command.user ?? "",
+  };
+}
+
+export function toProtoCreateAndExecRequest(
+  orgId: string,
+  createBody: CreateEnvironmentRequest,
+  command: CreateAndExecCommand,
+) {
+  return {
+    create: toProtoCreateEnvironmentRequest(orgId, createBody),
+    initialCommand: toProtoCreateAndExecCommand(command),
   };
 }
 

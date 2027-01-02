@@ -2,6 +2,8 @@
 // types and a fluent Environment handle over generated Connect clients.
 package codewire
 
+import "time"
+
 // ApplicationPort configures an application port exposed during setup.
 type ApplicationPort struct {
 	Access *string `json:"access,omitempty"`
@@ -337,6 +339,25 @@ type ExecBody struct {
 	Env        *map[string]string `json:"env,omitempty"`
 	Timeout    *int64             `json:"timeout,omitempty"`
 	WorkingDir *string            `json:"working_dir,omitempty"`
+	User       *string            `json:"user,omitempty"`
+}
+
+// CreateAndExecCommand configures the non-interactive initial command executed
+// immediately after [EnvironmentService.CreateAndExec] provisions a standard
+// Sandbox.
+type CreateAndExecCommand struct {
+	Command    []string          `json:"command"`
+	WorkingDir string            `json:"working_dir,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	Timeout    time.Duration     `json:"timeout,omitempty"`
+	User       string            `json:"user,omitempty"`
+}
+
+// CreateAndExecResult holds the provisioned [Environment] and initial command
+// output returned by [EnvironmentService.CreateAndExec].
+type CreateAndExecResult struct {
+	Environment *Environment `json:"environment"`
+	Exec        ExecResult   `json:"exec"`
 }
 
 // ExecResult is the completed result of command execution.

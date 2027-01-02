@@ -72,8 +72,9 @@ pub(crate) async fn handle_retry(globals: &Globals, args: RetryArgs) -> anyhow::
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
     let platform = resolve_platform(globals, &paths, &env)?;
-    let client = EnvironmentClient::new(&platform)?;
-    let organization_client = organization_client(&platform)?;
+    let shared_client = codewire_client(&platform)?;
+    let client = EnvironmentClient::from_client(shared_client.clone());
+    let organization_client = OrganizationClient::from_client(&platform, shared_client);
     let orgs = organization_client.list_orgs().await.context("list orgs")?;
     let org_id = crate::commands::launch_setup::organization_for_setup(
         globals,

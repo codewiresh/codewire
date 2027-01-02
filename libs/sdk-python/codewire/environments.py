@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+import math
 from typing import Any, BinaryIO
 
 from google.protobuf.duration_pb2 import Duration
@@ -20,11 +22,14 @@ from codewire._convert import (
 )
 from codewire.environment import Environment
 from codewire.environment_ops import exec_environment, list_environment_ports
+from codewire.errors import CodewireError
 from codewire.files import Files
 from codewire.v1 import access_profile_pb2 as profile_pb
 from codewire.v1.access_profile_connect import AccessProfileServiceClientSync
 from codewire.v1.environment_connect import EnvironmentServiceClientSync
 from codewire.v1.environment_pb2 import (
+    CreateAndExecCommand,
+    CreateAndExecRequest,
     CreateEnvironmentRequest,
     DeleteEnvironmentRequest,
     EnvironmentState,
@@ -112,6 +117,9 @@ def _parse_profile_selector(raw: str) -> profile_pb.GetAccessProfileRequest:
     return profile_pb.GetAccessProfileRequest(name=name)
 
 
+_CREATE_AND_EXEC_TIMEOUT_BUFFER_MS = 5_000
+
+
 class Environments:
     def __init__(self, context: ConnectContext):
         self._context = context
@@ -119,7 +127,7 @@ class Environments:
         self._ports = context.transport.client(PortServiceClientSync)
         self._profiles = context.transport.client(AccessProfileServiceClientSync)
 
-    def create(
+    def _build_create_request(
         self,
         *,
         project_spec: dict[str, Any],
@@ -137,10 +145,7 @@ class Environments:
         source_snapshot_id: str | None = None,
         network_policy: str | None = None,
         labels: dict[str, str] | None = None,
-        wait: bool = False,
-        wait_timeout: float = 300,
-    ) -> Environment:
-        """Create a new environment through EnvironmentService."""
+    ) -> CreateEnvironmentRequest:
         assert_environment_converter_coverage()
         confirmed_credentials = explicit_bool(
             confirm_personal_credentials, "confirm_personal_credentials"
@@ -225,7 +230,47 @@ class Environments:
         request.project_spec.CopyFrom(project_spec_from_dict(project_spec))
         if request.project_spec.HasField("credentials") != request.HasField("expected_profile_revision"):
             raise ValueError("codewire: credential profile selection requires its exact revision")
+        return request
 
+    def create(
+        self,
+        *,
+        project_spec: dict[str, Any],
+        preset_id: str | None = None,
+        name: str | None = None,
+        ttl_seconds: int | None = None,
+        isolation_tier: str | None = None,
+        visibility: str | None = None,
+        profile: str | None = None,
+        expected_profile_revision: int | None = None,
+        confirm_personal_credentials: bool = False,
+        confirm_personal_secrets: bool = False,
+        omit_application_previews: bool = False,
+        network: str | None = None,
+        source_snapshot_id: str | None = None,
+        network_policy: str | None = None,
+        labels: dict[str, str] | None = None,
+        wait: bool = False,
+        wait_timeout: float = 300,
+    ) -> Environment:
+        """Create a new environment through EnvironmentService."""
+        request = self._build_create_request(
+            project_spec=project_spec,
+            preset_id=preset_id,
+            name=name,
+            ttl_seconds=ttl_seconds,
+            isolation_tier=isolation_tier,
+            visibility=visibility,
+            profile=profile,
+            expected_profile_revision=expected_profile_revision,
+            confirm_personal_credentials=confirm_personal_credentials,
+            confirm_personal_secrets=confirm_personal_secrets,
+            omit_application_previews=omit_application_previews,
+            network=network,
+            source_snapshot_id=source_snapshot_id,
+            network_policy=network_policy,
+            labels=labels,
+        )
         response = self._context.unary(self._client.create_environment, request)
         if not response.HasField("environment"):
             raise RuntimeError("environment response omitted environment")
@@ -233,6 +278,121 @@ class Environments:
         if wait and environment.state != "running":
             environment.wait_ready(timeout=wait_timeout)
         return environment
+
+    def create_and_exec(
+        self,
+        *,
+        project_spec: dict[str, Any],
+        command: Sequence[str],
+        working_dir: str | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        user: str | None = None,
+        preset_id: str | None = None,
+        name: str | None = None,
+        ttl_seconds: int | None = None,
+        isolation_tier: str | None = None,
+        visibility: str | None = None,
+        profile: str | None = None,
+        expected_profile_revision: int | None = None,
+        confirm_personal_credentials: bool = False,
+        confirm_personal_secrets: bool = False,
+        omit_application_previews: bool = False,
+        network: str | None = None,
+        source_snapshot_id: str | None = None,
+        network_policy: str | None = None,
+        labels: dict[str, str] | None = None,
+        wait_timeout: float = 300,
+    ) -> tuple[Environment, dict[str, Any]]:
+        """Create a standard cloud environment and execute an initial command in one RPC.
+
+        Falls back to ``create(wait=True)`` + ``exec()`` only when an older
+        server returns ``UNIMPLEMENTED`` (status 501).
+        """
+        if isinstance(command, (str, bytes, bytearray)):
+            raise TypeError("codewire: command must be a sequence of strings")
+        argv = list(command)
+        if not argv or not isinstance(argv[0], str) or not argv[0]:
+            raise ValueError("codewire: command must be a non-empty sequence of strings")
+        if not all(isinstance(part, str) for part in argv):
+            raise ValueError("codewire: command arguments must be strings")
+
+        timeout_duration: Duration | None = None
+        timeout_ms: int | None = None
+        if timeout is not None:
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError("codewire: timeout must be a positive number of seconds")
+            whole_seconds = int(timeout)
+            nanos = round((timeout - whole_seconds) * 1_000_000_000)
+            timeout_duration = Duration(seconds=whole_seconds, nanos=nanos)
+            timeout_ms = math.ceil(timeout * 1000) + _CREATE_AND_EXEC_TIMEOUT_BUFFER_MS
+
+        create_req = self._build_create_request(
+            project_spec=project_spec,
+            preset_id=preset_id,
+            name=name,
+            ttl_seconds=ttl_seconds,
+            isolation_tier=isolation_tier,
+            visibility=visibility,
+            profile=profile,
+            expected_profile_revision=expected_profile_revision,
+            confirm_personal_credentials=confirm_personal_credentials,
+            confirm_personal_secrets=confirm_personal_secrets,
+            omit_application_previews=omit_application_previews,
+            network=network,
+            source_snapshot_id=source_snapshot_id,
+            network_policy=network_policy,
+            labels=labels,
+        )
+        initial_cmd = CreateAndExecCommand(
+            command=argv,
+            working_dir=working_dir or "",
+            user=user or "",
+        )
+        if env is not None:
+            initial_cmd.env.update(env)
+        if timeout_duration is not None:
+            initial_cmd.timeout.CopyFrom(timeout_duration)
+
+        request = CreateAndExecRequest(create=create_req, initial_command=initial_cmd)
+        try:
+            response = self._context.unary(
+                self._client.create_and_exec,
+                request,
+                timeout_ms=timeout_ms,
+            )
+        except CodewireError as error:
+            if error.status != 501:
+                raise
+            create_resp = self._context.unary(
+                self._client.create_environment, create_req
+            )
+            if not create_resp.HasField("environment"):
+                raise RuntimeError("environment response omitted environment")
+            environment = self._wrap(environment_to_dict(create_resp.environment))
+            if environment.state != "running":
+                environment.wait_ready(timeout=wait_timeout)
+            exec_result = self.exec(
+                environment.id,
+                command=argv,
+                working_dir=working_dir,
+                env=dict(env) if env is not None else None,
+                timeout=math.ceil(timeout) if timeout is not None else None,
+                user=user,
+            )
+            return environment, exec_result
+
+        if not response.HasField("create") or not response.create.HasField("environment"):
+            raise RuntimeError("create_and_exec response omitted environment")
+        if not response.HasField("exec"):
+            raise RuntimeError("create_and_exec response omitted exec result")
+        environment = self._wrap(environment_to_dict(response.create.environment))
+        exec_result = {
+            "exit_code": response.exec.exit_code,
+            "stdout": bytes(response.exec.stdout).decode("utf-8", errors="replace"),
+            "stderr": bytes(response.exec.stderr).decode("utf-8", errors="replace"),
+        }
+        return environment, exec_result
 
     def update_sources(
         self,

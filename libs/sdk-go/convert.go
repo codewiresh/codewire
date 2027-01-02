@@ -1495,6 +1495,24 @@ func ensureEnvironmentConverterCoverage() error {
 		environmentCoverageErr = ensureDescriptorCoverage("update environment labels response", messages.ByName("UpdateEnvironmentLabelsResponse"), map[protoreflect.FieldNumber]protoreflect.Name{
 			1: "labels",
 		})
+		if environmentCoverageErr != nil {
+			return
+		}
+		environmentCoverageErr = ensureDescriptorCoverage("create and exec command", messages.ByName("CreateAndExecCommand"), map[protoreflect.FieldNumber]protoreflect.Name{
+			1: "command", 2: "working_dir", 3: "env", 4: "timeout", 5: "user",
+		})
+		if environmentCoverageErr != nil {
+			return
+		}
+		environmentCoverageErr = ensureDescriptorCoverage("create and exec request", messages.ByName("CreateAndExecRequest"), map[protoreflect.FieldNumber]protoreflect.Name{
+			1: "create", 2: "initial_command",
+		})
+		if environmentCoverageErr != nil {
+			return
+		}
+		environmentCoverageErr = ensureDescriptorCoverage("create and exec response", messages.ByName("CreateAndExecResponse"), map[protoreflect.FieldNumber]protoreflect.Name{
+			1: "create", 2: "exec",
+		})
 	})
 	return environmentCoverageErr
 }

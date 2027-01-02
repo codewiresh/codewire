@@ -77,6 +77,10 @@ function makeEnv(overrides: {
 
 export async function runSandboxTests(): Promise<void> {
   let createRequestSeen: any = null;
+  let createAndExecCalls = 0;
+  let createAndExecRequestSeen: any = null;
+  let createAndExecTimeoutHeader: string | null = null;
+  let createAndExecMode: "ok" | "unimplemented" | "confidential" | "nonzero" = "ok";
   let listLabelsSeen: Record<string, string> | undefined;
   let listStateSeen: EnvironmentState | undefined;
   let extendTtlSeen = 0;
@@ -162,6 +166,39 @@ export async function runSandboxTests(): Promise<void> {
                 : EnvironmentState.STARTING,
             labels: { ...req.labels },
             sourceSelection,
+          }),
+        };
+      },
+      async createAndExec(req, ctx) {
+        createAndExecCalls++;
+        createAndExecRequestSeen = req;
+        createAndExecTimeoutHeader = ctx.requestHeader.get("connect-timeout-ms");
+        if (createAndExecMode === "unimplemented") {
+          throw new ConnectError("CreateAndExec is not implemented", Code.Unimplemented);
+        }
+        if (
+          createAndExecMode === "confidential" ||
+          req.create?.isolationTier === IsolationTier.CONFIDENTIAL
+        ) {
+          throw new ConnectError(
+            "control-plane exec is disabled for confidential sandboxes",
+            Code.FailedPrecondition,
+          );
+        }
+        const exitCode = createAndExecMode === "nonzero" ? 7 : 0;
+        return {
+          create: {
+            environment: makeEnv({
+              id: "sb_cae_1",
+              name: req.create?.name || "cae-sandbox",
+              state: EnvironmentState.RUNNING,
+              labels: { ...(req.create?.labels ?? {}) },
+            }),
+          },
+          exec: create(ExecResponseSchema, {
+            exitCode,
+            stdout: enc.encode("cae-stdout"),
+            stderr: enc.encode(exitCode === 0 ? "" : "cae-stderr"),
           }),
         };
       },
@@ -931,7 +968,97 @@ export async function runSandboxTests(): Promise<void> {
       "waitReady must clamp sleep to remaining timeout instead of sleeping full interval",
     );
 
-    console.log("sandbox: ok (14 groups passed)");
+    // 15. CreateAndExec single-RTT fast path, check option, UNIMPLEMENTED fallback,
+    //     and fail-closed confidential refusal.
+    createAndExecCalls = 0;
+    createAndExecMode = "ok";
+    const cae = await Sandbox.createAndExec("echo hi", {
+      client: cw,
+      image: "python:3.12-slim",
+      name: "one-shot",
+      cwd: "/workspace/app",
+      commandEnv: { GREETING: "hi" },
+      commandTimeout: 25,
+      user: "root",
+      labels: { mode: "cae" },
+    });
+    assert.equal(createAndExecCalls, 1);
+    assert.equal(cae.sandbox.id, "sb_cae_1");
+    assert.equal(cae.sandbox.state, "running");
+    assert.equal(cae.result.exitCode, 0);
+    assert.equal(cae.result.stdout, "cae-stdout");
+    assert.deepEqual(createAndExecRequestSeen.initialCommand.command, ["/bin/sh", "-c", "echo hi"]);
+    assert.equal(createAndExecRequestSeen.initialCommand.workingDir, "/workspace/app");
+    assert.deepEqual(createAndExecRequestSeen.initialCommand.env, { GREETING: "hi" });
+    assert.equal(createAndExecRequestSeen.initialCommand.timeout.seconds, 25n);
+    assert.equal(createAndExecRequestSeen.initialCommand.user, "root");
+    assert.equal(createAndExecTimeoutHeader, "30000", "commandTimeout + 5s transport buffer");
+
+    // Non-zero exit with check: true raises CommandExitError.
+    createAndExecMode = "nonzero";
+    await assert.rejects(
+      cw.sandboxes.createAndExec(["false"], { image: "alpine", check: true }),
+      (error: unknown) =>
+        error instanceof CommandExitError &&
+        error.exitCode === 7 &&
+        error.stderr === "cae-stderr",
+    );
+
+    // Older server UNIMPLEMENTED cleanly falls back to CreateEnvironment + wait + Exec.
+    createAndExecMode = "unimplemented";
+    createRequestSeen = null;
+    const execCountBeforeFallback = execCalls.length;
+    const fallback = await cw.sandboxes.createAndExec(["uname", "-a"], {
+      name: "fallback-sb",
+      image: "alpine",
+      cwd: "/tmp",
+      commandEnv: { FALLBACK: "1" },
+      commandTimeout: 12,
+      user: "root",
+    });
+    assert.equal(fallback.sandbox.id, "sb_1");
+    assert.equal(fallback.sandbox.state, "running");
+    assert.equal(createRequestSeen.name, "fallback-sb");
+    assert.equal(execCalls.length, execCountBeforeFallback + 1);
+    assert.deepEqual(execCalls[execCalls.length - 1].command, ["uname", "-a"]);
+    assert.equal(execCalls[execCalls.length - 1].workingDir, "/tmp");
+    assert.equal(execCalls[execCalls.length - 1].user, "root");
+
+    // Confidential refusal (FailedPrecondition) fails closed without falling back.
+    createAndExecMode = "ok";
+    createRequestSeen = null;
+    const execCountBeforeConf = execCalls.length;
+    await assert.rejects(
+      cw.sandboxes.createAndExec("echo no", {
+        isolationTier: "confidential",
+      }),
+      (error: unknown) =>
+        error instanceof CodewireError &&
+        error.status === 400 &&
+        error.detail.includes("confidential"),
+    );
+    assert.equal(createRequestSeen, null, "confidential refusal must not fall back to createEnvironment");
+    assert.equal(execCalls.length, execCountBeforeConf, "confidential refusal must not fall back to exec");
+
+    // Low-level Environments.createAndExec validation & happy path.
+    const envCae = await cw.environments.createAndExec(
+      { project_spec: { schema_version: 1, working_directory: "/workspace" } },
+      { command: ["id"], user: "root", timeout: 10 },
+    );
+    assert.equal(envCae.environment.id, "sb_cae_1");
+    assert.equal(envCae.exec.exit_code, 0);
+    assert.equal(envCae.exec.stdout, "cae-stdout");
+
+    await assert.rejects(
+      cw.sandboxes.createAndExec("", { image: "alpine" }),
+      /non-empty/,
+    );
+    await assert.rejects(
+      cw.sandboxes.createAndExec("echo ok", { commandTimeout: 0 }),
+      /commandTimeout/,
+    );
+
+    console.log("sandbox: ok (15 groups passed)");
   } finally {
     cw.close();
     for (const session of http2Sessions) {
