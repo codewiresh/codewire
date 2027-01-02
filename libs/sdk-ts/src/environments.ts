@@ -80,6 +80,9 @@ function parseProfileSelector(raw: string): ProfileSelector {
   return { case: "name", value: name };
 }
 
+const DEFAULT_WAIT_TIMEOUT_MS = 300_000;
+const DEFAULT_EXEC_TIMEOUT_MS = 600_000;
+
 export interface CreateAndExecResult {
   environment: Environment;
   exec: ExecResult;
@@ -181,13 +184,23 @@ export class Environments {
     command: CreateAndExecCommand,
     opts?: { waitTimeout?: number },
   ): Promise<CreateAndExecResult> {
+    if (
+      opts?.waitTimeout !== undefined &&
+      (!Number.isFinite(opts.waitTimeout) || opts.waitTimeout <= 0)
+    ) {
+      throw new Error("codewire: waitTimeout must be a positive number of milliseconds");
+    }
     const orgId = resolveOrgId(this.orgId);
     const resolvedBody = await this.resolveProfileCreateBody(body);
     const request = toProtoCreateAndExecRequest(orgId, resolvedBody, command);
-    const callOptions =
+    const waitTimeoutMs = opts?.waitTimeout ?? DEFAULT_WAIT_TIMEOUT_MS;
+    const commandTimeoutMs =
       command.timeout !== undefined
-        ? { timeoutMs: Math.ceil(command.timeout * 1000) + SERVER_TIMEOUT_BUFFER_MS }
-        : undefined;
+        ? Math.ceil(command.timeout * 1000)
+        : DEFAULT_EXEC_TIMEOUT_MS;
+    const callOptions = {
+      timeoutMs: Math.ceil(waitTimeoutMs) + commandTimeoutMs + SERVER_TIMEOUT_BUFFER_MS,
+    };
     try {
       const response = await this.clients.environments.createAndExec(
         request,

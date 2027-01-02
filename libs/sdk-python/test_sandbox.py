@@ -859,7 +859,20 @@ class SandboxTestCase(unittest.TestCase):
         self.assertEqual(dict(req.initial_command.env), {"GREETING": "hi"})
         self.assertEqual(req.initial_command.timeout.seconds, 25)
         self.assertEqual(req.initial_command.user, "root")
-        self.assertEqual(self.harness.create_and_exec_timeout_header, "30000")
+        self.assertEqual(self.harness.create_and_exec_timeout_header, "330000")
+
+        # Custom wait_timeout + command_timeout -> 60s + 25s + 5s = 90s.
+        self.cw.sandboxes.create_and_exec(
+            "echo custom-wait",
+            image="alpine",
+            wait_timeout=60,
+            command_timeout=25,
+        )
+        self.assertEqual(self.harness.create_and_exec_timeout_header, "90000")
+
+        # Omitted command_timeout -> default wait_timeout (300s) + default exec (600s) + 5s = 905s.
+        self.cw.sandboxes.create_and_exec("echo default-timeouts", image="alpine")
+        self.assertEqual(self.harness.create_and_exec_timeout_header, "905000")
 
         # Non-zero exit with check=True raises CommandExitError.
         self.harness.create_and_exec_mode = "nonzero"
@@ -920,6 +933,8 @@ class SandboxTestCase(unittest.TestCase):
             self.cw.sandboxes.create_and_exec("")
         with self.assertRaises(ValueError):
             self.cw.sandboxes.create_and_exec("echo ok", command_timeout=0)
+        with self.assertRaises(ValueError):
+            self.cw.sandboxes.create_and_exec("echo ok", wait_timeout=0)
 
 
 if __name__ == "__main__":

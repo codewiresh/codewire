@@ -605,6 +605,12 @@ impl MetalVmManager {
                     action: "capture",
                 });
             }
+            if self.is_upgrading_vmm(&req.source_vm_id) {
+                return Err(WorkerError::InvalidStateTransition {
+                    from: "upgrading_vmm",
+                    action: "capture",
+                });
+            }
             (
                 vm.vm_state_dir.clone(),
                 vm.record.resources.disk_gib,

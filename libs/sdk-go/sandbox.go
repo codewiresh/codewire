@@ -17,6 +17,7 @@ import (
 const (
 	defaultSandboxWorkingDir   = "/workspace"
 	defaultSandboxWaitTimeout  = 300 * time.Second
+	defaultExecTimeout         = 600 * time.Second
 	sandboxWriteManyLimitBytes = 16 * 1024 * 1024
 	sandboxStdinChunkBytes     = 32 * 1024
 	defaultSessionPollInterval = 200 * time.Millisecond
@@ -306,16 +307,7 @@ func (s *SandboxService) CreateAndExecArgs(ctx context.Context, opts SandboxCrea
 		command.User = runOpts.User
 	}
 
-	callCtx := ctx
-	var cancel context.CancelFunc
-	if opts.WaitTimeout > 0 {
-		if deadline, hasDeadline := ctx.Deadline(); !hasDeadline || time.Until(deadline) > opts.WaitTimeout {
-			callCtx, cancel = context.WithTimeout(ctx, opts.WaitTimeout)
-			defer cancel()
-		}
-	}
-
-	res, err := s.client.Environments.CreateAndExec(callCtx, body, command)
+	res, err := s.client.Environments.createAndExec(ctx, body, command, opts.WaitTimeout)
 	if err != nil {
 		return nil, nil, err
 	}

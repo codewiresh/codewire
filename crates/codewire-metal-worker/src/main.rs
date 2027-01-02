@@ -1026,10 +1026,11 @@ async fn run_worker() -> anyhow::Result<()> {
     }
     manager = manager.with_nvme_evictor(Arc::clone(&nvme_evictor));
     if let Some(peer_tls) = peer_tls_config.clone() {
-        let mux_client = Arc::new(
-            MigrationMuxClientPool::new(peer_tls.clone(), migration_mux_pool_size)
-                .with_server_name(migration_mux_server_name.clone()),
-        );
+        let mux_client = Arc::new(build_migration_mux_client_pool(
+            peer_tls.clone(),
+            migration_mux_pool_size,
+            migration_mux_server_name.clone(),
+        ));
         manager = manager
             .with_peer_tls(peer_tls)
             .with_migration_mux_client(mux_client);
@@ -1599,6 +1600,17 @@ where
     Ok(())
 }
 
+fn build_migration_mux_client_pool(
+    peer_tls: PeerTlsConfig,
+    pool_size: usize,
+    mux_server_name_override: Option<String>,
+) -> MigrationMuxClientPool {
+    let server_name = mux_server_name_override
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| peer_tls.server_dns_name.clone());
+    MigrationMuxClientPool::new(peer_tls, pool_size).with_server_name(server_name)
+}
+
 fn opt_env_path(cli_value: Option<PathBuf>, env_key: &str) -> Option<PathBuf> {
     if cli_value.is_some() {
         return cli_value;
@@ -1789,8 +1801,42 @@ mod tests {
 
     use super::{
         CW_METAL_NVME_CACHE_DIR_ENV, CW_METAL_NVME_CACHE_MAX_BYTES_ENV, CW_METAL_R2_AUTH_TOKEN_ENV,
-        Cli, DEFAULT_NVME_CACHE_MAX_BYTES, resolve_uffd_storage_config,
+        Cli, DEFAULT_NVME_CACHE_MAX_BYTES, PeerTlsConfig, build_migration_mux_client_pool,
+        resolve_uffd_storage_config,
     };
+
+    #[test]
+    fn migration_mux_client_pool_preserves_peer_tls_server_name_when_mux_override_unset() {
+        let peer_tls = PeerTlsConfig {
+            ca_cert_path: PathBuf::from("/etc/cw/ca.pem"),
+            client_cert_path: PathBuf::from("/etc/cw/client.pem"),
+            client_key_path: PathBuf::from("/etc/cw/client.key"),
+            server_dns_name: Some("cw-metal-worker.codewire.internal".into()),
+        };
+
+        let pool = build_migration_mux_client_pool(peer_tls.clone(), 4, None);
+        assert_eq!(
+            pool.server_name(),
+            Some("cw-metal-worker.codewire.internal")
+        );
+
+        let blank_override =
+            build_migration_mux_client_pool(peer_tls.clone(), 4, Some("   ".into()));
+        assert_eq!(
+            blank_override.server_name(),
+            Some("cw-metal-worker.codewire.internal")
+        );
+
+        let explicit_override = build_migration_mux_client_pool(
+            peer_tls,
+            4,
+            Some("cw-migration-mux.codewire.internal".into()),
+        );
+        assert_eq!(
+            explicit_override.server_name(),
+            Some("cw-migration-mux.codewire.internal")
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

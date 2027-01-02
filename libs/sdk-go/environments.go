@@ -11,6 +11,7 @@ import (
 
 	"connectrpc.com/connect"
 	codewirev1 "github.com/codewiresh/codewire/libs/gen-go/codewire/v1"
+	codewirev1connect "github.com/codewiresh/codewire/libs/gen-go/codewire/v1/codewirev1connect"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -128,6 +129,19 @@ func (s *EnvironmentService) Create(ctx context.Context, body CreateEnvironmentB
 // non-interactive command in one RPC round trip. Falls back to Create(Wait=true)
 // followed by Exec only when an older server returns UNIMPLEMENTED.
 func (s *EnvironmentService) CreateAndExec(ctx context.Context, body CreateEnvironmentBody, command CreateAndExecCommand) (*CreateAndExecResult, error) {
+	return s.createAndExec(ctx, body, command, 0)
+}
+
+func (s *EnvironmentService) createAndExecClient() codewirev1connect.EnvironmentServiceClient {
+	if s.client.httpClient == nil || s.client.httpClient.Timeout == 0 {
+		return s.client.environments
+	}
+	httpCopy := *s.client.httpClient
+	httpCopy.Timeout = 0
+	return codewirev1connect.NewEnvironmentServiceClient(&httpCopy, s.client.baseURL, connect.WithInterceptors(s.client.auth))
+}
+
+func (s *EnvironmentService) createAndExec(ctx context.Context, body CreateEnvironmentBody, command CreateAndExecCommand, waitTimeout time.Duration) (*CreateAndExecResult, error) {
 	if len(command.Command) == 0 || command.Command[0] == "" {
 		return nil, errors.New("codewire: initial command must be a non-empty string slice")
 	}
@@ -144,28 +158,36 @@ func (s *EnvironmentService) CreateAndExec(ctx context.Context, body CreateEnvir
 		Env:        copyStringMap(command.Env),
 		User:       command.User,
 	}
-	callCtx := ctx
-	var cancel context.CancelFunc
+	effectiveWait := waitTimeout
+	if effectiveWait <= 0 {
+		effectiveWait = defaultSandboxWaitTimeout
+	}
+	effectiveCmd := command.Timeout
+	if effectiveCmd <= 0 {
+		effectiveCmd = defaultExecTimeout
+	}
 	if command.Timeout > 0 {
 		dur := durationpb.New(command.Timeout)
 		if err := dur.CheckValid(); err != nil {
 			return nil, fmt.Errorf("codewire: timeout is outside the API duration range: %w", err)
 		}
 		initialCmd.Timeout = dur
-		buffered := command.Timeout + serverTimeoutBuffer
-		if deadline, hasDeadline := ctx.Deadline(); !hasDeadline || time.Until(deadline) > buffered {
-			callCtx, cancel = context.WithTimeout(ctx, buffered)
-			defer cancel()
-		}
+	}
+	rpcBudget := effectiveWait + effectiveCmd + serverTimeoutBuffer
+	callCtx := ctx
+	var cancel context.CancelFunc
+	if deadline, hasDeadline := ctx.Deadline(); !hasDeadline || time.Until(deadline) > rpcBudget {
+		callCtx, cancel = context.WithTimeout(ctx, rpcBudget)
+		defer cancel()
 	}
 
-	response, err := s.client.environments.CreateAndExec(callCtx, connect.NewRequest(&codewirev1.CreateAndExecRequest{
+	response, err := s.createAndExecClient().CreateAndExec(callCtx, connect.NewRequest(&codewirev1.CreateAndExecRequest{
 		Create:         createReq,
 		InitialCommand: initialCmd,
 	}))
 	if err != nil {
 		if connect.CodeOf(err) == connect.CodeUnimplemented {
-			return s.createAndExecFallback(ctx, orgID, createReq, command)
+			return s.createAndExecFallback(ctx, orgID, createReq, command, effectiveWait)
 		}
 		return nil, connectSDKError(err)
 	}
@@ -190,6 +212,7 @@ func (s *EnvironmentService) createAndExecFallback(
 	orgID string,
 	createReq *codewirev1.CreateEnvironmentRequest,
 	command CreateAndExecCommand,
+	waitTimeout time.Duration,
 ) (*CreateAndExecResult, error) {
 	createResp, err := s.client.environments.CreateEnvironment(ctx, connect.NewRequest(createReq))
 	if err != nil {
@@ -201,7 +224,9 @@ func (s *EnvironmentService) createAndExecFallback(
 	}
 	env := s.wrap(orgID, data, defaultEnvironmentPollInterval)
 	if env.State != "running" {
-		if err := env.WaitReady(ctx); err != nil {
+		waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
+		defer cancel()
+		if err := env.WaitReady(waitCtx); err != nil {
 			return nil, err
 		}
 	}

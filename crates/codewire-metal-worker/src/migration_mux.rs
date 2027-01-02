@@ -591,9 +591,17 @@ impl MigrationMuxClientPool {
 
     /// Override the TLS `ServerName` verified against the target peer's
     /// certificate (e.g. a DNS SAN when connecting to an IP address).
+    /// Passing `None` or a blank string preserves any `server_dns_name`
+    /// already configured on [`PeerTlsConfig`].
     pub fn with_server_name(mut self, server_name: Option<String>) -> Self {
-        self.server_name = server_name.filter(|s| !s.trim().is_empty());
+        if let Some(override_name) = server_name.filter(|s| !s.trim().is_empty()) {
+            self.server_name = Some(override_name);
+        }
         self
+    }
+
+    pub fn server_name(&self) -> Option<&str> {
+        self.server_name.as_deref()
     }
 
     pub fn pool_size(&self) -> usize {

@@ -363,7 +363,9 @@ pub struct EnvironmentSessionAttachmentInput {
     terminal_error: tokio::sync::watch::Receiver<Option<ClientError>>,
 }
 
-const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_secs(600);
+const DEFAULT_CREATE_AND_EXEC_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+const CREATE_AND_EXEC_TIMEOUT_BUFFER: Duration = Duration::from_secs(5);
 
 impl<T> PublicEnvironmentSessionClient<T>
 where
@@ -824,18 +826,19 @@ impl CodewireClient {
         timeout: Option<Duration>,
     ) -> Result<CreateAndExecResponse, ClientError> {
         let mut options = self.auth_options().await?;
-        let effective_timeout = timeout.or_else(|| {
-            request
+        let effective_timeout = timeout.unwrap_or_else(|| {
+            let command_timeout = request
                 .initial_command
                 .as_option()
                 .and_then(|cmd| cmd.timeout.as_option())
                 .and_then(|dur| Duration::try_from(dur.clone()).ok())
                 .filter(|dur| !dur.is_zero())
-                .map(|dur| dur.saturating_add(Duration::from_secs(5)))
+                .unwrap_or(DEFAULT_EXEC_TIMEOUT);
+            DEFAULT_CREATE_AND_EXEC_WAIT_TIMEOUT
+                .saturating_add(command_timeout)
+                .saturating_add(CREATE_AND_EXEC_TIMEOUT_BUFFER)
         });
-        if let Some(effective_timeout) = effective_timeout {
-            options = options.with_timeout(effective_timeout);
-        }
+        options = options.with_timeout(effective_timeout);
         self.inner
             .environments
             .create_and_exec_with_options(request, options)

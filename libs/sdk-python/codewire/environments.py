@@ -117,6 +117,7 @@ def _parse_profile_selector(raw: str) -> profile_pb.GetAccessProfileRequest:
     return profile_pb.GetAccessProfileRequest(name=name)
 
 
+_DEFAULT_CREATE_AND_EXEC_COMMAND_TIMEOUT_SECONDS = 600.0
 _CREATE_AND_EXEC_TIMEOUT_BUFFER_MS = 5_000
 
 
@@ -317,15 +318,30 @@ class Environments:
         if not all(isinstance(part, str) for part in argv):
             raise ValueError("codewire: command arguments must be strings")
 
+        if (
+            isinstance(wait_timeout, bool)
+            or not isinstance(wait_timeout, (int, float))
+            or not math.isfinite(wait_timeout)
+            or wait_timeout <= 0
+        ):
+            raise ValueError("codewire: wait_timeout must be a positive number of seconds")
+
         timeout_duration: Duration | None = None
-        timeout_ms: int | None = None
         if timeout is not None:
             if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
                 raise ValueError("codewire: timeout must be a positive number of seconds")
             whole_seconds = int(timeout)
             nanos = round((timeout - whole_seconds) * 1_000_000_000)
             timeout_duration = Duration(seconds=whole_seconds, nanos=nanos)
-            timeout_ms = math.ceil(timeout * 1000) + _CREATE_AND_EXEC_TIMEOUT_BUFFER_MS
+        effective_command_timeout = (
+            timeout
+            if timeout is not None
+            else _DEFAULT_CREATE_AND_EXEC_COMMAND_TIMEOUT_SECONDS
+        )
+        timeout_ms = (
+            math.ceil((wait_timeout + effective_command_timeout) * 1000)
+            + _CREATE_AND_EXEC_TIMEOUT_BUFFER_MS
+        )
 
         create_req = self._build_create_request(
             project_spec=project_spec,

@@ -238,6 +238,12 @@ impl MetalVmManager {
                     action: "quarantine",
                 });
             }
+            if self.is_upgrading_vmm(vm_id) {
+                return Err(WorkerError::InvalidStateTransition {
+                    from: "upgrading_vmm",
+                    action: "quarantine",
+                });
+            }
             (vm.record.phase, vm.vmm.clone())
         };
 
@@ -351,6 +357,12 @@ impl MetalVmManager {
             if matches!(vm.record.phase, VmPhase::Terminated | VmPhase::Fenced) {
                 return Err(WorkerError::InvalidStateTransition {
                     from: vm.record.phase.as_str(),
+                    action: "unquarantine",
+                });
+            }
+            if self.is_upgrading_vmm(vm_id) {
+                return Err(WorkerError::InvalidStateTransition {
+                    from: "upgrading_vmm",
                     action: "unquarantine",
                 });
             }

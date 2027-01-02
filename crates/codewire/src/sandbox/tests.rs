@@ -1419,16 +1419,24 @@ async fn sandbox_create_skips_get_environment_when_already_running() {
 
 #[tokio::test]
 async fn sandbox_create_and_exec_fast_path_fallback_and_confidential_refusal() {
-    // 1. Happy single-RTT CreateAndExec path.
+    // 1. Happy single-RTT CreateAndExec path (RPC deadline includes wait_timeout + command timeout + 5s buffer).
     let server = MockServer::start().await;
     let seen_req = Arc::new(Mutex::new(None::<CreateAndExecRequest>));
+    let seen_timeouts = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
     let seen_req_clone = Arc::clone(&seen_req);
+    let seen_timeouts_clone = Arc::clone(&seen_timeouts);
     Mock::given(method("POST"))
         .and(path(CREATE_AND_EXEC_PATH))
         .respond_with(move |req: &Request| {
             let decoded = CreateAndExecRequest::decode_from_slice(&req.body)
                 .expect("decode CreateAndExecRequest");
             *seen_req_clone.lock().unwrap() = Some(decoded);
+            let timeout_hdr = req
+                .headers
+                .get("connect-timeout-ms")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            seen_timeouts_clone.lock().unwrap().push(timeout_hdr);
             unary(&CreateAndExecResponse {
                 create: Some(CreateEnvironmentResponse {
                     environment: Some(env_msg("sb_cae_1", EnvironmentState::Running, &[])).into(),
@@ -1445,7 +1453,7 @@ async fn sandbox_create_and_exec_fast_path_fallback_and_confidential_refusal() {
                 ..Default::default()
             })
         })
-        .expect(1)
+        .expect(3)
         .mount(&server)
         .await;
 
@@ -1480,6 +1488,37 @@ async fn sandbox_create_and_exec_fast_path_fallback_and_confidential_refusal() {
     assert_eq!(
         Duration::try_from(cmd.timeout.into_option().unwrap()).unwrap(),
         Duration::from_secs(20)
+    );
+
+    // Custom wait_timeout + explicit command timeout -> 60s + 20s + 5s = 85s.
+    cw.sandboxes()
+        .create_and_exec(
+            "echo custom-wait",
+            SandboxCreateOptions::new()
+                .image("alpine")
+                .wait_timeout(Duration::from_secs(60)),
+            CommandRunOptions::new().timeout(Duration::from_secs(20)),
+        )
+        .await
+        .expect("create_and_exec custom wait_timeout");
+
+    // Omitted command timeout -> default wait_timeout (300s) + default exec timeout (600s) + 5s = 905s.
+    cw.sandboxes()
+        .create_and_exec(
+            "echo default-timeouts",
+            SandboxCreateOptions::new().image("alpine"),
+            CommandRunOptions::new(),
+        )
+        .await
+        .expect("create_and_exec default timeouts");
+
+    assert_eq!(
+        *seen_timeouts.lock().unwrap(),
+        vec![
+            Some("325000".to_owned()),
+            Some("85000".to_owned()),
+            Some("905000".to_owned()),
+        ]
     );
 
     // 2. Older server UNIMPLEMENTED cleanly falls back to CreateEnvironment + Exec.

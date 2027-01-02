@@ -894,9 +894,17 @@ impl Sandboxes {
             user: cmd_opts.user.clone().unwrap_or_default(),
             ..Default::default()
         };
-        let rpc_timeout = cmd_opts
-            .timeout
-            .map(|t| t.saturating_add(SERVER_TIMEOUT_BUFFER));
+        let wait_timeout = if opts.wait_timeout.is_zero() {
+            DEFAULT_WAIT_TIMEOUT
+        } else {
+            opts.wait_timeout
+        };
+        let command_timeout = cmd_opts.timeout.unwrap_or(crate::DEFAULT_EXEC_TIMEOUT);
+        let rpc_timeout = Some(
+            wait_timeout
+                .saturating_add(command_timeout)
+                .saturating_add(SERVER_TIMEOUT_BUFFER),
+        );
 
         match self
             .codewire

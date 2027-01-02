@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1458,8 +1459,9 @@ func TestSandboxCreateAndExecAndHTTP2Reuse(t *testing.T) {
 	var (
 		mu             sync.Mutex
 		mode           = "ok"
-		caeCalls       int
-		lastCAEReq     *codewirev1.CreateAndExecRequest
+		caeCalls         int
+		lastCAEReq       *codewirev1.CreateAndExecRequest
+		lastCAETimeoutMs string
 		createCalls    int
 		lastCreateReq  *codewirev1.CreateEnvironmentRequest
 		execCalls      int
@@ -1483,6 +1485,7 @@ func TestSandboxCreateAndExecAndHTTP2Reuse(t *testing.T) {
 			mu.Lock()
 			caeCalls++
 			lastCAEReq = req.Msg
+			lastCAETimeoutMs = req.Header().Get("Connect-Timeout-Ms")
 			curMode := mode
 			mu.Unlock()
 			if curMode == "unimplemented" {
@@ -1578,6 +1581,36 @@ func TestSandboxCreateAndExecAndHTTP2Reuse(t *testing.T) {
 		lastCAEReq.GetInitialCommand().GetTimeout().AsDuration() != 25*time.Second {
 		t.Fatalf("unexpected command metadata: %+v", lastCAEReq.GetInitialCommand())
 	}
+	assertTimeoutMsInRange := func(label, raw string, minMs, maxMs int64) {
+		t.Helper()
+		ms, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			t.Fatalf("%s: expected integer Connect-Timeout-Ms header, got %q (%v)", label, raw, err)
+		}
+		if ms < minMs || ms > maxMs {
+			t.Fatalf("%s: expected Connect-Timeout-Ms in [%d, %d], got %d", label, minMs, maxMs, ms)
+		}
+	}
+	assertTimeoutMsInRange("default wait + 25s cmd", lastCAETimeoutMs, 325_000, 330_000)
+
+	// Custom WaitTimeout (60s) + Timeout (25s) + 5s buffer = 90s.
+	if _, _, err := client.Sandboxes.CreateAndExec(ctx, codewire.SandboxCreateOptions{
+		Image:       "alpine",
+		WaitTimeout: 60 * time.Second,
+	}, "echo custom-wait", &codewire.CommandRunOptions{
+		Timeout: 25 * time.Second,
+	}); err != nil {
+		t.Fatalf("CreateAndExec custom wait timeout: %v", err)
+	}
+	assertTimeoutMsInRange("60s wait + 25s cmd", lastCAETimeoutMs, 85_000, 90_000)
+
+	// Omitted command timeout -> default wait (300s) + default exec (600s) + 5s buffer = 905s.
+	if _, _, err := client.Sandboxes.CreateAndExec(ctx, codewire.SandboxCreateOptions{
+		Image: "alpine",
+	}, "echo default-timeouts", nil); err != nil {
+		t.Fatalf("CreateAndExec default timeouts: %v", err)
+	}
+	assertTimeoutMsInRange("default wait + default exec", lastCAETimeoutMs, 900_000, 905_000)
 
 	// Follow-up Get reuses the exact same HTTP/2 TCP connection.
 	if _, err := client.Sandboxes.Get(ctx, sb.ID()); err != nil {

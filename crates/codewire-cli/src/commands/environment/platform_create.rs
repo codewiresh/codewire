@@ -698,8 +698,10 @@ mod tests {
                 .set_body_bytes(err.to_json())
         };
 
-        // 1. Happy single-RTT CreateAndExec path.
+        // 1. Happy single-RTT CreateAndExec path (RPC deadline includes provisioning wait + command timeout + 5s buffer).
         let server = MockServer::start().await;
+        let seen_timeouts = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let seen_timeouts_clone = Arc::clone(&seen_timeouts);
         let cae_resp = proto::CreateAndExecResponse {
             create: Some(proto::CreateEnvironmentResponse {
                 environment: Some(make_env(&env_id, &org_id)).into(),
@@ -718,8 +720,16 @@ mod tests {
         };
         Mock::given(method("POST"))
             .and(path("/codewire.v1.EnvironmentService/CreateAndExec"))
-            .respond_with(unary(&cae_resp))
-            .expect(1)
+            .respond_with(move |req: &wiremock::Request| {
+                let hdr = req
+                    .headers
+                    .get("connect-timeout-ms")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                seen_timeouts_clone.lock().unwrap().push(hdr);
+                unary(&cae_resp)
+            })
+            .expect(2)
             .mount(&server)
             .await;
 
@@ -744,6 +754,19 @@ mod tests {
         assert_eq!(outcome.created.environment.id, env_id);
         assert_eq!(outcome.exec.exit_code, 0);
         assert_eq!(outcome.exec.stdout, b"cli-cae-ok\n");
+
+        let timed_cmd = codewire_client::CreateAndExecCommand {
+            command: vec!["/bin/sh".into(), "-c".into(), "echo cli-cae-ok".into()],
+            timeout: Some(codewire_client::ProtoDuration::from_secs(25)).into(),
+            ..Default::default()
+        };
+        create_and_exec_in_organization(&env_client, &org, &req, timed_cmd)
+            .await
+            .expect("single-RTT CreateAndExec with explicit --exec-timeout");
+        assert_eq!(
+            *seen_timeouts.lock().unwrap(),
+            vec![Some("905000".to_owned()), Some("330000".to_owned())]
+        );
 
         // 2. Older server UNIMPLEMENTED falls back cleanly to CreateEnvironment + Exec.
         let fallback_server = MockServer::start().await;

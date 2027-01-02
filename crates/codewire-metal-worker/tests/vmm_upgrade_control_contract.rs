@@ -38,9 +38,11 @@ use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
 use codewire_metal_worker::migration::{QuiesceAndFenceRequest, TransferMigrationRequest};
 use codewire_metal_worker::netns::InMemoryNetnsManager;
 use codewire_metal_worker::server::{ServerState, build_router};
+use codewire_metal_worker::telemetry::{QuarantineVmRequest, UnquarantineVmRequest};
 use codewire_metal_worker::types::{
-    CreateVmRequest, GrowDiskRequest, ReplaceVmRequest, ResizeVmRequest, UpgradeVmmRequest,
-    UpgradeVmmResponse, VmPhase, VmResources, VmmBackend,
+    CaptureStageKind, CaptureVolumeMode, CreateCaptureRequest, CreateVmRequest, GrowDiskRequest,
+    ReplaceVmRequest, ResizeVmRequest, UpgradeVmmRequest, UpgradeVmmResponse, VmPhase, VmResources,
+    VmmBackend,
 };
 use codewire_metal_worker::vmm::InProcessVmmBackend;
 use sha2::{Digest as _, Sha256};
@@ -459,6 +461,39 @@ async fn worker_and_holder_enforce_concurrency_exclusion_and_rollback_on_error_a
         Err(WorkerError::InvalidStateTransition {
             from: "upgrading_vmm",
             action: "quiesce_and_fence",
+        })
+    ));
+    assert!(matches!(
+        manager
+            .quarantine_vm(vm1, QuarantineVmRequest::default())
+            .await,
+        Err(WorkerError::InvalidStateTransition {
+            from: "upgrading_vmm",
+            action: "quarantine",
+        })
+    ));
+    assert!(matches!(
+        manager
+            .unquarantine_vm(vm1, UnquarantineVmRequest::default())
+            .await,
+        Err(WorkerError::InvalidStateTransition {
+            from: "upgrading_vmm",
+            action: "unquarantine",
+        })
+    ));
+    assert!(matches!(
+        manager
+            .create_capture(CreateCaptureRequest {
+                source_vm_id: vm1.to_owned(),
+                capture_name: "cap-mid-upgrade".to_owned(),
+                organization_id: vm1_rec.organization_id.clone(),
+                stage: CaptureStageKind::Kept,
+                volume_mode: CaptureVolumeMode::StandardVm,
+            })
+            .await,
+        Err(WorkerError::InvalidStateTransition {
+            from: "upgrading_vmm",
+            action: "capture",
         })
     ));
 

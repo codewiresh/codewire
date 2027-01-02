@@ -1018,3 +1018,110 @@ async fn mux_enabled_source_falls_back_to_legacy_cwmig_target() {
     mux_client_pool.evict_peer(dual_mux.advertise_addr());
     assert_eq!(mux_client_pool.cached_peer_count(), 0);
 }
+
+#[tokio::test]
+async fn migration_mux_client_preserves_peer_tls_server_name_for_dns_san_verification() {
+    let pki = SyntheticPki::new("cw-metal-worker.codewire.internal");
+    // Target certificate carries ONLY a DNS role SAN (no 127.0.0.1 IP SAN),
+    // matching Production pods addressed by Pod IP with CW_METAL_TLS_PEER_SERVER_NAME.
+    let (target_cert, target_key) = pki.peer_identity(
+        "worker-dns-san-target",
+        vec!["cw-metal-worker.codewire.internal".into()],
+    );
+    let (source_cert, source_key) = pki.peer_identity(
+        "worker-dns-san-source",
+        vec!["cw-metal-worker.codewire.internal".into()],
+    );
+
+    let target_tls_files = ServerTlsFiles::new(target_cert, target_key)
+        .expect("target tls files")
+        .with_client_roots(pki.roots.clone())
+        .expect("target client roots");
+    let authorizer = MtlsAuthorizer::new(
+        vec!["codewire-orchestration".into()],
+        vec!["cw-metal-worker.codewire.internal".into()],
+    )
+    .expect("authorizer");
+    let mux_server = Arc::new(
+        MigrationMuxServer::bind(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+            target_tls_files,
+            authorizer,
+        )
+        .await
+        .expect("bind mux server"),
+    );
+
+    let (_url, _reg, rx_stream) = mux_server
+        .register_stream(MigrationMuxKind::Ram, "mig-dns-san-1")
+        .expect("register mux slot");
+
+    // Without server_dns_name, dialing 127.0.0.1 must fail SAN verification.
+    let no_san_pool = MigrationMuxClientPool::new(
+        PeerTlsConfig {
+            ca_cert_path: pki.roots.clone(),
+            client_cert_path: source_cert.clone(),
+            client_key_path: source_key.clone(),
+            server_dns_name: None,
+        },
+        2,
+    );
+    let err = match no_san_pool
+        .open_stream(
+            mux_server.advertise_addr(),
+            MigrationMuxKind::Ram,
+            "mig-dns-san-1",
+        )
+        .await
+    {
+        Ok(_) => panic!("dialing IP without peer server_dns_name must fail SAN verification"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, WorkerError::Migration(_)),
+        "expected migration TLS error, got {err:?}"
+    );
+
+    // Calling `with_server_name(None)` must NOT clobber `PeerTlsConfig.server_dns_name`.
+    let role_san_pool = MigrationMuxClientPool::new(
+        PeerTlsConfig {
+            ca_cert_path: pki.roots.clone(),
+            client_cert_path: source_cert,
+            client_key_path: source_key,
+            server_dns_name: Some("cw-metal-worker.codewire.internal".into()),
+        },
+        2,
+    )
+    .with_server_name(None);
+    assert_eq!(
+        role_san_pool.server_name(),
+        Some("cw-metal-worker.codewire.internal")
+    );
+
+    let mut client_stream = role_san_pool
+        .open_stream(
+            mux_server.advertise_addr(),
+            MigrationMuxKind::Ram,
+            "mig-dns-san-1",
+        )
+        .await
+        .expect("cwmig-h2:// handshake must succeed using PeerTlsConfig.server_dns_name");
+    let mut server_stream = tokio::time::timeout(Duration::from_secs(5), rx_stream)
+        .await
+        .expect("accept timeout")
+        .expect("accepted stream");
+
+    client_stream
+        .write_all(b"dns-san-ok")
+        .await
+        .expect("write payload");
+    client_stream.shutdown().await.expect("shutdown write");
+    let mut buf = Vec::new();
+    server_stream
+        .read_to_end(&mut buf)
+        .await
+        .expect("read payload");
+    assert_eq!(buf, b"dns-san-ok");
+}

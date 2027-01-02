@@ -992,7 +992,33 @@ export async function runSandboxTests(): Promise<void> {
     assert.deepEqual(createAndExecRequestSeen.initialCommand.env, { GREETING: "hi" });
     assert.equal(createAndExecRequestSeen.initialCommand.timeout.seconds, 25n);
     assert.equal(createAndExecRequestSeen.initialCommand.user, "root");
-    assert.equal(createAndExecTimeoutHeader, "30000", "commandTimeout + 5s transport buffer");
+    assert.equal(
+      createAndExecTimeoutHeader,
+      "330000",
+      "waitTimeout (300s) + commandTimeout (25s) + 5s transport buffer",
+    );
+
+    // Custom waitTimeout + commandTimeout -> 60s + 25s + 5s = 90s.
+    await cw.sandboxes.createAndExec("echo custom-wait", {
+      image: "alpine",
+      waitTimeout: 60_000,
+      commandTimeout: 25,
+    });
+    assert.equal(
+      createAndExecTimeoutHeader,
+      "90000",
+      "custom waitTimeout + commandTimeout + 5s transport buffer",
+    );
+
+    // Omitted commandTimeout -> default waitTimeout (300s) + default exec (600s) + 5s = 905s.
+    await cw.sandboxes.createAndExec("echo default-timeouts", {
+      image: "alpine",
+    });
+    assert.equal(
+      createAndExecTimeoutHeader,
+      "905000",
+      "waitTimeout (300s) + default exec timeout (600s) + 5s transport buffer",
+    );
 
     // Non-zero exit with check: true raises CommandExitError.
     createAndExecMode = "nonzero";
@@ -1056,6 +1082,10 @@ export async function runSandboxTests(): Promise<void> {
     await assert.rejects(
       cw.sandboxes.createAndExec("echo ok", { commandTimeout: 0 }),
       /commandTimeout/,
+    );
+    await assert.rejects(
+      cw.sandboxes.createAndExec("echo ok", { waitTimeout: 0 }),
+      /waitTimeout/,
     );
 
     console.log("sandbox: ok (15 groups passed)");
