@@ -1261,7 +1261,7 @@ impl MetalVmManager {
     }
 
     pub(crate) fn effective_vmm_uid_gid(&self, vm_id: &str, uid_slot: &UidSlot) -> (u32, u32) {
-        if let Some((_, _, owner_uid)) = self.vmm.vsock_socket(vm_id) {
+        if let Some(owner_uid) = self.vmm.vmm_owner_uid(vm_id) {
             let owner_gid = if owner_uid == uid_slot.uid {
                 uid_slot.gid
             } else {
@@ -1282,13 +1282,14 @@ impl MetalVmManager {
             .dm_thin
             .as_ref()
             .and_then(|_| crate::dm_thin::vm_lv_name(&vm.record.vm_id).ok());
-        let (vsock_socket, vmm_uid) = match self.vmm.vsock_socket(&vm.record.vm_id) {
-            Some((_, sock, owner_uid)) => (
-                Some(sock),
-                (owner_uid != vm.uid_slot.uid).then_some(owner_uid),
-            ),
-            None => (None, None),
-        };
+        let vsock_socket = self
+            .vmm
+            .vsock_socket(&vm.record.vm_id)
+            .map(|(_, sock, _)| sock);
+        let vmm_uid = self
+            .vmm
+            .vmm_owner_uid(&vm.record.vm_id)
+            .filter(|&owner_uid| owner_uid != vm.uid_slot.uid);
         let runtime_dir_name = self
             .vmm
             .vm_volume_root(&vm.record.vm_id)

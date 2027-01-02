@@ -171,10 +171,7 @@ const DEFAULT_OCI_WARM_STANDBY_MAX: usize = 4;
 const MAX_OCI_WARM_STANDBY_MAX: usize = 16;
 const DEFAULT_OCI_WARM_STANDBY_TTL_SECS: u64 = 300;
 const MAX_OCI_WARM_STANDBY_TTL_SECS: u64 = 3600;
-/// Disjoint UID offset above `CW_METAL_UID_BASE` reserved for warm-pool standby slots.
-const WARM_POOL_UID_OFFSET: u32 = 10_000;
-/// Capacity of the disjoint warm-pool standby UID range (`[base + 10_000, base + 20_000)`).
-const WARM_POOL_UID_CAPACITY: u32 = 10_000;
+use crate::uid_pool::{WARM_POOL_UID_CAPACITY, WARM_POOL_UID_OFFSET};
 /// Disjoint UID offset above `CW_METAL_UID_BASE` reserved for golden snapshot capture.
 const GOLDEN_UID_OFFSET: u32 = 20_000;
 /// Disjoint UID offset above `CW_METAL_UID_BASE` reserved for Phase 1 OCI image pulls.
@@ -9404,7 +9401,9 @@ impl VmmBackend for HostedGuestVmmBackend {
             return Ok(());
         };
         if !pool.uid_pool.contains_uid(uid) {
-            return Ok(());
+            return Err(WorkerError::InvalidRequest(format!(
+                "adopted distinct VMM uid {uid} is outside warm_pool UID range"
+            )));
         }
         let Some(slot) = pool.uid_pool.reserve_uid_if_in_range(uid) else {
             return Err(WorkerError::InvalidRequest(format!(
@@ -9553,6 +9552,41 @@ impl VmmBackend for HostedGuestVmmBackend {
             .and_then(|adopted| adopted.metadata.launcher_pid)
             .into_iter()
             .collect()
+    }
+
+    fn vmm_owner_uid(&self, vm_id: &str) -> Option<u32> {
+        if let Some(uid) = self
+            .vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .map(|active| active.owner_uid)
+        {
+            return Some(uid);
+        }
+        if let Some(uid) = self
+            .adopted_vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .map(|adopted| adopted.owner_uid)
+        {
+            return Some(uid);
+        }
+        if let Some(uid) = self
+            .standby_uid_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .map(|slot| slot.uid)
+        {
+            return Some(uid);
+        }
+        self.engine_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(vm_id)
+            .map(|(_, owner_uid)| *owner_uid)
     }
 
     fn vsock_socket(&self, vm_id: &str) -> Option<(PathBuf, PathBuf, u32)> {
@@ -9893,6 +9927,10 @@ impl VmmBackend for HostedGuestVmmBackend {
     }
 
     fn on_vm_cgroup_destroyed(&self, vm_id: &str, cgroup_destroyed: bool) {
+        self.engine_roots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(vm_id);
         let uid_slot = self
             .standby_uid_slots
             .lock()

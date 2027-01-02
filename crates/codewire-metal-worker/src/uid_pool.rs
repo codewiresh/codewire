@@ -15,9 +15,25 @@ use crate::error::WorkerError;
 pub const DEFAULT_UID_BASE: u32 = 200_000;
 /// Minimum unprivileged UID/GID allowed for any slot.
 pub const MIN_UID_BASE: u32 = 1_000;
+/// Disjoint UID offset above `uid_base` reserved for warm-pool standby slots.
+pub const WARM_POOL_UID_OFFSET: u32 = 10_000;
+/// Capacity of the disjoint warm-pool standby UID range (`[base + 10_000, base + 20_000)`).
+pub const WARM_POOL_UID_CAPACITY: u32 = 10_000;
 /// Default cooldown before a released UID/GID slot can be assigned to a new VM
 /// in production deployments.
 pub const DEFAULT_UID_REUSE_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Returns `true` when `uid` lies within the disjoint warm-pool standby UID
+/// range `[uid_base + WARM_POOL_UID_OFFSET, uid_base + WARM_POOL_UID_OFFSET + WARM_POOL_UID_CAPACITY)`.
+pub const fn is_warm_pool_standby_uid(uid: u32, uid_base: u32) -> bool {
+    let Some(warm_base) = uid_base.checked_add(WARM_POOL_UID_OFFSET) else {
+        return false;
+    };
+    match uid.checked_sub(warm_base) {
+        Some(offset) => offset < WARM_POOL_UID_CAPACITY,
+        None => false,
+    }
+}
 
 /// Allocated per-VM unprivileged `(uid, gid)` slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -308,5 +324,16 @@ mod tests {
             pool.allocate(),
             Err(WorkerError::UidPoolExhausted)
         ));
+    }
+
+    #[test]
+    fn warm_pool_standby_uid_range_boundaries_are_disjoint_from_regular_slots() {
+        assert!(!is_warm_pool_standby_uid(200_001, DEFAULT_UID_BASE));
+        assert!(!is_warm_pool_standby_uid(209_999, DEFAULT_UID_BASE));
+        assert!(is_warm_pool_standby_uid(210_000, DEFAULT_UID_BASE));
+        assert!(is_warm_pool_standby_uid(210_020, DEFAULT_UID_BASE));
+        assert!(is_warm_pool_standby_uid(219_999, DEFAULT_UID_BASE));
+        assert!(!is_warm_pool_standby_uid(220_000, DEFAULT_UID_BASE));
+        assert!(!is_warm_pool_standby_uid(u32::MAX, u32::MAX));
     }
 }

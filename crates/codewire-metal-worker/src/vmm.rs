@@ -1156,6 +1156,12 @@ pub trait VmmBackend: Send + Sync {
     fn vsock_socket(&self, _vm_id: &str) -> Option<(PathBuf, PathBuf, u32)> {
         None
     }
+    /// Return the effective unprivileged UID owning the VM's VMM process and
+    /// persistent `engine_root` (including across `stop_vm` -> `start_vm` when
+    /// no live `vsock_socket` is currently active).
+    fn vmm_owner_uid(&self, vm_id: &str) -> Option<u32> {
+        self.vsock_socket(vm_id).map(|(_, _, uid)| uid)
+    }
     /// Optional override returning the live writable disk path (`state.raw` or
     /// `dm-thin` LV) for `vm_id` during two-pass local-NVMe live migration.
     fn writable_disk_path(&self, _vm_id: &str) -> Option<PathBuf> {

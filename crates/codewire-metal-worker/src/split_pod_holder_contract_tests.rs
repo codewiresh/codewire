@@ -4037,3 +4037,407 @@ async fn destroy_vm_async_confidential_retains_volume_lock_when_vmm_destroy_fail
     );
     manager.volumes.detach_all_for_vm(vm_id);
 }
+
+/// Contract (r): a standby-claimed VM that was stopped and restarted
+/// (`VmRole::Workload`, `holder_vm_id == None`, `entry.vm_id == manifest.vm_id`,
+/// running under its warm-pool standby UID `210_020` while `uid_slot.uid` is
+/// `200_001`) MUST survive `cw-metal-worker` restart + `adopt_from_holder` even
+/// from a pre-`vmm_uid` manifest, retain `vmm_uid == Some(210_020)` across
+/// `stop_vm`, and release both UIDs on `destroy_vm`. Conversely, a genuine
+/// foreign UID mismatch (e.g. another tenant's regular slot `200_099`) MUST
+/// fail closed, quarantine both UIDs, and tear down the mismatched holder VM.
+#[tokio::test]
+async fn contract_r_restarted_standby_workload_survives_adopt_and_foreign_uid_fails_closed() {
+    use std::os::unix::net::UnixListener as StdUnixListener;
+
+    let fx = SplitPodHolderFixture::start();
+    let state_root = fx.dir.path().join("state-r");
+    std::fs::create_dir_all(state_root.join("vms")).expect("create vms dir");
+
+    let regular_slot = crate::uid_pool::UidSlot {
+        slot_index: 1,
+        uid: 200_001,
+        gid: 200_001,
+    };
+    let standby_uid: u32 = 210_020;
+    let vm_id = "sandbox-restarted-standby-r";
+    let res = VmResources {
+        vcpus: 2,
+        memory_mib: 1_024,
+        disk_gib: 32,
+    };
+
+    // Spawn a real holder VM under `VmRole::Workload` with `entry.vm_id == vm_id`
+    // (the exact holder shape produced after `stop_vm -> start_vm` on a VM
+    // originally claimed from a warm standby).
+    let spawned = fx
+        .bridge
+        .spawn_vm(SpawnVmRequest {
+            vm_id: vm_id.to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["30".to_owned()],
+                env: Vec::new(),
+                working_dir: fx.dir.path().to_path_buf(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: Some(CgroupLimits {
+                cpu_quota_us: u64::from(res.vcpus) * DEFAULT_CPU_PERIOD_US,
+                cpu_period_us: DEFAULT_CPU_PERIOD_US,
+                memory_max_bytes: cgroup_memory_max_bytes(res.memory_mib),
+                memory_high_bytes: Some(cgroup_memory_high_bytes(res.memory_mib)),
+                pids_max: DEFAULT_VMM_PIDS_MAX,
+                io_weight: None,
+            }),
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn restarted standby workload in holder");
+    let holder_cg = spawned
+        .cgroup_path
+        .clone()
+        .expect("holder workload cgroup path");
+
+    let sock_dir = fx.dir.path().join(format!("s/cw-{standby_uid}/h/vms/v"));
+    let vsock_dir = sock_dir.join("vsock");
+    std::fs::create_dir_all(&vsock_dir).expect("create vsock dir");
+    let ch_api_socket = sock_dir.join("api.sock");
+    let vsock_socket = vsock_dir.join("vsock.sock");
+
+    let vm_state_dir = state_root.join("vms").join(vm_id);
+    std::fs::create_dir_all(&vm_state_dir).expect("create vm state dir");
+    let self_uid = crate::fs_guard::current_euid();
+    let creds = crate::credentials::ScopedVmCredentials::materialize(
+        &vm_state_dir,
+        "daemon-tok-r",
+        "egress-tok-r",
+        self_uid,
+        self_uid,
+    )
+    .expect("materialize credentials");
+
+    let spawn_mock_vm_info = |api_socket: PathBuf, requests: usize| {
+        let _ = std::fs::remove_file(&api_socket);
+        let listener = StdUnixListener::bind(&api_socket).expect("bind mock ch api");
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read as _, Write as _};
+            let body = r#"{"state":"Running","memory_actual_size":1073741824}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            for _ in 0..requests {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0_u8; 512];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        })
+    };
+
+    // Persist a pre-`vmm_uid` manifest with `holder_vm_id: None`, `vmm_uid: None`,
+    // `uid: 200_001`, and `cw-210020` socket paths — reproducing the exact live
+    // deploy-survival failure mode.
+    let manifest_store =
+        crate::control_manifest::ControlManifestStore::new(&state_root).expect("manifest store");
+    let manifest = crate::control_manifest::VmControlManifest {
+        schema_version: crate::control_manifest::CONTROL_MANIFEST_SCHEMA_VERSION,
+        vm_id: vm_id.to_owned(),
+        environment_id: "env-restarted-r".to_owned(),
+        organization_id: "org-restarted-r".to_owned(),
+        claim_uid: "claim-restarted-r".to_owned(),
+        pod_uid: "pod-restarted-r".to_owned(),
+        incarnation_uid: None,
+        phase: VmPhase::Running,
+        launch_mode: LaunchMode::ColdBoot,
+        confidential: false,
+        nested_kvm: false,
+        vmm_backend: Default::default(),
+        migration_epoch: 1,
+        created_at: OffsetDateTime::now_utc(),
+        holder_vm_id: None,
+        holder_vm_token: Some(spawned.holder_vm_token.clone()),
+        supervisor_pid: Some(spawned.supervisor_pid),
+        supervisor_start_ticks: None,
+        launcher_pid: None,
+        launcher_start_ticks: None,
+        ch_pid: None,
+        ch_start_ticks: None,
+        uid_slot: regular_slot.slot_index,
+        uid: regular_slot.uid,
+        gid: regular_slot.gid,
+        vmm_uid: None,
+        vmm_gid: None,
+        cgroup_path: holder_cg,
+        netns_path: None,
+        ch_api_socket: Some(ch_api_socket.clone()),
+        vsock_socket: Some(vsock_socket.clone()),
+        disk_path: Some(vm_state_dir.join("workspace.raw")),
+        dm_thin_lv: None,
+        attached_volumes: Vec::new(),
+        runtime_artifact_sha256: None,
+        runtime_dir_name: Some("w1a2b3c4d5e6".to_owned()),
+        resources: res,
+        baseline_cpu_quota_us: u64::from(res.vcpus) * DEFAULT_CPU_PERIOD_US,
+        throttled_cpu_percent: None,
+        quarantined: false,
+        balloon_target_mib: 0,
+        direct_udp_port: None,
+        tenant_vni: 101,
+        virtual_ip: Ipv4Addr::new(10, 240, 0, 1),
+        credentials: creds.persisted_hashes(),
+    };
+    manifest_store
+        .write_atomic(&manifest)
+        .expect("persist restarted standby manifest");
+
+    let warm_pool = Arc::new(WarmPoolState::new_for_test_with_capacity(210_000, 64));
+    let hosted_vmm = Arc::new(
+        HostedGuestVmmBackend::new_for_test(&state_root)
+            .with_holder(Arc::clone(&fx.bridge))
+            .with_test_warm_pool(Arc::clone(&warm_pool)),
+    );
+    let worker_2 = Arc::new(
+        MetalVmManager::new(
+            WorkerConfig {
+                node_name: "metal-split-pod-contract-r".to_owned(),
+                state_root: state_root.clone(),
+                kernel_path: fx.dir.path().join("vmlinux"),
+                snapshot_root: fx.dir.path().join("snapshots-r"),
+                total_vcpus: 16,
+                total_memory_mib: 16_384,
+                max_vms: 64,
+                uid_base: 200_000,
+            },
+            Arc::new(crate::cgroup::InMemoryCgroupManager::default()),
+            Arc::new(InMemoryNetnsManager::default()),
+            Arc::clone(&hosted_vmm) as Arc<dyn VmmBackend>,
+        )
+        .expect("worker_2")
+        .with_holder(Arc::clone(&fx.bridge)),
+    );
+
+    // Part 1: Worker restart adopts the restarted standby-claimed VM cleanly
+    // instead of rejecting it as a non-standby UID mismatch and killing it.
+    let ch_task = spawn_mock_vm_info(ch_api_socket.clone(), 1);
+    let report = worker_2
+        .adopt_from_holder()
+        .await
+        .expect("adopt restarted standby workload");
+    ch_task.await.expect("mock vm.info task");
+
+    assert_eq!(report.adopted_vms, vec![vm_id.to_owned()]);
+    assert!(
+        report.skipped_manifests.is_empty(),
+        "restarted standby workload must not be skipped: {:?}",
+        report.skipped_manifests
+    );
+    assert_eq!(hosted_vmm.vmm_owner_uid(vm_id), Some(standby_uid));
+    assert_eq!(
+        hosted_vmm.vsock_socket(vm_id).map(|(_, _, uid)| uid),
+        Some(standby_uid)
+    );
+    assert!(
+        warm_pool
+            .uid_pool()
+            .reserve_uid_if_in_range(standby_uid)
+            .is_none(),
+        "adopted standby UID 210020 must be reserved in warm_pool.uid_pool"
+    );
+    assert!(
+        worker_2.uid_pool.reserve_slot(regular_slot).is_err(),
+        "regular uid_slot 1 (200001) must remain reserved"
+    );
+    let refreshed = manifest_store
+        .read(vm_id)
+        .expect("read refreshed manifest")
+        .expect("refreshed manifest must exist");
+    assert_eq!(refreshed.vmm_uid, Some(standby_uid));
+    assert_eq!(refreshed.vmm_gid, Some(standby_uid));
+    assert_eq!(refreshed.holder_vm_id, None);
+
+    // Part 2: `stop_vm` MUST preserve `vmm_uid == Some(210_020)` in the
+    // persisted Stopped manifest even after the live vsock socket is gone,
+    // and `destroy_vm` MUST release BOTH `210_020` and `200_001` cleanly.
+    worker_2
+        .stop_vm(vm_id)
+        .await
+        .expect("stop adopted restarted standby VM");
+    assert_eq!(
+        hosted_vmm.vmm_owner_uid(vm_id),
+        Some(standby_uid),
+        "stopped standby-claimed VM must retain its standby vmm_owner_uid for next start_vm"
+    );
+    let stopped_manifest = manifest_store
+        .read(vm_id)
+        .expect("read stopped manifest")
+        .expect("stopped manifest must exist");
+    assert_eq!(stopped_manifest.phase, VmPhase::Stopped);
+    assert_eq!(
+        stopped_manifest.vmm_uid,
+        Some(standby_uid),
+        "stopped manifest must preserve standby vmm_uid across stop_vm"
+    );
+    assert_eq!(stopped_manifest.vmm_gid, Some(standby_uid));
+
+    worker_2
+        .destroy_vm(vm_id)
+        .await
+        .expect("destroy stopped restarted standby VM");
+    let re_standby = warm_pool
+        .uid_pool()
+        .reserve_uid_if_in_range(standby_uid)
+        .expect("standby UID 210020 must be released cleanly on destroy_vm");
+    warm_pool.uid_pool().release(re_standby);
+    let re_regular = worker_2
+        .uid_pool
+        .reserve_slot(regular_slot)
+        .expect("regular uid_slot 1 (200001) must be released cleanly on destroy_vm");
+    worker_2.uid_pool.release(re_regular);
+
+    // Part 3: Negative fail-closed test — a genuine foreign UID mismatch
+    // (regular-pool UID `200_099` != `uid_slot.uid = 200_002`, outside the
+    // warm-pool standby range) MUST be rejected by `adopt_from_holder`,
+    // quarantined, and torn down from `cw-metal-holder`.
+    let foreign_vm_id = "sandbox-foreign-uid-r";
+    let foreign_slot = crate::uid_pool::UidSlot {
+        slot_index: 2,
+        uid: 200_002,
+        gid: 200_002,
+    };
+    let foreign_uid: u32 = 200_099;
+    assert!(
+        hosted_vmm
+            .reserve_adopted_standby_uid("vm-foreign-range-check", foreign_uid)
+            .is_err(),
+        "reserve_adopted_standby_uid must fail closed for UIDs outside warm_pool range"
+    );
+
+    let spawned_foreign = fx
+        .bridge
+        .spawn_vm(SpawnVmRequest {
+            vm_id: foreign_vm_id.to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["30".to_owned()],
+                env: Vec::new(),
+                working_dir: fx.dir.path().to_path_buf(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: Some(CgroupLimits {
+                cpu_quota_us: u64::from(res.vcpus) * DEFAULT_CPU_PERIOD_US,
+                cpu_period_us: DEFAULT_CPU_PERIOD_US,
+                memory_max_bytes: cgroup_memory_max_bytes(res.memory_mib),
+                memory_high_bytes: Some(cgroup_memory_high_bytes(res.memory_mib)),
+                pids_max: DEFAULT_VMM_PIDS_MAX,
+                io_weight: None,
+            }),
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: None,
+            image_disk_build_id: None,
+        })
+        .expect("spawn foreign-UID workload in holder");
+    let foreign_sock_dir = fx.dir.path().join(format!("s/cw-{foreign_uid}/h/vms/v"));
+    std::fs::create_dir_all(foreign_sock_dir.join("vsock")).expect("create foreign vsock dir");
+    let foreign_ch_api = foreign_sock_dir.join("api.sock");
+    let foreign_vsock = foreign_sock_dir.join("vsock/vsock.sock");
+    let foreign_state_dir = state_root.join("vms").join(foreign_vm_id);
+    std::fs::create_dir_all(&foreign_state_dir).expect("create foreign vm dir");
+    let foreign_creds = crate::credentials::ScopedVmCredentials::materialize(
+        &foreign_state_dir,
+        "daemon-tok-foreign",
+        "egress-tok-foreign",
+        self_uid,
+        self_uid,
+    )
+    .expect("materialize foreign credentials");
+
+    let foreign_manifest = crate::control_manifest::VmControlManifest {
+        vm_id: foreign_vm_id.to_owned(),
+        holder_vm_id: None,
+        holder_vm_token: Some(spawned_foreign.holder_vm_token),
+        supervisor_pid: Some(spawned_foreign.supervisor_pid),
+        uid_slot: foreign_slot.slot_index,
+        uid: foreign_slot.uid,
+        gid: foreign_slot.gid,
+        vmm_uid: None,
+        vmm_gid: None,
+        cgroup_path: spawned_foreign
+            .cgroup_path
+            .expect("foreign holder cgroup path"),
+        ch_api_socket: Some(foreign_ch_api.clone()),
+        vsock_socket: Some(foreign_vsock),
+        disk_path: Some(foreign_state_dir.join("workspace.raw")),
+        runtime_dir_name: Some("2-deadbeef".to_owned()),
+        credentials: foreign_creds.persisted_hashes(),
+        ..manifest
+    };
+    manifest_store
+        .write_atomic(&foreign_manifest)
+        .expect("persist foreign UID manifest");
+
+    let ch_task_foreign = spawn_mock_vm_info(foreign_ch_api, 1);
+    let foreign_report = worker_2
+        .adopt_from_holder()
+        .await
+        .expect("adopt with foreign UID mismatch");
+    ch_task_foreign.await.expect("mock foreign vm.info task");
+
+    assert!(
+        foreign_report.adopted_vms.is_empty(),
+        "foreign UID workload must never be adopted: {:?}",
+        foreign_report.adopted_vms
+    );
+    assert_eq!(foreign_report.skipped_manifests.len(), 1);
+    assert_eq!(foreign_report.skipped_manifests[0].0, foreign_vm_id);
+    assert!(
+        foreign_report.skipped_manifests[0]
+            .1
+            .contains("outside warm-pool standby range"),
+        "expected fail-closed foreign UID reason, got: {}",
+        foreign_report.skipped_manifests[0].1
+    );
+    assert!(
+        worker_2.uid_pool.reserve_slot(foreign_slot).is_err(),
+        "rejected foreign-UID manifest's regular uid_slot must be quarantined"
+    );
+    assert!(
+        manifest_store
+            .read(foreign_vm_id)
+            .expect("read rejected manifest")
+            .is_none(),
+        "stale manifest for foreign-UID VM must be removed on rejection"
+    );
+
+    // Wait briefly for the spawned holder cleanup task to tear down the
+    // rejected foreign-UID holder VM.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let inv = fx.bridge.adopt_inventory().expect("poll holder inventory");
+            if inv.vms.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("rejected foreign-UID holder VM must be torn down cleanly");
+}
