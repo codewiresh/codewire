@@ -17,7 +17,7 @@ mod peer;
 mod pq;
 mod role_client;
 
-pub use client::ClientTlsEndpoint;
+pub use client::{ClientTlsEndpoint, connect_peer_mtls_h2};
 pub use connect::{ConnectOriginTransport, PeerDial, is_tls_failure};
 pub use extra_roots::{
     read_mounted_optional_roots, read_mounted_optional_roots_sync, read_optional_roots,
@@ -31,8 +31,11 @@ pub use files::{ServerTlsFiles, roots_from_pem};
 pub use incoming::{PeerTlsListener, TlsIncoming, TlsListener};
 pub use peer::{TlsPeer, VerifiedClient};
 
-/// A server connection after [`ServerTlsFiles::accept_http1_only`].
+/// A server connection after [`ServerTlsFiles::accept_http1_only`] or [`PeerTlsListener::accept_peer`].
 pub type ServerTlsStream = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+
+/// A client connection after [`connect_peer_mtls_h2`].
+pub type ClientTlsStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
 
 use std::time::Duration;
 

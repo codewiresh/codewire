@@ -164,6 +164,33 @@ impl PeerTlsListener {
         incoming.http1 = true;
         Ok(Self { incoming })
     }
+
+    /// HTTP/2-only (`ALPN: h2`) variant of [`Self::new`] for dedicated
+    /// multiplexed mTLS listeners (such as cross-node migration mux).
+    pub fn new_h2_only(listener: TcpListener, files: ServerTlsFiles) -> Result<Self, TlsError> {
+        if !files.asks_for_client_certificates() {
+            return Err(TlsError::Configuration);
+        }
+        let incoming = TlsIncoming::new(listener, files)?;
+        Ok(Self { incoming })
+    }
+
+    /// Accept the next verified mTLS connection and its peer identity.
+    pub async fn accept_peer(&mut self) -> (TlsStream<TcpStream>, TlsPeer) {
+        let (stream, address) = self.incoming.accept().await;
+        let client = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|chain| chain.first())
+            .map(|leaf| VerifiedClient::new(leaf.clone().into_owned()));
+        (stream, TlsPeer { address, client })
+    }
+
+    /// Return the underlying bound socket address.
+    pub fn local_socket_addr(&self) -> SocketAddr {
+        self.incoming.local_addr()
+    }
 }
 
 impl axum::serve::Listener for PeerTlsListener {

@@ -1,5 +1,6 @@
 use std::fmt;
-use std::path::PathBuf;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rustls::pki_types::ServerName;
@@ -188,4 +189,61 @@ impl ClientTlsEndpoint {
             .ca_certificate(Certificate::from_pem(bytes.as_slice()))
             .timeout(TLS_TIMEOUT))
     }
+}
+
+/// Dial a peer mTLS HTTP/2 (`ALPN: h2`) endpoint at `addr` with `TCP_NODELAY`
+/// enabled, rereading the mounted CA roots and client identity on every new
+/// connection so certificate rotations take effect immediately.
+///
+/// When `server_name` is `Some`, verifies the peer certificate against that
+/// exact DNS name or IP literal; otherwise verifies against `addr.ip()`.
+/// Fails closed if the peer does not negotiate ALPN `h2`.
+pub async fn connect_peer_mtls_h2(
+    addr: SocketAddr,
+    server_name: Option<&str>,
+    ca_roots: &Path,
+    client_cert: &Path,
+    client_key: &Path,
+) -> Result<crate::ClientTlsStream, TlsError> {
+    validate_path(ca_roots)?;
+    validate_path(client_cert)?;
+    validate_path(client_key)?;
+    if client_cert == client_key || ca_roots == client_key {
+        return Err(TlsError::Configuration);
+    }
+    let tls_name = match server_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => ServerName::try_from(name.to_owned()).map_err(|_| TlsError::Configuration)?,
+        None => ServerName::IpAddress(addr.ip().into()),
+    };
+
+    tokio::time::timeout(TLS_TIMEOUT, async {
+        let roots_pem = read_regular(ca_roots, MAX_CERTIFICATE_BYTES).await?;
+        let roots = root_store(&roots_pem)?;
+        let client_id = identity(client_cert, client_key).await?;
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| TlsError::Configuration)?
+        .with_root_certificates(roots)
+        .with_client_cert_resolver(Arc::new(client_id));
+        config.alpn_protocols = vec![b"h2".to_vec()];
+
+        let tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|_| TlsError::Connect)?;
+        // Best-effort latency optimization for multiplexed H2 migration frames.
+        let _ = tcp.set_nodelay(true);
+
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(tls_name, tcp)
+            .await
+            .map_err(|_| TlsError::Handshake)?;
+        if stream.get_ref().1.alpn_protocol() != Some(b"h2".as_slice()) {
+            return Err(TlsError::Handshake);
+        }
+        Ok(stream)
+    })
+    .await
+    .map_err(|_| TlsError::Timeout)?
 }

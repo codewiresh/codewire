@@ -21,7 +21,6 @@ hosted-guest = [
     "dep:codewire-tailnet",
     "dep:codewire-workspace-access",
     "dep:connectrpc",
-    "dep:http",
 ]
 
 [dependencies]
@@ -49,8 +48,8 @@ codewire-workspace-access = { workspace = true, optional = true }
 connectrpc = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true }
 futures = { workspace = true }
-http = { workspace = true, optional = true }
-hyper = { workspace = true }
+http = { workspace = true }
+hyper = { workspace = true, features = ["client", "server", "http2"] }
 hyper-util = { workspace = true }
 prometheus = { workspace = true }
 rand = { workspace = true }

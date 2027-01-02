@@ -141,11 +141,17 @@ impl SyntheticPki {
         (certificate, key_path)
     }
 
+    /// A dual-usage (`ServerAuth` + `ClientAuth`) peer certificate and key
+    /// issued by this CA carrying `sans` (DNS names and/or IP literals),
+    /// matching production peer worker certificates.
+    pub fn peer_identity(&self, file_tag: &str, sans: Vec<String>) -> (PathBuf, PathBuf) {
+        self.workload_identity_with_dns_and_uri_sans(file_tag, sans, Vec::new())
+    }
+
     /// Path to the primary server certificate PEM written by [`SyntheticPki::new`].
     pub fn server_cert_path(&self) -> PathBuf {
         self.directory.path().join("tls.crt")
     }
-
     /// Serve `app` over TLS with this identity on an ephemeral loopback port
     /// until the runtime ends.
     pub async fn serve(&self, app: axum::Router) -> SocketAddr {

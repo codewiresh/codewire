@@ -8,7 +8,7 @@ use std::sync::{Arc, PoisonError};
 
 use time::OffsetDateTime;
 
-use crate::ch_api::{DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
+use crate::ch_api::{DEFAULT_CH_MIGRATION_TIMEOUT, MigrationMuxKind, MigrationTransportUrl};
 use crate::error::WorkerError;
 use crate::manager::{MetalVmManager, ShardSlot, StagedMigration};
 use crate::migration::{
@@ -153,6 +153,7 @@ impl MetalVmManager {
             self.migration_bind_ip,
             self.migration_advertise_ip,
             self.migration_port_range,
+            self.migration_mux_server.as_ref(),
             req.stream_key_hex.as_deref(),
             stream_ctx.clone(),
         )
@@ -178,6 +179,7 @@ impl MetalVmManager {
                 self.migration_bind_ip,
                 self.migration_advertise_ip,
                 self.migration_port_range,
+                self.migration_mux_server.as_ref(),
                 key_hex,
                 stream_ctx,
             )
@@ -342,14 +344,9 @@ impl MetalVmManager {
         let transfer_result: Result<crate::vmm::MigrationTransferStats, WorkerError> = async {
             if let Some(raw_disk_url) = req.disk_destination_url.as_deref() {
                 let disk_url = MigrationTransportUrl::parse(raw_disk_url)?;
-                let MigrationTransportUrl::EncryptedTunnel(disk_addr) = disk_url else {
-                    return Err(WorkerError::InvalidRequest(
-                        "disk_destination_url must use the encrypted cwmig:// scheme".into(),
-                    ));
-                };
                 let key_hex = req.stream_key_hex.as_deref().ok_or_else(|| {
                     WorkerError::EpochFencingViolation(
-                        "stream_key_hex is required for cwmig:// two-pass disk sync".into(),
+                        "stream_key_hex is required for encrypted two-pass disk sync".into(),
                     )
                 })?;
                 let key = MigrationStreamKey::from_hex(key_hex)?;
@@ -357,14 +354,55 @@ impl MetalVmManager {
                 let dm_thin_ref = self.dm_thin.as_ref().map(|pool| (pool, vm_id));
 
                 // Pass 1: live disk pre-copy while source VM stays Running.
-                let pass1 = SourceDiskPass1Session::run_pass1(
-                    disk_addr,
-                    &source_disk_path,
-                    dm_thin_ref,
-                    key,
-                    stream_ctx.clone(),
-                )
-                .await?;
+                let pass1 = match disk_url {
+                    MigrationTransportUrl::EncryptedTunnel(disk_addr) => {
+                        SourceDiskPass1Session::run_pass1(
+                            disk_addr,
+                            &source_disk_path,
+                            dm_thin_ref,
+                            key,
+                            stream_ctx.clone(),
+                        )
+                        .await?
+                    }
+                    MigrationTransportUrl::MuxedH2 {
+                        addr,
+                        kind: MigrationMuxKind::Disk,
+                        migration_id,
+                    } => {
+                        let pool = self.migration_mux_client.as_ref().ok_or_else(|| {
+                            WorkerError::Migration(
+                                "cwmig-h2:// disk migration requires peer mTLS client configuration"
+                                    .into(),
+                            )
+                        })?;
+                        SourceDiskPass1Session::run_pass1_h2(
+                            pool,
+                            addr,
+                            &migration_id,
+                            &source_disk_path,
+                            dm_thin_ref,
+                            key,
+                            stream_ctx.clone(),
+                        )
+                        .await?
+                    }
+                    MigrationTransportUrl::MuxedH2 {
+                        kind: MigrationMuxKind::Ram,
+                        ..
+                    } => {
+                        return Err(WorkerError::InvalidRequest(
+                            "disk_destination_url cannot target a cwmig-h2://.../ram/... endpoint"
+                                .into(),
+                        ));
+                    }
+                    MigrationTransportUrl::UnixSocket(_) | MigrationTransportUrl::Tcp(_) => {
+                        return Err(WorkerError::InvalidRequest(
+                            "disk_destination_url must use the encrypted cwmig:// or cwmig-h2:// scheme"
+                                .into(),
+                        ));
+                    }
+                };
 
                 // Pause source vCPUs before Pass-2 dirty disk flush so no guest
                 // writes land after the last dirty block is flushed.
@@ -383,6 +421,7 @@ impl MetalVmManager {
                 source_uid,
                 source_gid,
                 &destination_url,
+                self.migration_mux_client.as_ref(),
                 req.stream_key_hex.as_deref(),
                 stream_ctx,
             )

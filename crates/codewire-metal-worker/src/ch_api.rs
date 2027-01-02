@@ -99,6 +99,31 @@ fn evict_pooled_stream(api_socket: &Path) {
         .remove(api_socket);
 }
 
+/// Stream kind carried inside a multiplexed mTLS HTTP/2 migration URL
+/// (`cwmig-h2://<ip>:<port>/ram/<migration_id>` or `/disk/<migration_id>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MigrationMuxKind {
+    Ram,
+    Disk,
+}
+
+impl MigrationMuxKind {
+    pub const fn as_path_segment(self) -> &'static str {
+        match self {
+            Self::Ram => "ram",
+            Self::Disk => "disk",
+        }
+    }
+
+    pub fn parse_segment(raw: &str) -> Option<Self> {
+        match raw {
+            "ram" => Some(Self::Ram),
+            "disk" => Some(Self::Disk),
+            _ => None,
+        }
+    }
+}
+
 /// Validated transport endpoint passed to Cloud Hypervisor's
 /// `vm.receive-migration` (`receiver_url`) and `vm.send-migration`
 /// (`destination_url`).
@@ -112,10 +137,39 @@ pub enum MigrationTransportUrl {
     /// Authenticated AES-256-GCM worker-to-worker migration stream tunnel
     /// (`cwmig://<ip>:<port>`), bridged to local Cloud Hypervisor Unix sockets.
     EncryptedTunnel(SocketAddr),
+    /// Multiplexed mTLS HTTP/2 worker-to-worker migration stream
+    /// (`cwmig-h2://<ip>:<port>/(ram|disk)/<migration_id>`), preserving
+    /// per-migration AES-256-GCM + AAD framing inside the H2 stream.
+    MuxedH2 {
+        addr: SocketAddr,
+        kind: MigrationMuxKind,
+        migration_id: String,
+    },
+}
+
+fn validate_mux_migration_id(raw: &str) -> Result<&str, WorkerError> {
+    if raw.is_empty() || raw.len() > 128 {
+        return Err(WorkerError::InvalidRequest(
+            "cwmig-h2:// migration_id must be 1..=128 characters".into(),
+        ));
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || raw == "."
+        || raw == ".."
+    {
+        return Err(WorkerError::InvalidRequest(format!(
+            "invalid cwmig-h2:// migration_id {raw:?}"
+        )));
+    }
+    Ok(raw)
 }
 
 impl MigrationTransportUrl {
-    /// Parse and validate a `unix:<abs_path>` or `tcp:<ip>:<port>` transport URL.
+    /// Parse and validate a `unix:<abs_path>`, `tcp:<ip>:<port>`,
+    /// `cwmig://<ip>:<port>`, or `cwmig-h2://<ip>:<port>/(ram|disk)/<migration_id>`
+    /// transport URL.
     pub fn parse(raw: &str) -> Result<Self, WorkerError> {
         let trimmed = raw.trim();
         if trimmed.is_empty()
@@ -144,6 +198,39 @@ impl MigrationTransportUrl {
             })?;
             return Ok(Self::Tcp(addr));
         }
+        if let Some(rest) = trimmed.strip_prefix("cwmig-h2://") {
+            let (addr_str, path_str) = rest.split_once('/').ok_or_else(|| {
+                WorkerError::InvalidRequest(format!(
+                    "cwmig-h2:// URL {trimmed:?} must include /(ram|disk)/<migration_id>"
+                ))
+            })?;
+            let addr: SocketAddr = addr_str.parse().map_err(|err| {
+                WorkerError::InvalidRequest(format!(
+                    "invalid cwmig-h2:// migration mux address {addr_str:?}: {err}"
+                ))
+            })?;
+            let (kind_str, mig_id_str) = path_str.split_once('/').ok_or_else(|| {
+                WorkerError::InvalidRequest(format!(
+                    "cwmig-h2:// URL {trimmed:?} must include /(ram|disk)/<migration_id>"
+                ))
+            })?;
+            if mig_id_str.contains('/') {
+                return Err(WorkerError::InvalidRequest(format!(
+                    "cwmig-h2:// URL {trimmed:?} has unexpected trailing path segments"
+                )));
+            }
+            let kind = MigrationMuxKind::parse_segment(kind_str).ok_or_else(|| {
+                WorkerError::InvalidRequest(format!(
+                    "invalid cwmig-h2:// stream kind {kind_str:?}; expected ram or disk"
+                ))
+            })?;
+            let migration_id = validate_mux_migration_id(mig_id_str)?.to_owned();
+            return Ok(Self::MuxedH2 {
+                addr,
+                kind,
+                migration_id,
+            });
+        }
         if let Some(addr_str) = trimmed.strip_prefix("cwmig://") {
             let addr: SocketAddr = addr_str.parse().map_err(|err| {
                 WorkerError::InvalidRequest(format!(
@@ -153,7 +240,7 @@ impl MigrationTransportUrl {
             return Ok(Self::EncryptedTunnel(addr));
         }
         Err(WorkerError::InvalidRequest(format!(
-            "unsupported migration transport URL scheme {trimmed:?}; expected unix:, tcp:, or cwmig://"
+            "unsupported migration transport URL scheme {trimmed:?}; expected unix:, tcp:, cwmig://, or cwmig-h2://"
         )))
     }
 
@@ -162,6 +249,14 @@ impl MigrationTransportUrl {
             Self::UnixSocket(path) => format!("unix:{}", path.display()),
             Self::Tcp(addr) => format!("tcp:{addr}"),
             Self::EncryptedTunnel(addr) => format!("cwmig://{addr}"),
+            Self::MuxedH2 {
+                addr,
+                kind,
+                migration_id,
+            } => format!(
+                "cwmig-h2://{addr}/{}/{migration_id}",
+                kind.as_path_segment()
+            ),
         }
     }
 }
@@ -312,9 +407,12 @@ pub async fn vm_receive_migration(
     receiver_url: &MigrationTransportUrl,
     timeout: Duration,
 ) -> Result<(), WorkerError> {
-    if matches!(receiver_url, MigrationTransportUrl::EncryptedTunnel(_)) {
+    if matches!(
+        receiver_url,
+        MigrationTransportUrl::EncryptedTunnel(_) | MigrationTransportUrl::MuxedH2 { .. }
+    ) {
         return Err(WorkerError::InvalidRequest(
-            "cwmig:// tunnel URL must be bridged to a local unix: socket before calling Cloud Hypervisor".into(),
+            "cwmig:// and cwmig-h2:// tunnel URLs must be bridged to a local unix: socket before calling Cloud Hypervisor".into(),
         ));
     }
     let body = serde_json::to_vec(&ReceiveMigrationPayload {
@@ -338,9 +436,12 @@ pub async fn vm_send_migration(
     local: bool,
     timeout: Duration,
 ) -> Result<(), WorkerError> {
-    if matches!(destination_url, MigrationTransportUrl::EncryptedTunnel(_)) {
+    if matches!(
+        destination_url,
+        MigrationTransportUrl::EncryptedTunnel(_) | MigrationTransportUrl::MuxedH2 { .. }
+    ) {
         return Err(WorkerError::InvalidRequest(
-            "cwmig:// tunnel URL must be bridged to a local unix: socket before calling Cloud Hypervisor".into(),
+            "cwmig:// and cwmig-h2:// tunnel URLs must be bridged to a local unix: socket before calling Cloud Hypervisor".into(),
         ));
     }
     let body = serde_json::to_vec(&SendMigrationPayload {

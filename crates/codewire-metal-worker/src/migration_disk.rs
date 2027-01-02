@@ -37,7 +37,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use zeroize::Zeroize as _;
 
-use crate::ch_api::{DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
+use crate::ch_api::{DEFAULT_CH_MIGRATION_TIMEOUT, MigrationMuxKind, MigrationTransportUrl};
 use crate::credentials::chown_if_root;
 use crate::disk_io::{HolePunchCoalescer, punch_hole_or_zero};
 use crate::dm_thin::DmThinPool;
@@ -47,6 +47,9 @@ use crate::migration_disk_diff::{
     create_pass1_snapshot,
 };
 use crate::migration_disk_manifest::{Pass1BlockState, Pass1Manifest, Pass1ManifestReader};
+use crate::migration_mux::{
+    H2DuplexStream, MigrationMuxClientPool, MigrationMuxRegistration, MigrationMuxServer,
+};
 use crate::migration_tunnel::{MigrationStreamContext, MigrationStreamKey};
 
 const DISK_PROTOCOL_MAGIC: &[u8; 8] = b"CWDSK01\0";
@@ -295,13 +298,67 @@ async fn read_frame<R: AsyncRead + Unpin>(
     Ok((frame_type, plaintext))
 }
 
-async fn server_handshake(
-    tcp: &mut TcpStream,
+enum DiskPeerStream {
+    Tcp(TcpStream),
+    H2(H2DuplexStream),
+}
+
+impl AsyncRead for DiskPeerStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::H2(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for DiskPeerStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::H2(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::H2(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::H2(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+async fn server_handshake<S>(
+    stream: &mut S,
     key: &MigrationStreamKey,
     ctx: &MigrationStreamContext,
-) -> Result<DerivedDiskCiphers, WorkerError> {
+) -> Result<DerivedDiskCiphers, WorkerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut client_banner = [0u8; 8 + NONCE_LEN];
-    tcp.read_exact(&mut client_banner).await.map_err(|err| {
+    stream.read_exact(&mut client_banner).await.map_err(|err| {
         WorkerError::Migration(format!("read client disk migration banner: {err}"))
     })?;
     if &client_banner[..8] != DISK_PROTOCOL_MAGIC {
@@ -317,22 +374,25 @@ async fn server_handshake(
     let mut server_banner = [0u8; 8 + NONCE_LEN];
     server_banner[..8].copy_from_slice(DISK_PROTOCOL_MAGIC);
     server_banner[8..].copy_from_slice(&server_nonce);
-    tcp.write_all(&server_banner).await.map_err(|err| {
+    stream.write_all(&server_banner).await.map_err(|err| {
         WorkerError::Migration(format!("write server disk migration banner: {err}"))
+    })?;
+    stream.flush().await.map_err(|err| {
+        WorkerError::Migration(format!("flush server disk migration banner: {err}"))
     })?;
 
     let ciphers = derive_disk_ciphers(key, &client_nonce, &server_nonce, ctx);
     let mut rx_seq = 0u64;
     let mut tx_seq = 0u64;
     let (frame_type, payload) =
-        read_frame(tcp, &ciphers.s2t, DIR_SOURCE_TO_TARGET, &mut rx_seq, ctx).await?;
+        read_frame(stream, &ciphers.s2t, DIR_SOURCE_TO_TARGET, &mut rx_seq, ctx).await?;
     if frame_type != FRAME_HELLO || payload.as_slice() != CLIENT_HELLO_PAYLOAD {
         return Err(WorkerError::EpochFencingViolation(
             "invalid authenticated client HELLO on disk migration tunnel".into(),
         ));
     }
     write_frame(
-        tcp,
+        stream,
         &ciphers.t2s,
         DIR_TARGET_TO_SOURCE,
         FRAME_HELLO,
@@ -341,31 +401,36 @@ async fn server_handshake(
         SERVER_HELLO_PAYLOAD,
     )
     .await?;
-    tcp.flush()
+    stream
+        .flush()
         .await
         .map_err(|err| WorkerError::Migration(format!("flush server disk handshake: {err}")))?;
     Ok(ciphers)
 }
 
-async fn client_handshake(
-    tcp: &mut TcpStream,
+async fn client_handshake<S>(
+    stream: &mut S,
     key: &MigrationStreamKey,
     ctx: &MigrationStreamContext,
-) -> Result<DerivedDiskCiphers, WorkerError> {
+) -> Result<DerivedDiskCiphers, WorkerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut client_nonce = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut client_nonce);
     let mut client_banner = [0u8; 8 + NONCE_LEN];
     client_banner[..8].copy_from_slice(DISK_PROTOCOL_MAGIC);
     client_banner[8..].copy_from_slice(&client_nonce);
-    tcp.write_all(&client_banner).await.map_err(|err| {
+    stream.write_all(&client_banner).await.map_err(|err| {
         WorkerError::Migration(format!("write client disk migration banner: {err}"))
     })?;
-    tcp.flush()
+    stream
+        .flush()
         .await
         .map_err(|err| WorkerError::Migration(format!("flush client disk banner: {err}")))?;
 
     let mut server_banner = [0u8; 8 + NONCE_LEN];
-    tcp.read_exact(&mut server_banner).await.map_err(|err| {
+    stream.read_exact(&mut server_banner).await.map_err(|err| {
         WorkerError::Migration(format!("read server disk migration banner: {err}"))
     })?;
     if &server_banner[..8] != DISK_PROTOCOL_MAGIC {
@@ -380,7 +445,7 @@ async fn client_handshake(
     let mut tx_seq = 0u64;
     let mut rx_seq = 0u64;
     write_frame(
-        tcp,
+        stream,
         &ciphers.s2t,
         DIR_SOURCE_TO_TARGET,
         FRAME_HELLO,
@@ -389,11 +454,12 @@ async fn client_handshake(
         CLIENT_HELLO_PAYLOAD,
     )
     .await?;
-    tcp.flush()
+    stream
+        .flush()
         .await
         .map_err(|err| WorkerError::Migration(format!("flush client disk HELLO: {err}")))?;
     let (frame_type, payload) =
-        read_frame(tcp, &ciphers.t2s, DIR_TARGET_TO_SOURCE, &mut rx_seq, ctx).await?;
+        read_frame(stream, &ciphers.t2s, DIR_TARGET_TO_SOURCE, &mut rx_seq, ctx).await?;
     if frame_type != FRAME_HELLO || payload.as_slice() != SERVER_HELLO_PAYLOAD {
         return Err(WorkerError::EpochFencingViolation(
             "invalid authenticated server HELLO on disk migration tunnel".into(),
@@ -484,280 +550,351 @@ impl DiskMigrationServer {
         ctx: MigrationStreamContext,
         timeout: Duration,
     ) -> Result<DiskSyncStats, WorkerError> {
-        let started = Instant::now();
-        let (mut tcp, _peer_addr) = tokio::time::timeout(timeout, self.listener.accept())
+        let (tcp, _peer_addr) = tokio::time::timeout(timeout, self.listener.accept())
             .await
             .map_err(|_| {
                 WorkerError::Migration("timed out waiting for source disk migration peer".into())
             })?
             .map_err(|err| WorkerError::Migration(format!("accept disk migration peer: {err}")))?;
         drop(self.listener);
+        // TCP_NODELAY is a latency optimization; failure is non-fatal.
         let _ = tcp.set_nodelay(true);
+        receive_disk_over_stream(
+            tcp,
+            target_disk_path,
+            owner_uid,
+            owner_gid,
+            key,
+            ctx,
+            timeout,
+        )
+        .await
+    }
+}
 
-        let ciphers =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, server_handshake(&mut tcp, &key, &ctx))
-                .await
-                .map_err(|_| {
-                    WorkerError::Migration("disk migration server handshake timed out".into())
-                })??;
+async fn receive_disk_over_h2(
+    mux_slot: (
+        MigrationMuxRegistration,
+        tokio::sync::oneshot::Receiver<H2DuplexStream>,
+    ),
+    target_disk_path: PathBuf,
+    owner_uid: u32,
+    owner_gid: u32,
+    key: MigrationStreamKey,
+    ctx: MigrationStreamContext,
+    timeout: Duration,
+) -> Result<DiskSyncStats, WorkerError> {
+    let (registration, stream_rx) = mux_slot;
+    let h2_stream = tokio::time::timeout(timeout, stream_rx)
+        .await
+        .map_err(|_| {
+            WorkerError::Migration("timed out waiting for source disk migration H2 mux peer".into())
+        })?
+        .map_err(|_| {
+            WorkerError::Migration(
+                "disk migration H2 mux target slot closed before peer connected".into(),
+            )
+        })?;
+    drop(registration);
+    receive_disk_over_stream(
+        h2_stream,
+        target_disk_path,
+        owner_uid,
+        owner_gid,
+        key,
+        ctx,
+        timeout,
+    )
+    .await
+}
 
-        let (target_file, is_block) = {
-            let path = target_disk_path.clone();
-            tokio::task::spawn_blocking(move || -> Result<(Arc<File>, bool), WorkerError> {
-                let file = open_target_disk(&path, owner_uid, owner_gid)?;
-                let is_block = is_block_device_path(&path);
-                Ok((Arc::new(file), is_block))
-            })
+async fn receive_disk_over_stream<S>(
+    mut stream: S,
+    target_disk_path: PathBuf,
+    owner_uid: u32,
+    owner_gid: u32,
+    key: MigrationStreamKey,
+    ctx: MigrationStreamContext,
+    timeout: Duration,
+) -> Result<DiskSyncStats, WorkerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let started = Instant::now();
+    let ciphers =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, server_handshake(&mut stream, &key, &ctx))
             .await
-            .map_err(|err| {
-                WorkerError::Migration(format!("open target disk task failed: {err}"))
-            })??
-        };
+            .map_err(|_| {
+                WorkerError::Migration("disk migration server handshake timed out".into())
+            })??;
 
-        let mut rx_seq = 1u64;
-        let mut tx_seq = 1u64;
-        let mut stats = DiskSyncStats::default();
+    let (target_file, is_block) = {
+        let path = target_disk_path.clone();
+        tokio::task::spawn_blocking(move || -> Result<(Arc<File>, bool), WorkerError> {
+            let file = open_target_disk(&path, owner_uid, owner_gid)?;
+            let is_block = is_block_device_path(&path);
+            Ok((Arc::new(file), is_block))
+        })
+        .await
+        .map_err(|err| WorkerError::Migration(format!("open target disk task failed: {err}")))??
+    };
 
-        tokio::time::timeout(timeout, async {
-            for expected_pass in [1u8, 2u8] {
-                let mut pending_holes = HolePunchCoalescer::default();
-                let (frame_type, payload) =
-                    read_frame(&mut tcp, &ciphers.s2t, DIR_SOURCE_TO_TARGET, &mut rx_seq, &ctx)
-                        .await?;
-                if frame_type != FRAME_PASS_START || payload.len() != 13 {
-                    return Err(WorkerError::Migration(format!(
-                        "expected PASS_START({expected_pass}), got frame 0x{frame_type:02x} len {}",
-                        payload.len()
-                    )));
-                }
-                let pass = payload[0];
-                let logical_size = u64::from_be_bytes(
-                    payload[1..9]
-                        .try_into()
-                        .map_err(|_| WorkerError::Migration("malformed logical_size".into()))?,
-                );
-                let block_size = usize::try_from(u32::from_be_bytes(
-                    payload[9..13]
-                        .try_into()
-                        .map_err(|_| WorkerError::Migration("malformed block_size".into()))?,
-                ))
-                .map_err(|_| WorkerError::Migration("block_size overflow".into()))?;
-                if pass != expected_pass {
-                    return Err(WorkerError::Migration(format!(
-                        "out-of-order disk migration pass {pass}, expected {expected_pass}"
-                    )));
-                }
-                if block_size == 0 || block_size > DISK_SYNC_BLOCK_BYTES {
-                    return Err(WorkerError::Migration(format!(
-                        "invalid disk migration block_size {block_size}"
-                    )));
-                }
-                if logical_size > MAX_MIGRATION_DISK_BYTES {
-                    return Err(WorkerError::Migration(format!(
-                        "disk logical_size {logical_size} exceeds maximum {MAX_MIGRATION_DISK_BYTES}"
-                    )));
-                }
+    let mut rx_seq = 1u64;
+    let mut tx_seq = 1u64;
+    let mut stats = DiskSyncStats::default();
 
-                if expected_pass == 1 {
-                    stats.logical_bytes = logical_size;
-                    let file = Arc::clone(&target_file);
-                    let display_path = target_disk_path.clone();
-                    tokio::task::spawn_blocking(move || -> Result<(), WorkerError> {
-                        if is_block {
-                            let dev_size = file_or_block_size(&file)?;
-                            if dev_size < logical_size {
-                                return Err(WorkerError::Migration(format!(
-                                    "target block device {} ({dev_size} B) is smaller than source disk ({logical_size} B)",
-                                    display_path.display()
-                                )));
-                            }
-                        } else {
-                            file.set_len(logical_size).map_err(WorkerError::Io)?;
+    tokio::time::timeout(timeout, async {
+        for expected_pass in [1u8, 2u8] {
+            let mut pending_holes = HolePunchCoalescer::default();
+            let (frame_type, payload) = read_frame(
+                &mut stream,
+                &ciphers.s2t,
+                DIR_SOURCE_TO_TARGET,
+                &mut rx_seq,
+                &ctx,
+            )
+            .await?;
+            if frame_type != FRAME_PASS_START || payload.len() != 13 {
+                return Err(WorkerError::Migration(format!(
+                    "expected PASS_START({expected_pass}), got frame 0x{frame_type:02x} len {}",
+                    payload.len()
+                )));
+            }
+            let pass = payload[0];
+            let logical_size = u64::from_be_bytes(
+                payload[1..9]
+                    .try_into()
+                    .map_err(|_| WorkerError::Migration("malformed logical_size".into()))?,
+            );
+            let block_size = usize::try_from(u32::from_be_bytes(
+                payload[9..13]
+                    .try_into()
+                    .map_err(|_| WorkerError::Migration("malformed block_size".into()))?,
+            ))
+            .map_err(|_| WorkerError::Migration("block_size overflow".into()))?;
+            if pass != expected_pass {
+                return Err(WorkerError::Migration(format!(
+                    "out-of-order disk migration pass {pass}, expected {expected_pass}"
+                )));
+            }
+            if block_size == 0 || block_size > DISK_SYNC_BLOCK_BYTES {
+                return Err(WorkerError::Migration(format!(
+                    "invalid disk migration block_size {block_size}"
+                )));
+            }
+            if logical_size > MAX_MIGRATION_DISK_BYTES {
+                return Err(WorkerError::Migration(format!(
+                    "disk logical_size {logical_size} exceeds maximum {MAX_MIGRATION_DISK_BYTES}"
+                )));
+            }
+
+            if expected_pass == 1 {
+                stats.logical_bytes = logical_size;
+                let file = Arc::clone(&target_file);
+                let display_path = target_disk_path.clone();
+                tokio::task::spawn_blocking(move || -> Result<(), WorkerError> {
+                    if is_block {
+                        let dev_size = file_or_block_size(&file)?;
+                        if dev_size < logical_size {
+                            return Err(WorkerError::Migration(format!(
+                                "target block device {} ({dev_size} B) is smaller than source disk ({logical_size} B)",
+                                display_path.display()
+                            )));
                         }
-                        Ok(())
-                    })
-                    .await
-                    .map_err(|err| {
-                        WorkerError::Migration(format!("size target disk task failed: {err}"))
-                    })??;
-                } else if logical_size != stats.logical_bytes {
-                    return Err(WorkerError::Migration(format!(
-                        "disk logical_size changed between pass 1 ({}) and pass 2 ({logical_size})",
-                        stats.logical_bytes
-                    )));
-                }
+                    } else {
+                        file.set_len(logical_size).map_err(WorkerError::Io)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|err| {
+                    WorkerError::Migration(format!("size target disk task failed: {err}"))
+                })??;
+            } else if logical_size != stats.logical_bytes {
+                return Err(WorkerError::Migration(format!(
+                    "disk logical_size changed between pass 1 ({}) and pass 2 ({logical_size})",
+                    stats.logical_bytes
+                )));
+            }
 
-                loop {
-                    let (ft, body) = read_frame(
-                        &mut tcp,
-                        &ciphers.s2t,
-                        DIR_SOURCE_TO_TARGET,
-                        &mut rx_seq,
-                        &ctx,
-                    )
-                    .await?;
-                    match ft {
-                        FRAME_BLOCK_WRITE => {
-                            if body.len() < 12 {
-                                return Err(WorkerError::Migration(
-                                    "malformed BLOCK_WRITE header".into(),
-                                ));
-                            }
-                            let offset = u64::from_be_bytes(
-                                body[0..8]
-                                    .try_into()
-                                    .map_err(|_| WorkerError::Migration("malformed offset".into()))?,
-                            );
-                            let raw_len = usize::try_from(u32::from_be_bytes(
-                                body[8..12]
-                                    .try_into()
-                                    .map_err(|_| WorkerError::Migration("malformed raw_len".into()))?,
-                            ))
-                            .unwrap_or(usize::MAX);
-                            if body.len().saturating_sub(12) != raw_len || raw_len > block_size {
-                                return Err(WorkerError::Migration(
-                                    "BLOCK_WRITE length mismatch".into(),
-                                ));
-                            }
-                            let end = offset.checked_add(u64::try_from(raw_len).unwrap_or(u64::MAX))
-                                .ok_or_else(|| {
-                                    WorkerError::Migration("BLOCK_WRITE offset overflow".into())
-                                })?;
-                            if end > logical_size {
-                                return Err(WorkerError::Migration(
-                                    "BLOCK_WRITE exceeds logical_size".into(),
-                                ));
-                            }
-                            if let Some((hole_off, hole_len)) = pending_holes.take() {
-                                flush_hole_punch(&target_file, hole_off, hole_len).await?;
-                            }
+            loop {
+                let (ft, body) = read_frame(
+                    &mut stream,
+                    &ciphers.s2t,
+                    DIR_SOURCE_TO_TARGET,
+                    &mut rx_seq,
+                    &ctx,
+                )
+                .await?;
+                match ft {
+                    FRAME_BLOCK_WRITE => {
+                        if body.len() < 12 {
+                            return Err(WorkerError::Migration(
+                                "malformed BLOCK_WRITE header".into(),
+                            ));
+                        }
+                        let offset = u64::from_be_bytes(
+                            body[0..8]
+                                .try_into()
+                                .map_err(|_| WorkerError::Migration("malformed offset".into()))?,
+                        );
+                        let raw_len = usize::try_from(u32::from_be_bytes(
+                            body[8..12]
+                                .try_into()
+                                .map_err(|_| WorkerError::Migration("malformed raw_len".into()))?,
+                        ))
+                        .unwrap_or(usize::MAX);
+                        if body.len().saturating_sub(12) != raw_len || raw_len > block_size {
+                            return Err(WorkerError::Migration(
+                                "BLOCK_WRITE length mismatch".into(),
+                            ));
+                        }
+                        let end = offset
+                            .checked_add(u64::try_from(raw_len).unwrap_or(u64::MAX))
+                            .ok_or_else(|| {
+                                WorkerError::Migration("BLOCK_WRITE offset overflow".into())
+                            })?;
+                        if end > logical_size {
+                            return Err(WorkerError::Migration(
+                                "BLOCK_WRITE exceeds logical_size".into(),
+                            ));
+                        }
+                        if let Some((hole_off, hole_len)) = pending_holes.take() {
+                            flush_hole_punch(&target_file, hole_off, hole_len).await?;
+                        }
+                        let file = Arc::clone(&target_file);
+                        tokio::task::spawn_blocking(move || {
+                            file.write_all_at(&body[12..], offset)
+                                .map_err(WorkerError::Io)
+                        })
+                        .await
+                        .map_err(|err| {
+                            WorkerError::Migration(format!("disk write task failed: {err}"))
+                        })??;
+                        if expected_pass == 1 {
+                            stats.pass1_blocks_sent = stats.pass1_blocks_sent.saturating_add(1);
+                            stats.pass1_bytes_sent = stats
+                                .pass1_bytes_sent
+                                .saturating_add(u64::try_from(raw_len).unwrap_or(0));
+                        } else {
+                            stats.pass2_dirty_blocks_sent =
+                                stats.pass2_dirty_blocks_sent.saturating_add(1);
+                            stats.pass2_dirty_bytes_sent = stats
+                                .pass2_dirty_bytes_sent
+                                .saturating_add(u64::try_from(raw_len).unwrap_or(0));
+                        }
+                    }
+                    FRAME_BLOCK_ZERO => {
+                        if body.len() != 12 {
+                            return Err(WorkerError::Migration(
+                                "malformed BLOCK_ZERO frame".into(),
+                            ));
+                        }
+                        let offset = u64::from_be_bytes(
+                            body[0..8]
+                                .try_into()
+                                .map_err(|_| WorkerError::Migration("malformed offset".into()))?,
+                        );
+                        let len = usize::try_from(u32::from_be_bytes(
+                            body[8..12]
+                                .try_into()
+                                .map_err(|_| WorkerError::Migration("malformed len".into()))?,
+                        ))
+                        .unwrap_or(usize::MAX);
+                        if len > block_size {
+                            return Err(WorkerError::Migration(
+                                "BLOCK_ZERO length exceeds block_size".into(),
+                            ));
+                        }
+                        let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
+                        let end = offset
+                            .checked_add(len_u64)
+                            .ok_or_else(|| {
+                                WorkerError::Migration("BLOCK_ZERO offset overflow".into())
+                            })?;
+                        if end > logical_size {
+                            return Err(WorkerError::Migration(
+                                "BLOCK_ZERO exceeds logical_size".into(),
+                            ));
+                        }
+                        if let Some((hole_off, hole_len)) = pending_holes.push(offset, len_u64) {
+                            flush_hole_punch(&target_file, hole_off, hole_len).await?;
+                        }
+                        if expected_pass == 2 {
+                            stats.pass2_zeroed_blocks =
+                                stats.pass2_zeroed_blocks.saturating_add(1);
+                        }
+                    }
+                    FRAME_PASS_END => {
+                        if body.len() != 17 || body[0] != expected_pass {
+                            return Err(WorkerError::Migration(format!(
+                                "malformed PASS_END for pass {expected_pass}"
+                            )));
+                        }
+                        if let Some((hole_off, hole_len)) = pending_holes.take() {
+                            flush_hole_punch(&target_file, hole_off, hole_len).await?;
+                        }
+                        if expected_pass == 2 {
+                            // Flush all Pass 1 + Pass 2 writes to NVMe before acknowledging
+                            // so target Cloud Hypervisor sees consistent storage on resume.
                             let file = Arc::clone(&target_file);
                             tokio::task::spawn_blocking(move || {
-                                file.write_all_at(&body[12..], offset)
-                                    .map_err(WorkerError::Io)
+                                file.sync_data().map_err(WorkerError::Io)
                             })
                             .await
                             .map_err(|err| {
-                                WorkerError::Migration(format!("disk write task failed: {err}"))
+                                WorkerError::Migration(format!(
+                                    "disk fdatasync task failed: {err}"
+                                ))
                             })??;
-                            if expected_pass == 1 {
-                                stats.pass1_blocks_sent = stats.pass1_blocks_sent.saturating_add(1);
-                                stats.pass1_bytes_sent = stats
-                                    .pass1_bytes_sent
-                                    .saturating_add(u64::try_from(raw_len).unwrap_or(0));
-                            } else {
-                                stats.pass2_dirty_blocks_sent =
-                                    stats.pass2_dirty_blocks_sent.saturating_add(1);
-                                stats.pass2_dirty_bytes_sent = stats
-                                    .pass2_dirty_bytes_sent
-                                    .saturating_add(u64::try_from(raw_len).unwrap_or(0));
-                            }
                         }
-                        FRAME_BLOCK_ZERO => {
-                            if body.len() != 12 {
-                                return Err(WorkerError::Migration(
-                                    "malformed BLOCK_ZERO frame".into(),
-                                ));
-                            }
-                            let offset = u64::from_be_bytes(
-                                body[0..8]
-                                    .try_into()
-                                    .map_err(|_| WorkerError::Migration("malformed offset".into()))?,
-                            );
-                            let len = usize::try_from(u32::from_be_bytes(
-                                body[8..12]
-                                    .try_into()
-                                    .map_err(|_| WorkerError::Migration("malformed len".into()))?,
-                            ))
-                            .unwrap_or(usize::MAX);
-                            if len > block_size {
-                                return Err(WorkerError::Migration(
-                                    "BLOCK_ZERO length exceeds block_size".into(),
-                                ));
-                            }
-                            let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
-                            let end = offset
-                                .checked_add(len_u64)
-                                .ok_or_else(|| {
-                                    WorkerError::Migration("BLOCK_ZERO offset overflow".into())
-                                })?;
-                            if end > logical_size {
-                                return Err(WorkerError::Migration(
-                                    "BLOCK_ZERO exceeds logical_size".into(),
-                                ));
-                            }
-                            if let Some((hole_off, hole_len)) = pending_holes.push(offset, len_u64)
-                            {
-                                flush_hole_punch(&target_file, hole_off, hole_len).await?;
-                            }
-                            if expected_pass == 2 {
-                                stats.pass2_zeroed_blocks =
-                                    stats.pass2_zeroed_blocks.saturating_add(1);
-                            }
-                        }
-                        FRAME_PASS_END => {
-                            if body.len() != 17 || body[0] != expected_pass {
-                                return Err(WorkerError::Migration(format!(
-                                    "malformed PASS_END for pass {expected_pass}"
-                                )));
-                            }
-                            if let Some((hole_off, hole_len)) = pending_holes.take() {
-                                flush_hole_punch(&target_file, hole_off, hole_len).await?;
-                            }
-                            if expected_pass == 2 {
-                                // Flush all Pass 1 + Pass 2 writes to NVMe before acknowledging
-                                // so target Cloud Hypervisor sees consistent storage on resume.
-                                let file = Arc::clone(&target_file);
-                                tokio::task::spawn_blocking(move || {
-                                    file.sync_data().map_err(WorkerError::Io)
-                                })
-                                .await
-                                .map_err(|err| {
-                                    WorkerError::Migration(format!(
-                                        "disk fdatasync task failed: {err}"
-                                    ))
-                                })??;
-                            }
-                            write_frame(
-                                &mut tcp,
-                                &ciphers.t2s,
-                                DIR_TARGET_TO_SOURCE,
-                                FRAME_PASS_ACK,
-                                &mut tx_seq,
-                                &ctx,
-                                &[expected_pass, 1],
-                            )
-                            .await?;
-                            tcp.flush().await.map_err(|err| {
-                                WorkerError::Migration(format!("flush disk PASS_ACK: {err}"))
-                            })?;
-                            break;
-                        }
-                        other => {
-                            return Err(WorkerError::Migration(format!(
-                                "unexpected disk migration frame 0x{other:02x} in pass {expected_pass}"
-                            )));
-                        }
+                        write_frame(
+                            &mut stream,
+                            &ciphers.t2s,
+                            DIR_TARGET_TO_SOURCE,
+                            FRAME_PASS_ACK,
+                            &mut tx_seq,
+                            &ctx,
+                            &[expected_pass, 1],
+                        )
+                        .await?;
+                        stream.flush().await.map_err(|err| {
+                            WorkerError::Migration(format!("flush disk PASS_ACK: {err}"))
+                        })?;
+                        break;
+                    }
+                    other => {
+                        return Err(WorkerError::Migration(format!(
+                            "unexpected disk migration frame 0x{other:02x} in pass {expected_pass}"
+                        )));
                     }
                 }
             }
+        }
 
-            // Require explicit authenticated EOF to detect mid-stream truncation.
-            let (eof_type, eof_payload) =
-                read_frame(&mut tcp, &ciphers.s2t, DIR_SOURCE_TO_TARGET, &mut rx_seq, &ctx).await?;
-            if eof_type != FRAME_EOF || !eof_payload.is_empty() {
-                return Err(WorkerError::Migration(
-                    "expected empty authenticated EOF after disk pass 2".into(),
-                ));
-            }
-            Ok::<(), WorkerError>(())
-        })
-        .await
-        .map_err(|_| WorkerError::Migration("target disk migration receive timed out".into()))??;
+        // Require explicit authenticated EOF to detect mid-stream truncation.
+        let (eof_type, eof_payload) = read_frame(
+            &mut stream,
+            &ciphers.s2t,
+            DIR_SOURCE_TO_TARGET,
+            &mut rx_seq,
+            &ctx,
+        )
+        .await?;
+        if eof_type != FRAME_EOF || !eof_payload.is_empty() {
+            return Err(WorkerError::Migration(
+                "expected empty authenticated EOF after disk pass 2".into(),
+            ));
+        }
+        // Close our write half cleanly so H2 peers observe END_STREAM instead of RST_STREAM.
+        let _ = stream.shutdown().await;
+        Ok::<(), WorkerError>(())
+    })
+    .await
+    .map_err(|_| WorkerError::Migration("target disk migration receive timed out".into()))??;
 
-        stats.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        Ok(stats)
-    }
+    stats.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(stats)
 }
 
 /// Background target-side two-pass disk receiver task.
@@ -784,8 +921,9 @@ impl TargetDiskReceiveTask {
     }
 }
 
-/// Bind a one-shot encrypted `cwmig://` disk receiver listener and spawn the
-/// background two-pass receive task into `target_disk_path`.
+/// Bind a target disk receiver (`cwmig-h2://` when `mux_server` is configured,
+/// otherwise a one-shot `cwmig://` TCP listener) and spawn the background
+/// two-pass receive task into `target_disk_path`.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_target_disk_receive(
     target_disk_path: PathBuf,
@@ -794,10 +932,34 @@ pub async fn start_target_disk_receive(
     bind_ip: IpAddr,
     advertise_ip: IpAddr,
     port_range: (u16, u16),
+    mux_server: Option<&Arc<MigrationMuxServer>>,
     stream_key_hex: &str,
     ctx: MigrationStreamContext,
 ) -> Result<(MigrationTransportUrl, TargetDiskReceiveTask), WorkerError> {
     let key = MigrationStreamKey::from_hex(stream_key_hex)?;
+    if let Some(mux) = mux_server {
+        let (advertise_url, reg, stream_rx) =
+            mux.register_stream(MigrationMuxKind::Disk, &ctx.migration_id)?;
+        let join_handle = tokio::spawn(async move {
+            receive_disk_over_h2(
+                (reg, stream_rx),
+                target_disk_path,
+                owner_uid,
+                owner_gid,
+                key,
+                ctx,
+                DEFAULT_CH_MIGRATION_TIMEOUT,
+            )
+            .await
+        });
+        return Ok((
+            advertise_url,
+            TargetDiskReceiveTask {
+                handle: join_handle,
+            },
+        ));
+    }
+
     let server =
         DiskMigrationServer::bind_in_port_range(bind_ip, advertise_ip, port_range.0, port_range.1)
             .await?;
@@ -825,7 +987,7 @@ pub async fn start_target_disk_receive(
 /// Active source-side disk sync session after Pass 1 (live pre-copy) succeeded,
 /// ready for Pass 2 (pause-time dirty flush) once the source VM is paused.
 pub struct SourceDiskPass1Session {
-    tcp: TcpStream,
+    stream: DiskPeerStream,
     ciphers: DerivedDiskCiphers,
     ctx: MigrationStreamContext,
     tx_seq: u64,
@@ -857,8 +1019,7 @@ impl SourceDiskPass1Session {
         key: MigrationStreamKey,
         ctx: MigrationStreamContext,
     ) -> Result<Self, WorkerError> {
-        let started = Instant::now();
-        let mut tcp = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(target_addr))
+        let tcp = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(target_addr))
             .await
             .map_err(|_| {
                 WorkerError::Migration(format!(
@@ -870,10 +1031,54 @@ impl SourceDiskPass1Session {
                     "connect target disk migration tunnel {target_addr}: {err}"
                 ))
             })?;
+        // TCP_NODELAY is a latency optimization; failure is non-fatal.
         let _ = tcp.set_nodelay(true);
+        Self::run_pass1_on_stream(
+            DiskPeerStream::Tcp(tcp),
+            source_disk_path,
+            dm_thin,
+            key,
+            ctx,
+        )
+        .await
+    }
 
+    /// Open a multiplexed mTLS HTTP/2 disk stream (`cwmig-h2://`) via `pool`,
+    /// snapshot `source_disk_path` while the VM is still running, and stream
+    /// Pass 1 allocated extents.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_pass1_h2(
+        pool: &MigrationMuxClientPool,
+        target_addr: SocketAddr,
+        migration_id: &str,
+        source_disk_path: &Path,
+        dm_thin: Option<(&Arc<DmThinPool>, &str)>,
+        key: MigrationStreamKey,
+        ctx: MigrationStreamContext,
+    ) -> Result<Self, WorkerError> {
+        let h2_stream = pool
+            .open_stream(target_addr, MigrationMuxKind::Disk, migration_id)
+            .await?;
+        Self::run_pass1_on_stream(
+            DiskPeerStream::H2(h2_stream),
+            source_disk_path,
+            dm_thin,
+            key,
+            ctx,
+        )
+        .await
+    }
+
+    async fn run_pass1_on_stream(
+        mut stream: DiskPeerStream,
+        source_disk_path: &Path,
+        dm_thin: Option<(&Arc<DmThinPool>, &str)>,
+        key: MigrationStreamKey,
+        ctx: MigrationStreamContext,
+    ) -> Result<Self, WorkerError> {
+        let started = Instant::now();
         let ciphers =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, client_handshake(&mut tcp, &key, &ctx))
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, client_handshake(&mut stream, &key, &ctx))
                 .await
                 .map_err(|_| {
                     WorkerError::Migration("disk migration client handshake timed out".into())
@@ -923,7 +1128,7 @@ impl SourceDiskPass1Session {
         let mut tx_seq = 1u64;
         let mut rx_seq = 1u64;
         send_pass_start(
-            &mut tcp,
+            &mut stream,
             &ciphers.s2t,
             &mut tx_seq,
             &ctx,
@@ -983,7 +1188,7 @@ impl SourceDiskPass1Session {
                 frame_buf.extend_from_slice(&(u32::try_from(len).unwrap_or(0)).to_be_bytes());
                 frame_buf.extend_from_slice(&buf[..len]);
                 write_frame(
-                    &mut tcp,
+                    &mut stream,
                     &ciphers.s2t,
                     DIR_SOURCE_TO_TARGET,
                     FRAME_BLOCK_WRITE,
@@ -1000,7 +1205,7 @@ impl SourceDiskPass1Session {
         }
 
         send_pass_end(
-            &mut tcp,
+            &mut stream,
             &ciphers.s2t,
             &mut tx_seq,
             &ctx,
@@ -1009,10 +1214,11 @@ impl SourceDiskPass1Session {
             stats.pass1_bytes_sent,
         )
         .await?;
-        tcp.flush()
+        stream
+            .flush()
             .await
             .map_err(|err| WorkerError::Migration(format!("flush disk pass 1: {err}")))?;
-        expect_pass_ack(&mut tcp, &ciphers.t2s, &mut rx_seq, &ctx, 1).await?;
+        expect_pass_ack(&mut stream, &ciphers.t2s, &mut rx_seq, &ctx, 1).await?;
 
         let snap_file = Arc::try_unwrap(snap_file).map_err(|_| {
             WorkerError::Migration("pass 1 snapshot file handle still shared".into())
@@ -1020,7 +1226,7 @@ impl SourceDiskPass1Session {
         let pass1_snapshot = RetainedPass1Snapshot::from_created(created, snap_file);
 
         Ok(Self {
-            tcp,
+            stream,
             ciphers,
             ctx,
             tx_seq,
@@ -1059,7 +1265,7 @@ impl SourceDiskPass1Session {
         }
 
         send_pass_start(
-            &mut self.tcp,
+            &mut self.stream,
             &self.ciphers.s2t,
             &mut self.tx_seq,
             &self.ctx,
@@ -1096,7 +1302,7 @@ impl SourceDiskPass1Session {
         match block_actions {
             Some(actions) => {
                 Self::send_pass2_from_block_actions(
-                    &mut self.tcp,
+                    &mut self.stream,
                     &self.ciphers.s2t,
                     &mut self.tx_seq,
                     &self.ctx,
@@ -1111,7 +1317,7 @@ impl SourceDiskPass1Session {
             }
             None => {
                 Self::send_pass2_full_scan(
-                    &mut self.tcp,
+                    &mut self.stream,
                     &self.ciphers.s2t,
                     &mut self.tx_seq,
                     &self.ctx,
@@ -1127,7 +1333,7 @@ impl SourceDiskPass1Session {
         }
 
         send_pass_end(
-            &mut self.tcp,
+            &mut self.stream,
             &self.ciphers.s2t,
             &mut self.tx_seq,
             &self.ctx,
@@ -1136,12 +1342,12 @@ impl SourceDiskPass1Session {
             self.stats.pass2_dirty_bytes_sent,
         )
         .await?;
-        self.tcp
+        self.stream
             .flush()
             .await
             .map_err(|err| WorkerError::Migration(format!("flush disk pass 2: {err}")))?;
         expect_pass_ack(
-            &mut self.tcp,
+            &mut self.stream,
             &self.ciphers.t2s,
             &mut self.rx_seq,
             &self.ctx,
@@ -1150,7 +1356,7 @@ impl SourceDiskPass1Session {
         .await?;
 
         write_frame(
-            &mut self.tcp,
+            &mut self.stream,
             &self.ciphers.s2t,
             DIR_SOURCE_TO_TARGET,
             FRAME_EOF,
@@ -1159,11 +1365,15 @@ impl SourceDiskPass1Session {
             &[],
         )
         .await?;
-        self.tcp
+        self.stream
             .flush()
             .await
             .map_err(|err| WorkerError::Migration(format!("flush disk EOF: {err}")))?;
-        let _ = self.tcp.shutdown().await;
+        // Signal write-half EOF and wait for peer stream close so dropping the
+        // HTTP/2 response body never emits RST_STREAM(CANCEL) while FRAME_EOF is in flight.
+        let _ = self.stream.shutdown().await;
+        let mut drain = [0u8; 1];
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.stream.read(&mut drain)).await;
 
         self.stats.duration_ms =
             u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -1182,7 +1392,7 @@ impl SourceDiskPass1Session {
 
     #[allow(clippy::too_many_arguments)]
     async fn send_pass2_from_block_actions(
-        tcp: &mut TcpStream,
+        stream: &mut DiskPeerStream,
         cipher: &Aes256Gcm,
         tx_seq: &mut u64,
         ctx: &MigrationStreamContext,
@@ -1212,14 +1422,14 @@ impl SourceDiskPass1Session {
 
             if kind == DiskDiffKind::Zeroed {
                 if prev_state.was_present() {
-                    send_block_zero(tcp, cipher, tx_seq, ctx, offset, len).await?;
+                    send_block_zero(stream, cipher, tx_seq, ctx, offset, len).await?;
                     stats.pass2_zeroed_blocks = stats.pass2_zeroed_blocks.saturating_add(1);
                 }
                 continue;
             }
 
             buf = Self::send_pass2_live_block(
-                tcp,
+                stream,
                 cipher,
                 tx_seq,
                 ctx,
@@ -1238,7 +1448,7 @@ impl SourceDiskPass1Session {
 
     #[allow(clippy::too_many_arguments)]
     async fn send_pass2_full_scan(
-        tcp: &mut TcpStream,
+        stream: &mut DiskPeerStream,
         cipher: &Aes256Gcm,
         tx_seq: &mut u64,
         ctx: &MigrationStreamContext,
@@ -1282,7 +1492,7 @@ impl SourceDiskPass1Session {
                     )
                     .unwrap_or(0);
                     if zero_len > 0 {
-                        send_block_zero(tcp, cipher, tx_seq, ctx, zero_off, zero_len).await?;
+                        send_block_zero(stream, cipher, tx_seq, ctx, zero_off, zero_len).await?;
                         stats.pass2_zeroed_blocks = stats.pass2_zeroed_blocks.saturating_add(1);
                     }
                 }
@@ -1297,7 +1507,7 @@ impl SourceDiskPass1Session {
                     continue;
                 }
                 buf = Self::send_pass2_live_block(
-                    tcp,
+                    stream,
                     cipher,
                     tx_seq,
                     ctx,
@@ -1320,7 +1530,7 @@ impl SourceDiskPass1Session {
             )
             .unwrap_or(0);
             if len > 0 {
-                send_block_zero(tcp, cipher, tx_seq, ctx, offset, len).await?;
+                send_block_zero(stream, cipher, tx_seq, ctx, offset, len).await?;
                 stats.pass2_zeroed_blocks = stats.pass2_zeroed_blocks.saturating_add(1);
             }
         }
@@ -1329,7 +1539,7 @@ impl SourceDiskPass1Session {
 
     #[allow(clippy::too_many_arguments)]
     async fn send_pass2_live_block(
-        tcp: &mut TcpStream,
+        stream: &mut DiskPeerStream,
         cipher: &Aes256Gcm,
         tx_seq: &mut u64,
         ctx: &MigrationStreamContext,
@@ -1361,7 +1571,7 @@ impl SourceDiskPass1Session {
         buf = returned_buf;
         if is_zero {
             if prev_state.was_present() {
-                send_block_zero(tcp, cipher, tx_seq, ctx, offset, len).await?;
+                send_block_zero(stream, cipher, tx_seq, ctx, offset, len).await?;
                 stats.pass2_zeroed_blocks = stats.pass2_zeroed_blocks.saturating_add(1);
             }
             return Ok(buf);
@@ -1374,7 +1584,7 @@ impl SourceDiskPass1Session {
         frame_buf.extend_from_slice(&(u32::try_from(len).unwrap_or(0)).to_be_bytes());
         frame_buf.extend_from_slice(&buf[..len]);
         write_frame(
-            tcp,
+            stream,
             cipher,
             DIR_SOURCE_TO_TARGET,
             FRAME_BLOCK_WRITE,
@@ -1406,8 +1616,8 @@ async fn flush_hole_punch(
     .map_err(|err| WorkerError::Migration(format!("disk hole-punch task failed: {err}")))?
 }
 
-async fn send_pass_start(
-    tcp: &mut TcpStream,
+async fn send_pass_start<W: AsyncWrite + Unpin>(
+    writer: &mut W,
     cipher: &Aes256Gcm,
     tx_seq: &mut u64,
     ctx: &MigrationStreamContext,
@@ -1420,7 +1630,7 @@ async fn send_pass_start(
     payload[1..9].copy_from_slice(&logical_size.to_be_bytes());
     payload[9..13].copy_from_slice(&u32::try_from(block_size).unwrap_or(0).to_be_bytes());
     write_frame(
-        tcp,
+        writer,
         cipher,
         DIR_SOURCE_TO_TARGET,
         FRAME_PASS_START,
@@ -1431,8 +1641,8 @@ async fn send_pass_start(
     .await
 }
 
-async fn send_block_zero(
-    tcp: &mut TcpStream,
+async fn send_block_zero<W: AsyncWrite + Unpin>(
+    writer: &mut W,
     cipher: &Aes256Gcm,
     tx_seq: &mut u64,
     ctx: &MigrationStreamContext,
@@ -1443,7 +1653,7 @@ async fn send_block_zero(
     payload[0..8].copy_from_slice(&offset.to_be_bytes());
     payload[8..12].copy_from_slice(&u32::try_from(len).unwrap_or(0).to_be_bytes());
     write_frame(
-        tcp,
+        writer,
         cipher,
         DIR_SOURCE_TO_TARGET,
         FRAME_BLOCK_ZERO,
@@ -1454,8 +1664,8 @@ async fn send_block_zero(
     .await
 }
 
-async fn send_pass_end(
-    tcp: &mut TcpStream,
+async fn send_pass_end<W: AsyncWrite + Unpin>(
+    writer: &mut W,
     cipher: &Aes256Gcm,
     tx_seq: &mut u64,
     ctx: &MigrationStreamContext,
@@ -1468,7 +1678,7 @@ async fn send_pass_end(
     payload[1..9].copy_from_slice(&blocks_sent.to_be_bytes());
     payload[9..17].copy_from_slice(&bytes_sent.to_be_bytes());
     write_frame(
-        tcp,
+        writer,
         cipher,
         DIR_SOURCE_TO_TARGET,
         FRAME_PASS_END,
@@ -1479,14 +1689,14 @@ async fn send_pass_end(
     .await
 }
 
-async fn expect_pass_ack(
-    tcp: &mut TcpStream,
+async fn expect_pass_ack<R: AsyncRead + Unpin>(
+    reader: &mut R,
     cipher: &Aes256Gcm,
     rx_seq: &mut u64,
     ctx: &MigrationStreamContext,
     expected_pass: u8,
 ) -> Result<(), WorkerError> {
-    let (ft, payload) = read_frame(tcp, cipher, DIR_TARGET_TO_SOURCE, rx_seq, ctx).await?;
+    let (ft, payload) = read_frame(reader, cipher, DIR_TARGET_TO_SOURCE, rx_seq, ctx).await?;
     if ft != FRAME_PASS_ACK || payload.as_slice() != [expected_pass, 1] {
         return Err(WorkerError::Migration(format!(
             "unexpected disk PASS_ACK for pass {expected_pass} (frame 0x{ft:02x})"
@@ -1725,6 +1935,7 @@ mod tests {
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             (0, 0),
+            None,
             &key.to_hex(),
             ctx.clone(),
         )
@@ -1805,6 +2016,7 @@ mod tests {
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             (0, 0),
+            None,
             &server_key.to_hex(),
             ctx.clone(),
         )
@@ -1845,6 +2057,7 @@ mod tests {
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             (0, 0),
+            None,
             &key.to_hex(),
             ctx.clone(),
         )
@@ -1917,6 +2130,7 @@ mod tests {
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             (0, 0),
+            None,
             &key.to_hex(),
             ctx.clone(),
         )
@@ -1949,7 +2163,7 @@ mod tests {
         // O(dirty) scanning regardless of whether /tmp supports FICLONE.
         let live_file = Arc::new(open_readonly_disk(&src_path).expect("open live"));
         send_pass_start(
-            &mut session.tcp,
+            &mut session.stream,
             &session.ciphers.s2t,
             &mut session.tx_seq,
             &session.ctx,
@@ -1962,7 +2176,7 @@ mod tests {
         let block_count = session.manifest.block_count();
         let mut manifest_reader = session.manifest.into_reader().expect("manifest reader");
         SourceDiskPass1Session::send_pass2_from_block_actions(
-            &mut session.tcp,
+            &mut session.stream,
             &session.ciphers.s2t,
             &mut session.tx_seq,
             &session.ctx,
@@ -1976,7 +2190,7 @@ mod tests {
         .await
         .expect("send actions");
         send_pass_end(
-            &mut session.tcp,
+            &mut session.stream,
             &session.ciphers.s2t,
             &mut session.tx_seq,
             &session.ctx,
@@ -1986,9 +2200,9 @@ mod tests {
         )
         .await
         .expect("pass 2 end");
-        session.tcp.flush().await.expect("flush");
+        session.stream.flush().await.expect("flush");
         expect_pass_ack(
-            &mut session.tcp,
+            &mut session.stream,
             &session.ciphers.t2s,
             &mut session.rx_seq,
             &session.ctx,
@@ -1997,7 +2211,7 @@ mod tests {
         .await
         .expect("pass 2 ack");
         write_frame(
-            &mut session.tcp,
+            &mut session.stream,
             &session.ciphers.s2t,
             DIR_SOURCE_TO_TARGET,
             FRAME_EOF,
@@ -2007,7 +2221,7 @@ mod tests {
         )
         .await
         .expect("eof");
-        session.tcp.flush().await.expect("flush eof");
+        session.stream.flush().await.expect("flush eof");
 
         let rx_stats = rx_task
             .wait_ready(Duration::from_secs(10))

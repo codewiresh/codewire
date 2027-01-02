@@ -11,6 +11,11 @@ use codewire_metal_worker::cgroup::LinuxCgroupV2Manager;
 use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
 use codewire_metal_worker::memory_budget::DEFAULT_WORKER_MEMORY_HEADROOM_MIB;
 use codewire_metal_worker::migration::EpochVerifier;
+use codewire_metal_worker::migration_mux::{
+    CW_METAL_MIGRATION_MUX_ENV, CW_METAL_MIGRATION_MUX_POOL_SIZE_ENV,
+    CW_METAL_MIGRATION_MUX_PORT_ENV, DEFAULT_MIGRATION_MUX_POOL_SIZE, DEFAULT_MIGRATION_MUX_PORT,
+    MigrationMuxClientPool, MigrationMuxServer,
+};
 use codewire_metal_worker::migration_tunnel::{
     DEFAULT_MIGRATION_PORT_END, DEFAULT_MIGRATION_PORT_START,
 };
@@ -153,6 +158,23 @@ struct Cli {
     #[arg(long)]
     migration_port_end: Option<u16>,
 
+    /// Enable multiplexed mTLS HTTP/2 migration transport (`cwmig-h2://`) while
+    /// preserving legacy `cwmig://` dual-accept (`CW_METAL_MIGRATION_MUX`).
+    #[arg(long)]
+    migration_mux: Option<bool>,
+
+    /// Listen port for the multiplexed mTLS HTTP/2 migration server (default 9444).
+    #[arg(long)]
+    migration_mux_port: Option<u16>,
+
+    /// Per-peer persistent H2 connection pool size for `cwmig-h2://` (default 4).
+    #[arg(long)]
+    migration_mux_pool_size: Option<usize>,
+
+    /// Optional TLS server name verified on peer `cwmig-h2://` connections.
+    #[arg(long)]
+    migration_mux_server_name: Option<String>,
+
     /// Optional bearer token for authenticating against the internal R2 HTTP
     /// gateway during AEAD UFFD snapshot uploads and lazy wakes.
     #[arg(long)]
@@ -237,6 +259,10 @@ impl std::fmt::Debug for Cli {
             .field("tls_peer_server_name", &self.tls_peer_server_name)
             .field("migration_port_start", &self.migration_port_start)
             .field("migration_port_end", &self.migration_port_end)
+            .field("migration_mux", &self.migration_mux)
+            .field("migration_mux_port", &self.migration_mux_port)
+            .field("migration_mux_pool_size", &self.migration_mux_pool_size)
+            .field("migration_mux_server_name", &self.migration_mux_server_name)
             .field(
                 "r2_auth_token",
                 &self.r2_auth_token.as_ref().map(|_| "[REDACTED]"),
@@ -588,6 +614,32 @@ async fn run_worker() -> anyhow::Result<()> {
         DEFAULT_MIGRATION_PORT_END,
         |s| s.parse().map_err(Into::into),
     )?;
+    let migration_mux_enabled: bool = env_or(
+        cli.migration_mux,
+        CW_METAL_MIGRATION_MUX_ENV,
+        false,
+        |s| match s.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Ok(true),
+            "0" | "false" | "no" => Ok(false),
+            _ => anyhow::bail!("expected boolean (true/false/1/0), got {s:?}"),
+        },
+    )?;
+    let migration_mux_port: u16 = env_or(
+        cli.migration_mux_port,
+        CW_METAL_MIGRATION_MUX_PORT_ENV,
+        DEFAULT_MIGRATION_MUX_PORT,
+        |s| s.parse().map_err(Into::into),
+    )?;
+    let migration_mux_pool_size: usize = env_or(
+        cli.migration_mux_pool_size,
+        CW_METAL_MIGRATION_MUX_POOL_SIZE_ENV,
+        DEFAULT_MIGRATION_MUX_POOL_SIZE,
+        |s| s.parse().map_err(Into::into),
+    )?;
+    let migration_mux_server_name = opt_env_string(
+        cli.migration_mux_server_name,
+        "CW_METAL_MIGRATION_MUX_SERVER_NAME",
+    );
     let peer_auth_token = env_or(
         cli.peer_auth_token,
         "CW_METAL_PEER_AUTH_TOKEN",
@@ -974,8 +1026,42 @@ async fn run_worker() -> anyhow::Result<()> {
     }
     manager = manager.with_nvme_evictor(Arc::clone(&nvme_evictor));
     if let Some(peer_tls) = peer_tls_config.clone() {
-        manager = manager.with_peer_tls(peer_tls);
+        let mux_client = Arc::new(
+            MigrationMuxClientPool::new(peer_tls.clone(), migration_mux_pool_size)
+                .with_server_name(migration_mux_server_name.clone()),
+        );
+        manager = manager
+            .with_peer_tls(peer_tls)
+            .with_migration_mux_client(mux_client);
     }
+    let migration_mux_server = if migration_mux_enabled {
+        let (Some((files, true)), Some(authorizer)) = (&tls_files, &mtls_authorizer) else {
+            anyhow::bail!(
+                "CW_METAL_MIGRATION_MUX=true requires mTLS (CW_METAL_TLS_CERT_PATH, CW_METAL_TLS_KEY_PATH, CW_METAL_TLS_CLIENT_CA_PATH)"
+            );
+        };
+        let mux_server = Arc::new(
+            MigrationMuxServer::bind(
+                migration_bind_ip,
+                migration_advertise_ip,
+                migration_mux_port,
+                files.clone(),
+                authorizer.clone(),
+            )
+            .await
+            .context("bind multiplexed mTLS HTTP/2 migration listener")?,
+        );
+        tracing::info!(
+            mux_local_addr = %mux_server.local_addr(),
+            mux_advertise_addr = %mux_server.advertise_addr(),
+            mux_pool_size = migration_mux_pool_size,
+            "enabled multiplexed mTLS HTTP/2 migration transport (cwmig-h2:// with cwmig:// dual-accept)"
+        );
+        manager = manager.with_migration_mux_server(Arc::clone(&mux_server));
+        Some(mux_server)
+    } else {
+        None
+    };
     if let Some(api_proxy_cfg) = codewire_metal_worker::api_proxy::MetalApiProxyConfig::from_env()
         .context("configure host-side vsock:7785 sandbox API proxy")?
     {
@@ -1264,9 +1350,13 @@ async fn run_worker() -> anyhow::Result<()> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let shutdown_manager = Arc::clone(&state.manager);
+    let shutdown_mux_server = migration_mux_server;
     tokio::spawn(async move {
         shutdown_signal().await;
         shutdown_manager.signal_shutdown();
+        if let Some(mux_server) = shutdown_mux_server {
+            mux_server.shutdown();
+        }
         let _ = shutdown_tx.send(true);
     });
     let _periodic_r2_backup_handle =

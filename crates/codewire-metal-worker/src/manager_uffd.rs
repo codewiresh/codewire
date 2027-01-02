@@ -83,8 +83,16 @@ impl MetalVmManager {
     }
 
     /// Configure mTLS client material for worker-to-worker UFFD snapshot
-    /// manifest and chunk fetches over `https://`.
+    /// manifest and chunk fetches over `https://`, and initialize the default
+    /// `cwmig-h2://` peer migration mux client pool if not explicitly set.
     pub fn with_peer_tls(mut self, tls: PeerTlsConfig) -> Self {
+        if self.migration_mux_client.is_none() {
+            self.migration_mux_client =
+                Some(Arc::new(crate::migration_mux::MigrationMuxClientPool::new(
+                    tls.clone(),
+                    crate::migration_mux::DEFAULT_MIGRATION_MUX_POOL_SIZE,
+                )));
+        }
         self.peer_tls = Some(tls);
         self
     }

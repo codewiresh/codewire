@@ -582,6 +582,7 @@ async fn pass2_zeroed_blocks_punch_holes_and_shrink_target_st_blocks() {
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         (0, 0),
+        None,
         &key.to_hex(),
         ctx.clone(),
     )
@@ -724,6 +725,7 @@ async fn sparse_1_tib_migration_keeps_manifest_ram_and_rss_bounded() {
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         (0, 0),
+        None,
         &key.to_hex(),
         ctx.clone(),
     )

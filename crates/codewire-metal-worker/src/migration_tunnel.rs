@@ -36,9 +36,12 @@ use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 use zeroize::Zeroize;
 
-use crate::ch_api::{DEFAULT_CH_MIGRATION_TIMEOUT, MigrationTransportUrl};
+use crate::ch_api::{DEFAULT_CH_MIGRATION_TIMEOUT, MigrationMuxKind, MigrationTransportUrl};
 use crate::credentials::chown_if_root;
 use crate::error::WorkerError;
+use crate::migration_mux::{
+    H2DuplexStream, MigrationMuxClientPool, MigrationMuxRegistration, MigrationMuxServer,
+};
 use crate::vmm::{MigrationTransferStats, VmmBackend, VmmHandle};
 
 const PROTOCOL_MAGIC: &[u8; 8] = b"CWMIG01\0";
@@ -358,6 +361,11 @@ where
                 })?;
                 // Half-close local UDS write side so Cloud Hypervisor sees EOF.
                 let _ = local_writer.shutdown().await;
+                // Drain peer transport EOF so HTTP/2 peers observe clean END_STREAM
+                // instead of RST_STREAM(CANCEL) when this stream handle drops.
+                let mut drain = [0u8; 1];
+                let _ = tokio::time::timeout(Duration::from_secs(5), peer_reader.read(&mut drain))
+                    .await;
                 return Ok(total);
             }
             _ => {
@@ -376,20 +384,28 @@ struct BridgeCiphers {
     rx_dir: u8,
 }
 
-async fn bridge_streams(
-    tcp: TcpStream,
+async fn bridge_streams<S>(
+    peer_stream: S,
     uds: UnixStream,
     ciphers: BridgeCiphers,
     ctx: MigrationStreamContext,
     timeout: Duration,
-) -> Result<MigrationTunnelStats, WorkerError> {
-    let (tcp_read, tcp_write) = tcp.into_split();
+) -> Result<MigrationTunnelStats, WorkerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (peer_read, peer_write) = tokio::io::split(peer_stream);
     let (uds_read, uds_write) = uds.into_split();
 
-    let send_fut =
-        pump_plaintext_to_encrypted(uds_read, tcp_write, ciphers.tx, ciphers.tx_dir, ctx.clone());
+    let send_fut = pump_plaintext_to_encrypted(
+        uds_read,
+        peer_write,
+        ciphers.tx,
+        ciphers.tx_dir,
+        ctx.clone(),
+    );
     let recv_fut =
-        pump_encrypted_to_plaintext(tcp_read, uds_write, ciphers.rx, ciphers.rx_dir, ctx);
+        pump_encrypted_to_plaintext(peer_read, uds_write, ciphers.rx, ciphers.rx_dir, ctx);
 
     let (bytes_from_ch, bytes_to_ch) =
         tokio::time::timeout(timeout, async { tokio::try_join!(send_fut, recv_fut) })
@@ -526,13 +542,16 @@ impl MigrationTunnelServer {
     }
 }
 
-async fn server_handshake(
-    tcp: &mut TcpStream,
+async fn server_handshake<S>(
+    stream: &mut S,
     key: &MigrationStreamKey,
     ctx: &MigrationStreamContext,
-) -> Result<DerivedCiphers, WorkerError> {
+) -> Result<DerivedCiphers, WorkerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut client_banner = [0u8; 8 + NONCE_LEN];
-    tcp.read_exact(&mut client_banner).await.map_err(|err| {
+    stream.read_exact(&mut client_banner).await.map_err(|err| {
         WorkerError::Migration(format!("read client migration handshake banner: {err}"))
     })?;
     if &client_banner[..8] != PROTOCOL_MAGIC {
@@ -548,20 +567,23 @@ async fn server_handshake(
     let mut server_banner = [0u8; 8 + NONCE_LEN];
     server_banner[..8].copy_from_slice(PROTOCOL_MAGIC);
     server_banner[8..].copy_from_slice(&server_nonce);
-    tcp.write_all(&server_banner).await.map_err(|err| {
+    stream.write_all(&server_banner).await.map_err(|err| {
         WorkerError::Migration(format!("write server migration handshake banner: {err}"))
+    })?;
+    stream.flush().await.map_err(|err| {
+        WorkerError::Migration(format!("flush server migration handshake banner: {err}"))
     })?;
 
     let ciphers = derive_ciphers(key, &client_nonce, &server_nonce, ctx);
     let (frame_type, payload) =
-        read_encrypted_frame(tcp, &ciphers.s2t, DIR_SOURCE_TO_TARGET, 0, ctx).await?;
+        read_encrypted_frame(stream, &ciphers.s2t, DIR_SOURCE_TO_TARGET, 0, ctx).await?;
     if frame_type != FRAME_HELLO || payload.as_slice() != CLIENT_HELLO_PAYLOAD {
         return Err(WorkerError::EpochFencingViolation(
             "invalid authenticated client HELLO on migration tunnel".into(),
         ));
     }
     write_encrypted_frame(
-        tcp,
+        stream,
         &ciphers.t2s,
         DIR_TARGET_TO_SOURCE,
         FRAME_HELLO,
@@ -570,7 +592,7 @@ async fn server_handshake(
         SERVER_HELLO_PAYLOAD,
     )
     .await?;
-    tcp.flush().await.map_err(|err| {
+    stream.flush().await.map_err(|err| {
         WorkerError::Migration(format!("flush server migration handshake: {err}"))
     })?;
     Ok(ciphers)
@@ -600,12 +622,107 @@ async fn connect_local_rx_socket(
     }
 }
 
+/// Underlying peer byte stream carrying `CWMIG01` AES-256-GCM frames.
+enum MigrationPeerStream {
+    Tcp(TcpStream),
+    H2(H2DuplexStream),
+}
+
+impl AsyncRead for MigrationPeerStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::H2(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for MigrationPeerStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::H2(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::H2(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::H2(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+async fn accept_h2_and_bridge(
+    registration: MigrationMuxRegistration,
+    stream_rx: tokio::sync::oneshot::Receiver<H2DuplexStream>,
+    local_rx_socket: PathBuf,
+    key: MigrationStreamKey,
+    ctx: MigrationStreamContext,
+    timeout: Duration,
+) -> Result<MigrationTunnelStats, WorkerError> {
+    let mut h2_stream = tokio::time::timeout(timeout, stream_rx)
+        .await
+        .map_err(|_| {
+            WorkerError::Migration("timed out waiting for source migration H2 mux peer".into())
+        })?
+        .map_err(|_| {
+            WorkerError::Migration(
+                "migration H2 mux target slot closed before peer connected".into(),
+            )
+        })?;
+    drop(registration);
+
+    let ciphers = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        server_handshake(&mut h2_stream, &key, &ctx),
+    )
+    .await
+    .map_err(|_| WorkerError::Migration("migration H2 mux server handshake timed out".into()))??;
+
+    let uds = connect_local_rx_socket(&local_rx_socket, RX_SOCKET_CONNECT_TIMEOUT).await?;
+    bridge_streams(
+        h2_stream,
+        uds,
+        BridgeCiphers {
+            tx: ciphers.t2s,
+            rx: ciphers.s2t,
+            tx_dir: DIR_TARGET_TO_SOURCE,
+            rx_dir: DIR_SOURCE_TO_TARGET,
+        },
+        ctx,
+        timeout,
+    )
+    .await
+}
+
 /// Source-side encrypted migration tunnel client wrapping a local Unix listener
 /// (`migrate-tx.sock`) that source Cloud Hypervisor connects to.
 pub struct SourceMigrationTunnel {
     local_listener: UnixListener,
     local_socket_path: PathBuf,
-    tcp: TcpStream,
+    peer_stream: MigrationPeerStream,
     ciphers: DerivedCiphers,
     ctx: MigrationStreamContext,
 }
@@ -616,6 +733,66 @@ impl SourceMigrationTunnel {
     /// complete the mutual authenticated AES-256-GCM handshake.
     pub async fn connect(
         target_addr: SocketAddr,
+        local_socket_path: PathBuf,
+        owner_uid: u32,
+        owner_gid: u32,
+        key: MigrationStreamKey,
+        ctx: MigrationStreamContext,
+    ) -> Result<Self, WorkerError> {
+        let tcp = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(target_addr))
+            .await
+            .map_err(|_| {
+                WorkerError::Migration(format!(
+                    "timed out connecting to target migration tunnel {target_addr}"
+                ))
+            })?
+            .map_err(|err| {
+                WorkerError::Migration(format!(
+                    "connect target migration tunnel {target_addr}: {err}"
+                ))
+            })?;
+        // TCP_NODELAY is a latency optimization; failure is non-fatal.
+        let _ = tcp.set_nodelay(true);
+        Self::connect_with_stream(
+            MigrationPeerStream::Tcp(tcp),
+            local_socket_path,
+            owner_uid,
+            owner_gid,
+            key,
+            ctx,
+        )
+        .await
+    }
+
+    /// Open a multiplexed mTLS HTTP/2 RAM migration stream (`cwmig-h2://`) via
+    /// `pool` and complete the per-migration AES-256-GCM handshake inside it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_h2(
+        pool: &MigrationMuxClientPool,
+        target_addr: SocketAddr,
+        migration_id: &str,
+        local_socket_path: PathBuf,
+        owner_uid: u32,
+        owner_gid: u32,
+        key: MigrationStreamKey,
+        ctx: MigrationStreamContext,
+    ) -> Result<Self, WorkerError> {
+        let h2_stream = pool
+            .open_stream(target_addr, MigrationMuxKind::Ram, migration_id)
+            .await?;
+        Self::connect_with_stream(
+            MigrationPeerStream::H2(h2_stream),
+            local_socket_path,
+            owner_uid,
+            owner_gid,
+            key,
+            ctx,
+        )
+        .await
+    }
+
+    async fn connect_with_stream(
+        mut peer_stream: MigrationPeerStream,
         local_socket_path: PathBuf,
         owner_uid: u32,
         owner_gid: u32,
@@ -636,44 +813,31 @@ impl SourceMigrationTunnel {
             .map_err(WorkerError::Io)?;
         chown_if_root(&local_socket_path, owner_uid, owner_gid)?;
 
-        let mut tcp = tokio::time::timeout(HANDSHAKE_TIMEOUT, TcpStream::connect(target_addr))
-            .await
-            .map_err(|_| {
-                WorkerError::Migration(format!(
-                    "timed out connecting to target migration tunnel {target_addr}"
-                ))
-            })?
-            .map_err(|err| {
-                WorkerError::Migration(format!(
-                    "connect target migration tunnel {target_addr}: {err}"
-                ))
-            })?;
-        // TCP_NODELAY is a latency optimization; failure is non-fatal.
-        let _ = tcp.set_nodelay(true);
-
-        let ciphers =
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, client_handshake(&mut tcp, &key, &ctx))
-                .await
-            {
-                Ok(Ok(ciphers)) => ciphers,
-                Ok(Err(err)) => {
-                    // Clean up local socket before propagating handshake failure.
-                    let _ = std::fs::remove_file(&local_socket_path);
-                    return Err(err);
-                }
-                Err(_) => {
-                    // Best-effort cleanup of ephemeral local Unix socket on timeout.
-                    let _ = std::fs::remove_file(&local_socket_path);
-                    return Err(WorkerError::Migration(
-                        "migration tunnel client handshake timed out".into(),
-                    ));
-                }
-            };
+        let ciphers = match tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            client_handshake(&mut peer_stream, &key, &ctx),
+        )
+        .await
+        {
+            Ok(Ok(ciphers)) => ciphers,
+            Ok(Err(err)) => {
+                // Clean up local socket before propagating handshake failure.
+                let _ = std::fs::remove_file(&local_socket_path);
+                return Err(err);
+            }
+            Err(_) => {
+                // Best-effort cleanup of ephemeral local Unix socket on timeout.
+                let _ = std::fs::remove_file(&local_socket_path);
+                return Err(WorkerError::Migration(
+                    "migration tunnel client handshake timed out".into(),
+                ));
+            }
+        };
 
         Ok(Self {
             local_listener,
             local_socket_path,
-            tcp,
+            peer_stream,
             ciphers,
             ctx,
         })
@@ -684,7 +848,7 @@ impl SourceMigrationTunnel {
     }
 
     /// Accept the single local connection from source Cloud Hypervisor and
-    /// bridge it over the authenticated AES-256-GCM TCP stream until EOF.
+    /// bridge it over the authenticated AES-256-GCM stream until EOF.
     pub async fn accept_local_and_bridge(
         self,
         timeout: Duration,
@@ -707,7 +871,7 @@ impl SourceMigrationTunnel {
             })?;
         drop(self.local_listener);
         let result = bridge_streams(
-            self.tcp,
+            self.peer_stream,
             uds,
             BridgeCiphers {
                 tx: self.ciphers.s2t,
@@ -725,25 +889,28 @@ impl SourceMigrationTunnel {
     }
 }
 
-async fn client_handshake(
-    tcp: &mut TcpStream,
+async fn client_handshake<S>(
+    stream: &mut S,
     key: &MigrationStreamKey,
     ctx: &MigrationStreamContext,
-) -> Result<DerivedCiphers, WorkerError> {
+) -> Result<DerivedCiphers, WorkerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut client_nonce = [0u8; NONCE_LEN];
     OsRng.fill_bytes(&mut client_nonce);
     let mut client_banner = [0u8; 8 + NONCE_LEN];
     client_banner[..8].copy_from_slice(PROTOCOL_MAGIC);
     client_banner[8..].copy_from_slice(&client_nonce);
-    tcp.write_all(&client_banner).await.map_err(|err| {
+    stream.write_all(&client_banner).await.map_err(|err| {
         WorkerError::Migration(format!("write client migration handshake banner: {err}"))
     })?;
-    tcp.flush().await.map_err(|err| {
+    stream.flush().await.map_err(|err| {
         WorkerError::Migration(format!("flush client migration handshake banner: {err}"))
     })?;
 
     let mut server_banner = [0u8; 8 + NONCE_LEN];
-    tcp.read_exact(&mut server_banner).await.map_err(|err| {
+    stream.read_exact(&mut server_banner).await.map_err(|err| {
         WorkerError::Migration(format!("read server migration handshake banner: {err}"))
     })?;
     if &server_banner[..8] != PROTOCOL_MAGIC {
@@ -756,7 +923,7 @@ async fn client_handshake(
 
     let ciphers = derive_ciphers(key, &client_nonce, &server_nonce, ctx);
     write_encrypted_frame(
-        tcp,
+        stream,
         &ciphers.s2t,
         DIR_SOURCE_TO_TARGET,
         FRAME_HELLO,
@@ -765,12 +932,13 @@ async fn client_handshake(
         CLIENT_HELLO_PAYLOAD,
     )
     .await?;
-    tcp.flush()
+    stream
+        .flush()
         .await
         .map_err(|err| WorkerError::Migration(format!("flush client migration HELLO: {err}")))?;
 
     let (frame_type, payload) =
-        read_encrypted_frame(tcp, &ciphers.t2s, DIR_TARGET_TO_SOURCE, 0, ctx).await?;
+        read_encrypted_frame(stream, &ciphers.t2s, DIR_TARGET_TO_SOURCE, 0, ctx).await?;
     if frame_type != FRAME_HELLO || payload.as_slice() != SERVER_HELLO_PAYLOAD {
         return Err(WorkerError::EpochFencingViolation(
             "invalid authenticated server HELLO on migration tunnel".into(),
@@ -810,10 +978,12 @@ impl TargetReceiveTask {
 
 /// Start target-side migration reception.
 ///
-/// For real stream-speaking VMMs (`uses_stream_transport() == true`), binds a
-/// one-shot AES-256-GCM tunnel listener and spawns `vmm.receive_migration` +
-/// tunnel bridging asynchronously so `prepare_migration_target` returns
-/// immediately with `cwmig://<advertise_ip>:<port>`.
+/// For real stream-speaking VMMs (`uses_stream_transport() == true`):
+/// - When `mux_server` is configured (`CW_METAL_MIGRATION_MUX=true`), registers
+///   a one-shot stream slot on the persistent mTLS HTTP/2 mux listener and
+///   returns `cwmig-h2://<advertise_ip>:<mux_port>/ram/<migration_id>`.
+/// - Otherwise binds a one-shot `cwmig://` AES-256-GCM TCP listener in
+///   `port_range`.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_target_receive(
     vmm: Arc<dyn VmmBackend>,
@@ -823,6 +993,7 @@ pub async fn start_target_receive(
     bind_ip: IpAddr,
     advertise_ip: IpAddr,
     port_range: (u16, u16),
+    mux_server: Option<&Arc<MigrationMuxServer>>,
     stream_key_hex: Option<&str>,
     ctx: MigrationStreamContext,
 ) -> Result<(MigrationTransportUrl, Option<TargetReceiveTask>), WorkerError> {
@@ -843,6 +1014,36 @@ pub async fn start_target_receive(
         )
     })?;
     let key = MigrationStreamKey::from_hex(key_hex)?;
+    let Some(handle) = handle else {
+        return Err(WorkerError::Migration(format!(
+            "staged target VM {vm_id} has no VMM handle for receive-migration"
+        )));
+    };
+
+    if let Some(mux) = mux_server {
+        let (advertise_url, reg, stream_rx) =
+            mux.register_stream(MigrationMuxKind::Ram, &ctx.migration_id)?;
+        let join_handle = tokio::spawn(async move {
+            let vmm_fut = vmm.receive_migration(&vm_id, &handle, &local_rx_url);
+            let tunnel_fut = accept_h2_and_bridge(
+                reg,
+                stream_rx,
+                local_rx_sock,
+                key,
+                ctx,
+                DEFAULT_CH_MIGRATION_TIMEOUT,
+            );
+            let ((), stats) = tokio::try_join!(vmm_fut, tunnel_fut)?;
+            Ok(stats)
+        });
+        return Ok((
+            advertise_url,
+            Some(TargetReceiveTask {
+                handle: join_handle,
+            }),
+        ));
+    }
+
     let server = MigrationTunnelServer::bind_in_port_range(
         bind_ip,
         advertise_ip,
@@ -851,12 +1052,6 @@ pub async fn start_target_receive(
     )
     .await?;
     let advertise_url = server.advertise_url();
-
-    let Some(handle) = handle else {
-        return Err(WorkerError::Migration(format!(
-            "staged target VM {vm_id} has no VMM handle for receive-migration"
-        )));
-    };
 
     let join_handle = tokio::spawn(async move {
         let vmm_fut = vmm.receive_migration(&vm_id, &handle, &local_rx_url);
@@ -875,7 +1070,8 @@ pub async fn start_target_receive(
 }
 
 /// Execute source-side migration transfer, bridging through the authenticated
-/// AES-256-GCM tunnel whenever `destination_url` uses `cwmig://`.
+/// AES-256-GCM tunnel (`cwmig://`) or multiplexed mTLS HTTP/2 stream
+/// (`cwmig-h2://`).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_source_transfer(
     vmm: &dyn VmmBackend,
@@ -885,30 +1081,74 @@ pub async fn run_source_transfer(
     owner_uid: u32,
     owner_gid: u32,
     destination_url: &MigrationTransportUrl,
+    mux_client: Option<&Arc<MigrationMuxClientPool>>,
     stream_key_hex: Option<&str>,
     ctx: MigrationStreamContext,
 ) -> Result<MigrationTransferStats, WorkerError> {
-    let MigrationTransportUrl::EncryptedTunnel(target_addr) = destination_url else {
-        return vmm.send_migration(vm_id, handle, destination_url).await;
-    };
-
-    let key_hex = stream_key_hex.ok_or_else(|| {
-        WorkerError::EpochFencingViolation(
-            "stream_key_hex is required when sending to a cwmig:// migration tunnel".into(),
-        )
-    })?;
-    let key = MigrationStreamKey::from_hex(key_hex)?;
     let local_tx_sock = vm_state_dir.join("migrate-tx.sock");
     let started = Instant::now();
-    let tunnel = SourceMigrationTunnel::connect(
-        *target_addr,
-        local_tx_sock.clone(),
-        owner_uid,
-        owner_gid,
-        key,
-        ctx,
-    )
-    .await?;
+    let tunnel = match destination_url {
+        MigrationTransportUrl::EncryptedTunnel(target_addr) => {
+            let key_hex = stream_key_hex.ok_or_else(|| {
+                WorkerError::EpochFencingViolation(
+                    "stream_key_hex is required when sending to a cwmig:// migration tunnel".into(),
+                )
+            })?;
+            let key = MigrationStreamKey::from_hex(key_hex)?;
+            SourceMigrationTunnel::connect(
+                *target_addr,
+                local_tx_sock.clone(),
+                owner_uid,
+                owner_gid,
+                key,
+                ctx,
+            )
+            .await?
+        }
+        MigrationTransportUrl::MuxedH2 {
+            addr,
+            kind: MigrationMuxKind::Ram,
+            migration_id,
+        } => {
+            let key_hex = stream_key_hex.ok_or_else(|| {
+                WorkerError::EpochFencingViolation(
+                    "stream_key_hex is required when sending to a cwmig-h2:// migration stream"
+                        .into(),
+                )
+            })?;
+            let key = MigrationStreamKey::from_hex(key_hex)?;
+            let pool = mux_client.ok_or_else(|| {
+                WorkerError::Migration(
+                    "cwmig-h2:// migration destination requires peer mTLS client configuration"
+                        .into(),
+                )
+            })?;
+            SourceMigrationTunnel::connect_h2(
+                pool,
+                *addr,
+                migration_id,
+                local_tx_sock.clone(),
+                owner_uid,
+                owner_gid,
+                key,
+                ctx,
+            )
+            .await?
+        }
+        MigrationTransportUrl::MuxedH2 {
+            kind: MigrationMuxKind::Disk,
+            ..
+        } => {
+            return Err(WorkerError::InvalidRequest(
+                "RAM migration destination_url cannot target a cwmig-h2://.../disk/... endpoint"
+                    .into(),
+            ));
+        }
+        MigrationTransportUrl::UnixSocket(_) | MigrationTransportUrl::Tcp(_) => {
+            return vmm.send_migration(vm_id, handle, destination_url).await;
+        }
+    };
+
     let local_tx_url = MigrationTransportUrl::UnixSocket(local_tx_sock);
     let bridge_fut = tunnel.accept_local_and_bridge(DEFAULT_CH_MIGRATION_TIMEOUT);
     let send_fut = vmm.send_migration(vm_id, handle, &local_tx_url);

@@ -909,6 +909,11 @@ pub struct MetalVmManager {
     pub(crate) migration_bind_ip: IpAddr,
     pub(crate) migration_advertise_ip: IpAddr,
     pub(crate) migration_port_range: (u16, u16),
+    /// Optional persistent mTLS HTTP/2 migration mux listener (`cwmig-h2://`).
+    /// Enabled when `CW_METAL_MIGRATION_MUX=true`.
+    pub(crate) migration_mux_server: Option<Arc<crate::migration_mux::MigrationMuxServer>>,
+    /// Optional per-peer pooled mTLS HTTP/2 migration client (`cwmig-h2://`).
+    pub(crate) migration_mux_client: Option<Arc<crate::migration_mux::MigrationMuxClientPool>>,
     /// Worker-local in-memory sparse snapshot chunk store for peer UFFD lazy wakes.
     pub(crate) chunk_store: Arc<InMemoryChunkStore>,
     /// Disk-backed sparse snapshot chunk store serving `pread` chunks directly
@@ -1136,6 +1141,8 @@ impl MetalVmManager {
             migration_bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             migration_advertise_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             migration_port_range: (0, 0),
+            migration_mux_server: None,
+            migration_mux_client: None,
             chunk_store: Arc::new(InMemoryChunkStore::new()),
             disk_snapshots,
             nvme_cache: None,
@@ -1898,6 +1905,26 @@ impl MetalVmManager {
     /// listeners (matching NetworkPolicy peer migration rules).
     pub fn with_migration_tunnel_port_range(mut self, port_start: u16, port_end: u16) -> Self {
         self.migration_port_range = (port_start, port_end);
+        self
+    }
+
+    /// Attach a persistent mTLS HTTP/2 migration mux server (`cwmig-h2://`)
+    /// so `prepare_migration_target` advertises multiplexed RAM and disk URLs.
+    pub fn with_migration_mux_server(
+        mut self,
+        server: Arc<crate::migration_mux::MigrationMuxServer>,
+    ) -> Self {
+        self.migration_mux_server = Some(server);
+        self
+    }
+
+    /// Attach a per-peer pooled mTLS HTTP/2 migration client (`cwmig-h2://`)
+    /// used when `transfer_migration_source` dials a muxed target worker.
+    pub fn with_migration_mux_client(
+        mut self,
+        client: Arc<crate::migration_mux::MigrationMuxClientPool>,
+    ) -> Self {
+        self.migration_mux_client = Some(client);
         self
     }
 
