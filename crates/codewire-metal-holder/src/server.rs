@@ -318,7 +318,9 @@ pub mod linux {
                     break;
                 }
                 self.poll_expired_teardowns();
-                self.vmm_upgrades.expire_overdue();
+                if !self.vmm_upgrades.expire_overdue().is_empty() {
+                    self.sync_init_state();
+                }
                 if should_exit {
                     break;
                 }
@@ -1059,49 +1061,48 @@ pub mod linux {
             req: UpgradeVmmRequest,
         ) -> Result<UpgradeVmmResponse, HolderError> {
             req.validate()?;
-            self.vmm_upgrades.expire_overdue();
+            let mut state_changed = !self.vmm_upgrades.expire_overdue().is_empty();
             let vm = self
                 .vms
-                .get_mut(&req.vm_id)
+                .get(&req.vm_id)
                 .ok_or_else(|| HolderError::VmNotFound(req.vm_id.clone()))?;
             let live_launcher = vm
                 .launcher
                 .as_ref()
                 .filter(|l| procfs::is_proc_alive_with_start_ticks(l.pid, l.start_ticks));
-            let (ch_pid, ch_start_ticks) =
-                match live_launcher.and_then(|l| procfs::find_first_child(l.pid)) {
-                    Some((pid, ticks)) => (Some(pid), Some(ticks)),
-                    None => (None, None),
-                };
+            let (ch_pid, ch_start_ticks) = live_launcher
+                .and_then(|l| procfs::find_first_child(l.pid))
+                .map_or((None, None), |(pid, ticks)| (Some(pid), Some(ticks)));
 
-            let mut artifact_updated = false;
             let (effective_memory_max_bytes, rolled_back) = match req.action {
                 UpgradeVmmPhase::Begin {
                     extra_memory_bytes,
                     timeout_ms,
                     ..
                 } => {
-                    let effective = self.vmm_upgrades.begin(
-                        &req.vm_id,
-                        vm.cgroup_path.as_deref(),
-                        extra_memory_bytes,
-                        timeout_ms,
-                    )?;
-                    (effective, false)
+                    state_changed = true;
+                    (
+                        self.vmm_upgrades.begin(
+                            &req.vm_id,
+                            vm.cgroup_path.as_deref(),
+                            extra_memory_bytes,
+                            timeout_ms,
+                        )?,
+                        false,
+                    )
                 }
-                UpgradeVmmPhase::Commit {
-                    target_runtime_artifact_sha256,
-                } => {
-                    let effective = self.vmm_upgrades.commit(&req.vm_id)?;
-                    if let Some(sha) = target_runtime_artifact_sha256 {
-                        vm.runtime_artifact_sha256 = Some(sha);
-                        artifact_updated = true;
-                    }
-                    (effective, false)
+                UpgradeVmmPhase::Commit { .. } => {
+                    // Preserve `HeldVm.runtime_artifact_sha256` bundle digest for GC pinning.
+                    state_changed = true;
+                    (self.vmm_upgrades.commit(&req.vm_id)?, false)
                 }
-                UpgradeVmmPhase::Rollback => self.vmm_upgrades.rollback(&req.vm_id)?,
+                UpgradeVmmPhase::Rollback => {
+                    let (effective, did_rollback) = self.vmm_upgrades.rollback(&req.vm_id)?;
+                    state_changed |= did_rollback;
+                    (effective, did_rollback)
+                }
             };
-            if artifact_updated {
+            if state_changed {
                 self.sync_init_state();
             }
 

@@ -173,6 +173,8 @@ mod linux_launcher {
         args: Vec<Vec<u8>>,
         working_dir: Vec<u8>,
         piped_stdio: bool,
+        #[serde(default)]
+        exec_fd: bool,
     }
 
     #[derive(serde::Serialize, serde::Deserialize)]
@@ -270,6 +272,16 @@ mod linux_launcher {
             working_directory: &Path,
             piped_stdio: bool,
         ) -> Result<VmmChild, RunnerError> {
+            self.spawn_with_program_fd(command, working_directory, piped_stdio, None)
+        }
+
+        pub(crate) fn spawn_with_program_fd(
+            &self,
+            command: &CommandSpec,
+            working_directory: &Path,
+            piped_stdio: bool,
+            program_fd: Option<BorrowedFd<'_>>,
+        ) -> Result<VmmChild, RunnerError> {
             PrivateRoot::open(working_directory)?;
 
             let (child_client, child_server) = StdUnixStream::pair().map_err(RunnerError::Spawn)?;
@@ -294,6 +306,7 @@ mod linux_launcher {
                     .collect(),
                 working_dir: working_directory.as_os_str().as_bytes().to_vec(),
                 piped_stdio,
+                exec_fd: program_fd.is_some(),
             };
             let payload = serde_json::to_vec(&request).map_err(|err| {
                 RunnerError::Spawn(io::Error::new(io::ErrorKind::InvalidData, err))
@@ -307,11 +320,14 @@ mod linux_launcher {
 
             {
                 let control = self.control.lock().unwrap_or_else(PoisonError::into_inner);
-                let mut fds: Vec<BorrowedFd<'_>> = Vec::with_capacity(3);
+                let mut fds: Vec<BorrowedFd<'_>> = Vec::with_capacity(4);
                 fds.push(child_server.as_fd());
                 if let (Some(out_w), Some(err_w)) = (stdout_write.as_ref(), stderr_write.as_ref()) {
                     fds.push(out_w.as_fd());
                     fds.push(err_w.as_fd());
+                }
+                if let Some(exec_fd) = program_fd {
+                    fds.push(exec_fd);
                 }
                 send_seqpacket_with_fds(control.as_fd(), &payload, &fds)
                     .map_err(RunnerError::Spawn)?;
@@ -567,9 +583,25 @@ mod linux_launcher {
             } else {
                 None
             };
+            let program_fd = if request.exec_fd {
+                if fds.is_empty() {
+                    let _ = write_spawn_reply(
+                        &child_server,
+                        &SpawnReply::Err {
+                            raw_os_error: Some(libc::EINVAL),
+                            message: "exec_fd VMM launch request missing executable descriptor"
+                                .to_owned(),
+                        },
+                    );
+                    continue;
+                }
+                Some(fds.remove(0))
+            } else {
+                None
+            };
             drop(fds);
 
-            match spawn_vmm_in_current_netns(&request, stdio_fds) {
+            match spawn_vmm_in_current_netns(&request, stdio_fds, program_fd) {
                 Ok(child) => {
                     let pid = child.id();
                     if write_spawn_reply(&child_server, &SpawnReply::Ok { pid }).is_err() {
@@ -617,6 +649,7 @@ mod linux_launcher {
     fn spawn_vmm_in_current_netns(
         request: &SpawnRequest,
         stdio_fds: Option<(OwnedFd, OwnedFd)>,
+        program_fd: Option<OwnedFd>,
     ) -> io::Result<std::process::Child> {
         let working_dir = PathBuf::from(OsString::from_vec(request.working_dir.clone()));
         PrivateRoot::open(&working_dir)
@@ -632,7 +665,29 @@ mod linux_launcher {
         // SAFETY: `getpid` has no preconditions and cannot fail on Linux.
         let expected_parent_pid = unsafe { libc::getpid() };
 
-        let mut command = crate::swept_command(OsStr::new(&program), &[]);
+        let exec_target = if let Some(ref exec_fd) = program_fd {
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `st` is valid writable memory and `exec_fd` is an open owned descriptor.
+            if unsafe { libc::fstat(exec_fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `fstat` succeeded and initialized `st`.
+            let st = unsafe { st.assume_init() };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || (st.st_mode & 0o111) == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing non-regular or non-executable program_fd",
+                ));
+            }
+            OsString::from(format!("/proc/self/fd/{}", exec_fd.as_raw_fd()))
+        } else {
+            program.clone()
+        };
+
+        let mut command = crate::swept_command(OsStr::new(&exec_target), &[]);
+        if program_fd.is_some() {
+            command.arg0(&program);
+        }
         command
             .args(&args)
             .env_clear()
@@ -674,7 +729,10 @@ mod linux_launcher {
                 Ok(())
             });
         }
-        command.spawn()
+        let child = command.spawn();
+        // Keep `program_fd` open until `spawn()` finishes execing `/proc/self/fd/<fd>`.
+        drop(program_fd);
+        child
     }
 
     fn monitor_spawned_child(
@@ -803,7 +861,7 @@ mod linux_launcher {
     ) -> io::Result<()> {
         let iov = [IoSlice::new(payload)];
         let mut cmsg_space =
-            [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(3))];
+            [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(4))];
         let mut ancillary = SendAncillaryBuffer::new(&mut cmsg_space);
         if !fds.is_empty() && !ancillary.push(SendAncillaryMessage::ScmRights(fds)) {
             return Err(io::Error::other("ancillary buffer too small for VMM FDs"));

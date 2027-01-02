@@ -3362,6 +3362,12 @@ impl MetalVmManager {
         if vm.stopping {
             return Ok(StopVmAcquisition::AlreadyStopping(vm.record.clone()));
         }
+        if self.is_upgrading_vmm(vm_id) {
+            return Err(WorkerError::InvalidStateTransition {
+                from: "upgrading_vmm",
+                action: "stop",
+            });
+        }
         vm.stopping = true;
         if let Some(proxy) = vm.api_proxy.take() {
             proxy.shutdown();
@@ -4029,6 +4035,12 @@ impl MetalVmManager {
                     "VM suspend is forbidden for confidential SEV-SNP VMs".into(),
                 ));
             }
+            if self.is_upgrading_vmm(vm_id) {
+                return Err(WorkerError::InvalidStateTransition {
+                    from: "upgrading_vmm",
+                    action: "suspend",
+                });
+            }
             if vm.record.phase == VmPhase::Paused {
                 return Ok(vm.record.clone());
             }
@@ -4440,10 +4452,18 @@ impl MetalVmManager {
                     action: "destroy",
                 })
             }
-            Some(ShardSlot::Ready(_)) => match shard.remove(vm_id) {
-                Some(ShardSlot::Ready(vm)) => Ok(Some(*vm)),
-                _ => Ok(None),
-            },
+            Some(ShardSlot::Ready(_)) => {
+                if self.is_upgrading_vmm(vm_id) {
+                    return Err(WorkerError::InvalidStateTransition {
+                        from: "upgrading_vmm",
+                        action: "destroy",
+                    });
+                }
+                match shard.remove(vm_id) {
+                    Some(ShardSlot::Ready(vm)) => Ok(Some(*vm)),
+                    _ => Ok(None),
+                }
+            }
             None => Ok(None),
         }
     }

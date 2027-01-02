@@ -215,3 +215,52 @@ async fn delegated_launcher_kills_running_child_when_supervisor_control_socket_c
         .expect("launcher server thread must exit cleanly after reaping active children");
     drop(child);
 }
+
+#[tokio::test]
+async fn delegated_launcher_executes_verified_program_fd_without_path_toctou() {
+    use std::os::fd::AsFd as _;
+
+    let private = tempfile::tempdir().expect("tempdir");
+    fs::set_permissions(private.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    // Copy `/bin/sh` into a temporary file, open its FD, and unlink the path
+    // BEFORE asking the launcher to spawn it. Succeeding proves the launcher
+    // executed the verified open descriptor rather than re-opening the path.
+    let staged = private.path().join("verified-sh");
+    fs::copy(sh_bin(), &staged).expect("copy sh");
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o500)).expect("chmod 0500");
+    let verified_file = fs::File::open(&staged).expect("open verified executable");
+    fs::remove_file(&staged).expect("unlink path after opening verified fd");
+
+    let (client, server_handle) = spawn_test_launcher();
+    let cmd = CommandSpec::for_test_with_arguments(
+        staged.clone(),
+        vec!["-c".into(), "printf '%s' \"$0\"".into()],
+    );
+    let mut child = client
+        .spawn_with_program_fd(&cmd, private.path(), true, Some(verified_file.as_fd()))
+        .expect("delegated spawn via verified program_fd must succeed after path unlink");
+    drop(verified_file);
+
+    let mut stdout = child.take_stdout().expect("piped stdout");
+    let mut out = String::new();
+    tokio::time::timeout(TEST_TIMEOUT, stdout.read_to_string(&mut out))
+        .await
+        .expect("stdout read timed out")
+        .expect("read stdout");
+    let status = tokio::time::timeout(TEST_TIMEOUT, child.wait())
+        .await
+        .expect("wait timed out")
+        .expect("wait child");
+    assert!(status.success(), "child status: {status:?}");
+    assert_eq!(
+        out,
+        staged.to_string_lossy(),
+        "argv[0] must preserve the verified program path"
+    );
+
+    drop(client);
+    server_handle
+        .join()
+        .expect("launcher server thread must exit cleanly");
+}

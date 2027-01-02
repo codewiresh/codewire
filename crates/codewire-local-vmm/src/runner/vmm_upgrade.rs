@@ -22,9 +22,10 @@
 //!    and reattaches onto CH v2's `vsock.sock:7775`.
 
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
+use std::os::fd::{AsFd as _, BorrowedFd};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,11 +38,11 @@ use super::live_migration::{wait_for_api_socket_at, wait_for_vsock_socket};
 use super::{
     ChApiClient, ExitClass, LiveProcess, NetworkStackLaunch, NetworkWorkerMode,
     PERSISTED_STATE_SCHEMA_VERSION, PersistedVmState, RunnerError, RunningVm, START_TIMEOUT,
-    Signal, StartupOwnership, VmPhase, set_socket_private, spawn_cloud_hypervisor,
+    Signal, StartupOwnership, VmPhase, set_socket_private, spawn_cloud_hypervisor_with_fd,
     spawn_network_stack_processes,
 };
 use crate::cloud_hypervisor::CommandSpec;
-use crate::host::path::PrivateRoot;
+use crate::host::path::{PrivateRoot, is_admitted_baked_catalog_uid};
 
 /// Local Unix socket filename inside Landlock-admitted `checkpoints/` used to
 /// stream CH v1 -> CH v2 live-migration bytes on the same node.
@@ -86,11 +87,15 @@ pub fn vsock_backup_path(vsock_socket: &Path) -> PathBuf {
 /// Parameters controlling a same-node in-place Cloud Hypervisor VMM upgrade.
 #[derive(Clone, Debug)]
 pub struct VmmUpgradeOptions {
-    /// Absolute path to the target `cloud-hypervisor` binary.
+    /// Absolute normalized path to the target `cloud-hypervisor` binary
+    /// confined under one of [`Self::allowed_roots`].
     pub new_vmm_binary: PathBuf,
-    /// Optional SHA-256 hex digest of `new_vmm_binary` for post-upgrade
-    /// checkpoint/hibernate metadata.
-    pub new_vmm_sha256: Option<String>,
+    /// Required lowercase 64-hex SHA-256 digest of `new_vmm_binary`.
+    pub new_vmm_sha256: String,
+    /// Non-empty list of trusted root directories (`runtime_root` /
+    /// `runtime-cache`) confining `new_vmm_binary` without symlinks on any
+    /// component.
+    pub allowed_roots: Vec<PathBuf>,
     /// Bounded timeout for `vm.receive-migration` + `vm.send-migration` + v2
     /// resume.
     pub transfer_timeout: Duration,
@@ -100,10 +105,15 @@ pub struct VmmUpgradeOptions {
 }
 
 impl VmmUpgradeOptions {
-    pub fn new(new_vmm_binary: PathBuf) -> Self {
+    pub fn new(
+        new_vmm_binary: PathBuf,
+        new_vmm_sha256: String,
+        allowed_roots: Vec<PathBuf>,
+    ) -> Self {
         Self {
             new_vmm_binary,
-            new_vmm_sha256: None,
+            new_vmm_sha256,
+            allowed_roots,
             transfer_timeout: DEFAULT_TRANSFER_TIMEOUT,
             network_reattach_timeout: DEFAULT_NETWORK_REATTACH_TIMEOUT,
         }
@@ -183,94 +193,187 @@ struct SavedNetworkWorkerConfig {
     mesh_credential_roots: Option<(PathBuf, PathBuf)>,
 }
 
-fn validate_target_vmm_binary(
-    path: &Path,
-    expected_sha256: Option<&str>,
-) -> Result<(PathBuf, String), VmmUpgradeError> {
+fn is_normalized_absolute(path: &Path) -> bool {
     if !path.is_absolute() {
-        return Err(VmmUpgradeError::InvalidBinary(format!(
-            "path must be absolute: {}",
-            path.display()
-        )));
+        return false;
     }
     let mut has_normal = false;
     for component in path.components() {
         match component {
             Component::RootDir => {}
             Component::Normal(_) => has_normal = true,
-            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
-                return Err(VmmUpgradeError::InvalidBinary(format!(
-                    "path must be normalized without relative segments: {}",
-                    path.display()
-                )));
-            }
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => return false,
         }
     }
-    if !has_normal {
-        return Err(VmmUpgradeError::InvalidBinary(format!(
-            "path has no filename: {}",
-            path.display()
-        )));
-    }
-    let sym_meta = fs::symlink_metadata(path).map_err(|err| {
-        VmmUpgradeError::InvalidBinary(format!("cannot lstat {}: {err}", path.display()))
-    })?;
-    if sym_meta.file_type().is_symlink() {
-        return Err(VmmUpgradeError::InvalidBinary(format!(
-            "symlinks are forbidden for target VMM binary: {}",
-            path.display()
-        )));
-    }
-    let mut file = OpenOptions::new()
+    has_normal
+}
+
+fn verify_container_root_dir(root: &Path) -> Result<(), VmmUpgradeError> {
+    let dir_file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)
         .map_err(|err| {
             VmmUpgradeError::InvalidBinary(format!(
-                "cannot open {} with O_NOFOLLOW: {err}",
-                path.display()
+                "cannot open allowed root {}: {err}",
+                root.display()
             ))
         })?;
-    let meta = file.metadata().map_err(|err| {
-        VmmUpgradeError::InvalidBinary(format!("cannot fstat {}: {err}", path.display()))
+    let meta = dir_file.metadata().map_err(|err| {
+        VmmUpgradeError::InvalidBinary(format!(
+            "cannot fstat allowed root {}: {err}",
+            root.display()
+        ))
     })?;
-    if !meta.is_file() {
+    let canonical = fs::canonicalize(root).map_err(|err| {
+        VmmUpgradeError::InvalidBinary(format!(
+            "cannot canonicalize allowed root {}: {err}",
+            root.display()
+        ))
+    })?;
+    if canonical != root {
         return Err(VmmUpgradeError::InvalidBinary(format!(
-            "not a regular file: {}",
+            "allowed root {} contains a symlink or non-canonical component",
+            root.display()
+        )));
+    }
+    let named = fs::symlink_metadata(root).map_err(|err| {
+        VmmUpgradeError::InvalidBinary(format!(
+            "cannot lstat allowed root {}: {err}",
+            root.display()
+        ))
+    })?;
+    if meta.dev() != named.dev() || meta.ino() != named.ino() {
+        return Err(VmmUpgradeError::InvalidBinary(format!(
+            "allowed root {} changed identity during admission",
+            root.display()
+        )));
+    }
+    if !meta.is_dir() || !is_admitted_baked_catalog_uid(meta.uid()) || (meta.mode() & 0o022) != 0 {
+        return Err(VmmUpgradeError::InvalidBinary(format!(
+            "allowed root {} is not a safe non-writable directory (uid={}, mode={:o})",
+            root.display(),
+            meta.uid(),
+            meta.mode() & 0o7777
+        )));
+    }
+    Ok(())
+}
+
+fn open_confined_vmm_binary(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<File, VmmUpgradeError> {
+    if allowed_roots.is_empty() {
+        return Err(VmmUpgradeError::InvalidBinary(
+            "allowed_roots must be non-empty for target VMM binary confinement".to_owned(),
+        ));
+    }
+    if !is_normalized_absolute(path) {
+        return Err(VmmUpgradeError::InvalidBinary(format!(
+            "path must be normalized and absolute without relative segments: {}",
             path.display()
         )));
     }
-    if meta.permissions().mode() & 0o111 == 0 {
+
+    for root in allowed_roots {
+        if !is_normalized_absolute(root) {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let mut rel_components = rel.components();
+        let Some(first) = rel_components.next() else {
+            continue;
+        };
+        if !matches!(first, Component::Normal(_)) {
+            return Err(VmmUpgradeError::InvalidBinary(format!(
+                "invalid relative target VMM binary path under {}: {}",
+                root.display(),
+                rel.display()
+            )));
+        }
+        if let Ok(private_root) = PrivateRoot::open(root) {
+            let confined = private_root
+                .open_regular(rel, false, None, true, None)
+                .map_err(|err| {
+                    VmmUpgradeError::InvalidBinary(format!(
+                        "confined open of {} under {} failed: {err}",
+                        path.display(),
+                        root.display()
+                    ))
+                })?;
+            return Ok(confined.into_file());
+        }
+        // Container roots such as `<state_root>/runtime-cache` or
+        // `/opt/codewire/runtime` may be `0o755` while their child sealed
+        // bundle (`<sha256>/`) or `artifacts/` directory is a `0o555`/`0o700`
+        // `PrivateRoot`. Reject any symlink in the root or any descendant.
+        let rest: PathBuf = rel_components.collect();
+        if rest.as_os_str().is_empty() {
+            return Err(VmmUpgradeError::InvalidBinary(format!(
+                "allowed root {} is not a valid PrivateRoot for {}",
+                root.display(),
+                path.display()
+            )));
+        }
+        verify_container_root_dir(root)?;
+        let sub_root_path = root.join(first.as_os_str());
+        let sub_root = PrivateRoot::open(&sub_root_path).map_err(|err| {
+            VmmUpgradeError::InvalidBinary(format!(
+                "bundle root {} is not a valid PrivateRoot: {err}",
+                sub_root_path.display()
+            ))
+        })?;
+        let confined = sub_root
+            .open_regular(&rest, false, None, true, None)
+            .map_err(|err| {
+                VmmUpgradeError::InvalidBinary(format!(
+                    "confined open of {} under {} failed: {err}",
+                    path.display(),
+                    sub_root_path.display()
+                ))
+            })?;
+        return Ok(confined.into_file());
+    }
+
+    Err(VmmUpgradeError::InvalidBinary(format!(
+        "target VMM binary {} escapes allowed runtime roots",
+        path.display()
+    )))
+}
+
+fn validate_target_vmm_binary(
+    path: &Path,
+    expected_sha256: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<(PathBuf, File, String), VmmUpgradeError> {
+    if expected_sha256.len() != 64
+        || !expected_sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         return Err(VmmUpgradeError::InvalidBinary(format!(
-            "not executable: {}",
-            path.display()
+            "expected SHA-256 must be 64 lowercase hex characters: {expected_sha256:?}"
         )));
     }
+
+    let mut file = open_confined_vmm_binary(path, allowed_roots)?;
     let mut hasher = Sha256::new();
     std::io::copy(&mut file, &mut hasher).map_err(|err| {
         VmmUpgradeError::InvalidBinary(format!("failed to hash {}: {err}", path.display()))
     })?;
     let actual_sha256 = format!("{:x}", hasher.finalize());
-
-    if let Some(expected) = expected_sha256 {
-        if expected.len() != 64
-            || !expected
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(VmmUpgradeError::InvalidBinary(format!(
-                "expected SHA-256 must be 64 lowercase hex characters: {expected:?}"
-            )));
-        }
-        if actual_sha256 != expected {
-            return Err(VmmUpgradeError::InvalidBinary(format!(
-                "SHA-256 mismatch for {}: expected {expected}, actual {actual_sha256}",
-                path.display()
-            )));
-        }
+    if actual_sha256 != expected_sha256 {
+        return Err(VmmUpgradeError::InvalidBinary(format!(
+            "SHA-256 mismatch for {}: expected {expected_sha256}, actual {actual_sha256}",
+            path.display()
+        )));
     }
-
-    Ok((path.to_path_buf(), actual_sha256))
+    // Keep the verified FD open so `spawn_v2_receiver` executes this exact
+    // inode via `/proc/self/fd/<fd>` without pathname-swap TOCTOU.
+    Ok((path.to_path_buf(), file, actual_sha256))
 }
 
 fn check_socket_path_len(path: &Path) -> Result<(), VmmUpgradeError> {
@@ -313,8 +416,11 @@ impl RunningVm {
             ));
         }
 
-        let (new_binary, verified_vmm_sha256) =
-            validate_target_vmm_binary(&options.new_vmm_binary, options.new_vmm_sha256.as_deref())?;
+        let (new_binary, verified_binary_file, verified_vmm_sha256) = validate_target_vmm_binary(
+            &options.new_vmm_binary,
+            &options.new_vmm_sha256,
+            &options.allowed_roots,
+        )?;
 
         match self.try_exit() {
             Ok(ExitClass::StillRunning) => {}
@@ -395,9 +501,15 @@ impl RunningVm {
         }
 
         // Spawn CH v2 inside the exact same empty netns / UID / cgroup via the
-        // VM's existing `cw-metal-vmm-shim` (or local child in local tests).
+        // VM's existing `cw-metal-vmm-shim` (or local child in local tests),
+        // executing the already-verified open FD to eliminate binary TOCTOU.
         let (mut v2_startup, v2_api) = match self
-            .spawn_v2_receiver(&v2_command, &v2_api_sock, START_TIMEOUT)
+            .spawn_v2_receiver(
+                &v2_command,
+                &v2_api_sock,
+                START_TIMEOUT,
+                verified_binary_file.as_fd(),
+            )
             .await
         {
             Ok(ready) => ready,
@@ -410,6 +522,7 @@ impl RunningVm {
                 });
             }
         };
+        drop(verified_binary_file);
 
         // Pre-Flight #2 Finding (2): atomic rename(vsock.sock, vsock.sock.v1-bak)
         // before send-migration so CH v2 binds fresh vsock.sock cleanly without
@@ -453,8 +566,10 @@ impl RunningVm {
                 .await);
         }
 
-        // Ensure CH v2 is running and its fresh `vsock.sock` is bound and
-        // authenticated to CH v2's process birth before committing.
+        // Verify CH v2's fresh `vsock.sock` BEFORE resuming CH v2 whenever CH
+        // v2 is paused (rollback-safe). Once `v2_api.resume()` is invoked (or
+        // if CH v2 is already Running), guest disks may be mutated so we NEVER
+        // resurrect CH v1.
         let cutover_started = Instant::now();
         let v2_hybrid = match finalize_v2_activation(
             &v2_api,
@@ -465,8 +580,8 @@ impl RunningVm {
         )
         .await
         {
-            Ok(hybrid) => hybrid,
-            Err(detail) => {
+            V2ActivationOutcome::Activated(hybrid) => hybrid,
+            V2ActivationOutcome::FailedBeforeResume(detail) => {
                 return Err(self
                     .rollback_failed_upgrade(
                         v2_startup,
@@ -480,6 +595,21 @@ impl RunningVm {
                     )
                     .await);
             }
+            V2ActivationOutcome::FailedAfterResume(detail) => {
+                // Point of no return crossed: CH v2 may have mutated guest
+                // disks, so terminate BOTH CH v2 and CH v1 rather than ever
+                // resurrecting stale CH v1.
+                let _ = v2_startup.terminate_admitted().await;
+                let _ = fs::remove_file(&v2_api_sock);
+                let _ = fs::remove_file(&upgrade_rx_sock);
+                let _ = fs::remove_file(&vsock_backup);
+                let _ = self.api.shutdown_vmm().await;
+                reap_vmm_process(&mut self.child, &self.process).await;
+                return Err(VmmUpgradeError::CommitFailed {
+                    detail,
+                    rolled_back: false,
+                });
+            }
         };
 
         // Commit point: CH v2 is running with active guest RAM, disks, and
@@ -490,54 +620,68 @@ impl RunningVm {
         let _ = fs::remove_file(&upgrade_rx_sock);
 
         let old_pid = self.process.identity().pid;
-        let (v2_child, v2_process) = v2_startup.disarm();
+        let (mut v2_child, v2_process) = v2_startup.disarm();
         let new_pid = v2_process.identity().pid;
 
         // Shut down CH v1 VMM process (never `vm.shutdown`, which would send
         // ACPI poweroff to the guest).
         let _ = self.api.shutdown_vmm().await;
-        reap_old_v1_vmm(&mut self.child, &self.process).await;
+        reap_vmm_process(&mut self.child, &self.process).await;
 
-        // Atomically replace `api.sock` with CH v2's bound listening socket so
-        // external control callers (`VmmHandle.api_socket`) keep talking to
-        // `paths.api_socket` without path drift.
-        if let Err(err) = fs::rename(&v2_api_sock, &self.paths.api_socket) {
-            return Err(VmmUpgradeError::CommitFailed {
-                detail: format!(
+        // Atomically replace `api.sock` with CH v2's bound listening socket and
+        // secure both sockets. On any failure before CH v2 is installed in
+        // `self`, kill & reap CH v2 and replace `self.child`/`self.process`
+        // with the reaped handle so live CH v2 never leaks and `RunningVm`
+        // never keeps pointing at dead CH v1.
+        let commit_sockets_result: Result<
+            (
+                ChApiClient,
+                crate::host::path::SocketIdentity,
+                crate::host::path::SocketIdentity,
+            ),
+            String,
+        > = async {
+            fs::rename(&v2_api_sock, &self.paths.api_socket).map_err(|err| {
+                format!(
                     "rename CH v2 API socket {} -> {} failed: {err}",
                     v2_api_sock.display(),
                     self.paths.api_socket.display()
-                ),
-                rolled_back: false,
-            });
+                )
+            })?;
+            let committed_api_identity = set_socket_private(&self.paths.api_socket)
+                .map_err(|err| format!("secure committed CH v2 API socket: {err}"))?;
+            let committed_api = ChApiClient::new(&self.paths.api_socket)
+                .map_err(|err| format!("open committed CH v2 API client: {err}"))?
+                .with_expected_peer(v2_process.identity().clone());
+            committed_api
+                .ping()
+                .await
+                .map_err(|err| format!("committed CH v2 vmm.ping failed: {err}"))?;
+            let committed_vsock_identity = set_socket_private(&self.paths.vsock_socket)
+                .map_err(|err| format!("secure committed CH v2 vsock socket: {err}"))?;
+            Ok((
+                committed_api,
+                committed_api_identity,
+                committed_vsock_identity,
+            ))
         }
-        let committed_api_identity = set_socket_private(&self.paths.api_socket).map_err(|err| {
-            VmmUpgradeError::CommitFailed {
-                detail: format!("secure committed CH v2 API socket: {err}"),
-                rolled_back: false,
-            }
-        })?;
-        let committed_api = ChApiClient::new(&self.paths.api_socket)
-            .map_err(|err| VmmUpgradeError::CommitFailed {
-                detail: format!("open committed CH v2 API client: {err}"),
-                rolled_back: false,
-            })?
-            .with_expected_peer(v2_process.identity().clone());
-        committed_api
-            .ping()
-            .await
-            .map_err(|err| VmmUpgradeError::CommitFailed {
-                detail: format!("committed CH v2 vmm.ping failed: {err}"),
-                rolled_back: false,
-            })?;
+        .await;
 
-        let committed_vsock_identity =
-            set_socket_private(&self.paths.vsock_socket).map_err(|err| {
-                VmmUpgradeError::CommitFailed {
-                    detail: format!("secure committed CH v2 vsock socket: {err}"),
-                    rolled_back: false,
+        let (committed_api, committed_api_identity, committed_vsock_identity) =
+            match commit_sockets_result {
+                Ok(committed) => committed,
+                Err(detail) => {
+                    let _ = v2_api.shutdown_vmm().await;
+                    reap_vmm_process(&mut v2_child, &v2_process).await;
+                    let _ = fs::remove_file(&v2_api_sock);
+                    self.child = v2_child;
+                    self.process = v2_process;
+                    return Err(VmmUpgradeError::CommitFailed {
+                        detail,
+                        rolled_back: false,
+                    });
                 }
-            })?;
+            };
 
         self.child = v2_child;
         self.process = v2_process;
@@ -611,12 +755,14 @@ impl RunningVm {
         command: &CommandSpec,
         v2_api_sock: &Path,
         timeout: Duration,
+        program_fd: BorrowedFd<'_>,
     ) -> Result<(StartupOwnership, ChApiClient), String> {
-        let vmm = spawn_cloud_hypervisor(
+        let vmm = spawn_cloud_hypervisor_with_fd(
             command,
             &self.paths.vm_dir,
             self.isolate_vmm_netns,
             self.vmm_netns_launcher.as_deref(),
+            Some(program_fd),
         )
         .map_err(|err| format!("spawn CH v2 failed: {err}"))?;
         let mut startup = StartupOwnership::new(vmm);
@@ -910,34 +1056,69 @@ async fn run_migration_transfer(
     }
 }
 
+enum V2ActivationOutcome {
+    Activated(super::HybridVsockTarget),
+    FailedBeforeResume(String),
+    FailedAfterResume(String),
+}
+
 async fn finalize_v2_activation(
     v2_api: &ChApiClient,
     paths: &super::VmPaths,
     v2_process: &LiveProcess,
     daemon_vsock_port: u32,
     timeout: Duration,
-) -> Result<super::HybridVsockTarget, String> {
-    let info = v2_api
-        .info()
-        .await
-        .map_err(|err| format!("CH v2 vm.info after receive-migration failed: {err}"))?;
-    if info.state.as_deref() == Some("Paused") {
-        v2_api
-            .resume()
-            .await
-            .map_err(|err| format!("CH v2 vm.resume after receive-migration failed: {err}"))?;
+) -> V2ActivationOutcome {
+    let info = match v2_api.info().await {
+        Ok(info) => info,
+        Err(err) => {
+            return V2ActivationOutcome::FailedBeforeResume(format!(
+                "CH v2 vm.info after receive-migration failed: {err}"
+            ));
+        }
+    };
+    let vsock_timeout = timeout.min(START_TIMEOUT);
+    match info.state.as_deref() {
+        Some("Paused") => {
+            // Verify fresh `vsock.sock` while CH v2 is still Paused so any
+            // socket readiness failure rolls back cleanly before CH v2 can
+            // execute guest instructions or mutate guest disks.
+            let hybrid =
+                match wait_for_vsock_socket(paths, v2_process, daemon_vsock_port, vsock_timeout)
+                    .await
+                {
+                    Ok(hybrid) => hybrid,
+                    Err(err) => {
+                        return V2ActivationOutcome::FailedBeforeResume(format!(
+                            "CH v2 fresh vsock.sock readiness before resume failed: {err}"
+                        ));
+                    }
+                };
+            // Point of no return: once `vm.resume` is issued, CH v2 may have
+            // resumed guest execution and mutated disks; never resurrect CH v1.
+            if let Err(err) = v2_api.resume().await {
+                return V2ActivationOutcome::FailedAfterResume(format!(
+                    "CH v2 vm.resume after receive-migration failed: {err}"
+                ));
+            }
+            V2ActivationOutcome::Activated(hybrid)
+        }
+        Some("Running") => {
+            // CH v2 is already running (point of no return already crossed).
+            match wait_for_vsock_socket(paths, v2_process, daemon_vsock_port, vsock_timeout).await {
+                Ok(hybrid) => V2ActivationOutcome::Activated(hybrid),
+                Err(err) => V2ActivationOutcome::FailedAfterResume(format!(
+                    "CH v2 fresh vsock.sock readiness after running failed: {err}"
+                )),
+            }
+        }
+        other => V2ActivationOutcome::FailedBeforeResume(format!(
+            "CH v2 entered unexpected state after receive-migration: {other:?}"
+        )),
     }
-    wait_for_vsock_socket(
-        paths,
-        v2_process,
-        daemon_vsock_port,
-        timeout.min(START_TIMEOUT),
-    )
-    .await
-    .map_err(|err| format!("CH v2 fresh vsock.sock readiness failed: {err}"))
 }
 
-async fn reap_old_v1_vmm(child: &mut super::VmmChild, process: &LiveProcess) {
+async fn reap_vmm_process(child: &mut super::VmmChild, process: &LiveProcess) {
     if tokio::time::timeout(V1_SHUTDOWN_WAIT_TIMEOUT, child.wait())
         .await
         .is_ok()
@@ -1186,55 +1367,76 @@ mod tests {
     }
 
     #[test]
-    fn validate_target_vmm_binary_rejects_symlinks() {
+    fn validate_target_vmm_binary_enforces_root_confinement_no_symlinks_and_sha256() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let dir = tempfile::tempdir().unwrap();
-        let real_bin = dir.path().join("cloud-hypervisor");
-        fs::write(&real_bin, b"fake-ch-binary").unwrap();
-        fs::set_permissions(&real_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let allowed_root = dir.path().join("runtime-cache");
+        let bundle_dir = allowed_root.join("a".repeat(64));
+        fs::create_dir_all(&bundle_dir).unwrap();
+        fs::set_permissions(&allowed_root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bundle_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
-        let link_bin = dir.path().join("cloud-hypervisor-link");
-        std::os::unix::fs::symlink(&real_bin, &link_bin).unwrap();
-
-        let (validated, sha) =
-            validate_target_vmm_binary(&real_bin, None).expect("regular executable must pass");
-        assert_eq!(validated, real_bin);
-        assert_eq!(sha.len(), 64);
-
-        let err = validate_target_vmm_binary(&link_bin, None)
-            .expect_err("symlink target VMM binary must be rejected");
-        assert!(
-            matches!(err, VmmUpgradeError::InvalidBinary(_)),
-            "expected InvalidBinary for symlink, got: {err:?}"
-        );
-    }
-
-    #[test]
-    fn validate_target_vmm_binary_verifies_sha256_and_rejects_mismatch() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("cloud-hypervisor");
+        let real_bin = bundle_dir.join("cloud-hypervisor");
         let payload = b"cloud-hypervisor-v2-bytes";
-        fs::write(&bin, payload).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-
+        fs::write(&real_bin, payload).unwrap();
+        fs::set_permissions(&real_bin, fs::Permissions::from_mode(0o500)).unwrap();
         let expected_sha = format!("{:x}", Sha256::digest(payload));
-        let (_, verified) = validate_target_vmm_binary(&bin, Some(&expected_sha))
-            .expect("matching SHA-256 must pass");
-        assert_eq!(verified, expected_sha);
 
-        let wrong_sha = "0".repeat(64);
-        assert_ne!(wrong_sha, expected_sha);
-        let mismatch = validate_target_vmm_binary(&bin, Some(&wrong_sha))
-            .expect_err("mismatched SHA-256 must fail closed");
-        assert!(
-            matches!(mismatch, VmmUpgradeError::InvalidBinary(_)),
-            "expected InvalidBinary on SHA-256 mismatch, got: {mismatch:?}"
-        );
+        let roots = vec![allowed_root.clone()];
+        let (validated, _fd, sha) = validate_target_vmm_binary(&real_bin, &expected_sha, &roots)
+            .expect("confined regular executable with matching SHA-256 must pass");
+        assert_eq!(validated, real_bin);
+        assert_eq!(sha, expected_sha);
 
-        let malformed = validate_target_vmm_binary(&bin, Some("not-a-sha256"))
-            .expect_err("malformed SHA-256 must fail closed");
-        assert!(
-            matches!(malformed, VmmUpgradeError::InvalidBinary(_)),
-            "expected InvalidBinary on malformed SHA-256, got: {malformed:?}"
-        );
+        // Leaf symlink must be rejected.
+        let link_bin = bundle_dir.join("cloud-hypervisor-link");
+        std::os::unix::fs::symlink(&real_bin, &link_bin).unwrap();
+        assert!(matches!(
+            validate_target_vmm_binary(&link_bin, &expected_sha, &roots),
+            Err(VmmUpgradeError::InvalidBinary(_))
+        ));
+
+        // Parent directory symlink inside allowed root must be rejected.
+        let outside_dir = dir.path().join("outside");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::set_permissions(&outside_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let outside_bin = outside_dir.join("cloud-hypervisor");
+        fs::write(&outside_bin, payload).unwrap();
+        fs::set_permissions(&outside_bin, fs::Permissions::from_mode(0o500)).unwrap();
+        let symlinked_bundle = allowed_root.join("b".repeat(64));
+        std::os::unix::fs::symlink(&outside_dir, &symlinked_bundle).unwrap();
+        assert!(matches!(
+            validate_target_vmm_binary(
+                &symlinked_bundle.join("cloud-hypervisor"),
+                &expected_sha,
+                &roots
+            ),
+            Err(VmmUpgradeError::InvalidBinary(_))
+        ));
+
+        // Binary outside allowed roots must be rejected.
+        assert!(matches!(
+            validate_target_vmm_binary(&outside_bin, &expected_sha, &roots),
+            Err(VmmUpgradeError::InvalidBinary(_))
+        ));
+
+        // Empty allowed_roots, empty/malformed/mismatched SHA-256 must fail closed.
+        assert!(matches!(
+            validate_target_vmm_binary(&real_bin, &expected_sha, &[]),
+            Err(VmmUpgradeError::InvalidBinary(_))
+        ));
+        assert!(matches!(
+            validate_target_vmm_binary(&real_bin, "", &roots),
+            Err(VmmUpgradeError::InvalidBinary(_))
+        ));
+        assert!(matches!(
+            validate_target_vmm_binary(&real_bin, &"0".repeat(64), &roots),
+            Err(VmmUpgradeError::InvalidBinary(_))
+        ));
+        assert!(matches!(
+            validate_target_vmm_binary(&real_bin, "not-a-sha256", &roots),
+            Err(VmmUpgradeError::InvalidBinary(_))
+        ));
     }
 }

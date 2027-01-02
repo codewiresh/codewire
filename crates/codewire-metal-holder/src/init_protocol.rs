@@ -47,6 +47,27 @@ pub struct HolderStateSnapshot {
     pub next_vm_seq: u64,
     #[serde(default)]
     pub vms: Vec<PersistedVmRecord>,
+    /// Active in-place VMM upgrade cgroup-headroom leases preserved across
+    /// unplanned PID 2 crashes so a restarted holder restores baseline cgroup
+    /// limits on Commit, Rollback, or lease expiration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vmm_upgrades: Vec<PersistedVmmUpgradeLease>,
+}
+
+/// Serializable metadata for one active in-place VMM upgrade cgroup-headroom
+/// lease held by `cw-metal-holder`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedVmmUpgradeLease {
+    pub vm_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_memory_max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_memory_high_bytes: Option<u64>,
+    /// Remaining lease duration (ms) at snapshot time, bounded to
+    /// `MAX_VMM_UPGRADE_LEASE_MS`.
+    pub remaining_ms: u64,
 }
 
 /// Serializable metadata for one live held VM, excluding OS-owned handles

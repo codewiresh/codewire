@@ -359,6 +359,18 @@ pub(crate) enum HostedSupervisorReply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vmm_sha256: Option<String>,
     },
+    /// CH v2 committed and replaced CH v1 as the live VMM process, but a
+    /// post-commit step (such as state-file write or network-worker reattach)
+    /// failed. Carries the live CH v2 identity so `cw-metal-worker` updates
+    /// `ManagedVm` and `ControlManifest` before surfacing the error.
+    VmmUpgradePartialCommit {
+        new_pid: u32,
+        api_socket: PathBuf,
+        vsock_socket: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vmm_sha256: Option<String>,
+        message: String,
+    },
     Error {
         message: String,
     },
@@ -735,15 +747,31 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                                     target_vmm_sha256,
                                     timeout_ms,
                                 } => {
+                                    let Some(expected_sha256) = target_vmm_sha256
+                                        .filter(|s| !s.is_empty())
+                                    else {
+                                        let _ = write_supervisor_reply(
+                                            &HostedSupervisorReply::Error {
+                                                message:
+                                                    "target_vmm_sha256 is required for in-place VMM upgrade"
+                                                        .to_owned(),
+                                            },
+                                        );
+                                        live_line.clear();
+                                        continue;
+                                    };
                                     let transfer_timeout = Duration::from_millis(timeout_ms.clamp(
                                         crate::types::MIN_VMM_UPGRADE_TIMEOUT_MS,
                                         crate::types::MAX_VMM_UPGRADE_TIMEOUT_MS,
                                     ));
+                                    let pre_pid = vm.pid();
                                     let options = codewire_local_vmm::runner::VmmUpgradeOptions {
                                         new_vmm_binary: target_vmm_binary,
-                                        new_vmm_sha256: target_vmm_sha256,
+                                        new_vmm_sha256: expected_sha256.clone(),
+                                        allowed_roots: vm.allowed_vmm_upgrade_roots(),
                                         transfer_timeout,
-                                        network_reattach_timeout: Duration::from_secs(15),
+                                        network_reattach_timeout:
+                                            crate::hosted_guest_sleep::VMM_UPGRADE_NETWORK_REATTACH_TIMEOUT,
                                     };
                                     match vm.upgrade_vmm_in_place(options).await {
                                         Ok(report) => {
@@ -765,11 +793,25 @@ pub async fn run_hosted_supervisor_from_stdin() -> anyhow::Result<()> {
                                             trim_supervisor_heap();
                                         }
                                         Err(err) => {
-                                            let _ = write_supervisor_reply(
-                                                &HostedSupervisorReply::Error {
-                                                    message: err.to_string(),
-                                                },
-                                            );
+                                            if vm.pid() != pre_pid {
+                                                let _ = write_supervisor_reply(
+                                                    &HostedSupervisorReply::VmmUpgradePartialCommit {
+                                                        new_pid: vm.pid(),
+                                                        api_socket: vm.api_socket().to_path_buf(),
+                                                        vsock_socket: vm
+                                                            .vsock_socket()
+                                                            .to_path_buf(),
+                                                        vmm_sha256: Some(expected_sha256),
+                                                        message: err.to_string(),
+                                                    },
+                                                );
+                                            } else {
+                                                let _ = write_supervisor_reply(
+                                                    &HostedSupervisorReply::Error {
+                                                        message: err.to_string(),
+                                                    },
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -2221,6 +2263,15 @@ struct AdoptedHostedVm {
     vsock_root: PathBuf,
     vsock_socket: PathBuf,
     owner_uid: u32,
+    live: Option<Arc<SupervisorLiveBridge>>,
+}
+
+impl Drop for AdoptedHostedVm {
+    fn drop(&mut self) {
+        if let Some(live) = self.live.take() {
+            live.abort_reader();
+        }
+    }
 }
 
 fn verify_supervisor_socket_path(
@@ -8738,17 +8789,41 @@ impl VmmBackend for HostedGuestVmmBackend {
         let live = {
             let guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
             guard.get(vm_id).map(|active| Arc::clone(&active.live))
-        };
+        }
+        .or_else(|| {
+            let guard = self
+                .adopted_vms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard
+                .get(vm_id)
+                .and_then(|adopted| adopted.live.as_ref().map(Arc::clone))
+        });
         let live = live.ok_or_else(|| {
             WorkerError::InvalidRequest(format!(
                 "VM {vm_id} does not have an active supervisor control bridge for in-place VMM upgrade"
             ))
         })?;
         let outcome = live.upgrade_vmm(spec).await?;
-        let mut guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(active) = guard.get_mut(vm_id) {
-            active.vmm_pid = outcome.new_pid;
-            active.vsock_socket = outcome.vsock_socket.clone();
+        let updated_active = {
+            let mut guard = self.vms.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(active) = guard.get_mut(vm_id) {
+                active.vmm_pid = outcome.new_pid;
+                active.vsock_socket = outcome.vsock_socket.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if !updated_active {
+            let mut guard = self
+                .adopted_vms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(adopted) = guard.get_mut(vm_id) {
+                adopted.vmm_pid = outcome.new_pid;
+                adopted.vsock_socket = outcome.vsock_socket.clone();
+            }
         }
         Ok(outcome)
     }
@@ -8760,6 +8835,26 @@ impl VmmBackend for HostedGuestVmmBackend {
             .join("artifacts")
             .join("cloud-hypervisor");
         candidate.exists().then_some(candidate)
+    }
+
+    fn allowed_vmm_upgrade_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        let mut push_unique = |path: PathBuf| {
+            if path.is_absolute() && !roots.contains(&path) {
+                roots.push(path);
+            }
+        };
+        push_unique(self.config.runtime_root.clone());
+        if let Some(parent) = self.config.runtime_root.parent()
+            && parent.file_name().and_then(|n| n.to_str())
+                == Some(crate::runtime_cache::RUNTIME_CACHE_DIR_NAME)
+        {
+            push_unique(parent.to_path_buf());
+        }
+        if let Some(cache_state) = self.runtime_cache_state.as_ref() {
+            push_unique(cache_state.cache().cache_root().to_path_buf());
+        }
+        roots
     }
 
     async fn resume(&self, _vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError> {
@@ -9366,6 +9461,30 @@ impl VmmBackend for HostedGuestVmmBackend {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        let live = match (adopted.supervisor_stdin, adopted.supervisor_stdout) {
+            (Some(stdin_fd), Some(stdout_fd)) if tokio::runtime::Handle::try_current().is_ok() => {
+                match SupervisorLiveBridge::spawn_from_reattached_fds(
+                    vm_id.to_owned(),
+                    stdin_fd,
+                    stdout_fd,
+                    Arc::clone(&self.runtime_logs),
+                ) {
+                    Ok(bridge) => Some(bridge),
+                    Err(err) => {
+                        tracing::warn!(
+                            vm_id,
+                            error = %err,
+                            "failed rebuilding SupervisorLiveBridge for adopted VM"
+                        );
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let live = None;
         self.adopted_vms
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -9377,6 +9496,7 @@ impl VmmBackend for HostedGuestVmmBackend {
                     vsock_root,
                     vsock_socket: adopted.vsock_socket,
                     owner_uid: adopted.owner_uid,
+                    live,
                 },
             );
     }
@@ -14169,4 +14289,4 @@ async fn probe_hosted_guest_capabilities(
 
 #[cfg(test)]
 #[path = "hosted_guest_counters_tests.rs"]
-mod counters_tests;
+pub(crate) mod counters_tests;

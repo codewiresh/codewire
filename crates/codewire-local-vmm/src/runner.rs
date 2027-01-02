@@ -4294,6 +4294,17 @@ fn cloud_hypervisor_process(
     working_directory: &Path,
     isolate_netns: bool,
 ) -> Result<tokio::process::Command, RunnerError> {
+    cloud_hypervisor_process_with_fd(command, working_directory, isolate_netns, None)
+}
+
+#[cfg(target_os = "linux")]
+fn cloud_hypervisor_process_with_fd(
+    command: &CommandSpec,
+    working_directory: &Path,
+    isolate_netns: bool,
+    program_fd: Option<std::os::fd::BorrowedFd<'_>>,
+) -> Result<tokio::process::Command, RunnerError> {
+    use std::os::fd::AsRawFd as _;
     // Re-admit the cwd itself immediately before constructing the child. CH
     // must never inherit the supervisor's repository or arbitrary launch cwd,
     // which would also risk broadening its native Landlock file set.
@@ -4306,7 +4317,13 @@ fn cloud_hypervisor_process(
     // SAFETY: getpid has no preconditions and cannot fail on Linux.
     let expected_parent_pid = unsafe { libc::getpid() };
     let netns_isolation = isolate_netns.then(vmm_netns::PreparedVmmNetnsIsolation::prepare);
-    let mut process = tokio::process::Command::new(command.program());
+    let mut process = if let Some(fd) = program_fd {
+        let mut cmd = tokio::process::Command::new(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+        cmd.arg0(command.program());
+        cmd
+    } else {
+        tokio::process::Command::new(command.program())
+    };
     process
         .args(command.arguments())
         .env_clear()
@@ -4351,10 +4368,21 @@ fn spawn_cloud_hypervisor(
     isolate_netns: bool,
     launcher: Option<&VmmNetnsLauncherClient>,
 ) -> Result<VmmChild, RunnerError> {
+    spawn_cloud_hypervisor_with_fd(command, working_directory, isolate_netns, launcher, None)
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_cloud_hypervisor_with_fd(
+    command: &CommandSpec,
+    working_directory: &Path,
+    isolate_netns: bool,
+    launcher: Option<&VmmNetnsLauncherClient>,
+    program_fd: Option<std::os::fd::BorrowedFd<'_>>,
+) -> Result<VmmChild, RunnerError> {
     if isolate_netns && let Some(launcher) = launcher {
-        return launcher.spawn(command, working_directory, false);
+        return launcher.spawn_with_program_fd(command, working_directory, false, program_fd);
     }
-    cloud_hypervisor_process(command, working_directory, isolate_netns)?
+    cloud_hypervisor_process_with_fd(command, working_directory, isolate_netns, program_fd)?
         .spawn()
         .map(VmmChild::local)
         .map_err(RunnerError::Spawn)

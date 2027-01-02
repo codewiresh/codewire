@@ -96,6 +96,7 @@ fn restore_snapshot_rejects_unsupported_version() {
             image_disk_build_id: None,
             tearing_down: false,
         }],
+        vmm_upgrades: Vec::new(),
     };
     let err = server
         .restore_snapshot(bad_snap, HashMap::new())
@@ -338,6 +339,7 @@ fn restore_snapshot_resumes_tearing_down_vm_and_coalesces_teardown_retry_without
             image_disk_build_id: None,
             tearing_down: true,
         }],
+        vmm_upgrades: Vec::new(),
     };
 
     let listener = ip_linux::bind_holder_listener(&sock_path).expect("bind listener");
@@ -481,4 +483,276 @@ fn restore_snapshot_resumes_tearing_down_vm_and_coalesces_teardown_retry_without
         snapshots.last().is_some_and(|s| s.vms.is_empty()),
         "final synced init state snapshot must clear vm-mid-teardown after completion"
     );
+}
+
+#[test]
+fn hot_upgrade_rejected_while_vmm_upgrade_active_and_leases_persist_across_snapshot() {
+    use std::thread;
+    use std::time::Duration;
+
+    use ed25519_dalek::SigningKey;
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+
+    use crate::cgroup;
+    use crate::client::linux::HolderClient;
+    use crate::init_protocol::{
+        HolderStateSnapshot, HolderToInit, InitToHolder, PersistedVmRecord,
+        PersistedVmmUpgradeLease, STATE_SNAPSHOT_VERSION,
+        linux::{self as ip_linux, InheritedInitFds},
+    };
+    use crate::procfs::read_proc_start_ticks;
+    use crate::protocol::{
+        CgroupLimits, DEFAULT_CPU_PERIOD_US, ErrorCode, HotUpgradeRequest, ProcessSpec,
+        SpawnVmRequest, UpgradeVmmPhase, UpgradeVmmRequest, VmRole,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock_path = tmp.path().join("holder.sock");
+    let cgroup_root = tmp.path().join("cgroups");
+    fs::create_dir_all(&cgroup_root).expect("create cgroup_root");
+    fs::write(cgroup_root.join("memory.current"), "0\n").unwrap();
+    fs::write(
+        cgroup_root.join("memory.max"),
+        format!("{}\n", 16_u64 * 1024 * 1024 * 1024),
+    )
+    .unwrap();
+    fs::write(
+        cgroup_root.join("memory.pressure"),
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    )
+    .unwrap();
+
+    let signing_key = SigningKey::from_bytes(&[0x55_u8; 32]);
+    let pubkey_path = tmp.path().join("release.pub");
+    fs::write(&pubkey_path, signing_key.verifying_key().to_bytes()).expect("write pubkey");
+
+    let listener = ip_linux::bind_holder_listener(&sock_path).expect("bind listener");
+    let state_fd = ip_linux::create_state_memfd().expect("empty state memfd");
+    let (init_ctrl, holder_ctrl) = socketpair(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .expect("socketpair");
+
+    let init_thread = thread::spawn(move || {
+        ip_linux::send_to_holder(init_ctrl.as_fd(), &InitToHolder::RestoreComplete, &[])
+            .expect("send RestoreComplete");
+        let mut snapshots = Vec::new();
+        while let Ok(Some((msg, fds))) = ip_linux::recv_from_holder(init_ctrl.as_fd()) {
+            if let HolderToInit::UpdateStateSnapshot = msg
+                && fds.len() == 1
+                && let Ok(Some(snap)) = ip_linux::validate_sealed_state_snapshot(fds[0].as_fd())
+            {
+                snapshots.push(snap);
+            }
+        }
+        snapshots
+    });
+
+    let mut server = HolderServer::bind_inherited(
+        HolderConfig {
+            socket_path: sock_path.clone(),
+            cgroup_root: Some(cgroup_root.clone()),
+            peer_auth: PeerAuthPolicy {
+                required_uid: None,
+                required_selinux_context: None,
+            },
+        },
+        InheritedInitFds {
+            listener_fd: OwnedFd::from(listener),
+            state_fd,
+            control_fd: holder_ctrl,
+            init_pid: 1,
+            binary_sha256: "a".repeat(64),
+        },
+        Some(&pubkey_path),
+        None,
+    )
+    .expect("bind_inherited");
+    let shutdown = server.shutdown_handle().expect("shutdown handle");
+    let server_thread = thread::spawn(move || {
+        let _ = server.run();
+    });
+
+    let mut client = HolderClient::connect(&sock_path).expect("connect");
+    let base_max: u64 = 1024 * 1024 * 1024;
+    let spawned = client
+        .spawn_vm(SpawnVmRequest {
+            vm_id: "vm-vmm-upg-busy".to_owned(),
+            role: VmRole::Workload,
+            supervisor: ProcessSpec {
+                program: PathBuf::from("/bin/sleep"),
+                args: vec!["30".to_owned()],
+                env: Vec::new(),
+                working_dir: tmp.path().to_path_buf(),
+                uid: None,
+                gid: None,
+            },
+            launcher: None,
+            cgroup_limits: Some(CgroupLimits {
+                cpu_quota_us: 200_000,
+                cpu_period_us: DEFAULT_CPU_PERIOD_US,
+                memory_max_bytes: base_max,
+                memory_high_bytes: None,
+                pids_max: 256,
+                io_weight: None,
+            }),
+            direct_udp_port: None,
+            vsock_api_socket_path: None,
+            capture_stdio: false,
+            pipe_stdin: false,
+            launcher_fd_env_var: None,
+            launcher_isolate_netns: false,
+            runtime_artifact_sha256: Some("1".repeat(64)),
+            image_disk_build_id: None,
+        })
+        .expect("spawn vm");
+    let cg_dir = spawned.cgroup_path.expect("cgroup_path");
+
+    // 1. Begin VMM upgrade lease -> HotUpgrade MUST be rejected with UpgradeBusy.
+    client
+        .upgrade_vmm(UpgradeVmmRequest {
+            vm_id: "vm-vmm-upg-busy".to_owned(),
+            action: UpgradeVmmPhase::Begin {
+                extra_memory_bytes: base_max,
+                timeout_ms: 30_000,
+                target_runtime_artifact_sha256: None,
+            },
+        })
+        .expect("begin upgrade lease");
+
+    let hot_err = client
+        .hot_upgrade(HotUpgradeRequest {
+            candidate_path: tmp.path().join("nonexistent-candidate"),
+            binary_sha256: "b".repeat(64),
+            signature_hex: Some("0".repeat(128)),
+        })
+        .expect_err("HotUpgrade must reject while VMM upgrade lease is active");
+    assert!(
+        matches!(
+            hot_err,
+            HolderError::Remote {
+                code: ErrorCode::UpgradeBusy,
+                ..
+            }
+        ),
+        "expected UpgradeBusy during active VMM upgrade, got: {hot_err:?}"
+    );
+
+    // 2. Roll back lease and tear down VM cleanly.
+    client
+        .upgrade_vmm(UpgradeVmmRequest {
+            vm_id: "vm-vmm-upg-busy".to_owned(),
+            action: UpgradeVmmPhase::Rollback,
+        })
+        .expect("rollback lease");
+    let _ = client.teardown_vm("vm-vmm-upg-busy", Some(0));
+    drop(client);
+    shutdown.trigger().unwrap();
+    server_thread.join().unwrap();
+
+    let snapshots = init_thread.join().expect("join init");
+    assert!(
+        snapshots.iter().any(|s| {
+            s.vmm_upgrades.iter().any(|l| {
+                l.vm_id == "vm-vmm-upg-busy"
+                    && l.baseline_memory_max_bytes == Some(base_max)
+                    && l.remaining_ms > 0
+            })
+        }),
+        "HolderStateSnapshot must persist active vmm_upgrades leases: {snapshots:?}"
+    );
+
+    // 3. Restoring a snapshot with an active lease for a live VM restores the
+    //    lease AND restoring a lease for a dead VM immediately restores its
+    //    baseline cgroup memory limits.
+    let mut live_proc = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn live proc");
+    let live_pid = live_proc.id();
+    let live_ticks = read_proc_start_ticks(live_pid).expect("live ticks");
+
+    let live_cg = tmp.path().join("cg-live");
+    let dead_cg = tmp.path().join("cg-dead");
+    fs::create_dir_all(&live_cg).unwrap();
+    fs::create_dir_all(&dead_cg).unwrap();
+    fs::write(live_cg.join("memory.max"), format!("{}\n", base_max * 2)).unwrap();
+    fs::write(dead_cg.join("memory.max"), format!("{}\n", base_max * 2)).unwrap();
+    let _ = cg_dir;
+
+    let restore_sock = tmp.path().join("restore.sock");
+    let mut restored_server = HolderServer::bind(HolderConfig {
+        socket_path: restore_sock,
+        cgroup_root: None,
+        peer_auth: PeerAuthPolicy {
+            required_uid: None,
+            required_selinux_context: None,
+        },
+    })
+    .expect("bind restore server");
+    restored_server
+        .restore_snapshot(
+            HolderStateSnapshot {
+                version: STATE_SNAPSHOT_VERSION,
+                next_vm_seq: 10,
+                vms: vec![PersistedVmRecord {
+                    vm_id: "vm-live-lease".to_owned(),
+                    holder_vm_token: "tok-live".to_owned(),
+                    role: VmRole::Workload,
+                    uid: None,
+                    gid: None,
+                    supervisor_pid: live_pid,
+                    supervisor_start_ticks: live_ticks,
+                    launcher_pid: None,
+                    launcher_start_ticks: None,
+                    cgroup_path: Some(live_cg.clone()),
+                    direct_udp_port: None,
+                    vsock_api_socket_path: None,
+                    runtime_artifact_sha256: None,
+                    image_disk_build_id: None,
+                    tearing_down: false,
+                }],
+                vmm_upgrades: vec![
+                    PersistedVmmUpgradeLease {
+                        vm_id: "vm-live-lease".to_owned(),
+                        cgroup_path: Some(live_cg.clone()),
+                        baseline_memory_max_bytes: Some(base_max),
+                        baseline_memory_high_bytes: None,
+                        remaining_ms: 10_000,
+                    },
+                    PersistedVmmUpgradeLease {
+                        vm_id: "vm-dead-lease".to_owned(),
+                        cgroup_path: Some(dead_cg.clone()),
+                        baseline_memory_max_bytes: Some(base_max),
+                        baseline_memory_high_bytes: None,
+                        remaining_ms: 10_000,
+                    },
+                ],
+            },
+            HashMap::new(),
+        )
+        .expect("restore_snapshot with vmm_upgrades");
+
+    assert_eq!(restored_server.vmm_upgrades.active_count(), 1);
+    assert_eq!(
+        cgroup::read_vm_memory_limits(&dead_cg).0,
+        Some(base_max),
+        "dead VM's persisted lease must restore baseline cgroup memory immediately"
+    );
+    restored_server
+        .vmm_upgrades
+        .rollback("vm-live-lease")
+        .expect("rollback restored live lease");
+    assert_eq!(
+        cgroup::read_vm_memory_limits(&live_cg).0,
+        Some(base_max),
+        "live VM's restored lease must restore baseline cgroup memory on rollback"
+    );
+
+    let _ = live_proc.kill();
+    let _ = live_proc.wait();
+    let _ = Duration::from_millis(1);
 }

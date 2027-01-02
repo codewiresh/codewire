@@ -320,6 +320,12 @@ impl MetalVmManager {
                     action: "transfer_migration",
                 });
             }
+            if self.is_upgrading_vmm(vm_id) {
+                return Err(WorkerError::InvalidStateTransition {
+                    from: "upgrading_vmm",
+                    action: "transfer_migration",
+                });
+            }
             let handle = vm.vmm.clone().ok_or_else(|| {
                 WorkerError::Migration(format!("VM {vm_id} has no running VMM handle"))
             })?;
@@ -637,6 +643,12 @@ impl MetalVmManager {
                     ) {
                         return Err(WorkerError::InvalidStateTransition {
                             from: vm.record.phase.as_str(),
+                            action: "quiesce_and_fence",
+                        });
+                    }
+                    if self.is_upgrading_vmm(vm_id) {
+                        return Err(WorkerError::InvalidStateTransition {
+                            from: "upgrading_vmm",
                             action: "quiesce_and_fence",
                         });
                     }

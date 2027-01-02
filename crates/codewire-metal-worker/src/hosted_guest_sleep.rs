@@ -95,9 +95,16 @@ const UPDATE_RESOURCES_TIMEOUT: Duration = Duration::from_secs(2);
 /// Bounded timeout waiting for guest online `/state` ext4 expansion after
 /// host-side `vm.resize-disk` (#9109).
 const RESIZE_STATE_FILESYSTEM_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded timeout inside the supervisor for respawning and reattaching
+/// `__native-network-worker` onto CH v2's `vsock.sock:7775` after cutover.
+pub(crate) const VMM_UPGRADE_NETWORK_REATTACH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Extra slack added to an in-place `UpgradeVmm` timeout for local supervisor
-/// pipe round-trip + rollback completion.
-const UPGRADE_VMM_REPLY_SLACK: Duration = Duration::from_secs(10);
+/// pipe round-trip + `VMM_UPGRADE_NETWORK_REATTACH_TIMEOUT` + rollback
+/// completion. Must strictly exceed `VMM_UPGRADE_NETWORK_REATTACH_TIMEOUT`.
+pub(crate) const UPGRADE_VMM_REPLY_SLACK: Duration = Duration::from_secs(25);
+
+const _: () =
+    assert!(UPGRADE_VMM_REPLY_SLACK.as_millis() > VMM_UPGRADE_NETWORK_REATTACH_TIMEOUT.as_millis());
 
 /// Bounded timeout for sending a fire-and-forget `Destroy` command over stdin.
 const DESTROY_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -416,9 +423,45 @@ pub(crate) struct SupervisorLiveBridge {
     hibernate_armed: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     reader_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    reader_abort: tokio::task::AbortHandle,
 }
 
 impl SupervisorLiveBridge {
+    /// Rebuild a live supervisor control bridge from re-attached holder
+    /// `SCM_RIGHTS` `stdin` and `stdout` pipe descriptors after worker restart.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spawn_from_reattached_fds(
+        vm_id: String,
+        stdin_fd: std::os::fd::OwnedFd,
+        stdout_fd: std::os::fd::OwnedFd,
+        runtime_logs: Arc<RuntimeLogStore>,
+    ) -> Result<Arc<Self>, WorkerError> {
+        let std_stdin = std::process::ChildStdin::from(stdin_fd);
+        let std_stdout = std::process::ChildStdout::from(stdout_fd);
+        let stdin = ChildStdin::from_std(std_stdin).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "convert reattached supervisor stdin pipe for {vm_id}: {err}"
+            ))
+        })?;
+        let stdout = ChildStdout::from_std(std_stdout).map_err(|err| {
+            WorkerError::Vmm(format!(
+                "convert reattached supervisor stdout pipe for {vm_id}: {err}"
+            ))
+        })?;
+        Ok(Self::spawn(
+            vm_id,
+            stdin,
+            BufReader::new(stdout),
+            runtime_logs,
+        ))
+    }
+
+    /// Abort the background stdout reader task immediately (used when an
+    /// adopted VM is unregistered or torn down).
+    pub(crate) fn abort_reader(&self) {
+        self.reader_abort.abort();
+    }
+
     pub(crate) fn spawn(
         vm_id: String,
         stdin: ChildStdin,
@@ -548,6 +591,38 @@ impl SupervisorLiveBridge {
                                         total_ms,
                                         network_worker_respawned,
                                         vmm_sha256,
+                                        post_commit_error: None,
+                                    }));
+                                }
+                            }
+                            Ok(
+                                super::hosted_guest::HostedSupervisorReply::VmmUpgradePartialCommit {
+                                    new_pid,
+                                    api_socket,
+                                    vsock_socket,
+                                    vmm_sha256,
+                                    message,
+                                },
+                            ) => {
+                                let _ =
+                                    pop_pending_reply(&pending_bg, Some(LiveReplyKind::UpgradeVmm));
+                                if let Some(tx) = upgrades_bg
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .pop_front()
+                                {
+                                    let _ = tx.send(Ok(crate::vmm::VmmUpgradeOutcome {
+                                        old_pid: 0,
+                                        new_pid,
+                                        api_socket,
+                                        vsock_socket,
+                                        transfer_ms: 0,
+                                        cutover_ms: 0,
+                                        network_reattach_ms: 0,
+                                        total_ms: 0,
+                                        network_worker_respawned: false,
+                                        vmm_sha256,
+                                        post_commit_error: Some(message),
                                     }));
                                 }
                             }
@@ -591,6 +666,7 @@ impl SupervisorLiveBridge {
             }
         });
 
+        let reader_abort = reader_task.abort_handle();
         Arc::new(Self {
             stdin: tokio::sync::Mutex::new(stdin),
             pending_replies,
@@ -599,6 +675,7 @@ impl SupervisorLiveBridge {
             hibernate_armed,
             exited,
             reader_task: tokio::sync::Mutex::new(Some(reader_task)),
+            reader_abort,
         })
     }
 
@@ -867,7 +944,7 @@ impl SupervisorLiveBridge {
             );
         let command = HostedSupervisorLiveCommand::UpgradeVmm {
             target_vmm_binary: spec.target_vmm_binary.clone(),
-            target_vmm_sha256: spec.target_vmm_sha256.clone(),
+            target_vmm_sha256: Some(spec.target_vmm_sha256.clone()),
             timeout_ms,
         };
         let mut payload = serde_json::to_string(&command)

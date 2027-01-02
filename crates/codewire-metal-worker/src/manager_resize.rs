@@ -423,6 +423,12 @@ impl MetalVmManager {
                     "disk growth is forbidden for confidential SEV-SNP VMs".into(),
                 ));
             }
+            if self.is_upgrading_vmm(vm_id) {
+                return Err(WorkerError::InvalidStateTransition {
+                    from: "upgrading_vmm",
+                    action: "grow_disk",
+                });
+            }
             if req.disk_gib < vm.record.resources.disk_gib {
                 return Err(WorkerError::InvalidRequest(format!(
                     "workspace disk cannot be shrunk from {} GiB to {} GiB",
@@ -607,9 +613,13 @@ impl MetalVmManager {
         if vm.replacing {
             return Ok(ReplaceOutcome::AlreadyInFlight(vm.record.clone()));
         }
-        if vm.stopping {
+        if vm.stopping || self.is_upgrading_vmm(vm_id) {
             return Err(WorkerError::InvalidStateTransition {
-                from: "stopping",
+                from: if vm.stopping {
+                    "stopping"
+                } else {
+                    "upgrading_vmm"
+                },
                 action: "replace",
             });
         }

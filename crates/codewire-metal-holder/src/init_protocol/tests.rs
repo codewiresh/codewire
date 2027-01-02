@@ -24,6 +24,13 @@ fn control_messages_and_state_snapshot_json_roundtrip() {
             image_disk_build_id: Some("build-1".to_owned()),
             tearing_down: false,
         }],
+        vmm_upgrades: vec![PersistedVmmUpgradeLease {
+            vm_id: "vm-1".to_owned(),
+            cgroup_path: Some(PathBuf::from("/var/lib/cw-metal-holder/cgroup/vm-1")),
+            baseline_memory_max_bytes: Some(1024 * 1024 * 1024),
+            baseline_memory_high_bytes: Some(960 * 1024 * 1024),
+            remaining_ms: 15_000,
+        }],
     };
     let encoded = serde_json::to_vec(&snap).expect("encode snapshot");
     let decoded: HolderStateSnapshot = serde_json::from_slice(&encoded).expect("decode snapshot");
@@ -99,6 +106,7 @@ fn state_memfd_atomic_sealed_snapshots_and_version_validation() {
                 tearing_down: false,
             },
         ],
+        vmm_upgrades: Vec::new(),
     };
     let big_fd =
         linux::create_sealed_state_snapshot_memfd(&big).expect("create sealed big snapshot");
@@ -120,6 +128,7 @@ fn state_memfd_atomic_sealed_snapshots_and_version_validation() {
         version: STATE_SNAPSHOT_VERSION,
         next_vm_seq: 11,
         vms: Vec::new(),
+        vmm_upgrades: Vec::new(),
     };
     let small_fd =
         linux::create_sealed_state_snapshot_memfd(&small).expect("create sealed small snapshot");
@@ -137,6 +146,7 @@ fn state_memfd_atomic_sealed_snapshots_and_version_validation() {
         version: STATE_SNAPSHOT_VERSION + 42,
         next_vm_seq: 1,
         vms: Vec::new(),
+        vmm_upgrades: Vec::new(),
     };
     assert!(linux::create_sealed_state_snapshot_memfd(&bad_ver).is_err());
 

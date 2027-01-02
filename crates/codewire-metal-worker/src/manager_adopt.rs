@@ -638,7 +638,7 @@ impl MetalVmManager {
             .unwrap_or_else(|| vm_state_dir.join("vsock.sock"));
 
         #[cfg(target_os = "linux")]
-        let (api_proxy, adopted_log_fds) = {
+        let (api_proxy, adopted_log_fds, adopted_supervisor_stdin, adopted_supervisor_stdout) = {
             let api_proxy = if is_confidential {
                 // Confidential SEV-SNP VMs strictly forbid host-side api_proxy.
                 None
@@ -691,12 +691,22 @@ impl MetalVmManager {
             } else {
                 None
             };
+            // When both `supervisor_stdin` and `supervisor_stdout` are present,
+            // hand them to `register_adopted_vm` to rebuild `SupervisorLiveBridge`
+            // (which drains JSON-line replies from stdout and accepts live
+            // commands such as `UpgradeVmm` on stdin), leaving stderr on
+            // `AdoptedLogDrains`. Otherwise keep draining stdout + stderr.
+            let (bridge_stdin, bridge_stdout, drain_stdout) =
+                match (reattached.supervisor_stdin, reattached.supervisor_stdout) {
+                    (Some(stdin_fd), Some(stdout_fd)) => (Some(stdin_fd), Some(stdout_fd), None),
+                    (_, stdout_fd) => (None, None, stdout_fd),
+                };
             let log_fds = crate::vm_logs::AdoptedLogDrains::from_reattached(
-                reattached.supervisor_stdout,
+                drain_stdout,
                 reattached.supervisor_stderr,
                 Arc::new(crate::vm_logs::VmLogBuffer::new()),
             );
-            (api_proxy, log_fds)
+            (api_proxy, log_fds, bridge_stdin, bridge_stdout)
         };
         #[cfg(not(target_os = "linux"))]
         let api_proxy = None;
@@ -889,6 +899,10 @@ impl MetalVmManager {
                     .runtime_dir_name
                     .as_deref()
                     .map(|name| self.config.state_root.join("r").join(name)),
+                #[cfg(target_os = "linux")]
+                supervisor_stdin: adopted_supervisor_stdin,
+                #[cfg(target_os = "linux")]
+                supervisor_stdout: adopted_supervisor_stdout,
             },
         );
         if let Err(err) = self.attach_vm_net_egress_kernel_tap(&manifest.vm_id) {

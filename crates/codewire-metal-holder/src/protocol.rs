@@ -31,6 +31,7 @@ pub enum HolderCapability {
     RuntimeCacheExec,
     UnsupportedOpError,
     HotUpgrade,
+    UpgradeVmm,
 }
 
 impl HolderCapability {
@@ -45,6 +46,7 @@ impl HolderCapability {
         Self::VmEgressShaping,
         Self::RuntimeCacheExec,
         Self::UnsupportedOpError,
+        Self::UpgradeVmm,
     ];
 
     /// Canonical wire token for this capability.
@@ -58,6 +60,7 @@ impl HolderCapability {
             Self::RuntimeCacheExec => "runtime_cache_exec",
             Self::UnsupportedOpError => "unsupported_op_error",
             Self::HotUpgrade => "hot_upgrade",
+            Self::UpgradeVmm => "upgrade_vmm",
         }
     }
 }
@@ -111,6 +114,7 @@ const KNOWN_HOLDER_OPS: &[&str] = &[
     "set_vm_egress_shaping",
     "clear_vm_egress_shaping",
     "hot_upgrade",
+    "upgrade_vmm",
 ];
 
 /// Classify a `HolderRequest` JSON decode error into either
@@ -212,7 +216,9 @@ impl NegotiatedHolderProtocol {
         if self.legacy_v1_holder {
             if matches!(
                 cap,
-                HolderCapability::UnsupportedOpError | HolderCapability::HotUpgrade
+                HolderCapability::UnsupportedOpError
+                    | HolderCapability::HotUpgrade
+                    | HolderCapability::UpgradeVmm
             ) {
                 return false;
             }
@@ -757,8 +763,9 @@ pub const DEFAULT_VMM_UPGRADE_LEASE_MS: u64 = 30_000;
 /// Minimum allowed holder-side VMM upgrade lease timeout (ms).
 pub const MIN_VMM_UPGRADE_LEASE_MS: u64 = 500;
 
-/// Maximum allowed holder-side VMM upgrade lease timeout (ms).
-pub const MAX_VMM_UPGRADE_LEASE_MS: u64 = 120_000;
+/// Maximum allowed holder-side VMM upgrade lease timeout (ms), covering
+/// `MAX_VMM_UPGRADE_TIMEOUT_MS` (120 s) plus worker outer timeout slack.
+pub const MAX_VMM_UPGRADE_LEASE_MS: u64 = 180_000;
 
 /// Maximum extra per-VM cgroup memory headroom (128 GiB) that `UpgradeVmm`
 /// may temporarily add during a sparse CH v1 -> CH v2 migration.
@@ -938,8 +945,8 @@ pub enum UpgradeVmmPhase {
         target_runtime_artifact_sha256: Option<String>,
     },
     /// Commit a completed CH v1 -> CH v2 upgrade, restore baseline cgroup
-    /// memory limits, update `runtime_artifact_sha256` if provided, and
-    /// release the concurrency slot.
+    /// memory limits, and release the concurrency slot without mutating the
+    /// VM's pinned runtime-cache bundle digest (`HeldVm.runtime_artifact_sha256`).
     Commit {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_runtime_artifact_sha256: Option<String>,

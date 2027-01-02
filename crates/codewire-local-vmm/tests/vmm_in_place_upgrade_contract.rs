@@ -48,6 +48,12 @@ fn main() {
         eprintln!("running test: timeout_rollback_restores_v1_vsock_and_clears_suppression");
         tests::timeout_rollback_restores_v1_vsock_and_clears_suppression().await;
         eprintln!("ok: timeout_rollback_restores_v1_vsock_and_clears_suppression");
+
+        eprintln!(
+            "running test: pre_resume_vsock_failure_rolls_back_and_post_resume_never_resurrects_v1"
+        );
+        tests::pre_resume_vsock_failure_rolls_back_and_post_resume_never_resurrects_v1().await;
+        eprintln!("ok: pre_resume_vsock_failure_rolls_back_and_post_resume_never_resurrects_v1");
     });
 }
 
@@ -227,6 +233,15 @@ mod fake_ch {
                     write_http_json(&mut stream, 200, payload.as_bytes()).await?;
                 }
                 ("PUT", "/api/v1/vm.resume") => {
+                    if exe_name.contains("ch-v2-fail-resume") {
+                        write_http_json(
+                            &mut stream,
+                            500,
+                            br#"["simulated CH v2 failure at vm.resume"]"#,
+                        )
+                        .await?;
+                        continue;
+                    }
                     let snap_opt = {
                         let mut guard = state.lock().await;
                         guard.vm_state = "Running".to_owned();
@@ -331,7 +346,9 @@ mod fake_ch {
                         guard.snapshot = Some(snap.clone());
                         guard.vm_state = "Paused".to_owned();
                     }
-                    spawn_vsock_server(Arc::clone(&state), &snap.vsock_socket).await?;
+                    if !exe_name.contains("ch-v2-no-vsock") {
+                        spawn_vsock_server(Arc::clone(&state), &snap.vsock_socket).await?;
+                    }
                     write_http_empty(&mut stream, 204).await?;
                 }
                 ("PUT", "/api/v1/vm.send-migration") => {
@@ -753,14 +770,18 @@ mod tests {
         DAEMON_PROBE_PORT, GuestStateSnapshot, hash_disk_prefix, write_disk_payload,
     };
 
-    fn stage_fake_ch_binary(dir: &Path, name: &str) -> PathBuf {
+    fn stage_fake_ch_binary(dir: &Path, name: &str) -> (PathBuf, String) {
+        use sha2::{Digest as _, Sha256};
+
         let self_exe = std::env::current_exe().expect("current_exe");
         let dst = dir.join(name);
-        if fs::hard_link(&self_exe, &dst).is_err() {
-            fs::copy(&self_exe, &dst).expect("copy fake-ch binary");
-            fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        dst
+        fs::copy(&self_exe, &dst).expect("copy fake-ch binary");
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o500)).unwrap();
+        let mut file = fs::File::open(&dst).unwrap();
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut file, &mut hasher).unwrap();
+        let sha = format!("{:x}", hasher.finalize());
+        (dst, sha)
     }
 
     async fn probe_guest(vsock_socket: &Path, cmd: &str) -> String {
@@ -818,7 +839,7 @@ mod tests {
         )
         .unwrap();
 
-        let v1_bin = stage_fake_ch_binary(bin_dir, "ch-v1");
+        let (v1_bin, _) = stage_fake_ch_binary(bin_dir, "ch-v1");
         let v1_child = codewire_local_vmm::swept_tokio_command(&v1_bin, &[])
             .arg("--api-socket")
             .arg(format!("path={}", paths.api_socket.display()))
@@ -859,6 +880,7 @@ mod tests {
         let bin_root = tempfile::tempdir().unwrap();
         let bin_dir = bin_root.path().join("bins");
         fs::create_dir_all(&bin_dir).unwrap();
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
         let state_tmp = tempfile::Builder::new()
             .prefix("z")
             .tempdir_in("/tmp")
@@ -892,18 +914,12 @@ mod tests {
         );
 
         // 3. Execute same-node in-place CH v1 -> CH v2 upgrade with verified SHA-256!
-        let v2_bin = stage_fake_ch_binary(&bin_dir, "ch-v2");
-        let expected_v2_sha = {
-            use sha2::{Digest as _, Sha256};
-            let mut file = fs::File::open(&v2_bin).unwrap();
-            let mut hasher = Sha256::new();
-            std::io::copy(&mut file, &mut hasher).unwrap();
-            format!("{:x}", hasher.finalize())
-        };
+        let (v2_bin, expected_v2_sha) = stage_fake_ch_binary(&bin_dir, "ch-v2");
         let report = running
             .upgrade_vmm_in_place(VmmUpgradeOptions {
                 new_vmm_binary: v2_bin,
-                new_vmm_sha256: Some(expected_v2_sha.clone()),
+                new_vmm_sha256: expected_v2_sha.clone(),
+                allowed_roots: vec![bin_dir.clone()],
                 transfer_timeout: Duration::from_secs(15),
                 network_reattach_timeout: Duration::from_secs(15),
             })
@@ -992,6 +1008,7 @@ mod tests {
         let bin_root = tempfile::tempdir().unwrap();
         let bin_dir = bin_root.path().join("bins");
         fs::create_dir_all(&bin_dir).unwrap();
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
         let state_tmp = tempfile::Builder::new()
             .prefix("z")
             .tempdir_in("/tmp")
@@ -1012,11 +1029,12 @@ mod tests {
         let pre_disk_sha = pre_write.split('|').nth(2).unwrap().to_owned();
 
         // Trigger CH v2 binary that crashes mid-migration transfer.
-        let v2_crash_bin = stage_fake_ch_binary(&bin_dir, "ch-v2-crash");
+        let (v2_crash_bin, v2_crash_sha) = stage_fake_ch_binary(&bin_dir, "ch-v2-crash");
         let err = running
             .upgrade_vmm_in_place(VmmUpgradeOptions {
                 new_vmm_binary: v2_crash_bin,
-                new_vmm_sha256: None,
+                new_vmm_sha256: v2_crash_sha,
+                allowed_roots: vec![bin_dir.clone()],
                 transfer_timeout: Duration::from_secs(10),
                 network_reattach_timeout: Duration::from_secs(10),
             })
@@ -1066,6 +1084,7 @@ mod tests {
         let bin_root = tempfile::tempdir().unwrap();
         let bin_dir = bin_root.path().join("bins");
         fs::create_dir_all(&bin_dir).unwrap();
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
         let state_tmp = tempfile::Builder::new()
             .prefix("z")
             .tempdir_in("/tmp")
@@ -1078,11 +1097,12 @@ mod tests {
             .unwrap()
             .ino();
 
-        let v2_hang_bin = stage_fake_ch_binary(&bin_dir, "ch-v2-hang");
+        let (v2_hang_bin, v2_hang_sha) = stage_fake_ch_binary(&bin_dir, "ch-v2-hang");
         let err = running
             .upgrade_vmm_in_place(VmmUpgradeOptions {
                 new_vmm_binary: v2_hang_bin,
-                new_vmm_sha256: None,
+                new_vmm_sha256: v2_hang_sha,
+                allowed_roots: vec![bin_dir.clone()],
                 transfer_timeout: Duration::from_millis(600),
                 network_reattach_timeout: Duration::from_secs(10),
             })
@@ -1113,5 +1133,82 @@ mod tests {
         assert_eq!(info.state.as_deref(), Some("Running"));
 
         let _ = running.stop_discarding_guest_state().await;
+    }
+
+    pub async fn pre_resume_vsock_failure_rolls_back_and_post_resume_never_resurrects_v1() {
+        let bin_root = tempfile::tempdir().unwrap();
+        let bin_dir = bin_root.path().join("bins");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let state_tmp = tempfile::Builder::new()
+            .prefix("z")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let state_root = state_tmp.path().join("s");
+
+        let (mut running, _vm_id, _vm_dir) = boot_v1_running_vm(&bin_dir, &state_root).await;
+        let v1_pid = running.process_identity().pid;
+
+        // 1. Pre-resume vsock readiness failure (CH v2 never resumed) MUST roll
+        //    back cleanly to CH v1 with `rolled_back: true`.
+        let (no_vsock_bin, no_vsock_sha) = stage_fake_ch_binary(&bin_dir, "ch-v2-no-vsock");
+        let pre_err = running
+            .upgrade_vmm_in_place(VmmUpgradeOptions {
+                new_vmm_binary: no_vsock_bin,
+                new_vmm_sha256: no_vsock_sha,
+                allowed_roots: vec![bin_dir.clone()],
+                transfer_timeout: Duration::from_millis(600),
+                network_reattach_timeout: Duration::from_secs(10),
+            })
+            .await
+            .expect_err("missing CH v2 vsock before resume must fail and roll back");
+        assert!(
+            matches!(
+                pre_err,
+                VmmUpgradeError::CommitFailed {
+                    rolled_back: true,
+                    ..
+                }
+            ),
+            "expected pre-resume CommitFailed(rolled_back=true), got: {pre_err:?}"
+        );
+        assert_eq!(running.process_identity().pid, v1_pid);
+        assert_eq!(running.try_exit().unwrap(), ExitClass::StillRunning);
+        assert_eq!(
+            running.api().info().await.unwrap().state.as_deref(),
+            Some("Running")
+        );
+
+        // 2. Failure at/after `vm.resume` (point of no return) MUST NEVER
+        //    resurrect stale CH v1 and must terminate both CH v2 and CH v1 so
+        //    neither disk corruption nor leaked VMMs can occur.
+        let (fail_resume_bin, fail_resume_sha) =
+            stage_fake_ch_binary(&bin_dir, "ch-v2-fail-resume");
+        let post_err = running
+            .upgrade_vmm_in_place(VmmUpgradeOptions {
+                new_vmm_binary: fail_resume_bin,
+                new_vmm_sha256: fail_resume_sha,
+                allowed_roots: vec![bin_dir.clone()],
+                transfer_timeout: Duration::from_secs(10),
+                network_reattach_timeout: Duration::from_secs(10),
+            })
+            .await
+            .expect_err("CH v2 failure at vm.resume must fail without rolling back to v1");
+        assert!(
+            matches!(
+                post_err,
+                VmmUpgradeError::CommitFailed {
+                    rolled_back: false,
+                    ..
+                }
+            ),
+            "expected post-resume CommitFailed(rolled_back=false), got: {post_err:?}"
+        );
+        assert!(!vsock_backup_path(&running.paths().vsock_socket).exists());
+        assert_ne!(
+            running.try_exit().unwrap(),
+            ExitClass::StillRunning,
+            "CH v1 must be shut down and never resurrected after point of no return"
+        );
     }
 }

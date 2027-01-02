@@ -325,6 +325,31 @@ impl MetalHostedVm {
         Ok(())
     }
 
+    /// Trusted `runtime_root` and `runtime-cache` roots derived exclusively
+    /// from boot-time supervisor configuration for confining in-place VMM
+    /// binary upgrades without trusting untrusted request input.
+    pub fn allowed_vmm_upgrade_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        let mut push_unique = |path: PathBuf| {
+            if path.is_absolute() && !roots.contains(&path) {
+                roots.push(path);
+            }
+        };
+        push_unique(self.sleep.boot.runtime_root.clone());
+        if let Some(parent) = self.sleep.boot.runtime_root.parent()
+            && parent.file_name().and_then(|n| n.to_str()) == Some("runtime-cache")
+        {
+            push_unique(parent.to_path_buf());
+        }
+        if let Some(r_dir) = self.sleep.boot.engine_root.parent()
+            && r_dir.file_name().and_then(|n| n.to_str()) == Some("r")
+            && let Some(state_root) = r_dir.parent()
+        {
+            push_unique(state_root.join("runtime-cache"));
+        }
+        roots
+    }
+
     /// Upgrades the live Cloud Hypervisor VMM process in place on the same
     /// node (`CH v1 -> CH v2`) via sparse `MAP_PRIVATE` local `unix:`
     /// migration under `checkpoints/upgrade-rx.sock`, suppressing
@@ -333,18 +358,34 @@ impl MetalHostedVm {
     /// to target CH v2 on commit (#8109 Pillar 3).
     pub async fn upgrade_vmm_in_place(
         &mut self,
-        options: crate::runner::VmmUpgradeOptions,
+        mut options: crate::runner::VmmUpgradeOptions,
     ) -> Result<crate::runner::VmmUpgradeReport, crate::runner::VmmUpgradeError> {
+        // Always enforce supervisor-owned trusted runtime roots rather than
+        // allowing callers to widen confinement.
+        options.allowed_roots = self.allowed_vmm_upgrade_roots();
+        let target_sha = options.new_vmm_sha256.clone();
+
         // If the VM is currently suspended/paused, wake it before upgrading.
         if let Err(err) = self.sleep.wake().await {
             return Err(crate::runner::VmmUpgradeError::Preparation(format!(
                 "wake suspended VM before VMM upgrade failed: {err}"
             )));
         }
-        let report = self.running.upgrade_vmm_in_place(options).await?;
-        self.sleep
-            .update_after_vmm_upgrade(&self.running, report.new_vmm_sha256.clone());
-        Ok(report)
+        let pre_pid = self.running.process_identity().pid;
+        let result = self.running.upgrade_vmm_in_place(options).await;
+        // Even if a post-commit step (such as state-file persistence or network
+        // worker reattach) fails after CH v2 replaced CH v1 in `self.running`,
+        // update `MetalSleepControl` unconditionally so `SuspendControl` never
+        // stays pointed at dead CH v1.
+        if self.running.process_identity().pid != pre_pid {
+            let committed_sha = match &result {
+                Ok(report) => report.new_vmm_sha256.clone(),
+                Err(_) => Some(target_sha),
+            };
+            self.sleep
+                .update_after_vmm_upgrade(&self.running, committed_sha);
+        }
+        result
     }
 }
 

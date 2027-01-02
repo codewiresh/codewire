@@ -1,12 +1,13 @@
 //! Bounded concurrency and automatic cgroup-headroom rollback tracker for
 //! same-node in-place VMM upgrades on `cw-metal-holder` (#8109 Pillar 3).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::cgroup;
 use crate::error::HolderError;
+use crate::init_protocol::PersistedVmmUpgradeLease;
 use crate::protocol::{
     DEFAULT_MAX_CONCURRENT_VMM_UPGRADES, DEFAULT_VM_MEMORY_HIGH_PERCENT, MAX_VMM_UPGRADE_LEASE_MS,
     MIN_VMM_UPGRADE_LEASE_MS,
@@ -153,6 +154,68 @@ impl VmmUpgradeLeaseTracker {
     /// Earliest lease expiration deadline across all active upgrades.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         self.active.values().map(|lease| lease.deadline).min()
+    }
+
+    /// Serialize all active VMM upgrade leases deterministically for
+    /// [`crate::init_protocol::HolderStateSnapshot`].
+    pub(crate) fn snapshot_leases(&self) -> Vec<PersistedVmmUpgradeLease> {
+        let now = Instant::now();
+        let mut leases: Vec<PersistedVmmUpgradeLease> = self
+            .active
+            .iter()
+            .map(|(vm_id, lease)| {
+                let remaining_ms =
+                    u64::try_from(lease.deadline.saturating_duration_since(now).as_millis())
+                        .unwrap_or(MAX_VMM_UPGRADE_LEASE_MS)
+                        .min(MAX_VMM_UPGRADE_LEASE_MS);
+                PersistedVmmUpgradeLease {
+                    vm_id: vm_id.clone(),
+                    cgroup_path: lease.cgroup_path.clone(),
+                    baseline_memory_max_bytes: lease.baseline_memory_max_bytes,
+                    baseline_memory_high_bytes: lease.baseline_memory_high_bytes,
+                    remaining_ms,
+                }
+            })
+            .collect();
+        leases.sort_by(|a, b| a.vm_id.cmp(&b.vm_id));
+        leases
+    }
+
+    /// Restore persisted VMM upgrade leases after PID 2 restart. Leases for
+    /// VMs that are no longer live or have zero remaining time have their
+    /// baseline cgroup limits restored immediately rather than staying active.
+    /// Returns `true` if any lease was pruned or expired immediately.
+    pub(crate) fn restore_leases(
+        &mut self,
+        leases: Vec<PersistedVmmUpgradeLease>,
+        live_vm_ids: &HashSet<String>,
+    ) -> bool {
+        let now = Instant::now();
+        let mut pruned_any = false;
+        for persisted in leases {
+            let lease = ActiveVmmUpgradeLease {
+                cgroup_path: persisted.cgroup_path,
+                baseline_memory_max_bytes: persisted.baseline_memory_max_bytes,
+                baseline_memory_high_bytes: persisted.baseline_memory_high_bytes,
+                deadline: now
+                    .checked_add(Duration::from_millis(
+                        persisted.remaining_ms.min(MAX_VMM_UPGRADE_LEASE_MS),
+                    ))
+                    .unwrap_or(now),
+            };
+            if !live_vm_ids.contains(&persisted.vm_id) || persisted.remaining_ms == 0 {
+                pruned_any = true;
+                if let Err(err) = restore_lease_cgroup(&lease) {
+                    eprintln!(
+                        "cw-metal-holder: restored VMM upgrade lease cleanup for {} failed: {err}",
+                        persisted.vm_id
+                    );
+                }
+                continue;
+            }
+            self.active.insert(persisted.vm_id, lease);
+        }
+        pruned_any
     }
 
     /// Roll back every upgrade lease whose timeout has elapsed so a crashed or

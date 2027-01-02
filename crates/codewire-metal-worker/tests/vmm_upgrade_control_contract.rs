@@ -16,7 +16,8 @@
 #![allow(clippy::unwrap_used)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -31,15 +32,41 @@ use codewire_metal_holder::protocol::{
 };
 use codewire_metal_holder::server::linux::{HolderConfig, HolderServer, ShutdownHandle};
 use codewire_metal_worker::cgroup::{CgroupManager, InMemoryCgroupManager, LinuxCgroupV2Manager};
+use codewire_metal_worker::error::WorkerError;
 use codewire_metal_worker::holder_client::HolderBridge;
 use codewire_metal_worker::manager::{MetalVmManager, WorkerConfig};
+use codewire_metal_worker::migration::{QuiesceAndFenceRequest, TransferMigrationRequest};
 use codewire_metal_worker::netns::InMemoryNetnsManager;
 use codewire_metal_worker::server::{ServerState, build_router};
 use codewire_metal_worker::types::{
-    CreateVmRequest, UpgradeVmmRequest, UpgradeVmmResponse, VmPhase, VmResources, VmmBackend,
+    CreateVmRequest, GrowDiskRequest, ReplaceVmRequest, ResizeVmRequest, UpgradeVmmRequest,
+    UpgradeVmmResponse, VmPhase, VmResources, VmmBackend,
 };
 use codewire_metal_worker::vmm::InProcessVmmBackend;
+use sha2::{Digest as _, Sha256};
 use tower::ServiceExt as _;
+
+fn stage_confined_vmm_binary(state_root: &Path, name: &str, contents: &[u8]) -> (PathBuf, String) {
+    let cache_root = state_root.join(codewire_metal_worker::runtime_cache::RUNTIME_CACHE_DIR_NAME);
+    let bundle_dir = cache_root.join("a".repeat(64));
+    fs::create_dir_all(&bundle_dir).unwrap();
+    fs::set_permissions(&cache_root, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&bundle_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let bin = bundle_dir.join(name);
+    fs::write(&bin, contents).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o555)).unwrap();
+    let sha = format!("{:x}", Sha256::digest(contents));
+    (bin, sha)
+}
+
+fn valid_upgrade_req(bin: &Path, sha: &str, timeout_ms: Option<u64>) -> UpgradeVmmRequest {
+    UpgradeVmmRequest {
+        target_vmm_binary: Some(bin.to_path_buf()),
+        target_vmm_sha256: Some(sha.to_owned()),
+        timeout_ms,
+        expected_incarnation_uid: None,
+    }
+}
 
 fn spawn_holder(
     dir: &tempfile::TempDir,
@@ -181,7 +208,7 @@ async fn spawn_holder_vm(holder: &Arc<HolderBridge>, vm_id: &str, mem_max_bytes:
             pipe_stdin: false,
             launcher_fd_env_var: None,
             launcher_isolate_netns: false,
-            runtime_artifact_sha256: Some("old_sha256".to_owned()),
+            runtime_artifact_sha256: Some("old_bundle_sha256".to_owned()),
             image_disk_build_id: None,
         })
         .await
@@ -211,11 +238,18 @@ async fn post_upgrade_vmm(
 }
 
 #[tokio::test]
-async fn worker_http_upgrade_vmm_commits_manifest_and_restores_holder_cgroup() {
+async fn worker_http_upgrade_vmm_commits_manifest_preserves_bundle_sha_and_restores_holder_cgroup()
+{
     let dir = tempfile::tempdir().unwrap();
     let (holder, _cg_root, shutdown, holder_thread) = spawn_holder(&dir, 2);
     let (manager, _vmm, state) = build_worker_with_holder(&dir, Some(Arc::clone(&holder)), 2);
     let router = build_router(state);
+
+    let (bin, new_sha) = stage_confined_vmm_binary(
+        &dir.path().join("state"),
+        "cloud-hypervisor-v2",
+        b"ch-v2-bin",
+    );
 
     let vm_id = "vm-zdp3-commit";
     let base_mem_max: u64 = 1024 * 1024 * 1024;
@@ -230,16 +264,10 @@ async fn worker_http_upgrade_vmm_commits_manifest_and_restores_holder_cgroup() {
         .unwrap()
         .expect("manifest before upgrade");
 
-    let new_sha = "b".repeat(64);
     let (status, body) = post_upgrade_vmm(
         &router,
         vm_id,
-        &UpgradeVmmRequest {
-            target_vmm_binary: Some(PathBuf::from("/opt/codewire/runtime/cloud-hypervisor-v2")),
-            target_vmm_sha256: Some(new_sha.clone()),
-            timeout_ms: Some(10_000),
-            expected_incarnation_uid: None,
-        },
+        &valid_upgrade_req(&bin, &new_sha, Some(10_000)),
     )
     .await;
     assert_eq!(
@@ -255,7 +283,9 @@ async fn worker_http_upgrade_vmm_commits_manifest_and_restores_holder_cgroup() {
     assert_eq!(resp.vmm_sha256.as_deref(), Some(new_sha.as_str()));
     assert_eq!(resp.record.phase, VmPhase::Running);
 
-    // ControlManifest on disk must record the new CH v2 PID.
+    // ControlManifest on disk must record the new CH v2 PID, and in split-Pod
+    // mode (`holder.is_some()`) MUST NOT fabricate `ch_start_ticks` from the
+    // worker's own PID namespace when holder `ch_pid` did not match `new_pid`.
     let post_manifest = manager
         .control_manifests()
         .read(vm_id)
@@ -263,9 +293,14 @@ async fn worker_http_upgrade_vmm_commits_manifest_and_restores_holder_cgroup() {
         .expect("manifest after upgrade");
     assert_eq!(post_manifest.ch_pid, Some(resp.new_pid));
     assert_ne!(post_manifest.ch_pid, pre_manifest.ch_pid);
+    assert_eq!(
+        post_manifest.ch_start_ticks, None,
+        "split-Pod upgrade must not fall back to worker-PID-ns read_proc_start_ticks"
+    );
 
     // Holder cgroup limits must be restored to exact baseline after Commit, and
-    // AdoptInventory must reflect the updated runtime_artifact_sha256.
+    // AdoptInventory MUST preserve the original runtime-cache bundle digest
+    // (never overwriting it with the single CH binary SHA-256).
     assert_eq!(
         holder_cgroup::read_vm_memory_limits(&cg_path),
         (base_max, base_high)
@@ -274,7 +309,8 @@ async fn worker_http_upgrade_vmm_commits_manifest_and_restores_holder_cgroup() {
     let entry = inv.vms.iter().find(|v| v.vm_id == vm_id).unwrap();
     assert_eq!(
         entry.runtime_artifact_sha256.as_deref(),
-        Some(new_sha.as_str())
+        Some("old_bundle_sha256"),
+        "UpgradeVmm(Commit) must preserve HeldVm.runtime_artifact_sha256 bundle digest"
     );
 
     let _ = holder.teardown_vm_async(vm_id.to_owned(), Some(0)).await;
@@ -283,11 +319,17 @@ async fn worker_http_upgrade_vmm_commits_manifest_and_restores_holder_cgroup() {
 }
 
 #[tokio::test]
-async fn worker_and_holder_enforce_concurrency_limit_and_rollback_on_error_and_timeout() {
+async fn worker_and_holder_enforce_concurrency_exclusion_and_rollback_on_error_and_timeout() {
     let dir = tempfile::tempdir().unwrap();
     let (holder, _cg_root, shutdown, holder_thread) = spawn_holder(&dir, 1);
     let (manager, vmm, state) = build_worker_with_holder(&dir, Some(Arc::clone(&holder)), 1);
     let router = build_router(state);
+
+    let (bin, sha) = stage_confined_vmm_binary(
+        &dir.path().join("state"),
+        "cloud-hypervisor-v2",
+        b"ch-v2-bin",
+    );
 
     let vm1 = "vm-zdp3-conc-1";
     let vm2 = "vm-zdp3-conc-2";
@@ -296,32 +338,129 @@ async fn worker_and_holder_enforce_concurrency_limit_and_rollback_on_error_and_t
     let cg2 = spawn_holder_vm(&holder, vm2, base_mem_max).await;
     let (base_max1, base_high1) = holder_cgroup::read_vm_memory_limits(&cg1);
 
-    manager.create_vm(sample_create_vm(vm1)).await.unwrap();
+    let vm1_rec = manager.create_vm(sample_create_vm(vm1)).await.unwrap();
     manager.create_vm(sample_create_vm(vm2)).await.unwrap();
 
-    // 1. Concurrency cap (max=1) + per-VM exclusion (409 CONFLICT).
-    vmm.set_upgrade_vmm_delay(Duration::from_millis(350));
+    // 1. Concurrency cap (max=1), per-VM exclusion (409 CONFLICT), AND
+    //    rejection of ALL concurrent lifecycle mutations while upgrading.
+    vmm.set_upgrade_vmm_delay(Duration::from_millis(500));
     let r1 = router.clone();
-    let upgrade1_task = tokio::spawn(async move {
-        post_upgrade_vmm(
-            &r1,
-            vm1,
-            &UpgradeVmmRequest {
-                timeout_ms: Some(5_000),
-                ..Default::default()
-            },
-        )
-        .await
-    });
+    let req1 = valid_upgrade_req(&bin, &sha, Some(5_000));
+    let upgrade1_task = tokio::spawn(async move { post_upgrade_vmm(&r1, vm1, &req1).await });
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // Duplicate upgrade on vm1 -> 409 CONFLICT.
-    let (dup_status, _) = post_upgrade_vmm(&router, vm1, &UpgradeVmmRequest::default()).await;
+    let (dup_status, _) =
+        post_upgrade_vmm(&router, vm1, &valid_upgrade_req(&bin, &sha, None)).await;
     assert_eq!(dup_status, StatusCode::CONFLICT);
 
     // Concurrent upgrade on vm2 -> 503 SERVICE_UNAVAILABLE (node cap = 1).
-    let (cap_status, _) = post_upgrade_vmm(&router, vm2, &UpgradeVmmRequest::default()).await;
+    let (cap_status, _) =
+        post_upgrade_vmm(&router, vm2, &valid_upgrade_req(&bin, &sha, None)).await;
     assert_eq!(cap_status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Concurrent lifecycle ops on vm1 MUST all reject while upgrade is in flight.
+    assert!(matches!(
+        manager.stop_vm(vm1).await,
+        Err(WorkerError::InvalidStateTransition {
+            from: "upgrading_vmm",
+            action: "stop",
+        })
+    ));
+    assert!(matches!(
+        manager.suspend_vm(vm1).await,
+        Err(WorkerError::InvalidStateTransition {
+            from: "upgrading_vmm",
+            action: "suspend",
+        })
+    ));
+    assert!(matches!(
+        manager.destroy_vm(vm1).await,
+        Err(WorkerError::InvalidStateTransition {
+            from: "upgrading_vmm",
+            action: "destroy",
+        })
+    ));
+    assert!(matches!(
+        manager
+            .grow_disk(
+                vm1,
+                GrowDiskRequest {
+                    disk_gib: 20,
+                    expected_claim_uid: None,
+                },
+            )
+            .await,
+        Err(WorkerError::InvalidStateTransition {
+            from: "upgrading_vmm",
+            action: "grow_disk",
+        })
+    ));
+    assert!(matches!(
+        manager
+            .replace_vm(
+                vm1,
+                ReplaceVmRequest {
+                    expected_incarnation_uid: vm1_rec.pod_uid().to_owned(),
+                    support_image: None,
+                },
+            )
+            .await,
+        Err(WorkerError::InvalidStateTransition {
+            from: "upgrading_vmm",
+            action: "replace",
+        })
+    ));
+    assert!(matches!(
+        manager
+            .resize_vm(
+                vm1,
+                ResizeVmRequest {
+                    vcpus: 4,
+                    memory_mib: 2048,
+                    expected_incarnation_uid: None,
+                },
+            )
+            .await,
+        Err(WorkerError::InvalidStateTransition {
+            from: "transitioning",
+            action: "resize",
+        })
+    ));
+    assert!(matches!(
+        manager
+            .transfer_migration_source(
+                vm1,
+                TransferMigrationRequest {
+                    migration_id: "mig-1".to_owned(),
+                    expected_epoch: vm1_rec.migration_epoch,
+                    destination_url: "tcp:127.0.0.1:19999".to_owned(),
+                    disk_destination_url: None,
+                    stream_key_hex: None,
+                },
+            )
+            .await,
+        Err(WorkerError::InvalidStateTransition {
+            from: "upgrading_vmm",
+            action: "transfer_migration",
+        })
+    ));
+    assert!(matches!(
+        manager
+            .quiesce_and_fence_source(
+                vm1,
+                QuiesceAndFenceRequest {
+                    migration_id: "mig-1".to_owned(),
+                    expected_epoch: vm1_rec.migration_epoch,
+                    target_node: "node-2".to_owned(),
+                },
+            )
+            .await,
+        Err(WorkerError::InvalidStateTransition {
+            from: "upgrading_vmm",
+            action: "quiesce_and_fence",
+        })
+    ));
 
     // While vm1 is upgrading, holder cgroup memory.max must be boosted by 1x VM RAM.
     let (boosted_max, _) = holder_cgroup::read_vm_memory_limits(&cg1);
@@ -343,7 +482,8 @@ async fn worker_and_holder_enforce_concurrency_limit_and_rollback_on_error_and_t
         .unwrap()
         .unwrap()
         .ch_pid;
-    let (err_status, _) = post_upgrade_vmm(&router, vm2, &UpgradeVmmRequest::default()).await;
+    let (err_status, _) =
+        post_upgrade_vmm(&router, vm2, &valid_upgrade_req(&bin, &sha, None)).await;
     assert_eq!(err_status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(
         manager
@@ -401,7 +541,8 @@ async fn worker_and_holder_enforce_concurrency_limit_and_rollback_on_error_and_t
     );
 
     // Now vm2 upgrades cleanly through the HTTP endpoint.
-    let (final_status, _) = post_upgrade_vmm(&router, vm2, &UpgradeVmmRequest::default()).await;
+    let (final_status, _) =
+        post_upgrade_vmm(&router, vm2, &valid_upgrade_req(&bin, &sha, None)).await;
     assert_eq!(final_status, StatusCode::OK);
 
     let _ = holder.teardown_vm_async(vm1.to_owned(), Some(0)).await;
@@ -411,10 +552,12 @@ async fn worker_and_holder_enforce_concurrency_limit_and_rollback_on_error_and_t
 }
 
 #[tokio::test]
-async fn worker_upgrade_vmm_rejects_wirevm_and_stopped_vms() {
+async fn worker_upgrade_vmm_enforces_confinement_required_sha_and_rejects_invalid_vms() {
     let dir = tempfile::tempdir().unwrap();
     let (manager, _vmm, state) = build_worker_with_holder(&dir, None, 2);
     let router = build_router(state);
+    let state_root = dir.path().join("state");
+    let (bin, sha) = stage_confined_vmm_binary(&state_root, "cloud-hypervisor-v2", b"ch-v2-bin");
 
     // 1. Stopped VM must be rejected with 409 CONFLICT.
     let stopped_id = "vm-zdp3-stopped";
@@ -423,31 +566,175 @@ async fn worker_upgrade_vmm_rejects_wirevm_and_stopped_vms() {
         .await
         .unwrap();
     manager.stop_vm(stopped_id).await.unwrap();
-    let (status, _) = post_upgrade_vmm(&router, stopped_id, &UpgradeVmmRequest::default()).await;
+    let (status, _) =
+        post_upgrade_vmm(&router, stopped_id, &valid_upgrade_req(&bin, &sha, None)).await;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    // 2. Wirevm VM must be rejected with 400 BAD_REQUEST until wirevm memfd path plugs in.
+    // 2. Wirevm VM must be rejected with 400 BAD_REQUEST.
     let wirevm_id = "vm-zdp3-wirevm";
     let mut wirevm_req = sample_create_vm(wirevm_id);
     wirevm_req.vmm_backend = VmmBackend::Wirevm;
     manager.create_vm(wirevm_req).await.unwrap();
-    let (status, _) = post_upgrade_vmm(&router, wirevm_id, &UpgradeVmmRequest::default()).await;
+    let (status, _) =
+        post_upgrade_vmm(&router, wirevm_id, &valid_upgrade_req(&bin, &sha, None)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // 3. Out-of-range timeout_ms must be rejected with 400 BAD_REQUEST.
+    // 3. Confinement & SHA-256 checks on a running VM.
     let running_id = "vm-zdp3-running";
     manager
         .create_vm(sample_create_vm(running_id))
         .await
         .unwrap();
+
+    // Out-of-range timeout_ms -> 400.
+    let (status, _) = post_upgrade_vmm(
+        &router,
+        running_id,
+        &valid_upgrade_req(&bin, &sha, Some(10)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Missing target_vmm_sha256 -> 400.
     let (status, _) = post_upgrade_vmm(
         &router,
         running_id,
         &UpgradeVmmRequest {
-            timeout_ms: Some(10),
-            ..Default::default()
+            target_vmm_binary: Some(bin.clone()),
+            target_vmm_sha256: None,
+            timeout_ms: None,
+            expected_incarnation_uid: None,
         },
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Mismatched SHA-256 -> 400.
+    let (status, _) = post_upgrade_vmm(
+        &router,
+        running_id,
+        &valid_upgrade_req(&bin, &"0".repeat(64), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Arbitrary binary outside runtime-cache / runtime_root -> 400.
+    let outside_dir = dir.path().join("outside");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside_bin = outside_dir.join("evil-bin");
+    fs::write(&outside_bin, b"ch-v2-bin").unwrap();
+    fs::set_permissions(&outside_bin, fs::Permissions::from_mode(0o555)).unwrap();
+    let (status, _) = post_upgrade_vmm(
+        &router,
+        running_id,
+        &valid_upgrade_req(&outside_bin, &sha, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Parent-directory symlink inside runtime-cache -> 400.
+    let symlink_bundle = state_root
+        .join(codewire_metal_worker::runtime_cache::RUNTIME_CACHE_DIR_NAME)
+        .join("b".repeat(64));
+    std::os::unix::fs::symlink(&outside_dir, &symlink_bundle).unwrap();
+    let (status, _) = post_upgrade_vmm(
+        &router,
+        running_id,
+        &valid_upgrade_req(&symlink_bundle.join("evil-bin"), &sha, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn holder_bridge_does_not_retry_non_idempotent_upgrade_vmm_begin_on_transport_error() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use codewire_metal_holder::protocol::{
+        HealthResponse, HolderRequest, HolderResponse, MIN_SUPPORTED_PROTOCOL_VERSION,
+        PROTOCOL_VERSION, advertised_capabilities,
+    };
+    use codewire_metal_holder::wire::linux as wire_linux;
+    use std::os::fd::AsFd as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("mock-holder.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let begin_calls = Arc::new(AtomicUsize::new(0));
+    let begin_calls_bg = Arc::clone(&begin_calls);
+    let stop_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_server_bg = Arc::clone(&stop_server);
+
+    let server_thread = thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !stop_server_bg.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            let stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            loop {
+                let Ok(Some((payload, _))) = wire_linux::recv_frame_with_fds(stream.as_fd()) else {
+                    break;
+                };
+                let Ok(req) = serde_json::from_slice::<HolderRequest>(&payload) else {
+                    break;
+                };
+                match req {
+                    HolderRequest::Ping => {
+                        let pong = HolderResponse::Pong(HealthResponse {
+                            protocol_version: PROTOCOL_VERSION,
+                            min_protocol_version: Some(MIN_SUPPORTED_PROTOCOL_VERSION),
+                            max_protocol_version: Some(PROTOCOL_VERSION),
+                            binary_sha256: None,
+                            capabilities: advertised_capabilities(),
+                            holder_pid: 1,
+                            uptime_secs: 1,
+                            live_vms: 0,
+                            ready: true,
+                        });
+                        let bytes = serde_json::to_vec(&pong).unwrap();
+                        let _ = wire_linux::send_frame_with_fds(stream.as_fd(), &bytes, &[]);
+                    }
+                    HolderRequest::UpgradeVmm(_) => {
+                        begin_calls_bg.fetch_add(1, Ordering::AcqRel);
+                        // Simulate connection drop right after holder received Begin.
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    });
+
+    let bridge = HolderBridge::connect(sock_path).expect("connect mock holder");
+    let err = bridge
+        .upgrade_vmm(HolderUpgradeVmmRequest {
+            vm_id: "vm-no-retry".to_owned(),
+            action: UpgradeVmmPhase::Begin {
+                extra_memory_bytes: 1024 * 1024,
+                timeout_ms: 5_000,
+                target_runtime_artifact_sha256: None,
+            },
+        })
+        .expect_err("transport drop during Begin must fail immediately without retry");
+    assert!(
+        err.to_string().contains("upgrade_vmm") || err.to_string().contains("closed"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        begin_calls.load(Ordering::Acquire),
+        1,
+        "non-idempotent UpgradeVmm(Begin) must be sent at most once"
+    );
+    stop_server.store(true, Ordering::Release);
+    drop(bridge);
+    let _ = server_thread.join();
 }

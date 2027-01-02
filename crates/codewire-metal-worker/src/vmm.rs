@@ -763,12 +763,12 @@ pub struct MigrationTransferStats {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmmUpgradeSpec {
     pub target_vmm_binary: PathBuf,
-    pub target_vmm_sha256: Option<String>,
+    pub target_vmm_sha256: String,
     pub timeout: std::time::Duration,
 }
 
-/// Outcome returned by [`VmmBackend::upgrade_vmm`] after a successful
-/// same-node in-place VMM binary upgrade.
+/// Outcome returned by [`VmmBackend::upgrade_vmm`] after a same-node in-place
+/// VMM binary upgrade.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VmmUpgradeOutcome {
     pub old_pid: u32,
@@ -781,6 +781,11 @@ pub struct VmmUpgradeOutcome {
     pub total_ms: u64,
     pub network_worker_respawned: bool,
     pub vmm_sha256: Option<String>,
+    /// Set when CH v2 committed and replaced CH v1 as the live VMM process,
+    /// but a post-commit step (such as state-file write or network worker
+    /// reattach) failed. Callers MUST still update `ManagedVm`,
+    /// `ControlManifest`, and holder leases to CH v2 before returning the error.
+    pub post_commit_error: Option<String>,
 }
 
 /// Abstract VMM supervisor backend (real Cloud Hypervisor on Linux KVM or
@@ -837,13 +842,22 @@ pub struct WarmStandbyEvictionOutcome {
 
 /// Metadata passed to [`VmmBackend::register_adopted_vm`] when a live VM is
 /// re-adopted from `cw-metal-holder` after a `cw-metal-worker` restart.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct AdoptedVmmRegistration {
     pub metadata: crate::holder_client::HolderVmMetadata,
     pub vmm_pid: u32,
     pub vsock_socket: PathBuf,
     pub owner_uid: u32,
     pub engine_root: Option<PathBuf>,
+    /// Re-attached holder-owned supervisor stdin pipe (`SCM_RIGHTS`) used to
+    /// rebuild `SupervisorLiveBridge` for live control commands (such as
+    /// `UpgradeVmm`) on adopted hosted VMs after a worker restart.
+    #[cfg(target_os = "linux")]
+    pub supervisor_stdin: Option<std::os::fd::OwnedFd>,
+    /// Re-attached holder-owned supervisor stdout pipe (`SCM_RIGHTS`) paired
+    /// with `supervisor_stdin` to rebuild `SupervisorLiveBridge`.
+    #[cfg(target_os = "linux")]
+    pub supervisor_stdout: Option<std::os::fd::OwnedFd>,
 }
 
 #[async_trait]
@@ -985,6 +999,11 @@ pub trait VmmBackend: Send + Sync {
     /// request omits `target_vmm_binary`.
     fn default_vmm_upgrade_binary(&self) -> Option<PathBuf> {
         None
+    }
+    /// Trusted runtime roots (`runtime_root`, `runtime-cache`) under which
+    /// `target_vmm_binary` must reside for same-node in-place VMM upgrades.
+    fn allowed_vmm_upgrade_roots(&self) -> Vec<PathBuf> {
+        Vec::new()
     }
     async fn stop(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
     async fn destroy(&self, vm_id: &str, handle: &VmmHandle) -> Result<(), WorkerError>;
@@ -2152,7 +2171,8 @@ impl VmmBackend for InProcessVmmBackend {
             network_reattach_ms: 6,
             total_ms: delay_ms.saturating_add(22),
             network_worker_respawned: true,
-            vmm_sha256: spec.target_vmm_sha256.clone(),
+            vmm_sha256: Some(spec.target_vmm_sha256.clone()),
+            post_commit_error: None,
         })
     }
 

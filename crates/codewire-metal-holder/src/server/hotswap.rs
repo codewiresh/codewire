@@ -1,7 +1,7 @@
 //! `cw-holder-init` (PID 1) FDSTORE restoration, live state synchronization,
 //! and verified `HotUpgrade` execution for [`super::linux::HolderServer`] (#8109).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -280,6 +280,17 @@ impl HolderServer {
             );
         }
 
+        let live_vm_ids: HashSet<String> = self.vms.keys().cloned().collect();
+        if self
+            .vmm_upgrades
+            .restore_leases(snapshot.vmm_upgrades, &live_vm_ids)
+        {
+            pruned_any = true;
+        }
+        if !self.vmm_upgrades.expire_overdue().is_empty() {
+            pruned_any = true;
+        }
+
         if pruned_any {
             self.sync_init_state();
         }
@@ -425,6 +436,7 @@ impl HolderServer {
             version: STATE_SNAPSHOT_VERSION,
             next_vm_seq: self.next_vm_seq,
             vms,
+            vmm_upgrades: self.vmm_upgrades.snapshot_leases(),
         }
     }
 
@@ -449,9 +461,12 @@ impl HolderServer {
         };
 
         // Flush any already-completed teardown replies and expired deadlines
-        // before checking whether teardowns are still active.
+        // before checking whether teardowns or in-place VMM upgrades are active.
         self.handle_teardown_completions();
         self.poll_expired_teardowns();
+        if !self.vmm_upgrades.expire_overdue().is_empty() {
+            self.sync_init_state();
+        }
         if !self.pending_teardowns.is_empty()
             || !self.finalizing_teardowns.is_empty()
             || self.teardown_pool.has_pending_work()
@@ -460,6 +475,14 @@ impl HolderServer {
                 "cannot hot-swap while {} pending and {} finalizing teardown(s) are in flight; retry after teardowns finish",
                 self.pending_teardowns.len(),
                 self.finalizing_teardowns.len()
+            )));
+            self.send_client_reply(token, stream, &resp, Vec::new());
+            return;
+        }
+        if self.vmm_upgrades.active_count() > 0 {
+            let resp = error_to_response(HolderError::UpgradeBusy(format!(
+                "cannot hot-swap while {} in-place VMM upgrade(s) are in flight; retry after upgrades finish",
+                self.vmm_upgrades.active_count()
             )));
             self.send_client_reply(token, stream, &resp, Vec::new());
             return;

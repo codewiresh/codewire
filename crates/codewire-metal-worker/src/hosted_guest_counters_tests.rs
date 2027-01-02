@@ -20,7 +20,7 @@ use crate::hosted_guest_launcher::SupervisorChild;
 use crate::hosted_guest_sleep::SupervisorLiveBridge;
 use crate::vmm::{VmmBackend as _, VmmHandle};
 
-fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
+pub(crate) fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVmmBackend {
     let config = MetalHostedGuestConfig {
         runtime_root: state_root.join("runtime"),
         cw_binary: state_root.join("cw"),
@@ -1334,6 +1334,10 @@ fn hosted_guest_vmm_backend_tap_interface_exposes_host_egress_uid_for_adopted_an
             engine_root: Some(tmp.path().to_path_buf()),
             vsock_socket: tmp.path().join("vsock.sock"),
             owner_uid: 200_010,
+            #[cfg(target_os = "linux")]
+            supervisor_stdin: None,
+            #[cfg(target_os = "linux")]
+            supervisor_stdout: None,
         },
     );
     assert_eq!(unconfigured.tap_interface("vm-adopted-no-iface"), None);
@@ -1360,6 +1364,10 @@ fn hosted_guest_vmm_backend_tap_interface_exposes_host_egress_uid_for_adopted_an
             engine_root: Some(tmp.path().to_path_buf()),
             vsock_socket: tmp.path().join("vsock-2.sock"),
             owner_uid: 200_042,
+            #[cfg(target_os = "linux")]
+            supervisor_stdin: None,
+            #[cfg(target_os = "linux")]
+            supervisor_stdout: None,
         },
     );
     assert_eq!(
@@ -1393,6 +1401,10 @@ fn hosted_guest_vmm_backend_tap_interface_exposes_host_egress_uid_for_adopted_an
             engine_root: Some(tmp.path().to_path_buf()),
             vsock_socket: tmp.path().join("vsock-3.sock"),
             owner_uid: 200_099,
+            #[cfg(target_os = "linux")]
+            supervisor_stdin: None,
+            #[cfg(target_os = "linux")]
+            supervisor_stdout: None,
         },
     );
     assert_eq!(

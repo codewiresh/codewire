@@ -204,6 +204,7 @@ fn adopt_inventory_reports_finalizing_teardown_marked_tearing_down() {
             image_disk_build_id: None,
             tearing_down: true,
         }],
+        vmm_upgrades: Vec::new(),
     };
     let state_fd = ip_linux::create_sealed_state_snapshot_memfd(&snap).expect("seal snapshot");
     let listener = UnixListener::bind(&sock_path).expect("bind inherited listener");

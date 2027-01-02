@@ -404,11 +404,31 @@ impl HolderBridge {
 
     /// Coordinate a bounded same-node in-place VMM upgrade lease (`begin` /
     /// `commit` / `rollback`) on `cw-metal-holder` (#8109 Pillar 3).
+    ///
+    /// Non-idempotent `Begin` and `Commit` transitions execute at most once
+    /// without transport retry so a dropped reply never double-acquires a slot
+    /// or misreports a committed lease as missing; idempotent `Rollback` retries
+    /// once across a clean reconnect.
     pub fn upgrade_vmm(
         &self,
         req: codewire_metal_holder::protocol::UpgradeVmmRequest,
     ) -> Result<codewire_metal_holder::protocol::UpgradeVmmResponse, WorkerError> {
-        self.with_client_retry(|client| client.upgrade_vmm(req.clone()))
+        if !self.supports_capability(HolderCapability::UpgradeVmm) {
+            return Err(WorkerError::Vmm(
+                "UpgradeVmm: unsupported by connected cw-metal-holder".to_owned(),
+            ));
+        }
+        match &req.action {
+            codewire_metal_holder::protocol::UpgradeVmmPhase::Begin { .. }
+            | codewire_metal_holder::protocol::UpgradeVmmPhase::Commit { .. } => self
+                .with_capability_once(HolderCapability::UpgradeVmm, |client| {
+                    client.upgrade_vmm(req)
+                }),
+            codewire_metal_holder::protocol::UpgradeVmmPhase::Rollback => self
+                .with_capability_retry(HolderCapability::UpgradeVmm, |client| {
+                    client.upgrade_vmm(req.clone())
+                }),
+        }
     }
 
     /// Total `GetMemoryTelemetry` RPCs issued over `holder.sock` by this bridge.
@@ -804,6 +824,43 @@ impl HolderBridge {
     }
 
     #[cfg(target_os = "linux")]
+    fn with_capability_once<T>(
+        &self,
+        cap: HolderCapability,
+        f: impl FnOnce(
+            &mut codewire_metal_holder::client::linux::HolderClient,
+        ) -> Result<T, HolderError>,
+    ) -> Result<T, WorkerError> {
+        let mut guard = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+        let reconnected = guard.is_none();
+        let client = self.ensure_connected_locked(&mut guard)?;
+        if reconnected && !self.supports_capability(cap) {
+            return Err(WorkerError::Vmm(format!(
+                "{}: unsupported by reconnected cw-metal-holder",
+                cap.as_str()
+            )));
+        }
+        match f(client) {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                if err.is_unsupported_operation() {
+                    tracing::warn!(
+                        holder_socket = %self.socket_path.display(),
+                        capability = cap.as_str(),
+                        error = %err,
+                        "connected cw-metal-holder does not support optional capability; disabling for future calls"
+                    );
+                    self.mark_capability_unsupported(cap);
+                }
+                if is_transport_error(&err) {
+                    *guard = None;
+                }
+                Err(map_holder_error(cap.as_str(), err))
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn with_capability_retry<T>(
         &self,
         cap: HolderCapability,
@@ -846,6 +903,17 @@ impl HolderBridge {
         }
         Err(WorkerError::Vmm(
             "holder RPC retry loop exhausted".to_owned(),
+        ))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn with_capability_once<T>(
+        &self,
+        _cap: HolderCapability,
+        _f: impl FnOnce(&mut ()) -> Result<T, HolderError>,
+    ) -> Result<T, WorkerError> {
+        Err(WorkerError::Vmm(
+            "cw-metal-holder is only supported on Linux".to_owned(),
         ))
     }
 

@@ -161,6 +161,15 @@ fn golden_n_minus_1_and_n_plus_1_holder_wire_fixtures_decode_and_negotiate() {
     assert!(neg_v1.capabilities.is_empty());
     assert!(neg_v1.supports(HolderCapability::RuntimeCacheExec));
     assert!(!neg_v1.supports(HolderCapability::UnsupportedOpError));
+    assert!(!neg_v1.supports(HolderCapability::UpgradeVmm));
+
+    // Known `upgrade_vmm` op with malformed payload classifies as InvalidRequest
+    // (NOT UnsupportedOperation).
+    let malformed_upgrade = br#"{"op":"upgrade_vmm","payload":{"vm_id":123}}"#;
+    let err = serde_json::from_slice::<HolderRequest>(malformed_upgrade).unwrap_err();
+    let (code, _) =
+        codewire_metal_holder::protocol::classify_request_decode_error(malformed_upgrade, &err);
+    assert_eq!(code, ErrorCode::InvalidRequest);
 
     // 2. Golden N+1 (future v3) Pong JSON with extra unknown fields and future capability.
     let future_v3_pong = r#"{
