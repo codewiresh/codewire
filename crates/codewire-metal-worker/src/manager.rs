@@ -338,6 +338,8 @@ pub(crate) struct ProvisioningGuard<M: std::borrow::Borrow<MetalVmManager>> {
     pub(crate) volumes_attached: bool,
     pub(crate) launched_vmm: Option<VmmHandle>,
     pub(crate) holder_vm_id: Option<String>,
+    pub(crate) defused: bool,
+    pub(crate) isolation_finalized: bool,
 }
 
 impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
@@ -360,6 +362,8 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
             volumes_attached: false,
             launched_vmm: None,
             holder_vm_id: None,
+            defused: false,
+            isolation_finalized: false,
         }
     }
 
@@ -473,9 +477,11 @@ impl<M: std::borrow::Borrow<MetalVmManager>> ProvisioningGuard<M> {
             &manager.uid_pool,
             uid_slot,
         );
+        self.isolation_finalized = true;
     }
 
     pub(crate) fn defuse(mut self) {
+        self.defused = true;
         if let Some((key, credit_mib)) = self.warm_standby_credit.take() {
             self.manager
                 .borrow()
@@ -607,6 +613,12 @@ fn finalize_rollback_isolation_resources(
 
 impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
     fn drop(&mut self) {
+        // A defused guard committed the VM into `ManagedVm`; running rollback
+        // hooks (especially `on_vm_cgroup_destroyed`) here would wipe the live
+        // VM's `engine_roots` and release its standby UID slot.
+        if self.defused {
+            return;
+        }
         let manager = self.manager.borrow();
         let mut deferred_teardown = false;
         let mut sync_vmm_teardown_confirmed = true;
@@ -850,7 +862,7 @@ impl<M: std::borrow::Borrow<MetalVmManager>> Drop for ProvisioningGuard<M> {
             manager.remove_control_manifest(&self.vm_id);
             manager.release_provisioning_slot(&self.vm_id);
         }
-        if !deferred_teardown {
+        if !deferred_teardown && !self.isolation_finalized {
             let cgroup_destroyed = if let Some(cgroup) = self.cgroup.take() {
                 match manager.cgroups.destroy(&cgroup) {
                     Ok(()) => true,

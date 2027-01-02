@@ -637,10 +637,18 @@ impl MetalVmManager {
             );
         }
 
-        let source_root = self
-            .vmm
-            .vm_volume_root(&req.source_vm_id)
-            .unwrap_or(vm_state_dir);
+        let require_tracked_state_disk =
+            self.vmm.requires_existing_artifact_paths() && !self.vmm.uses_host_disk_artifact();
+        let source_root = match self.vmm.vm_volume_root(&req.source_vm_id) {
+            Some(root) => root,
+            None if require_tracked_state_disk => {
+                return Err(WorkerError::Vmm(format!(
+                    "missing tracked VM volume root for {} during capture {}",
+                    req.source_vm_id, req.capture_name
+                )));
+            }
+            None => vm_state_dir,
+        };
 
         let t_dm_thin = std::time::Instant::now();
         let dm_thin_snapshot = if let Some(pool) = &self.dm_thin
@@ -663,6 +671,7 @@ impl MetalVmManager {
         let stage = req.stage;
         let volume_mode = req.volume_mode;
         let target_dir_for_stage = target_dir.clone();
+        let require_file_state_disk = require_tracked_state_disk && !dm_thin_snapshot;
 
         struct StagedCapture {
             record: CaptureRecord,
@@ -699,6 +708,14 @@ impl MetalVmManager {
                         return Err(err);
                     }
                 };
+                if require_file_state_disk && clone_mode.is_none() {
+                    let _ = remove_capture_dir_if_exists(&staging_dir);
+                    return Err(WorkerError::Vmm(format!(
+                        "missing source state disk under {} for capture {}",
+                        source_root.display(),
+                        capture_name
+                    )));
+                }
                 let copy_ms = t_copy.elapsed().as_millis();
 
                 let t_meta = std::time::Instant::now();

@@ -10219,10 +10219,30 @@ impl VmmBackend for HostedGuestVmmBackend {
     }
 
     fn on_vm_cgroup_destroyed(&self, vm_id: &str, cgroup_destroyed: bool) {
-        self.engine_roots
+        let removed_root = self
+            .engine_roots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(vm_id);
+        if cgroup_destroyed && let Some((engine_root, _owner_uid)) = removed_root {
+            // Destroying an already-stopped VM skips `vmm.destroy()`; reclaim
+            // any residual staged volume hard links and move its `engine_root`
+            // out of `<state_root>/r/` now that teardown is confirmed clean.
+            crate::hosted_guest_volumes::cleanup_staged_warm_attach_volumes(&engine_root);
+            if let Ok(Some(trash_dir)) =
+                crate::vmm_teardown::move_engine_root_to_trash(&self.state_root, &engine_root)
+            {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    drop(handle.spawn_blocking(move || {
+                        // Best-effort recursive removal of already-trashed stopped VM root.
+                        let _ = fs::remove_dir_all(&trash_dir);
+                    }));
+                } else {
+                    // Best-effort synchronous removal when invoked outside a Tokio runtime.
+                    let _ = fs::remove_dir_all(&trash_dir);
+                }
+            }
+        }
         let uid_slot = self
             .standby_uid_slots
             .lock()
