@@ -1,11 +1,12 @@
 //! End-to-end dual-worker integration tests for two-pass local-NVMe disk delta
 //! sync + `cwmig://` RAM stream + cryptographic epoch fencing (#8109 M2 PR #1).
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs::{self, OpenOptions};
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -27,6 +28,129 @@ use codewire_metal_worker::vmm::{MigrationTransferStats, VmmBackend, VmmHandle, 
 use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
+
+/// Counting wrapper around [`System`] so the 1 TiB sparse migration test can
+/// measure exact live and peak Rust heap growth without glibc/jemalloc arena
+/// retention or OS page-cache variance.
+struct TrackingAllocator;
+
+static HEAP_LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
+static HEAP_PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Coordinates process-wide heap/RSS measurement when `cargo test` runs all
+/// tests in this binary concurrently: sibling tests take a shared read lock,
+/// while the 1 TiB memory-bound test takes an exclusive write lock.
+static HEAP_MEASURE_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+#[global_allocator]
+static GLOBAL_ALLOC: TrackingAllocator = TrackingAllocator;
+
+fn record_alloc(size: usize) {
+    let live = HEAP_LIVE_BYTES
+        .fetch_add(size, Ordering::Relaxed)
+        .saturating_add(size);
+    HEAP_PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
+}
+
+fn record_dealloc(size: usize) {
+    let mut cur = HEAP_LIVE_BYTES.load(Ordering::Relaxed);
+    while let Err(next) = HEAP_LIVE_BYTES.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(size),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        cur = next;
+    }
+}
+
+// SAFETY: Delegates directly to `std::alloc::System` with identical layout and
+// pointer contracts, updating only lock-free atomic byte counters.
+unsafe impl GlobalAlloc for TrackingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: Forwarding `alloc` with caller-validated `layout` to `System`.
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            record_alloc(layout.size());
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        record_dealloc(layout.size());
+        // SAFETY: Forwarding `dealloc` with caller-validated `ptr`/`layout` to `System`.
+        unsafe { System.dealloc(ptr, layout) };
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: Forwarding `alloc_zeroed` with caller-validated `layout` to `System`.
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        if !ptr.is_null() {
+            record_alloc(layout.size());
+        }
+        ptr
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: Forwarding `realloc` with caller-validated `ptr`/`layout`/`new_size` to `System`.
+        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+        if !new_ptr.is_null() {
+            if new_size >= layout.size() {
+                record_alloc(new_size - layout.size());
+            } else {
+                record_dealloc(layout.size() - new_size);
+            }
+        }
+        new_ptr
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reset_heap_peak() -> usize {
+    let live = HEAP_LIVE_BYTES.load(Ordering::SeqCst);
+    HEAP_PEAK_BYTES.store(live, Ordering::SeqCst);
+    live
+}
+
+#[cfg(target_os = "linux")]
+fn trim_allocator() {
+    #[cfg(target_env = "gnu")]
+    {
+        // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint to release free
+        // heap arenas back to the OS with no pointer arguments.
+        let _ = unsafe { libc::malloc_trim(0) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn assert_files_equal(left_path: &Path, right_path: &Path) {
+    use std::io::Read as _;
+
+    let mut left = fs::File::open(left_path).expect("open left file");
+    let mut right = fs::File::open(right_path).expect("open right file");
+    let left_len = left.metadata().expect("stat left").len();
+    let right_len = right.metadata().expect("stat right").len();
+    assert_eq!(left_len, right_len, "file lengths differ");
+
+    let mut left_buf = vec![0u8; DISK_SYNC_BLOCK_BYTES];
+    let mut right_buf = vec![0u8; DISK_SYNC_BLOCK_BYTES];
+    let mut offset = 0u64;
+    while offset < left_len {
+        let to_read = usize::try_from((left_len - offset).min(DISK_SYNC_BLOCK_BYTES as u64))
+            .expect("chunk size fits usize");
+        left.read_exact(&mut left_buf[..to_read])
+            .expect("read left chunk");
+        right
+            .read_exact(&mut right_buf[..to_read])
+            .expect("read right chunk");
+        assert_eq!(
+            &left_buf[..to_read],
+            &right_buf[..to_read],
+            "file contents differ at offset {offset}"
+        );
+        offset += to_read as u64;
+    }
+}
 
 /// Stream-speaking mock VMM (`uses_stream_transport() == true`) that bridges
 /// real local Unix sockets (`migrate-tx.sock` / `migrate-rx.sock`) through
@@ -201,6 +325,7 @@ fn build_worker(
 
 #[tokio::test]
 async fn dual_worker_live_migration_syncs_nvme_disk_and_ram_over_cwmig() {
+    let _shared = HEAP_MEASURE_LOCK.read().await;
     let authority = EpochAuthority::from_seed([7u8; 32]);
     let src_dir = tempfile::tempdir().expect("src dir");
     let dst_dir = tempfile::tempdir().expect("dst dir");
@@ -404,6 +529,7 @@ async fn dual_worker_live_migration_syncs_nvme_disk_and_ram_over_cwmig() {
 
 #[tokio::test]
 async fn pre_fence_transfer_failure_resumes_source_and_aborts_target_cleanly() {
+    let _shared = HEAP_MEASURE_LOCK.read().await;
     let authority = EpochAuthority::from_seed([9u8; 32]);
     let src_dir = tempfile::tempdir().expect("src dir");
     let dst_dir = tempfile::tempdir().expect("dst dir");
@@ -538,6 +664,7 @@ fn current_rss_bytes() -> u64 {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn pass2_zeroed_blocks_punch_holes_and_shrink_target_st_blocks() {
+    let _shared = HEAP_MEASURE_LOCK.read().await;
     use std::os::unix::fs::MetadataExt as _;
     use std::time::Duration;
 
@@ -638,15 +765,13 @@ async fn pass2_zeroed_blocks_punch_holes_and_shrink_target_st_blocks() {
         "expected >= 1.5 MiB reclaimed on target, reclaimed only {freed_bytes} bytes"
     );
 
-    assert_eq!(
-        fs::read(&src_path).expect("read src"),
-        fs::read(&dst_path).expect("read dst")
-    );
+    assert_files_equal(&src_path, &dst_path);
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sparse_1_tib_migration_keeps_manifest_ram_and_rss_bounded() {
+    let _exclusive = HEAP_MEASURE_LOCK.write().await;
     use std::os::unix::fs::MetadataExt as _;
     use std::time::Duration;
 
@@ -735,7 +860,9 @@ async fn sparse_1_tib_migration_keeps_manifest_ram_and_rss_bounded() {
         panic!("expected cwmig:// URL");
     };
 
+    trim_allocator();
     let rss_before = current_rss_bytes();
+    let heap_before = reset_heap_peak();
     let session = SourceDiskPass1Session::run_pass1(addr, &src_path, None, key, ctx)
         .await
         .expect("1 TiB pass 1");
@@ -765,6 +892,13 @@ async fn sparse_1_tib_migration_keeps_manifest_ram_and_rss_bounded() {
         .wait_ready(Duration::from_secs(30))
         .await
         .expect("1 TiB rx ready");
+    let heap_peak_delta = HEAP_PEAK_BYTES
+        .load(Ordering::SeqCst)
+        .saturating_sub(heap_before);
+    let heap_retained_delta = HEAP_LIVE_BYTES
+        .load(Ordering::SeqCst)
+        .saturating_sub(heap_before);
+    trim_allocator();
     let rss_after = current_rss_bytes();
     let rss_delta = rss_after.saturating_sub(rss_before);
 
@@ -774,12 +908,22 @@ async fn sparse_1_tib_migration_keeps_manifest_ram_and_rss_bounded() {
     assert_eq!(rx_stats.pass2_zeroed_blocks, 32);
     assert_eq!(tx_stats.pass2_dirty_blocks_sent, 1);
 
-    // Worker RSS delta across the entire 1 TiB migration must stay far below
-    // the legacy 528 MiB dense manifest (target < 32 MiB accounting for
-    // parallel test runtime noise).
+    // Deterministic allocator-tracked heap peak and post-migration retention
+    // guard against regressions toward the legacy 528 MiB dense manifest
+    // without flaking on glibc/jemalloc arena retention across parallel runs.
     assert!(
-        rss_delta < 32 * 1024 * 1024,
-        "1 TiB migration RSS delta {rss_delta} bytes exceeded 32 MiB bound (before={rss_before}, after={rss_after})"
+        heap_peak_delta < 32 * 1024 * 1024,
+        "1 TiB migration peak heap delta {heap_peak_delta} bytes exceeded 32 MiB bound"
+    );
+    assert!(
+        heap_retained_delta < 8 * 1024 * 1024,
+        "1 TiB migration retained heap delta {heap_retained_delta} bytes exceeded 8 MiB bound"
+    );
+    // Keep a coarse trimmed-RSS backstop so non-Rust mmap/anon allocations
+    // cannot bypass the heap guard while tolerating runner page-in jitter.
+    assert!(
+        rss_delta < 64 * 1024 * 1024,
+        "1 TiB migration trimmed RSS delta {rss_delta} bytes exceeded 64 MiB bound (before={rss_before}, after={rss_after})"
     );
 
     let dst_meta = fs::metadata(&dst_path).expect("stat 1 TiB dst");

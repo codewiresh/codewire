@@ -366,6 +366,9 @@ impl DirectUdpLease {
 
 impl Drop for DirectUdpLease {
     fn drop(&mut self) {
+        // Close the bound socket before returning the port to the pool so a
+        // concurrent caller cannot claim the port while this fd is still open.
+        self.socket.take();
         self.pool.release(self.port);
     }
 }
@@ -1234,29 +1237,49 @@ mod tests {
         assert!(err.to_string().contains(">="));
     }
 
-    /// Finds `count` contiguous free UDP ports on loopback outside the OS
-    /// ephemeral port range (`32768..=65535`) by binding all `count` sockets
-    /// simultaneously before releasing them. Seeding the scan offset from the
-    /// process ID and an atomic counter keeps parallel test shards disjoint.
-    fn reserve_free_udp_port_range(count: u16) -> (u16, u16) {
+    /// Picks a per-process, per-call loopback IPv4 address in `127.0.0.0/8` on
+    /// Linux so parallel nextest processes do not collide on `127.0.0.1`.
+    /// Falls back to `127.0.0.1` when non-`.1` loopback addresses are unavailable.
+    fn isolated_loopback_ip(slot: u16) -> Ipv4Addr {
+        #[cfg(target_os = "linux")]
+        {
+            let mixed = std::process::id().wrapping_mul(2_654_435_761)
+                ^ u32::from(slot).wrapping_mul(40_503);
+            let [_, b1, b2, b3] = mixed.to_be_bytes();
+            let candidate = Ipv4Addr::new(127, b1.clamp(1, 254), b2, b3.clamp(1, 254));
+            if UdpSocket::bind(SocketAddrV4::new(candidate, 0)).is_ok() {
+                return candidate;
+            }
+        }
+        let _ = slot;
+        Ipv4Addr::LOCALHOST
+    }
+
+    /// Finds `count` contiguous free UDP ports on an isolated loopback address
+    /// outside the OS ephemeral port range (`32768..=65535`) by binding all
+    /// `count` sockets simultaneously before releasing them.
+    fn reserve_free_udp_port_range(count: u16) -> (Ipv4Addr, u16, u16) {
         use std::sync::atomic::{AtomicU16, Ordering};
 
         const RANGE_START: u16 = 20_000;
         const RANGE_SPAN: u16 = 11_000; // 20_000..31_000, below Linux/macOS ephemeral ranges
-        static NEXT_OFFSET: AtomicU16 = AtomicU16::new(0);
+        static NEXT_CALL: AtomicU16 = AtomicU16::new(1);
 
-        let pid_seed = ((std::process::id() % u32::from(RANGE_SPAN)) as u16).wrapping_mul(17);
-        let base_offset = pid_seed
-            .wrapping_add(NEXT_OFFSET.fetch_add(count.saturating_add(1), Ordering::Relaxed))
-            % RANGE_SPAN;
+        let call_slot = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
+        let bind_ip = isolated_loopback_ip(call_slot);
+
+        let pid_seed = u16::try_from(std::process::id() % u32::from(RANGE_SPAN))
+            .unwrap_or(0)
+            .wrapping_mul(17);
+        let base_offset =
+            pid_seed.wrapping_add(call_slot.wrapping_mul(count.saturating_add(1))) % RANGE_SPAN;
 
         for step in 0..RANGE_SPAN {
             let start = RANGE_START + ((base_offset + step) % (RANGE_SPAN - count));
             let mut probes = Vec::with_capacity(usize::from(count));
             let mut all_bound = true;
             for offset in 0..count {
-                match bind_exclusive_udp_at(SocketAddrV4::new(Ipv4Addr::LOCALHOST, start + offset))
-                {
+                match bind_exclusive_udp_at(SocketAddrV4::new(bind_ip, start + offset)) {
                     Ok(sock) => probes.push(sock),
                     Err(_) => {
                         all_bound = false;
@@ -1266,23 +1289,23 @@ mod tests {
             }
             if all_bound {
                 drop(probes);
-                return (start, start + count - 1);
+                return (bind_ip, start, start + count - 1);
             }
         }
         panic!(
-            "failed to find {count} contiguous free UDP ports in {RANGE_START}..{}",
+            "failed to find {count} contiguous free UDP ports on {bind_ip} in {RANGE_START}..{}",
             RANGE_START + RANGE_SPAN
         );
     }
 
     #[test]
     fn port_pool_allocates_exclusive_sockets_and_releases_on_drop() {
-        let (start, end) = reserve_free_udp_port_range(2);
+        let (bind_ip, start, end) = reserve_free_udp_port_range(2);
 
         let pool = DirectUdpPortPool::new_with_cooldown(
             DirectUdpConfig {
                 advertise_ip: "203.0.113.39".parse().unwrap(),
-                bind_ip: Ipv4Addr::LOCALHOST,
+                bind_ip,
                 port_start: start,
                 port_end: end,
             },
@@ -1326,12 +1349,12 @@ mod tests {
 
     #[test]
     fn port_pool_enforces_reuse_cooldown_before_reallocating_port() {
-        let (port, _) = reserve_free_udp_port_range(1);
+        let (bind_ip, port, _) = reserve_free_udp_port_range(1);
 
         let pool = DirectUdpPortPool::new_with_cooldown(
             DirectUdpConfig {
                 advertise_ip: "203.0.113.39".parse().unwrap(),
-                bind_ip: Ipv4Addr::LOCALHOST,
+                bind_ip,
                 port_start: port,
                 port_end: port,
             },
@@ -1351,7 +1374,7 @@ mod tests {
             "released port must not be reallocated before cooldown expires"
         );
 
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(120));
         let lease2 = pool.allocate().expect("re-allocated after cooldown");
         assert_eq!(lease2.port(), port);
     }

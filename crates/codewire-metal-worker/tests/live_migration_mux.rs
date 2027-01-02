@@ -246,7 +246,7 @@ fn write_sparse_disk(path: &Path, logical_bytes: u64, seed: u8) -> Vec<u8> {
     fs::read(path).expect("read source disk")
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_32_ram_and_disk_migrations_over_single_mux_port() {
     const CONCURRENCY: usize = 32;
 
@@ -378,12 +378,15 @@ async fn concurrent_32_ram_and_disk_migrations_over_single_mux_port() {
         expected_disks.push((vm_id, disk_bytes));
     }
 
-    // Drive all 32 RAM + disk live migrations concurrently over the single H2 mux port.
-    let migration_futs = (0..CONCURRENCY).map(|idx| {
+    // Drive all 32 RAM + disk live migrations concurrently across worker
+    // threads over the single H2 mux port so synchronous file I/O and TLS/AES
+    // handshakes cannot starve the shared H2 connection drivers under CI load.
+    let mut join_set = tokio::task::JoinSet::new();
+    for idx in 0..CONCURRENCY {
         let src_mgr = Arc::clone(&src_mgr);
         let dst_mgr = Arc::clone(&dst_mgr);
         let authority = Arc::clone(&authority);
-        async move {
+        join_set.spawn(async move {
             let vm_id = format!("sandbox-mux-{idx:02}");
             let migration_id = format!("mig-mux-{idx:02}");
             let vip = Ipv4Addr::new(10, 200, 1, u8::try_from(idx + 1).unwrap());
@@ -484,10 +487,12 @@ async fn concurrent_32_ram_and_disk_migrations_over_single_mux_port() {
                 .expect("commit target");
             assert_eq!(committed.record.phase, VmPhase::Running);
             assert_eq!(committed.record.migration_epoch, 2);
-        }
-    });
+        });
+    }
 
-    futures::future::join_all(migration_futs).await;
+    while let Some(res) = join_set.join_next().await {
+        res.expect("concurrent migration task panicked");
+    }
 
     // Verify all 32 VMs arrived with bit-for-bit identical RAM and disk.
     for (vm_id, expected) in &expected_ram {
