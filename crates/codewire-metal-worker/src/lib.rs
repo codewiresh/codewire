@@ -93,3 +93,5 @@ pub mod vmm;
 pub mod vmm_teardown;
 pub mod volumes;
 pub mod warm_pool_metrics;
+#[cfg(feature = "hosted-guest")]
+pub mod workspace_image_cache;

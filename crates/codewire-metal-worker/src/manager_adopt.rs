@@ -329,7 +329,7 @@ impl MetalVmManager {
                 self.uid_pool.quarantine_uid_if_in_range(proc_uid);
                 self.vmm.quarantine_standby_uid(proc_uid);
             }
-            let digest_matches = match (
+            let runtime_matches = match (
                 self.runtime_artifact_sha256.as_deref(),
                 standby.runtime_artifact_sha256.as_deref(),
             ) {
@@ -337,6 +337,15 @@ impl MetalVmManager {
                 (None, _) => true,
                 (Some(_), None) => false,
             };
+            let image_disk_matches = match (
+                self.image_disk_build_id.as_deref(),
+                standby.image_disk_build_id.as_deref(),
+            ) {
+                (Some(expected), Some(actual)) => expected == actual,
+                (None, _) => true,
+                (Some(_), None) => false,
+            };
+            let digest_matches = runtime_matches && image_disk_matches;
             if digest_matches {
                 let adopted = AdoptedStandby {
                     vm_id: standby.vm_id.clone(),

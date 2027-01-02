@@ -1042,6 +1042,11 @@ pub struct MetalVmManager {
     /// Optional content-addressed `<sha256>` runtime artifact bundle staged
     /// under `<state_root>/runtime-cache/<sha256>/` for newly launched VMs.
     pub(crate) runtime_artifact_sha256: Option<String>,
+    /// Optional active workspace image disk build ID
+    /// (`CW_METAL_IMAGE_DISK_BUILD_ID`) used during holder adoption to drain
+    /// warm standbys booted on a superseded workspace disk build while leaving
+    /// live adopted workload VMs undisturbed.
+    pub(crate) image_disk_build_id: Option<String>,
     /// Optional `cw-metal-holder` client bridge (`CW_METAL_HOLDER_SOCKET`) for
     /// zero-disruption worker upgrades (#8109).
     pub(crate) holder: Option<Arc<crate::holder_client::HolderBridge>>,
@@ -1230,6 +1235,7 @@ impl MetalVmManager {
             shutdown_tx: tokio::sync::watch::channel(0_u64).0,
             control_manifests: Arc::new(control_manifests),
             runtime_artifact_sha256: None,
+            image_disk_build_id: None,
             holder: None,
             adopted_standbys: Mutex::new(Vec::new()),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
@@ -1240,6 +1246,14 @@ impl MetalVmManager {
     /// persisted VM control manifests so runtime-cache GC retains active bundles.
     pub fn with_runtime_artifact_sha256(mut self, sha256: String) -> Self {
         self.runtime_artifact_sha256 = Some(sha256);
+        self
+    }
+
+    /// Record the active published workspace image disk build ID so holder
+    /// startup adoption drains stale warm standbys whose workspace disk was
+    /// rebuilt without touching running adopted workload VMs.
+    pub fn with_image_disk_build_id(mut self, build_id: String) -> Self {
+        self.image_disk_build_id = Some(build_id);
         self
     }
 

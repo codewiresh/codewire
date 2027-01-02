@@ -81,6 +81,10 @@ impl ImageDiskError {
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::NotFound(_))
     }
+
+    pub fn is_build_mismatch(&self) -> bool {
+        matches!(self, Self::BuildMismatch { .. })
+    }
 }
 
 /// The image disk id, as lowercase hex: the guest probe's

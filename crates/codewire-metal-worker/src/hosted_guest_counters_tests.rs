@@ -73,6 +73,7 @@ pub(crate) fn test_hosted_backend(state_root: &std::path::Path) -> HostedGuestVm
         nvme_evictor: Mutex::new(None),
         holder: None,
         runtime_cache_state: None,
+        workspace_image_cache: None,
         adopted_vms: Mutex::new(HashMap::new()),
         aborted_launch_teardowns: Arc::default(),
         egress_interface: None,

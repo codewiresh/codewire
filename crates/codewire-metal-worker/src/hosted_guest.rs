@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow};
 use async_trait::async_trait;
-use codewire_local_vmm::image_disk::CustomImageDiskRecord;
+use codewire_local_vmm::image_disk::{CUSTOM_IMAGE_DISK_ID_SENTINEL, CustomImageDiskRecord};
 use codewire_local_vmm::oci::RegistryReference;
 use codewire_local_vmm::pod_runtime::metal_guest::{
     GOLDEN_MANIFEST_FILE, GoldenPullVmManifest, GoldenSnapshotManifest, MetalCustomOciImage,
@@ -2029,12 +2029,67 @@ struct GoldenSnapshotState {
     capture_notify: Notify,
 }
 
+/// Returns `true` when `manifest` is a published default-workspace golden
+/// snapshot whose `image_disk` no longer matches `(expected_disk_id,
+/// expected_build_id)`. Custom OCI golden snapshots (keyed by
+/// `CUSTOM_IMAGE_DISK_ID_SENTINEL`) are independent of the host's default
+/// published workspace disk and are never treated as stale by this check.
+fn is_golden_manifest_stale_for_workspace_disk(
+    manifest: &GoldenSnapshotManifest,
+    expected_disk_id: &str,
+    expected_build_id: &str,
+) -> bool {
+    if expected_disk_id.is_empty() || expected_build_id.is_empty() {
+        return false;
+    }
+    match manifest.image_disk.as_ref() {
+        Some(disk) if disk.image_disk_id == CUSTOM_IMAGE_DISK_ID_SENTINEL => false,
+        Some(disk) => disk.image_disk_id != expected_disk_id || disk.build_id != expected_build_id,
+        None => true,
+    }
+}
+
+/// Returns `true` when a golden restore or standby error indicates a stale
+/// workspace image disk build mismatch or corrupt/unusable golden snapshot.
+fn is_stale_workspace_disk_or_golden_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    (lower.contains("image disk") && (lower.contains("was rebuilt") || lower.contains("unusable")))
+        || lower.contains("golden snapshot key does not match")
+        || (lower.contains("golden snapshot")
+            && (lower.contains("mismatch")
+                || lower.contains("corrupt")
+                || lower.contains("seal")
+                || lower.contains("integrity")
+                || lower.contains("unusable")))
+}
+
 impl GoldenSnapshotState {
+    #[cfg(test)]
     fn new(
         golden_root: PathBuf,
         staging_root: PathBuf,
         uid_base: u32,
         max_dynamic_entries: usize,
+    ) -> Self {
+        Self::new_for_workspace_disk(
+            golden_root,
+            staging_root,
+            uid_base,
+            max_dynamic_entries,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn new_for_workspace_disk(
+        golden_root: PathBuf,
+        staging_root: PathBuf,
+        uid_base: u32,
+        max_dynamic_entries: usize,
+        expected_image_disk_id: Option<&str>,
+        expected_image_disk_build_id: Option<&str>,
+        dm_thin: Option<&crate::dm_thin::DmThinPool>,
     ) -> Self {
         let state = Self {
             golden_root,
@@ -2049,8 +2104,20 @@ impl GoldenSnapshotState {
             sealed_handles: SealedGoldenHandleCache::default(),
             capture_notify: Notify::new(),
         };
-        let rehydrated = state.rehydrate_from_disk();
-        if rehydrated > 0 {
+        let (rehydrated, evicted_stale) = state.rehydrate_from_disk(
+            expected_image_disk_id,
+            expected_image_disk_build_id,
+            dm_thin,
+        );
+        if evicted_stale > 0 {
+            tracing::info!(
+                golden_root = %state.golden_root.display(),
+                evicted_stale,
+                rehydrated_entries = rehydrated,
+                expected_image_disk_build_id = expected_image_disk_build_id.unwrap_or(""),
+                "evicted stale golden snapshots matching outdated workspace image disk build_id"
+            );
+        } else if rehydrated > 0 {
             tracing::info!(
                 golden_root = %state.golden_root.display(),
                 rehydrated_entries = rehydrated,
@@ -2060,21 +2127,63 @@ impl GoldenSnapshotState {
         state
     }
 
-    fn rehydrate_from_disk(&self) -> usize {
+    fn rehydrate_from_disk(
+        &self,
+        expected_image_disk_id: Option<&str>,
+        expected_image_disk_build_id: Option<&str>,
+        dm_thin: Option<&crate::dm_thin::DmThinPool>,
+    ) -> (usize, usize) {
         let mut discovered_refs = HashMap::new();
+        let mut stale_keys = Vec::new();
+        let strict_workspace_check =
+            expected_image_disk_id.is_some() && expected_image_disk_build_id.is_some();
         let keys = scan_rehydratable_cache_dirs(&self.golden_root, |key, dir| {
             let manifest_path = dir.join(GOLDEN_MANIFEST_FILE);
             if !manifest_path.is_file() {
+                if strict_workspace_check {
+                    stale_keys.push(key.to_owned());
+                }
                 return false;
             }
-            if let Ok(raw) = fs::read(&manifest_path)
-                && let Ok(manifest) = serde_json::from_slice::<GoldenSnapshotManifest>(&raw)
-                && !manifest.workspace_image.trim().is_empty()
-            {
-                discovered_refs.insert(key.to_owned(), manifest.workspace_image);
+            let manifest = fs::read(&manifest_path)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<GoldenSnapshotManifest>(&raw).ok());
+            match manifest {
+                Some(manifest) => {
+                    if let (Some(disk_id), Some(build_id)) =
+                        (expected_image_disk_id, expected_image_disk_build_id)
+                        && is_golden_manifest_stale_for_workspace_disk(&manifest, disk_id, build_id)
+                    {
+                        stale_keys.push(key.to_owned());
+                        return false;
+                    }
+                    if !manifest.workspace_image.trim().is_empty() {
+                        discovered_refs.insert(key.to_owned(), manifest.workspace_image);
+                    }
+                    true
+                }
+                None if strict_workspace_check => {
+                    stale_keys.push(key.to_owned());
+                    false
+                }
+                None => true,
             }
-            true
         });
+        let evicted_stale = stale_keys.len();
+        for stale_key in &stale_keys {
+            let dir = self.snapshot_dir(stale_key);
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::remove_dir_all(&dir);
+            if let Some(pool) = dm_thin
+                && let Err(err) = pool.remove_golden_volume(stale_key)
+            {
+                tracing::warn!(
+                    key = %&stale_key[..12.min(stale_key.len())],
+                    error = %err,
+                    "remove stale golden dm-thin LV during startup rehydration failed"
+                );
+            }
+        }
         let evicted = {
             let mut lru = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
             lru.rehydrate_oldest_first(keys);
@@ -2085,6 +2194,9 @@ impl GoldenSnapshotState {
             let dir = self.snapshot_dir(evicted_key);
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
             let _ = fs::remove_dir_all(&dir);
+            if let Some(pool) = dm_thin {
+                let _ = pool.remove_golden_volume(evicted_key);
+            }
         }
         {
             let mut refs = self
@@ -2096,10 +2208,43 @@ impl GoldenSnapshotState {
                 refs.remove(evicted_key);
             }
         }
+        let retained = self
+            .lru
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        (retained, evicted_stale)
+    }
+
+    /// Evict a single golden snapshot from in-memory caches and disk so a
+    /// stale or corrupt entry cannot cause repeated standby/restore failures.
+    fn invalidate(&self, key: &str) -> bool {
+        self.sealed_handles.remove(key);
         self.lru
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .len()
+            .remove(key);
+        self.ready_refs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+        let dir = self.snapshot_dir(key);
+        if fs::symlink_metadata(&dir).is_err() {
+            return false;
+        }
+        let evicting = self.golden_root.join(format!(
+            ".evicting-{}-{}",
+            &key[..12.min(key.len())],
+            uuid::Uuid::new_v4().simple()
+        ));
+        let target = if fs::rename(&dir, &evicting).is_ok() {
+            evicting
+        } else {
+            dir
+        };
+        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o700));
+        let _ = fs::remove_dir_all(&target);
+        true
     }
 
     fn record_ready_ref(&self, key: &str, workspace_image: String) {
@@ -2443,6 +2588,7 @@ pub struct HostedGuestVmmBackend {
     nvme_evictor: Mutex<Option<Arc<NvmePressureEvictor>>>,
     holder: Option<Arc<crate::holder_client::HolderBridge>>,
     runtime_cache_state: Option<Arc<crate::runtime_cache::HostedRuntimeCacheState>>,
+    workspace_image_cache: Option<crate::workspace_image_cache::WorkspaceImageCache>,
     adopted_vms: Mutex<HashMap<String, AdoptedHostedVm>>,
     /// Per-`vm_id` async teardown completion handles registered by uncommitted
     /// `SupervisorChild::drop` so `ProvisioningGuard::drop` defers
@@ -2686,11 +2832,14 @@ impl HostedGuestVmmBackend {
                 .as_deref(),
         )
         .then(|| {
-            GoldenSnapshotState::new(
+            GoldenSnapshotState::new_for_workspace_disk(
                 state_root.join("golden"),
                 state_root.join("golden-staging"),
                 base_uid.saturating_add(GOLDEN_UID_OFFSET),
                 golden_max_entries,
+                Some(&config.image_disk_id),
+                Some(&config.image_disk_build_id),
+                dm_thin.as_deref(),
             )
         });
         let oci_cache_max_entries = parse_bounded_cache_max(
@@ -2751,6 +2900,7 @@ impl HostedGuestVmmBackend {
             nvme_evictor: Mutex::new(None),
             holder: None,
             runtime_cache_state: None,
+            workspace_image_cache: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
             egress_interface: crate::net_egress::linux::discover_default_egress_interface(),
@@ -2823,6 +2973,78 @@ impl HostedGuestVmmBackend {
         &self,
     ) -> Option<&Arc<crate::runtime_cache::HostedRuntimeCacheState>> {
         self.runtime_cache_state.as_ref()
+    }
+
+    /// Stage the published workspace image disk (`self.config.image_disk_dir`,
+    /// e.g. `/image`) into the shared hostPath cache
+    /// `<state_root>/workspace-image-cache/<image_disk_id>-<build_id>/` and
+    /// point `self.config.image_disk_dir` at the sealed shared directory.
+    ///
+    /// Required in split-Pod mode (`cw-metal-worker` RollingUpdate +
+    /// `cw-metal-vmm-holder` OnDelete) so newly spawned supervisors inside an
+    /// un-restarted holder Pod admit the rolled-out `workspace-disk` build ID
+    /// instead of hitting `ImageDiskError::BuildMismatch` against the holder's
+    /// frozen `/image` mount (#8109).
+    pub fn stage_workspace_image_disk(
+        &mut self,
+    ) -> Result<crate::workspace_image_cache::StagedWorkspaceImage, WorkerError> {
+        let cache = crate::workspace_image_cache::WorkspaceImageCache::new(&self.state_root);
+        let staged = cache.stage_published(
+            &self.config.image_disk_dir,
+            &self.config.image_disk_id,
+            &self.config.image_disk_build_id,
+        )?;
+        self.config.image_disk_dir = staged.dir.clone();
+        self.workspace_image_cache = Some(cache);
+        Ok(staged)
+    }
+
+    /// Active workspace-image-cache handle, when staged on shared `state_root`.
+    pub fn workspace_image_cache(
+        &self,
+    ) -> Option<&crate::workspace_image_cache::WorkspaceImageCache> {
+        self.workspace_image_cache.as_ref()
+    }
+
+    /// Effective workspace image disk directory passed to supervisors.
+    pub fn image_disk_dir(&self) -> &Path {
+        &self.config.image_disk_dir
+    }
+
+    /// Configured published workspace image disk ID (`CW_METAL_IMAGE_DISK_ID`).
+    pub fn image_disk_id(&self) -> &str {
+        &self.config.image_disk_id
+    }
+
+    /// Configured published workspace image disk build ID
+    /// (`CW_METAL_IMAGE_DISK_BUILD_ID`).
+    pub fn image_disk_build_id(&self) -> &str {
+        &self.config.image_disk_build_id
+    }
+
+    /// Invalidate and evict a stale or corrupt golden snapshot from memory,
+    /// disk, and dm-thin (if configured) without touching running VMs.
+    pub fn invalidate_golden_snapshot(&self, key: &str, reason: &str) -> bool {
+        let Some(golden) = &self.golden_snapshots else {
+            return false;
+        };
+        let removed = golden.invalidate(key);
+        if let Some(pool) = &self.dm_thin
+            && let Err(err) = pool.remove_golden_volume(key)
+        {
+            tracing::warn!(
+                key = %&key[..12.min(key.len())],
+                error = %err,
+                "remove invalidated golden dm-thin LV failed"
+            );
+        }
+        tracing::warn!(
+            key = %&key[..12.min(key.len())],
+            removed,
+            reason,
+            "invalidated stale or unusable golden snapshot"
+        );
+        removed
     }
 
     /// Attach a [`HolderBridge`](crate::holder_client::HolderBridge) so hosted-guest
@@ -4930,10 +5152,27 @@ impl HostedGuestVmmBackend {
         let sealed_handle = match golden.sealed_handles.get_or_verify(&key, &golden_dir) {
             Ok(handle) => handle,
             Err(err) => {
+                self.invalidate_golden_snapshot(&key, &err.to_string());
+                golden.enqueue_capture(shape, key, custom.cloned(), spec.nested_kvm);
                 let _ = fs::remove_dir_all(&engine_root);
                 return Some(Err(err));
             }
         };
+        if custom.is_none()
+            && is_golden_manifest_stale_for_workspace_disk(
+                sealed_handle.manifest(),
+                &self.config.image_disk_id,
+                &self.config.image_disk_build_id,
+            )
+        {
+            self.invalidate_golden_snapshot(
+                &key,
+                "golden snapshot manifest image_disk build_id does not match host workspace disk",
+            );
+            golden.enqueue_capture(shape, key, None, spec.nested_kvm);
+            let _ = fs::remove_dir_all(&engine_root);
+            return None;
+        }
         if !can_use_shared_prebooted_uid(
             sealed_handle.manifest().prebooted_claim_uid.as_deref(),
             inline_binding.is_some(),
@@ -4953,7 +5192,8 @@ impl HostedGuestVmmBackend {
         ) {
             Ok(staged) => staged,
             Err(err) => {
-                golden.sealed_handles.remove(&key);
+                self.invalidate_golden_snapshot(&key, &err.to_string());
+                golden.enqueue_capture(shape, key, custom.cloned(), spec.nested_kvm);
                 let _ = fs::remove_dir_all(&engine_root);
                 return Some(Err(WorkerError::Vmm(format!(
                     "stage golden snapshot {}: {err}",
@@ -5226,6 +5466,16 @@ impl HostedGuestVmmBackend {
                         &spec.vm_id,
                         "restore_golden supervisor wait failed after Error reply".to_owned(),
                     );
+                }
+                let is_legacy_holder_key_drift = self.holder.is_some()
+                    && self.runtime_cache_state.is_none()
+                    && message
+                        .to_ascii_lowercase()
+                        .contains("golden snapshot key does not match");
+                if is_stale_workspace_disk_or_golden_error(&message) && !is_legacy_holder_key_drift
+                {
+                    self.invalidate_golden_snapshot(&key, &message);
+                    golden.enqueue_capture(shape, key, custom.cloned(), spec.nested_kvm);
                 }
                 return Some(Err(WorkerError::Vmm(format!(
                     "restore golden snapshot for {}: {message}",
@@ -5931,6 +6181,7 @@ impl HostedGuestVmmBackend {
             nvme_evictor: Mutex::new(None),
             holder: None,
             runtime_cache_state: None,
+            workspace_image_cache: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
             egress_interface: None,
@@ -6190,10 +6441,28 @@ impl HostedGuestVmmBackend {
         }
         golden.touch(&key);
         let golden_dir = golden.snapshot_dir(&key);
-        let sealed_handle = golden
-            .sealed_handles
-            .get_or_verify(&key, &golden_dir)
-            .ok()?;
+        let sealed_handle = match golden.sealed_handles.get_or_verify(&key, &golden_dir) {
+            Ok(handle) => handle,
+            Err(err) => {
+                self.invalidate_golden_snapshot(&key, &err.to_string());
+                golden.enqueue_capture(shape, key, custom.cloned(), nested_kvm);
+                return None;
+            }
+        };
+        if custom.is_none()
+            && is_golden_manifest_stale_for_workspace_disk(
+                sealed_handle.manifest(),
+                &self.config.image_disk_id,
+                &self.config.image_disk_build_id,
+            )
+        {
+            self.invalidate_golden_snapshot(
+                &key,
+                "golden snapshot manifest image_disk build_id does not match host workspace disk",
+            );
+            golden.enqueue_capture(shape, key, None, nested_kvm);
+            return None;
+        }
         if self.prepare_engine_root_dir(engine_root, uid, gid).is_err() {
             return None;
         }
@@ -6204,7 +6473,8 @@ impl HostedGuestVmmBackend {
         ) {
             Ok(staged) => staged,
             Err(err) => {
-                golden.sealed_handles.remove(&key);
+                self.invalidate_golden_snapshot(&key, &err.to_string());
+                golden.enqueue_capture(shape, key, custom.cloned(), nested_kvm);
                 let _ = fs::remove_dir_all(engine_root);
                 tracing::warn!(
                     error = %err,
@@ -6244,7 +6514,24 @@ impl HostedGuestVmmBackend {
         {
             Ok(standby) => Ok(standby),
             Err((err, Some(failed_golden_key))) => {
-                if let Some(golden) = &self.golden_snapshots {
+                let err_msg = err.to_string();
+                let is_legacy_holder_key_drift = self.holder.is_some()
+                    && self.runtime_cache_state.is_none()
+                    && err_msg
+                        .to_ascii_lowercase()
+                        .contains("golden snapshot key does not match");
+                if is_stale_workspace_disk_or_golden_error(&err_msg) && !is_legacy_holder_key_drift
+                {
+                    self.invalidate_golden_snapshot(&failed_golden_key, &err_msg);
+                    if let Some(golden) = &self.golden_snapshots {
+                        golden.enqueue_capture(
+                            shape,
+                            failed_golden_key,
+                            custom.cloned(),
+                            nested_kvm,
+                        );
+                    }
+                } else if let Some(golden) = &self.golden_snapshots {
                     golden.sealed_handles.remove(&failed_golden_key);
                 }
                 tracing::warn!(
@@ -10507,6 +10794,7 @@ mod tests {
             nvme_evictor: Mutex::new(None),
             holder: None,
             runtime_cache_state: None,
+            workspace_image_cache: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
             egress_interface: None,
@@ -10720,6 +11008,7 @@ mod tests {
             nvme_evictor: Mutex::new(None),
             holder: None,
             runtime_cache_state: None,
+            workspace_image_cache: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
             egress_interface: None,
@@ -12072,6 +12361,7 @@ mod tests {
             nvme_evictor: Mutex::new(None),
             holder: None,
             runtime_cache_state: None,
+            workspace_image_cache: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
             egress_interface: None,
@@ -12760,6 +13050,7 @@ mod tests {
             nvme_evictor: Mutex::new(None),
             holder: None,
             runtime_cache_state: None,
+            workspace_image_cache: None,
             adopted_vms: Mutex::new(HashMap::new()),
             aborted_launch_teardowns: Arc::default(),
             egress_interface: None,

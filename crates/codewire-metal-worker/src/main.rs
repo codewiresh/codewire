@@ -855,8 +855,14 @@ async fn run_worker() -> anyhow::Result<()> {
     > = None;
     let mut active_runtime_artifact_sha256: Option<String> = None;
     #[cfg(feature = "hosted-guest")]
+    let mut active_image_disk_build_id: Option<String> = None;
+    #[cfg(feature = "hosted-guest")]
     let mut hosted_runtime_cache_state: Option<
         Arc<codewire_metal_worker::runtime_cache::HostedRuntimeCacheState>,
+    > = None;
+    #[cfg(feature = "hosted-guest")]
+    let mut staged_workspace_image_cache: Option<
+        codewire_metal_worker::workspace_image_cache::WorkspaceImageCache,
     > = None;
     let mut bare_runtime_cache_pin: Option<(
         codewire_metal_worker::runtime_cache::RuntimeArtifactCache,
@@ -873,8 +879,26 @@ async fn run_worker() -> anyhow::Result<()> {
                 )
                 .context("initialize hosted-guest VMM backend")?
             {
+                active_image_disk_build_id = Some(hosted.image_disk_build_id().to_owned());
                 if let Some(holder) = holder_bridge.as_ref() {
                     hosted = hosted.with_holder(Arc::clone(holder));
+                    // Always stage the published workspace image disk into
+                    // shared hostPath `<state_root>/workspace-image-cache/`
+                    // (even against pre-v2 holders without RuntimeCacheExec) so
+                    // supervisors spawned inside an un-restarted OnDelete
+                    // holder Pod see the rolled-out workspace-disk build ID
+                    // instead of the holder's frozen `/image` mount (#8109).
+                    let staged_image = hosted
+                        .stage_workspace_image_disk()
+                        .context("stage published workspace image disk into shared cache")?;
+                    tracing::info!(
+                        image_disk_id = %staged_image.image_disk_id,
+                        build_id = %staged_image.build_id,
+                        staged_dir = %staged_image.dir.display(),
+                        reused_existing = staged_image.reused_existing,
+                        "staged published workspace image disk on shared hostPath XFS"
+                    );
+                    staged_workspace_image_cache = hosted.workspace_image_cache().cloned();
                     if runtime_cache_enabled
                         && holder.supports_capability(
                             codewire_metal_holder::protocol::HolderCapability::RuntimeCacheExec,
@@ -1182,6 +1206,10 @@ async fn run_worker() -> anyhow::Result<()> {
     if let Some(sha) = active_runtime_artifact_sha256 {
         manager = manager.with_runtime_artifact_sha256(sha);
     }
+    #[cfg(feature = "hosted-guest")]
+    if let Some(build_id) = active_image_disk_build_id.as_ref() {
+        manager = manager.with_image_disk_build_id(build_id.clone());
+    }
     let manager = Arc::new(manager);
     if let Some(holder) = manager.holder().cloned() {
         let report = manager
@@ -1206,8 +1234,36 @@ async fn run_worker() -> anyhow::Result<()> {
             &codewire_metal_worker::runtime_cache::HostedRuntimeCacheState,
         > = None;
         let bare_cache_ref = bare_runtime_cache_pin.as_ref().map(|(cache, _)| cache);
+        let gc_inventory = holder.adopt_inventory_async().await;
+        #[cfg(feature = "hosted-guest")]
+        if let (Some(ws_cache), Some(active_build)) = (
+            staged_workspace_image_cache.as_ref(),
+            active_image_disk_build_id.as_deref(),
+        ) {
+            let ws_max_unreferenced =
+                codewire_metal_worker::workspace_image_cache::max_unreferenced_from_env();
+            let ws_inventory = match &gc_inventory {
+                Ok(inv) => Ok(inv.clone()),
+                Err(err) => Err(codewire_metal_worker::error::WorkerError::Vmm(
+                    err.to_string(),
+                )),
+            };
+            if let Err(err) =
+                codewire_metal_worker::workspace_image_cache::run_startup_workspace_image_cache_gc(
+                    ws_inventory,
+                    ws_cache,
+                    active_build,
+                    ws_max_unreferenced,
+                )
+            {
+                tracing::warn!(
+                    error = %err,
+                    "skipping startup workspace-image-cache GC because live inventory query failed (fail-closed)"
+                );
+            }
+        }
         if let Err(err) = codewire_metal_worker::runtime_cache::run_startup_runtime_cache_gc(
-            holder.adopt_inventory_async().await,
+            gc_inventory,
             manager.control_manifests(),
             hosted_cache_ref,
             bare_cache_ref,
