@@ -58,6 +58,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::ServiceConfig;
 
+#[cfg(feature = "otel")]
+mod bounded_exporter;
 #[cfg(feature = "otel-test-support")]
 pub mod test_support;
 
@@ -228,6 +230,77 @@ fn logged_span(metadata: &tracing::Metadata<'_>) -> bool {
     !(metadata.is_span() && metadata.target().starts_with("stripe_webhook"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OtlpEndpointConfig<'a> {
+    Enabled {
+        endpoint: &'a str,
+        probe_target: (String, u16),
+    },
+    Disabled {
+        reason: &'static str,
+        invalid_endpoint: bool,
+    },
+}
+
+fn resolve_otlp_endpoint<'a>(
+    raw: Option<&'a str>,
+    sdk_disabled: Option<&str>,
+) -> OtlpEndpointConfig<'a> {
+    if sdk_disabled.is_some_and(|value| value.trim().eq_ignore_ascii_case("true")) {
+        return OtlpEndpointConfig::Disabled {
+            reason: "OTEL_SDK_DISABLED is true",
+            invalid_endpoint: false,
+        };
+    }
+    let Some(endpoint) = raw.map(str::trim).filter(|e| !e.is_empty()) else {
+        return OtlpEndpointConfig::Disabled {
+            reason: "OTEL_EXPORTER_OTLP_ENDPOINT is unset",
+            invalid_endpoint: false,
+        };
+    };
+    if endpoint.eq_ignore_ascii_case("none")
+        || endpoint.eq_ignore_ascii_case("off")
+        || endpoint.eq_ignore_ascii_case("disabled")
+    {
+        return OtlpEndpointConfig::Disabled {
+            reason: "OTEL_EXPORTER_OTLP_ENDPOINT is disabled",
+            invalid_endpoint: false,
+        };
+    }
+    let Ok(parsed) = url::Url::parse(endpoint) else {
+        return OtlpEndpointConfig::Disabled {
+            reason: "OTEL_EXPORTER_OTLP_ENDPOINT is not a valid URL",
+            invalid_endpoint: true,
+        };
+    };
+    if parsed.scheme() != "http" {
+        return OtlpEndpointConfig::Disabled {
+            reason: "OTEL_EXPORTER_OTLP_ENDPOINT scheme is unsupported (only http:// is enabled)",
+            invalid_endpoint: true,
+        };
+    }
+    let Some(host) = parsed
+        .host_str()
+        .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
+        .filter(|h| !h.is_empty())
+    else {
+        return OtlpEndpointConfig::Disabled {
+            reason: "OTEL_EXPORTER_OTLP_ENDPOINT is missing a host",
+            invalid_endpoint: true,
+        };
+    };
+    let Some(port) = parsed.port_or_known_default() else {
+        return OtlpEndpointConfig::Disabled {
+            reason: "OTEL_EXPORTER_OTLP_ENDPOINT is missing a port",
+            invalid_endpoint: true,
+        };
+    };
+    OtlpEndpointConfig::Enabled {
+        endpoint,
+        probe_target: (host.to_owned(), port),
+    }
+}
+
 fn init_service(
     service_name: &str,
     otlp_endpoint: Option<&str>,
@@ -236,11 +309,16 @@ fn init_service(
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
-    let endpoint = otlp_endpoint.map(str::trim).filter(|e| !e.is_empty());
+    let sdk_disabled = std::env::var("OTEL_SDK_DISABLED").ok();
+    let resolved = resolve_otlp_endpoint(otlp_endpoint, sdk_disabled.as_deref());
 
     #[cfg(feature = "otel")]
-    if let Some(endpoint) = endpoint {
-        let exporter = otel::Exporter::build(service_name, endpoint)?;
+    if let OtlpEndpointConfig::Enabled {
+        endpoint,
+        probe_target,
+    } = resolved
+    {
+        let exporter = otel::Exporter::build(service_name, endpoint, probe_target)?;
         let installed = tracing_subscriber::registry()
             .with(log_layer(logs))
             .with(exporter.layers())
@@ -271,17 +349,36 @@ fn init_service(
                 .with(json_log_layer_to(std::io::stdout))
                 .try_init()
                 .ok();
-            let reason = if cfg!(feature = "otel") {
-                "OTEL_EXPORTER_OTLP_ENDPOINT is unset"
-            } else {
-                "this build has no otel feature"
-            };
-            tracing::info!(
-                service = service_name,
-                otlp_export = false,
-                reason,
-                "OpenTelemetry trace export is off"
-            );
+            match resolved {
+                OtlpEndpointConfig::Disabled {
+                    reason,
+                    invalid_endpoint: true,
+                } if cfg!(feature = "otel") => {
+                    tracing::warn!(
+                        service = service_name,
+                        otlp_export = false,
+                        endpoint = %display_endpoint(otlp_endpoint.unwrap_or_default()),
+                        reason,
+                        "OpenTelemetry trace export disabled"
+                    );
+                }
+                OtlpEndpointConfig::Disabled { reason, .. } if cfg!(feature = "otel") => {
+                    tracing::info!(
+                        service = service_name,
+                        otlp_export = false,
+                        reason,
+                        "OpenTelemetry trace export is off"
+                    );
+                }
+                _ => {
+                    tracing::info!(
+                        service = service_name,
+                        otlp_export = false,
+                        reason = "this build has no otel feature",
+                        "OpenTelemetry trace export is off"
+                    );
+                }
+            }
         }
         Logs::Only(_) => {
             tracing_subscriber::registry()
@@ -290,12 +387,10 @@ fn init_service(
                 .ok();
         }
     }
-    let _ = endpoint;
     Ok(TracingGuard::default())
 }
 
 /// The endpoint as it is safe to log: scheme, host and port only.
-#[cfg(any(feature = "otel", test))]
 fn display_endpoint(endpoint: &str) -> String {
     match url::Url::parse(endpoint) {
         Ok(url) => {
@@ -509,13 +604,16 @@ mod otel {
     }
 
     impl Exporter {
-        pub(super) fn build(service_name: &str, endpoint: &str) -> anyhow::Result<Self> {
-            use opentelemetry_otlp::WithExportConfig as _;
-
-            let exporter = opentelemetry_otlp::SpanExporter::builder()
-                .with_tonic()
-                .with_endpoint(endpoint)
-                .build()?;
+        pub(super) fn build(
+            service_name: &str,
+            endpoint: &str,
+            probe_target: (String, u16),
+        ) -> anyhow::Result<Self> {
+            let exporter = super::bounded_exporter::build_otlp_exporter(
+                endpoint,
+                super::display_endpoint(endpoint),
+                probe_target,
+            )?;
             Ok(Self::with_processor(
                 service_name,
                 BatchSpanProcessor::builder(exporter).build(),
@@ -1121,8 +1219,21 @@ mod tests {
     async fn init_without_an_endpoint_installs_no_exporter() {
         let guard = init_traces_with_logs_from("test", None, &[]).unwrap();
         assert!(!guard.exporting());
-        let guard_blank = init_traces_with_logs_from("test", Some("  "), &[]).unwrap();
-        assert!(!guard_blank.exporting());
+        for disabled in [
+            "  ",
+            "none",
+            "OFF",
+            "disabled",
+            "not-a-url",
+            "https://tempo:4317",
+        ] {
+            let guard_disabled = init_traces_with_logs_from("test", Some(disabled), &[]).unwrap();
+            assert!(
+                !guard_disabled.exporting(),
+                "endpoint {disabled:?} must disable trace export"
+            );
+            guard_disabled.shutdown().await;
+        }
         let span = tracing::info_span!("probe");
         let _entered = span.enter();
         assert!(TraceContext::current().is_empty());
@@ -1130,6 +1241,77 @@ mod tests {
         inject_http_headers(&mut headers);
         assert!(headers.is_empty());
         guard.shutdown().await;
+    }
+
+    #[test]
+    fn resolve_otlp_endpoint_handles_disabled_invalid_and_valid_endpoints() {
+        assert_eq!(
+            resolve_otlp_endpoint(None, None),
+            OtlpEndpointConfig::Disabled {
+                reason: "OTEL_EXPORTER_OTLP_ENDPOINT is unset",
+                invalid_endpoint: false,
+            }
+        );
+        assert_eq!(
+            resolve_otlp_endpoint(Some("   "), None),
+            OtlpEndpointConfig::Disabled {
+                reason: "OTEL_EXPORTER_OTLP_ENDPOINT is unset",
+                invalid_endpoint: false,
+            }
+        );
+        assert_eq!(
+            resolve_otlp_endpoint(Some("http://alloy.monitoring.svc:4317"), Some(" TRUE ")),
+            OtlpEndpointConfig::Disabled {
+                reason: "OTEL_SDK_DISABLED is true",
+                invalid_endpoint: false,
+            }
+        );
+        for sentinel in ["none", "NONE", "off", "disabled"] {
+            assert_eq!(
+                resolve_otlp_endpoint(Some(sentinel), None),
+                OtlpEndpointConfig::Disabled {
+                    reason: "OTEL_EXPORTER_OTLP_ENDPOINT is disabled",
+                    invalid_endpoint: false,
+                }
+            );
+        }
+        for invalid in [
+            "not a url",
+            "https://alloy.monitoring.svc:4317",
+            "ftp://alloy.monitoring.svc:4317",
+        ] {
+            assert!(
+                matches!(
+                    resolve_otlp_endpoint(Some(invalid), None),
+                    OtlpEndpointConfig::Disabled {
+                        invalid_endpoint: true,
+                        ..
+                    }
+                ),
+                "expected invalid_endpoint for {invalid:?}"
+            );
+        }
+        assert_eq!(
+            resolve_otlp_endpoint(Some(" http://alloy.monitoring.svc:4317 "), None),
+            OtlpEndpointConfig::Enabled {
+                endpoint: "http://alloy.monitoring.svc:4317",
+                probe_target: ("alloy.monitoring.svc".to_owned(), 4317),
+            }
+        );
+        assert_eq!(
+            resolve_otlp_endpoint(Some("http://[::1]:4317"), None),
+            OtlpEndpointConfig::Enabled {
+                endpoint: "http://[::1]:4317",
+                probe_target: ("::1".to_owned(), 4317),
+            }
+        );
+        assert_eq!(
+            resolve_otlp_endpoint(Some("http://collector.internal"), None),
+            OtlpEndpointConfig::Enabled {
+                endpoint: "http://collector.internal",
+                probe_target: ("collector.internal".to_owned(), 80),
+            }
+        );
     }
 
     #[cfg(feature = "otel")]

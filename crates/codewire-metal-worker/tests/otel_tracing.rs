@@ -198,14 +198,19 @@ async fn http_server_continues_traceparent_into_lifecycle_spans_and_leaks_no_sec
 #[tokio::test]
 async fn init_without_otlp_endpoint_is_graceful_noop() {
     let _otel_lock = OTEL_GLOBAL_LOCK.lock().await;
-    let guard = codewire_server_core::obs::init_with_traces_for_service(
-        "codewire-metal-worker",
-        None,
-        "info",
-    )
-    .expect("init without endpoint must succeed");
-    assert!(!guard.exporting());
-    guard.shutdown().await;
+    for raw in [None, Some(""), Some("none"), Some("off"), Some("not-a-url")] {
+        let guard = codewire_server_core::obs::init_with_traces_for_service(
+            "codewire-metal-worker",
+            raw,
+            "info",
+        )
+        .expect("init with disabled or invalid endpoint must no-op cleanly");
+        assert!(
+            !guard.exporting(),
+            "endpoint {raw:?} must not start an exporter"
+        );
+        guard.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -213,7 +218,9 @@ async fn init_with_otlp_endpoint_builds_and_shuts_down_cleanly() {
     let _otel_lock = OTEL_GLOBAL_LOCK.lock().await;
     // Runs on a multi-thread runtime (or current-thread with spawn_blocking
     // shutdown) against an unreachable local endpoint: OTLP exporter builds
-    // lazily without blocking startup, and shutdown flushes cleanly.
+    // lazily without blocking startup, and shutdown flushes cleanly within the
+    // bounded timeout.
+    let start = std::time::Instant::now();
     let guard = codewire_server_core::obs::init_with_traces_for_service(
         "codewire-metal-worker",
         Some("http://127.0.0.1:4317"),
@@ -223,4 +230,9 @@ async fn init_with_otlp_endpoint_builds_and_shuts_down_cleanly() {
     // In a shared test process a prior test may have already installed a
     // global subscriber; either way init + shutdown must succeed cleanly.
     guard.shutdown().await;
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "init + shutdown against unreachable endpoint must stay bounded, took {:?}",
+        start.elapsed()
+    );
 }
